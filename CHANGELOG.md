@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.0-vr.2 - VR picture and third-person fixes
+
+- Third person: turning your head turns the camera where it stands, behind the player, on foot and in vehicles, instead of swinging it round the player. The right stick still swings it round.
+- No grain or pixelation while driving fast: the game's camera changes its field of view with speed, and the wider VR field of view now follows it every frame, so the upscaler keeps its history.
+- The game's motion blur, aim and speed vignette and heat haze are off in VR, whatever the settings say.
+- Depth 3D: where one eye pixel covers more than one of the game's pixels, its colour is averaged over them, so fine detail (wires, leaves, fences) shimmers less as you move.
+
 ## 0.7.0-vr.1 - VR
 
 VR for VODKA v0.7.0 through OpenXR, ported from larp-vr. See [docs/vr.md](docs/vr.md).
