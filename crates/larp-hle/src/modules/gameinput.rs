@@ -42,6 +42,7 @@ mod touchpad;
 pub(crate) use feedback::set_feedback_strength;
 use feedback::{Feedback, Motors};
 pub(crate) use mnk::aim_settings;
+mod vrpad;
 
 /// The F10 settings menu has the input.
 pub(crate) fn f10_open() -> bool {
@@ -1747,7 +1748,7 @@ fn host() -> Box<dyn Source> {
     }
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(vrpad::wrap(host()))));
 
 type This = *const Object;
 type Out = *mut *const c_void;

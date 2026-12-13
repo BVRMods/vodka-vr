@@ -3,7 +3,7 @@
 //! what a hook learns goes to the graphics side.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
@@ -1851,7 +1851,472 @@ pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
     };
     let _ = VIEWPORTS.set((viewports, base, tls_index));
     larp_hle::dlssfg::set_camera_source(camera);
+    // The game camera's owner is learnt in `perspective`: it is placed for
+    // either.
+    if larp_hle::vr::fov::wanted() || larp_hle::vr::sixdof::wanted() {
+        perspective_hook(blake3_hex, base);
+    }
+    if larp_hle::vr::sixdof::wanted() {
+        camera_apply_hook(blake3_hex, base);
+    }
+    if larp_hle::vr::sixdof::pairs_wanted() {
+        game_timer_hook(blake3_hex, base);
+    }
+    if larp_hle::vr::aim::wanted() {
+        shot_vector_hook(blake3_hex, base);
+        gun_attach_hook(blake3_hex, base);
+        palette_build_hook(blake3_hex, base);
+        bone_matrix_hook(blake3_hex, base);
+    }
     true
+}
+
+/// The title's `shot_vector` as it was.
+static SHOT_VECTOR: AtomicUsize = AtomicUsize::new(0);
+
+/// The title's `palette_build` as it was.
+static PALETTE_BUILD: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `palette_build(skeleton, out, flags, remap, count, b, b)`
+/// (title+0x4E332B0): the same, with the player's arms posed onto the
+/// controllers for it (`larp_hle::arms`).
+extern "system" fn palette_build(skeleton: usize, out: usize, flags: u32, remap: usize, count: u16, b6: u8, b7: u8) -> usize {
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was, with this signature.
+    let original: extern "system" fn(usize, usize, u32, usize, u16, u8, u8) -> usize =
+        unsafe { std::mem::transmute(PALETTE_BUILD.load(Ordering::Acquire)) };
+    let saved = larp_hle::arms::before(skeleton, out);
+    let r = original(skeleton, out, flags, remap, count, b6, b7);
+    larp_hle::arms::after(saved);
+    r
+}
+
+/// The title's `gun_attach` as it was.
+static GUN_ATTACH: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `gun_attach(entity, out, flag) -> bool` (title+0x4FAA1D0):
+/// the same, then, when it gave a matrix, `larp_hle::aimtarget::gun_placed`.
+extern "system" fn gun_attach(entity: usize, out: *mut [[f32; 4]; 4], flag: u8) -> u8 {
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was, with this signature.
+    let original: extern "system" fn(usize, *mut [[f32; 4]; 4], u8) -> u8 =
+        unsafe { std::mem::transmute(GUN_ATTACH.load(Ordering::Acquire)) };
+    let r = original(entity, out, flag);
+    if r != 0 {
+        larp_hle::aimtarget::gun_placed(entity, out);
+    }
+    r
+}
+
+fn gun_attach_hook(blake3_hex: &str, base: usize) {
+    let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.gun_attach) else {
+        println!("vr             the gun on the controller: no gun_attach for this build");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, gun_attach as *const () as usize, &GUN_ATTACH) } {
+        Ok(()) => tracing::info!("hook: gun_attach at title+{:#x} (VR gun on the controller)", f.rva),
+        Err(e) => println!("vr             the gun on the controller: gun_attach at title+{:#x} not placed: {e}", f.rva),
+    }
+}
+
+/// The title's `bone_matrix` as it was.
+static BONE_MATRIX: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `bone_matrix(skeleton, bone, out)` (title+0x4EC0A70): the
+/// same, then `larp_hle::arms::bone_got` (what the player wears on a wrist
+/// moved with the hand).
+extern "system" fn bone_matrix(skeleton: usize, bone: i32, out: *mut [[f32; 4]; 4]) -> usize {
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was, with this signature.
+    let original: extern "system" fn(usize, i32, *mut [[f32; 4]; 4]) -> usize =
+        unsafe { std::mem::transmute(BONE_MATRIX.load(Ordering::Acquire)) };
+    let r = original(skeleton, bone, out);
+    larp_hle::arms::bone_got(skeleton, bone, out);
+    r
+}
+
+fn bone_matrix_hook(blake3_hex: &str, base: usize) {
+    let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.bone_matrix) else {
+        println!("vr             what is worn on a wrist: no bone_matrix for this build");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, bone_matrix as *const () as usize, &BONE_MATRIX) } {
+        Ok(()) => tracing::info!("hook: bone_matrix at title+{:#x} (VR hands: what is worn on a wrist)", f.rva),
+        Err(e) => println!("vr             what is worn on a wrist: bone_matrix at title+{:#x} not placed: {e}", f.rva),
+    }
+}
+
+/// The title's `palette_build_too` as it was.
+static PALETTE_BUILD_TOO: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `palette_build_too(out, skeleton, remap, count, flag)`
+/// (title+0x534D620): the same, with the arms posed as for `palette_build`.
+extern "system" fn palette_build_too(out: usize, skeleton: usize, remap: usize, count: u32, flag: u8) -> usize {
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was, with this signature.
+    let original: extern "system" fn(usize, usize, usize, u32, u8) -> usize =
+        unsafe { std::mem::transmute(PALETTE_BUILD_TOO.load(Ordering::Acquire)) };
+    let saved = larp_hle::arms::before(skeleton, out);
+    let r = original(out, skeleton, remap, count, flag);
+    larp_hle::arms::after(saved);
+    r
+}
+
+fn palette_build_hook(blake3_hex: &str, base: usize) {
+    let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.palette_build) else {
+        println!("vr             the hands on the controllers: no palette_build for this build");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, palette_build as *const () as usize, &PALETTE_BUILD) } {
+        Ok(()) => tracing::info!("hook: palette_build at title+{:#x} (VR hands)", f.rva),
+        Err(e) => println!("vr             the hands on the controllers: palette_build at title+{:#x} not placed: {e}", f.rva),
+    }
+    if let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.palette_build_too) {
+        // SAFETY: as above.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, palette_build_too as *const () as usize, &PALETTE_BUILD_TOO) } {
+            Ok(()) => tracing::info!("hook: palette_build_too at title+{:#x} (VR hands)", f.rva),
+            Err(e) => println!("vr             the hands on the controllers: palette_build_too at title+{:#x} not placed: {e}", f.rva),
+        }
+    }
+}
+
+/// In place of `shot_vector(weapon_info, shooter, matrix, start, end, six
+/// flags)` (title+0x103BC40): the same, and for the local player in VR
+/// `immersive` first person, its start and end along the right controller
+/// instead (`larp_hle::vr::aim`).
+#[allow(clippy::too_many_arguments)]
+extern "system" fn shot_vector(
+    info: usize,
+    shooter: usize,
+    matrix: usize,
+    start: *mut [f32; 4],
+    end: *mut [f32; 4],
+    f6: u8,
+    f7: u8,
+    f8: u8,
+    f9: u8,
+    f10: u8,
+    f11: u8,
+) -> u32 {
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was, with this signature.
+    let original: extern "system" fn(usize, usize, usize, *mut [f32; 4], *mut [f32; 4], u8, u8, u8, u8, u8, u8) -> u32 =
+        unsafe { std::mem::transmute(SHOT_VECTOR.load(Ordering::Acquire)) };
+    let r = original(info, shooter, matrix, start, end, f6, f7, f8, f9, f10, f11);
+    if shooter != 0
+        && !start.is_null()
+        && !end.is_null()
+        && larp_hle::vehicle::local_player() == Some(shooter)
+        && larp_hle::firstperson::on_player()
+    {
+        // SAFETY: the title's two vectors, just written by its function.
+        unsafe {
+            let (s, e) = (start.read_unaligned(), end.read_unaligned());
+            if let Some((from, to)) = larp_hle::vr::aim::shot([s[0], s[1], s[2]], [e[0], e[1], e[2]]) {
+                start.write_unaligned([from[0], from[1], from[2], s[3]]);
+                end.write_unaligned([to[0], to[1], to[2], e[3]]);
+            }
+        }
+    }
+    r
+}
+
+fn shot_vector_hook(blake3_hex: &str, base: usize) {
+    let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.shot_vector) else {
+        println!("vr             weapons aim with the camera: no shot_vector for this build");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, shot_vector as *const () as usize, &SHOT_VECTOR) } {
+        Ok(()) => tracing::info!("hook: shot_vector at title+{:#x} (VR controller aiming)", f.rva),
+        Err(e) => println!("vr             weapons aim with the camera: shot_vector at title+{:#x} not placed: {e}", f.rva),
+    }
+}
+
+/// The title's `viewport_perspective` as it was.
+static PERSPECTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `viewport_perspective(viewport, fov, aspect, near, far,
+/// flag)`: the same, with the field of view VR `immersive` asks for its
+/// caller (`larp_hle::vr::fov`), known by the return address.
+extern "system" fn perspective(viewport: usize, fov: f32, aspect: f32, near: f32, far: f32, flag: u8) -> usize {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    let mut site: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: one frame into a local; the frame skipped is this function's
+    // own, so the one captured is the title's call.
+    let site = if unsafe { RtlCaptureStackBackTrace(1, 1, &mut site, std::ptr::null_mut()) } == 1 { site as usize } else { 0 };
+    let asked = fov;
+    let fov = larp_hle::vr::fov::asked(site, fov);
+    if larp_hle::vr::fov::is_game(site) {
+        // The camera whose apply this is, is the game's (`camera_applied`).
+        let owner = APPLYING.with(|a| a.get());
+        if owner != 0 {
+            GAME_OWNER.store(owner, Ordering::Relaxed);
+        }
+    }
+    if fov != asked && flag != 0 {
+        // The game camera's wrapper (title+0x875AF0) sets the second
+        // projection (+0x6E0: near, far, field of view, aspect) itself and
+        // asks this to leave it: widened the same, else what is drawn from
+        // one and decided from the other disagree at the edges.
+        let second = (viewport + 0x6E8) as *mut f32;
+        // SAFETY: the viewport the title passed, which has the field.
+        unsafe {
+            if (second.read_unaligned() - asked).abs() < 0.01 {
+                second.write_unaligned(fov);
+            }
+        }
+    }
+    // SAFETY: what the detour stored before this could be reached: the
+    // function as it was, with this signature.
+    let original: extern "system" fn(usize, f32, f32, f32, f32, u8) -> usize =
+        unsafe { std::mem::transmute(PERSPECTIVE.load(Ordering::Acquire)) };
+    original(viewport, fov, aspect, near, far, flag)
+}
+
+std::thread_local! {
+    /// The camera owner whose `camera_apply` this thread is in (0: none).
+    static APPLYING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The owner (`camera_apply`'s first argument) of the game camera: the one
+/// whose apply called `viewport_perspective` from its learnt place.
+static GAME_OWNER: AtomicUsize = AtomicUsize::new(0);
+
+/// The title's `camera_apply` as it was.
+static CAMERA_APPLY: AtomicUsize = AtomicUsize::new(0);
+
+/// A camera frame's bytes that `camera_apply` and what it calls read (to
+/// `+0xA8`), aligned as the title's are (it reads the rows with `vmovdqa`).
+#[repr(C, align(16))]
+struct CameraFrame([u8; 0xB0]);
+
+/// In place of `camera_apply(owner, frame)` (title+0x874E80), which makes
+/// a viewport's camera and projection from a camera frame (rows right,
+/// forward, up and position at `+0x00..+0x40`, field of view, near and far
+/// at `+0x50`): for the game camera, in VR `immersive` with
+/// `LARP_VR_6DOF=1`, the same with the position moved by the head
+/// (`larp_hle::vr::sixdof`), in a copy. The game camera's global frame the
+/// copy is made from (`camera_frame`) is moved the same, for what draws
+/// from it apart from the viewport (the hair); the title's own position is
+/// remembered, so a frame still holding larp's is not moved twice, and put
+/// back when the head no longer moves it.
+extern "system" fn camera_applied(owner: usize, frame: *const u8) -> usize {
+    // SAFETY: what the detour stored before this could be reached.
+    let original: extern "system" fn(usize, *const u8) -> usize =
+        unsafe { std::mem::transmute(CAMERA_APPLY.load(Ordering::Acquire)) };
+    let before = APPLYING.with(|a| a.replace(owner));
+    let mut copy = CameraFrame([0; 0xB0]);
+    let mut given = frame;
+    if owner == GAME_OWNER.load(Ordering::Relaxed) && !frame.is_null() {
+        // SAFETY: the title's frame, read where `camera_apply` reads it.
+        let (right, mut position) = unsafe {
+            let f = frame as *const [f32; 4];
+            (f.read_unaligned(), f.add(3).read_unaligned())
+        };
+        // The frame is the game camera's global one, copied: where larp
+        // moved that one and the title has not made it again since, the
+        // title's own position is the one it had.
+        let global = CAMERA_GLOBAL.load(Ordering::Relaxed);
+        let mut last = GLOBAL_MOVED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((moved, own)) = *last
+            && (0..3).all(|i| position[i].to_bits() == moved[i].to_bits())
+        {
+            position[..3].copy_from_slice(&own);
+        }
+        // The sector the position is within (its fourth float's bits, two
+        // `i16`), as the viewport's camera adds it.
+        let bits = position[3].to_bits();
+        let scale = [0, 1].map(|i| f32::from_bits(SECTOR_SCALE[i].load(Ordering::Relaxed)));
+        let sector = [f32::from(bits as u16 as i16) * scale[0], f32::from((bits >> 16) as u16 as i16) * scale[1]];
+        if let Some(moved) = larp_hle::vr::sixdof::camera_position(
+            [right[0], right[1], right[2]],
+            [position[0], position[1], position[2]],
+            sector,
+        ) {
+            // SAFETY: as above, the bytes the function reads.
+            unsafe { std::ptr::copy_nonoverlapping(frame, copy.0.as_mut_ptr(), 0xA8) };
+            for (i, v) in moved.iter().enumerate() {
+                copy.0[0x30 + i * 4..0x34 + i * 4].copy_from_slice(&v.to_le_bytes());
+            }
+            given = copy.0.as_ptr();
+            // The global too, so what else reads the game camera's place
+            // this frame (the hair) has the moved one.
+            if global != 0 {
+                // SAFETY: the game camera's global frame in the title's
+                // `.data`, its position row.
+                unsafe { ((global + 0x30) as *mut [f32; 3]).write_unaligned(moved) };
+                *last = Some((moved, [position[0], position[1], position[2]]));
+            }
+        } else if global != 0
+            && let Some((moved, own)) = last.take()
+        {
+            // Not moved now: the title's own place back, if larp's is
+            // still there.
+            // SAFETY: as above.
+            unsafe {
+                let at = (global + 0x30) as *mut [f32; 3];
+                if at.read_unaligned().map(f32::to_bits) == moved.map(f32::to_bits) {
+                    at.write_unaligned(own);
+                }
+            }
+        }
+    }
+    let r = original(owner, given);
+    APPLYING.with(|a| a.set(before));
+    r
+}
+
+/// The game camera's global frame (rows right, forward, up, position), 0
+/// while not known.
+static CAMERA_GLOBAL: AtomicUsize = AtomicUsize::new(0);
+
+/// The position larp last wrote into the global frame, and the title's own
+/// it replaced.
+static GLOBAL_MOVED: std::sync::Mutex<Option<([f32; 3], [f32; 3])>> = std::sync::Mutex::new(None);
+
+/// What a camera frame's sector counts are scaled by (`f32` bits; 0 while
+/// not known, when the frames' positions are taken as they are).
+static SECTOR_SCALE: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+fn camera_apply_hook(blake3_hex: &str, base: usize) {
+    let Some(h) = larp_game::hooks::hooks(blake3_hex) else {
+        return;
+    };
+    let Some(f) = h.camera_apply else {
+        println!("vr             6DoF from the picture only: no camera_apply for this build");
+        return;
+    };
+    if let Some(rva) = h.camera_frame {
+        CAMERA_GLOBAL.store(base + rva, Ordering::Relaxed);
+    }
+    if let Some(rva) = h.camera_sector_scale {
+        // SAFETY: two `f32` in the title's mapped image (its constants).
+        let scale = unsafe { ((base + rva) as *const [f32; 2]).read_unaligned() };
+        if scale.iter().all(|s| s.is_finite() && *s > 0.0 && *s < 1e5) {
+            for (slot, s) in SECTOR_SCALE.iter().zip(scale) {
+                slot.store(s.to_bits(), Ordering::Relaxed);
+            }
+        }
+    }
+
+    // SAFETY: as for `viewport_perspective`.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, camera_applied as *const () as usize, &CAMERA_APPLY) } {
+        Ok(()) => tracing::debug!("hook: camera_apply at title+{:#x} (VR immersive 6DoF)", f.rva),
+        Err(e) => println!("vr             6DoF from the picture only: camera_apply at title+{:#x} not placed: {e}", f.rva),
+    }
+}
+
+/// The game's clock update as it was.
+static TIMER_UPDATE: AtomicUsize = AtomicUsize::new(0);
+/// Where the clocks keep their last count (`i64`), and the address of the
+/// counter function's address.
+static TIMER_LAST: AtomicUsize = AtomicUsize::new(0);
+static TIMER_COUNTER: AtomicUsize = AtomicUsize::new(0);
+/// Our copy of the clocks' longest step (`f32`, read by the time set
+/// update in place of the title's constant), and the title's value.
+static LONGEST_STEP: AtomicUsize = AtomicUsize::new(0);
+static LONGEST_STEP_OWN: AtomicU32 = AtomicU32::new(0);
+
+/// The game's clocks for a new frame, on its thread: in VR pairs, every
+/// second frame is held still (`larp_hle::vr::sixdof::frame_begun`).
+extern "system" fn timer_updated() {
+    // SAFETY: what the detour stored before this could be reached.
+    let original: extern "system" fn() = unsafe { std::mem::transmute(TIMER_UPDATE.load(Ordering::Acquire)) };
+    let last_at = TIMER_LAST.load(Ordering::Relaxed);
+    let counter_at = TIMER_COUNTER.load(Ordering::Relaxed);
+    if last_at != 0 && counter_at != 0 {
+        // SAFETY: the title's counter function (it writes an `i64` at its
+        // argument), read from its pointer in `.data`, and the clocks' last
+        // count there, which only this thread writes, in `original`.
+        unsafe {
+            let counter: extern "system" fn(*mut i64) -> i32 =
+                std::mem::transmute((counter_at as *const usize).read_volatile());
+            let mut now = 0i64;
+            counter(&mut now);
+            let last = (last_at as *const i64).read_volatile();
+            if let Some(count) = larp_hle::vr::sixdof::frame_begun(last, now) {
+                (last_at as *mut i64).write_volatile(count);
+            }
+        }
+    }
+    let step_at = LONGEST_STEP.load(Ordering::Relaxed);
+    if step_at != 0 {
+        let own = f32::from_bits(LONGEST_STEP_OWN.load(Ordering::Relaxed));
+        // SAFETY: our `f32`, which the title reads on this thread only.
+        unsafe { (step_at as *mut f32).write_volatile(larp_hle::vr::sixdof::longest_step(own)) };
+    }
+    original();
+}
+
+fn game_timer_hook(blake3_hex: &str, base: usize) {
+    let Some(t) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.game_timer) else {
+        println!("vr             eyes not in pairs: no game timer for this build");
+        return;
+    };
+    // The longest step from a copy of ours, so a step can cover two frames.
+    let load = base + t.longest_step_load;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`: 8 bytes of its code, and the constant they load.
+    let (old, own) = unsafe {
+        let old = (load as *const [u8; 8]).read_unaligned();
+        let d = i32::from_le_bytes(old[4..].try_into().unwrap());
+        let own = ((load as isize + 8 + d as isize) as *const f32).read_unaligned();
+        (old, own)
+    };
+    if old[..4] != [0xC5, 0xFA, 0x10, 0x1D] || !(own > 0.0 && own < 1.0) {
+        println!("vr             eyes not in pairs: the clocks' longest step at title+{:#x} is other code", t.longest_step_load);
+        return;
+    }
+    let Ok(ours) = larp_loader::near_data(load, 4) else {
+        println!("vr             eyes not in pairs: no room near title+{:#x}", t.longest_step_load);
+        return;
+    };
+    let Ok(d) = i32::try_from(ours as i64 - (load as i64 + 8)) else {
+        println!("vr             eyes not in pairs: no room near title+{:#x}", t.longest_step_load);
+        return;
+    };
+    // SAFETY: our 4 writable bytes.
+    unsafe { (ours as *mut f32).write(own) };
+    let mut new = old;
+    new[4..].copy_from_slice(&d.to_le_bytes());
+    // SAFETY: the instruction compared above, aimed at our copy; no title
+    // code runs yet.
+    if let Err(e) = unsafe { larp_loader::patch(load, &old, &new) } {
+        println!("vr             eyes not in pairs: title+{:#x} not patched: {e}", t.longest_step_load);
+        return;
+    }
+    LONGEST_STEP_OWN.store(own.to_bits(), Ordering::Relaxed);
+    LONGEST_STEP.store(ours, Ordering::Relaxed);
+    TIMER_LAST.store(base + t.last_count, Ordering::Relaxed);
+    TIMER_COUNTER.store(base + t.counter, Ordering::Relaxed);
+    let f = t.update;
+    // SAFETY: as for `viewport_perspective`.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, timer_updated as *const () as usize, &TIMER_UPDATE) } {
+        Ok(()) => tracing::info!("hook: game clocks at title+{:#x} (VR eyes in pairs)", f.rva),
+        Err(e) => println!("vr             eyes not in pairs: game clocks at title+{:#x} not placed: {e}", f.rva),
+    }
+}
+
+fn perspective_hook(blake3_hex: &str, base: usize) {
+    let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.perspective) else {
+        println!("vr             game field of view stays the game's own: no viewport_perspective for this build");
+        return;
+    };
+    larp_hle::vr::fov::image_base(base);
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, perspective as *const () as usize, &PERSPECTIVE) } {
+        Ok(()) => tracing::debug!("hook: viewport_perspective at title+{:#x} (VR immersive field of view)", f.rva),
+        Err(e) => println!("vr             game field of view stays the game's own: viewport_perspective at title+{:#x} not placed: {e}", f.rva),
+    }
 }
 
 /// The FidelityFX object's render size as it was.

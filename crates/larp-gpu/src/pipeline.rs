@@ -898,7 +898,13 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
 }
 
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+    if this.is_null() {
+        return false;
+    }
+    let shaders = &pipeline(this).shaders;
+    skipped_shader(shaders).is_some()
+        || (crate::shader_replace::depth_of_field_taken_out()
+            && shaders.iter().any(|s| crate::dof::removed(&s.hash)))
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped

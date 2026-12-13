@@ -42,7 +42,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
@@ -259,12 +259,52 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.
 pub fn open() -> Result<(), String> {
-    FOLDER.get_or_init(|| folder().and_then(|dir| read(&dir))).as_ref().map(|_| ()).map_err(Clone::clone)
+    FOLDER
+        .get_or_init(|| {
+            folder().and_then(|dir| {
+                read(&dir).map(|mut files| {
+                    if crate::vr::depth_of_field_off() {
+                        read_vr(&dir, &mut files);
+                    }
+                    files
+                })
+            })
+        })
+        .as_ref()
+        .map(|_| ())
+        .map_err(Clone::clone)
 }
 
 /// The usable files, read by [`open`] at the start.
 fn files() -> &'static Replacements {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
+}
+
+/// Whether the depth of field's composite is replaced by its VR one
+/// ([`read_vr`]): the passes `crate::dof::removed` names are then not run.
+static DEPTH_OF_FIELD_OUT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn depth_of_field_taken_out() -> bool {
+    DEPTH_OF_FIELD_OUT.load(Relaxed)
+}
+
+/// In VR with its depth of field taken out (`crate::vr::depth_of_field_off`):
+/// the files of the folder's `vr` subfolder (`shaders/replace-vr`, compiled
+/// there by the build) over the folder's own. Without its composite the
+/// effect stays, every pass of it run.
+fn read_vr(dir: &Path, files: &mut Replacements) {
+    let at = dir.join("vr");
+    match read(&at) {
+        Ok(vr) => files.files.extend(vr.files),
+        Err(why) => tracing::warn!("vr: {why}"),
+    }
+    let out = ReplacementHash::parse(crate::dof::COMPOSITE).is_some_and(|h| files.files.contains_key(&(h, "compute")));
+    DEPTH_OF_FIELD_OUT.store(out, Relaxed);
+    if out {
+        tracing::info!("vr: depth of field taken out (its composite writes the sharp picture)");
+    } else {
+        tracing::warn!(folder = %at.display(), "vr: depth of field kept: its composite's replacement is not there");
+    }
 }
 
 /// A deterministic digest of every active shader replacement (bytes, `.views`,

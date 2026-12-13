@@ -142,6 +142,9 @@ impl LookMotion {
 }
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// The mouse aims through the hook (the hook may be in for the VR headset's
+/// turn alone).
+static MOUSE: AtomicBool = AtomicBool::new(false);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
@@ -186,16 +189,22 @@ fn ptr_ok(at: u64) -> bool {
 
 /// The look hook is in: the mouse aims 1:1.
 pub fn installed() -> bool {
-    BASE.load(Ordering::Acquire) != 0
+    MOUSE.load(Ordering::Acquire) && BASE.load(Ordering::Acquire) != 0
 }
 
-/// Installs the look hook if mouse and keyboard is on (`bindings.ini`), its
-/// `NativeAim` not off and the image (`blake3_hex`) is [`BUILD`]. Call
-/// before the title runs.
+/// Installs the look hook if mouse and keyboard is on (`bindings.ini`) and
+/// its `NativeAim` not off, or the VR headset turns the camera
+/// (`LARP_VR_MODE=immersive`), and the image (`blake3_hex`) is [`BUILD`].
+/// Call before the title runs.
 pub fn install_for(blake3_hex: &str, base: usize) {
-    let Some(aim) = crate::modules::gameinput::aim_settings() else { return };
-    if !aim.native {
-        tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
+    let head = larp_gpu::vr::head_look_asked();
+    let aim = crate::modules::gameinput::aim_settings().filter(|aim| {
+        if !aim.native {
+            tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
+        }
+        aim.native
+    });
+    if aim.is_none() && !head {
         return;
     }
     if blake3_hex != BUILD {
@@ -203,16 +212,24 @@ pub fn install_for(blake3_hex: &str, base: usize) {
         return;
     }
     // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
-    unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) };
+    unsafe {
+        match aim {
+            Some(aim) => install(base, Some((aim.sensitivity, aim.invert_y, aim.menus)), head),
+            None => install(base, None, head),
+        }
+    }
 }
 
-/// Installs the look hook: `base` the title's image, of [`BUILD`];
-/// `sensitivity` radians per count (`None`: the default), `invert_y` up and
-/// down swapped.
+/// Installs the look hook: `base` the title's image, of [`BUILD`]; `mouse`,
+/// when the mouse aims through it: its `sensitivity` radians per count
+/// (`None`: the default), `invert_y` up and down swapped, and `menus`, the
+/// cursor on the title's menus; `head`, the VR headset turns the camera
+/// through it.
 ///
 /// # Safety
 /// `base` is the mapped title image of [`BUILD`], and no title thread runs.
-pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, menus: bool) {
+pub unsafe fn install(base: usize, mouse: Option<(Option<f32>, bool, bool)>, head: bool) {
+    let (sensitivity, invert_y, menus) = mouse.unwrap_or((None, false, false));
     let sens = sensitivity.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(DEFAULT_SENS).clamp(0.00005, 0.05);
     SENS_BITS.store(sens.to_bits(), Ordering::Relaxed);
     INVERT_Y.store(invert_y, Ordering::Relaxed);
@@ -224,14 +241,27 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
         }
     };
     AFTER.store(stub, Ordering::Relaxed);
+    MOUSE.store(mouse.is_some(), Ordering::Release);
     BASE.store(base, Ordering::Release);
+    if head {
+        // VR immersive: the title's full-screen select overlay on the
+        // interface panel whole.
+        larp_gpu::vr::whole_interface_from(radial_wheel_active);
+    }
     // SAFETY: the caller's promise; `hook_entry` compares the prologue first.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
+        Ok(()) if mouse.is_none() => {
+            tracing::info!(
+                at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
+                "look hook installed for the VR headset's turn (LARP_VR_MODE=immersive)"
+            );
+        }
         Ok(()) => {
             tracing::info!(
                 at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
                 sensitivity = sens,
                 invert_y,
+                headset = head,
                 "mouse aiming: 1:1 through the title's look (released on its menus, F10 and the weapon wheel)"
             );
             start_raw_input_thread();
@@ -242,6 +272,7 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
         }
         Err(e) => {
             BASE.store(0, Ordering::Release);
+            MOUSE.store(false, Ordering::Release);
             tracing::warn!("mouse aiming: not in, the look's entry is not the code expected: {e}");
         }
     }
@@ -264,6 +295,26 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     };
     // SAFETY: the stub's return-address slot.
     unsafe { *slot = ret };
+    // While the head pitches the camera (`immersive`), the title's own
+    // pitch from the right stick is left out: the stick only turns. (The
+    // stick itself is left alone: the weapon wheel and menus read it.)
+    if larp_gpu::vr::head_pitches() {
+        let _ = std::panic::catch_unwind(|| {
+            // SAFETY: `block` is the live `LookInputBlock` whose callee just
+            // filled `+0x00..+0x38`; `+0x04` is its pitch delta.
+            unsafe { (block as *mut u8).add(4).cast::<f32>().write_unaligned(0.0) };
+        });
+    }
+    // The headset's turn (`LARP_VR_MODE=immersive`), one to one.
+    if let Some((dh, dp)) = larp_gpu::vr::take_head_look(block as usize) {
+        let _ = std::panic::catch_unwind(|| {
+            // SAFETY: as for the mouse below.
+            unsafe { add_look(block, dh, dp) };
+        });
+    }
+    if !MOUSE.load(Ordering::Relaxed) {
+        return;
+    }
     // Check if GTA VI's own `look_pull` disabled camera look on this block:
     // `0x140a050a6` zeroes heading/pitch when `[block + 0x34c] == 0`, and
     // `0x140e4e51a`/`0x140e4e52c` multiply heading/pitch by `[block + 0x20..+0x28]`
@@ -334,6 +385,34 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             (block as *mut u8).add(0x94).write(1);
         }
     });
+}
+
+/// Adds `(dh, dp)` radians to the look deltas of `block`, and marks it
+/// looked at lately, as a stick that moved (for a turn worth the name).
+///
+/// # Safety
+/// `block` is the live `LookInputBlock` whose callee just filled
+/// `+0x00..+0x38`, and the hook is installed ([`BASE`]).
+unsafe fn add_look(block: u64, dh: f32, dp: f32) {
+    if !(dh.is_finite() && dp.is_finite()) {
+        return;
+    }
+    let base = BASE.load(Ordering::Relaxed);
+    // SAFETY: the caller's promise; `base + ENGINE_TIME_MS` lies inside
+    // mapped `.data`.
+    unsafe {
+        let heading = (block as *mut u8).cast::<f32>();
+        let pitch = (block as *mut u8).add(0x04).cast::<f32>();
+        let (h, p) = (heading.read_unaligned(), pitch.read_unaligned());
+        heading.write_unaligned(if h.is_finite() { h + dh } else { dh });
+        pitch.write_unaligned(if p.is_finite() { p + dp } else { dp });
+        if dh.abs() + dp.abs() > 1e-5 && base != 0 {
+            let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
+            (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
+            (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
+            (block as *mut u8).add(0x94).write(1);
+        }
+    }
 }
 
 /// Decides whether a secondary camera block should reuse the latched delta from

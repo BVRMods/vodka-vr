@@ -1,0 +1,116 @@
+# VR Output (`LARP_VR=1`)
+
+larp can show the game in an OpenXR headset (Meta Quest via Link / Air Link / Virtual Desktop, Valve Index, HTC Vive, Pimax, Windows Mixed Reality, and anything else with a PC OpenXR runtime).
+
+It has two modes (`LARP_VR_MODE`):
+
+- **`screen`**: the finished picture (game, HUD, menus, and larp's own `F10` / `F9` panels) on a big curved screen standing in front of you in an empty dark room. With depth (below) each eye gets its own picture, so the scene stands in 3D in and behind the screen like a 3D film, with the HUD flat on the screen.
+- **`immersive`** (default): each eye is drawn at the headset's own field of view and pose at every headset frame, at true scale, and **your head turns the game's camera**: look left and the game looks left. **6DoF:** leaning, ducking and stepping move your eyes through the scene (from where your head was at the last `F11`, up to `LARP_VR_6DOF_LIMIT`). The game's own vertical field of view is widened to your headset's (`LARP_VR_FOV`), so the game itself draws most of what you see; whatever it still doesn't cover is filled with what the game showed in that direction last, a little dimmed (`LARP_VR_FILL`). The HUD the game keeps at the edges and corners of the screen (map, health, money, weapon, messages), and whole menus, are cut out of each frame onto a level, see-through panel floating in front of you, where you faced at the last `F11` (`LARP_VR_HUD`, `LARP_VR_HUD_FOLLOW`); markers on the world stay on what they mark in the 3D scene.
+
+**The game's field of view in `immersive` (`LARP_VR_FOV`).** By default (`auto`) larp makes the game camera's vertical field of view as tall as your headset's, plus 10 degrees for head turns that reach the game late (instead of the game's own, about 50 degrees). The game then draws the wider view itself (with the default 16:9 output, about 105 degrees up and down and 133 across on a headset of 95), so it is live picture, not filled from earlier frames. It only applies while `immersive` is shown: `screen` and the desktop keep the game's own. The same pixels cover the wider view, so the picture is softer: set a number of degrees (as `80`) to trade view for sharpness, or `game` to turn it off. The game sets every view's projection through one function (reflections, cube maps, menu scenes too), so larp learns at startup which caller is the game camera's, by matching what each asked for to the frame's camera; the console says `vr  field of view set at title+...: the game camera's` when it has, or `... not found` (then the game keeps its own; the line lists every caller and what it asked for, which is what is needed to fix it). Build 1.0.2.1 only. The same pixels cover the wider view, so it is softer than the game in a window. For the sharpest picture: an upscaler quality of **Quality** or **DLAA** in `F10` (Performance draws a quarter of the pixels and upscales them, which shows in a headset), and a lower `LARP_VR_FOV` (as `85`) if you'd rather have detail than view.
+
+**3D in `immersive` (`LARP_VR_STEREO`).** By default (`depth`) both eyes are made from every frame and its depth, the game camera left where it is (see below). The other choices have the game draw each eye itself: larp moves the game camera to your left eye for one frame and to your right eye for the next. `hybrid` shows each eye the **newest** frame, whichever eye it was drawn for, moved over to that eye with its depth (a few centimetres, so it is nearly exact), and wherever that frame cannot see what the eye sees (just beside near things: the player, poles, car pillars) it shows the eye's own last frame, drawn from right there one frame earlier. So every eye updates at the full frame rate and nothing is guessed. `alternate` shows each eye only its own frames: as clear, but each eye gets a new picture every other frame (at 60 fps, 30 a second each eye), so moving things judder a little and can look a touch nearer or farther while they move, and the game's anti-aliasing sees the camera jump an eye-distance every frame (a little shimmer on fine edges). Turns of your head stay smooth: each eye's picture is still re-aimed at every headset frame. `pairs` (experimental) is `alternate` with the world held still for the right eye: on every second frame the game's clocks do not move on (the time is given to the frame after, so the game keeps its speed), so the right eye's frame shows the same moment as the left's before it, and both are shown together once the right's is there. The two eyes then match exactly, moving things included, but each eye and everything moving gets a new picture only every other frame, the left eye a frame late, and motion prediction is off: it needs a frame rate well above 30 to feel smooth. Either way the upscaler stays on: larp still uses the depth to keep each picture steady as your head moves, and to know which frame is which. Frame generation should stay off with `alternate`. `mono` gives up the 3D for less work: one picture is made at each headset frame, from the middle of your head and wide enough for both eyes' fields of view, and both eyes are shown it. The world then looks flat, at its true size, and turning and leaning still work as with `depth`; the screen in `screen` mode is flat too.
+
+**6DoF in `immersive` (`LARP_VR_6DOF`).** The game's own camera is moved by where your head is from where it was at the last recentre (up to `LARP_VR_6DOF_LIMIT`, 1 m), so leaning round a corner or ducking below a window really shows what is there: the game draws it. Your head turns the camera as before; only its place is new. The game camera can go through walls if you lean into one. Head position reaches the game a frame or two late, like head turns; larp rebuilds only that last bit from the picture.
+
+**Only sideways: an ultrawide output.** Without `LARP_VR_FOV` (`game`), the game keeps its vertical field of view and widens the horizontal one with the output's shape, so with the native ultrawide outputs it really draws more of the world to the sides: about 80 degrees across at the stock `3840x2160`, about 96 at `3440x1440` (21:9) and about 118 at `5120x1440` (32:9), which covers a headset's whole width with both eyes. Set `LARP_RESOLUTION=5120x1440` (or `3440x1440`) before launching (or pick the resolution in the VODKA launcher). Up and down stays the game's own (about 50 degrees); the fill covers the rest. Native ultrawide needs retail build 1.0.2.1. The game draws more of the world, so it runs slower; if `5120x1440` is too slow, take `3440x1440`. In VR the desktop window is stretched to its own shape instead of getting black bars, so the headset gets the whole picture.
+
+**`Ctrl+F11`** (game window focused) switches between `screen` and `immersive` while you play; `LARP_VR_MODE` only picks the one you start in.
+
+**`Shift+F11`** cycles a test that turns off one of larp's changes to the game's drawing at a time, to find which one causes something you see: the camera moved by your head (6DoF), the widened field of view, the interface flattening (`immersive`), then all three. The console names each step; the fifth press puts everything back.
+
+**No depth of field in VR.** The game's depth of field blurs by distance from a focus the game picks, not where you look, so nearby objects such as your hands would blur while you look straight at them. In VR larp always takes it out: the game's blur passes are not run and its composite writes the sharp picture.
+
+The headset's compositor redraws at the headset's refresh rate, so the picture stays steady when you move your head even if the game runs at 30 or 60 fps.
+
+**How the 3D works, and its limits.** The game only ever draws one view. larp makes the two eyes from that picture and the game's depth buffer (depth-image-based rendering): every pixel is moved sideways by how far away it is, so everything is at its true depth. What the other eye would see *behind* a near object is not in the picture, so thin edges around near objects (the player, poles, car pillars) are filled from the background next to them and can shimmer slightly. The game camera itself only turns with your head; head *position* is done by larp: each eye's view is rebuilt from the picture and its depth for where the eye is, so leaning shows real parallax but also uncovers what the game never drew (behind the player, round corners), which is filled by stretching what is in front. That grows with distance, hence the limit. Head turns reach the game a few frames late, so in `immersive` mode each picture is shown where your head was when it was drawn, and the filled area shows the gap on fast turns. What fills your periphery is from earlier frames: still scenery looks right, things moving there (cars, people) are where they were.
+
+**Depth needs an upscaler.** larp gets the depth buffer when the game hands it to its upscaler, so turn on **DLSS, FSR or DittoSR super resolution** (any quality, even native/DLAA) in the `F10` menu. Without one the picture stays flat (`screen`) or falls back to the flat screen (`immersive`), and the console says `vr  no depth: turn on an upscaler`.
+
+---
+
+## 1. Setup
+
+1. **Get the OpenXR loader.** Download the Khronos OpenXR SDK release (`OpenXR.Loader` NuGet package, or `openxr_loader_windows-*.zip` from <https://github.com/KhronosGroup/OpenXR-SDK-Source/releases>) and copy `x64\bin\openxr_loader.dll` next to `vodka.exe`.
+2. **Make your headset's runtime the active OpenXR runtime.** Meta Quest Link app: *Settings > General > OpenXR Runtime > Set Meta Quest Link as active*. SteamVR: *Settings > OpenXR > Set SteamVR as OpenXR runtime*. Virtual Desktop: use its VDXR runtime.
+3. **Start the headset runtime first** (Link / SteamVR / Virtual Desktop connected), then start the VODKA launcher with `LARP_VR=1` in its environment (the launcher passes `LARP_*` variables it does not manage on to the game), e.g.:
+   ```powershell
+   $env:LARP_VR = "1"
+   & "C:\path\to\VODKA\vodka-launcher.exe"
+   ```
+   Or set `LARP_VR=1` (and any `LARP_VR_*` below) as a user environment variable in Windows.
+4. Put the headset on. Press **`F11`** (with the game window focused) to put the view in front of you again: after a 3-second countdown (a beep each second, `LARP_VR_RECENTER_DELAY`), so you can sit back first. The runtime's own recenter (e.g. holding the Oculus button) does the same.
+5. For 3D, turn on an upscaler in `F10` (DLSS / FSR / DittoSR, any quality). For the virtual screen instead add `$env:LARP_VR_MODE = "screen"` before launching.
+
+The console prints `vr  headset: <name>` and `vr  session made` when it works, or `vr  off: <reason>` when it doesn't. VR never stops the game from starting: on any failure the game simply runs in its window as before.
+
+---
+
+## 2. Options
+
+| Variable | Values | Default | Description |
+|---|---|---|---|
+| `LARP_VR` | `0`, `1` | `0` | Turns VR output on. Needs `openxr_loader.dll` and a running OpenXR runtime with a headset. |
+| `LARP_VR_DISTANCE` | metres, `0.5..50` | `3.0` | How far the screen stands from your eyes (the curve's radius). |
+| `LARP_VR_SCREEN_WIDTH` | metres, `0.25..100` | `4.0` | Screen width. The defaults fill about 67° of your view; try `8` at `4` m for an IMAX feel, or `2` at `2` m for a TV. |
+| `LARP_VR_CURVED` | `0`, `1` | `1` | Curved (cylinder) screen where the runtime supports `XR_KHR_composition_layer_cylinder`; `0` for a flat one. |
+| `LARP_VR_FOLLOW` | `0`, `1` | `0` | `1` fixes the screen to your head (it moves with you) instead of the room. |
+| `LARP_VR_HEIGHT` | metres, `-5..5` | `0` | Raises (`+`) or lowers (`-`) the screen from eye height. |
+| `LARP_VR_MODE` | `screen`, `immersive` | `immersive` | The mode at start (see above); `Ctrl+F11` switches. |
+| `LARP_VR_3D` | `0`, `1` | `1` | Separate pictures per eye from the game's depth (needs an upscaler on). `0`: always flat. |
+| `LARP_VR_3D_STRENGTH` | `0..3` | `1` | `screen`: how much depth. `1` puts far scenery up to 3% of the screen width apart between the eyes. Lower it if your eyes strain. |
+| `LARP_VR_CONVERGENCE` | game metres, `0.5..100` | `5` | `screen`: which in-game distance sits in the screen's plane. The default is about where the third-person camera holds the player, so the player sits on the screen and the street goes behind it. |
+| `LARP_VR_DEPTH` | `0.1..4` | `1` | `immersive`: depth times true scale; above `1` the world feels smaller and nearer ("toy town"), below `1` flatter. |
+| `LARP_VR_HUD` | `panel`, `world` | `panel` | `immersive`: `panel` shows the HUD at the screen's edges and corners (and all of it for menus and other full-screen overlays) on a floating see-through panel, drawing the scene without it there; markers in the middle stay on the scene. `world` leaves all of it in the scene at `LARP_VR_HUD_DISTANCE`, where the game draws it. |
+| `LARP_VR_HUD_FOLLOW` | `room`, `lazy`, `head` | `room` | `immersive`, panel: `room` stays where you faced at the last `F11`, level; `lazy` stays put while you look around it and glides back in front once you turn about 23 degrees away, level; `head` is fixed in front of your eyes. |
+| `LARP_VR_HUD_DISTANCE` | metres, `0.5..50` | `1.5` | `immersive`: how far away the HUD floats. |
+| `LARP_VR_HUD_WIDTH` | metres, `0.2..20` | `1.3` | `immersive`, panel: the panel's width (1.3 m at 1.5 m is about 47 degrees across; keep it about 0.87 times the distance for the same size). |
+| `LARP_VR_HUD_HEIGHT` | metres, `-2..2` | `-0.1` | `immersive`, panel: up (+) or down (-) from eye level. |
+| `LARP_VR_HEAD_LOOK` | `0`, `1` | `1` | `immersive`: your head turns the game camera one to one (heading and pitch; roll is ignored). In a vehicle your head turns with the seat: a plane climbing pitches your view with it. Getting in, the view is turned so the vehicle's front is ahead of you. A gamepad's or the controllers' right stick then only turns left and right (its up and down is left out, your head does that). `0`: the camera stays on stick / mouse only, and the picture is fixed to your head. |
+| `LARP_VR_6DOF` | `1`, `picture`, `0` | `1` | `immersive`: what head position (leaning, ducking, stepping) does. `1`: the game's own camera moves with your head (build 1.0.2.1), so the game draws from where your eyes are; only what happened since the frame was drawn is rebuilt from the picture. `picture`: the view is rebuilt from the game's picture and depth (holes where it never drew are stretched over). `0`: only the distance between your eyes. |
+| `LARP_VR_6DOF_LIMIT` | metres, `0.05..2` | `1` (`camera`), `0.5` (`picture`) | `immersive`: how far from where your head was at the last recentre it can take you; past it the view stays put. |
+| `LARP_VR_STEREO` | `depth`, `hybrid`, `alternate`, `pairs`, `mono` | `depth` | `immersive`: how the two eyes are made. `depth`: both eyes from each frame and its depth, camera not moved. The others have the game draw each eye in turn (build 1.0.2.1); `hybrid`: each eye from the newest frame, and what it cannot see from that eye's own last one (full frame rate). `alternate`: each eye only its own (half the frame rate). `pairs` (experimental): as `alternate`, the game's clocks held still for the right eye's frame, both eyes of a moment shown together (half the frame rate, everything moving too; `LARP_VR_PREDICT` off). `mono`: one flat picture for both eyes, from the middle of the head (no 3D, less work for slower cards; the screen is flat too). |
+| `LARP_VR_EYE_SCALE` | `0.3..1.5` | `0.7` | `immersive`: each eye's drawing, times the size your headset runtime recommends. The game's picture rarely has more detail than `0.7` shows, and a bigger one takes GPU time from the game. |
+| `LARP_VR_RECENTER_DELAY` | seconds, `0..10` | `3` | `F11` recentres after this long, with a beep each second and a higher one at the recentre, so you can sit back first. `0`: at once. |
+| `LARP_VR_FOV` | `auto`, `game`, degrees `40..140` | `auto` | `immersive`: the game camera's vertical field of view. `auto`: your headset's plus 10 degrees. Lower is sharper; `game` keeps the game's own (about 50). |
+| `LARP_VR_FILL` | `0`, `1` | `1` | `immersive`: fills the parts of your view the game's picture doesn't cover with what it last showed there. `0`: black. |
+| `LARP_VR_FILL_DIM` | `0..1` | `0.6` | `immersive`: how bright that fill is (`1` = as bright as the picture). |
+| `LARP_VR_PREDICT` | `1`, `move`, `0` | `0` | `immersive`: smooths the game's own camera motion (walking, driving, turning with the stick or mouse) between its frames. From the last few frames larp knows how fast the camera moves and turns; at every headset frame it draws the newest picture from where the camera will be by then, so a low frame rate no longer steps along. Your head's motion is left out (it is redrawn at every headset frame anyway). `move`: the camera's place only, not its turns. Things moving by themselves (cars, people) still update at the game's rate. A sudden stop or turn back can overshoot for a moment. Off while you're in a vehicle (build 1.0.2.1): your own vehicle moves with the camera, so it would slide back and snap forward at every game frame. |
+| `LARP_VR_PREDICT_MAX` | seconds, `0..0.25` | `0.1` | `immersive`: how far ahead it predicts at most. |
+| `LARP_VR_CONTROLLERS` | `0`, `1` | `1` | The headset's controllers are the game's gamepad (pad slot 0, merged with a real pad there), with rumble. That pad stays connected from the start, so the game never sees it unplugged while the controllers wake up or the headset is busy. Steam Frame controllers (SteamVR's `XR_VALVE_frame_controller_interaction`) have every Xbox control where it is on the pad: d-pad, View, left bumper, trigger and stick on the left; A, B, X, Y, Menu, right bumper, trigger and stick on the right. Touch-style controllers: A/B right, X/Y left, Menu on the left, grips as bumpers; no d-pad or View. Every control can be rebound in SteamVR's controller bindings for larp. |
+| `LARP_VR_HANDS` | `0`, `1` | `1` | **Experimental.** `immersive` first person, with `LARP_VR_CONTROLLERS`: your hands follow the controllers (each arm reaches for its controller, the shoulder carried along past arm's length), the gun sits in your right hand and points where it points, and shots go along the right controller's aim, with the crosshair (with the HUD on its panel) where it points while a weapon is in hand. Unarmed hands grip their controllers. What is worn on a wrist (a watch, its strap, a bracelet) moves with the hand. In a vehicle the hands keep the game's own pose (on the wheel or stick). In third person, cut scenes and loading scenes the game's own arms and aim. |
+
+
+---
+
+## 3. Notes & Limits
+
+- **Input:** play with a gamepad (simplest in a headset) or keyboard & mouse. The game window must keep keyboard focus for keyboard, mouse and `F11`; if a runtime's dashboard steals focus, click the game window on the desktop or Alt+Tab back. VR controllers are not mapped to the game.
+- **GPU:** the device is created on the adapter the headset runtime asks for (matters on laptops with two GPUs). The cost is one copy of the output picture per game frame plus one small draw per headset frame.
+- **Resolution:** the headset gets the window's output size (`LARP_RESOLUTION` / `settings.ini`), capped to the runtime's maximum swapchain size. 1440p or 4K output looks noticeably sharper on the virtual screen than 1080p.
+- **Frame generation:** larp's own DLSS/FSR frame generation is switched off while VR output is on (its generated frames never reach the headset). In `immersive`, `LARP_VR_PREDICT` smooths the camera's own motion between frames instead. Upscaling (DLSS / FSR / DittoSR super resolution) still works. `LARP_FG_BACKEND=streamline` is not supported with VR.
+- **HDR:** works, but VR headsets show SDR; with `LARP_HDR=1` the picture is converted from HDR10 back to SDR for the headset (`LARP_HDR_PAPER_WHITE` sets how bright it is). Leaving `LARP_HDR` off gives the most accurate colours in the headset.
+- **The desktop window keeps showing the game**, so streamers and onlookers still see it.
+- **Head look (immersive)** uses the same look hook as `LARP_MOUSE_CAMERA=direct`, which exists only for game build 1.0.2.1; on other builds the log says the look function differs and the picture stays fixed to your head. The stick and mouse still turn the camera too; where the game clamps the camera's pitch, larp slowly pulls it back towards your head's. In vehicles the game's own camera re-centring may fight your head; set `LARP_VEHICLE_AUTO_CENTER=0` if it does. Cut scenes and menus don't follow the head (the game doesn't ask for the look then). **Cut scenes, scripted cameras, the cinematic camera and loading show on the screen** in `immersive`, as menus do, whenever the game's own gameplay camera isn't the one shown (larp reads the game's camera directors, build 1.0.2.1); the console says `vr  camera off the player` and `camera on the player`.
+- **Cost:** with 3D, each game frame adds a copy of the depth buffer and of the HUD-free picture. `screen` draws two eyes once a game frame; `immersive` draws two eyes at the headset's own resolution at every headset frame (up to 70 depth samples a pixel), plus a 4096x2048 panorama update once a game frame.
+- **Recentre in immersive:** larp recentres once by itself, the first time immersive shows play. After that, `F11` (after the countdown) sets where your head is then as the 6DoF centre: sit how you mean to play, press `F11`, settle in before the last beep.
+
+---
+
+## 4. Troubleshooting
+
+| Console says | Fix |
+|---|---|
+| `vr off: no OpenXR loader` | `openxr_loader.dll` is missing from beside `vodka.exe` (step 1). |
+| `vr off: no headset found` | Start Link / SteamVR / Virtual Desktop and connect the headset *before* launching larp; check the active OpenXR runtime (step 2). |
+| `vr off: the OpenXR runtime has no Direct3D 12 support` | Rare; update the runtime or switch to SteamVR's OpenXR runtime. |
+| `vr off: the headset's graphics adapter was not found` | The runtime wants a GPU that Windows doesn't list; on laptops set `vodka.exe` to High Performance (see the Setup guide) and make sure the headset is wired to the dedicated GPU. |
+| Screen behind you / off to the side | Press `F11` while looking where you want it. |
+| Image washed out or too dark | Turn `LARP_HDR` off, or adjust `LARP_HDR_PAPER_WHITE`. |
+| `vr no depth: turn on an upscaler` / picture flat | Turn on DLSS, FSR or DittoSR super resolution in `F10` (any quality). |
+| 3D hurts / feels cross-eyed | Lower `LARP_VR_3D_STRENGTH` (screen) or `LARP_VR_DEPTH` (immersive). If near things look *behind* far ones, report it with logs (the depth may be read the wrong way round for that scene). |
+| HUD smears across depths, or no HUD panel | The HUD-free picture wasn't found for that screen; the HUD then stays in the scene at its depth. Check `LARP_FG_HUDLESS` isn't `0`. |
+| HUD panel has holes or faint patches | A HUD element the same colour as the scene behind it can't be told apart from it there. |
+| Immersive: camera doesn't follow head | Needs build 1.0.2.1 (see Notes); check the log for `look hook installed`. |
+
+Logs (`Larp\logs\*.log`, or `larp zip-logs`) have `VR:` lines with the runtime name, headset, swapchain size and session states.

@@ -1895,6 +1895,20 @@ type SelectedDevice = (ID3D12Device, IDXGIAdapter1, DXGI_ADAPTER_DESC1);
 /// Wine versions only provide EnumAdapters1, in display order. Prefer
 /// dedicated memory there, and keep a usable UMA device as a fallback.
 fn select_device(usage: HostUse) -> windows::core::Result<SelectedDevice> {
+    // With VR output (`LARP_VR=1`): the adapter the headset's runtime
+    // renders on (`crate::vr`); else the best one there is.
+    if usage == HostUse::Gameplay
+        && let Some(adapter) = crate::vr::adapter()
+    {
+        // SAFETY: a live adapter from the runtime's LUID.
+        match unsafe { adapter.GetDesc1() } {
+            Ok(desc) => match checked_device(&adapter, desc.VendorId, usage) {
+                Ok((device, _)) => return Ok((device, adapter, desc)),
+                Err(error) => tracing::warn!(%error, "host device: the headset's adapter is not usable, picking another"),
+            },
+            Err(error) => tracing::warn!(%error, "host device: the headset's adapter has no description, picking another"),
+        }
+    }
     // SAFETY: each interface and descriptor is returned by this factory.
     let factory = unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))? };
     let preferred = factory.cast::<IDXGIFactory6>().ok();
@@ -2197,6 +2211,11 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..Default::default()
         })?;
+        // The headset's session submits to the graphics queue too, so that
+        // the present's copy of the picture and its draw are in order.
+        if usage == HostUse::Gameplay {
+            crate::vr::device_made(&device, &queue);
+        }
         let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: crate::queues::compute_type(),
             ..Default::default()
@@ -2471,6 +2490,9 @@ pub(crate) struct HostList {
     /// Moved wherever `Deferred::refreshed` is emptied while the list
     /// records: with [`HostList::id`], [`HostList::refresh_key`].
     refresh_epoch: std::sync::atomic::AtomicU64,
+    /// The copy of the colour without the interface this list recorded
+    /// (`crate::hudless`), 0 if none.
+    hudless: std::sync::atomic::AtomicU64,
     /// Bumped whenever a GPU command on this list may write or synchronize
     /// memory (barriers, dispatches, copies, clears, foreign passes); scopes
     /// `draw::State`'s cached zero-GS indirect argument expansion.
@@ -7610,6 +7632,7 @@ impl Host {
                 card_closed: Mutex::default(),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
+                hudless: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
                 synced_twin: Mutex::new(None),
@@ -11128,6 +11151,9 @@ impl Host {
                 list.layouts_submitted();
                 lists.push(Some((*list.list).clone()));
             }
+            // VR's colour without the interface: a copy this list recorded
+            // before the title's interface composite is the frame's (`crate::hudless`).
+            crate::hudless::submitted(list.take_hudless());
             if send_title_list && can_append_prelude(unique && fold_barriers, write_mark, separate) && list.pending_close() {
                 title_tail = Some(*list);
             } else {
@@ -12465,6 +12491,31 @@ impl HostList {
         for (copy, sub, layout) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             copy.stated(*sub, *layout);
         }
+    }
+
+    /// The host layout of `copy`, a texture of one subresource, at this
+    /// point of the list's recording (`None` for one of more).
+    pub(crate) fn layout_now(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
+        if copy.shape() != [1, 1, 1] {
+            return None;
+        }
+        self.layout_of_now(copy, 0)
+    }
+
+    /// Notes that the list recorded copy `id` of the colour without the
+    /// interface (`crate::hudless`).
+    pub(crate) fn mark_hudless(&self, id: u64) {
+        self.hudless.store(id, Ordering::Relaxed);
+    }
+
+    /// The hudless copy the list recorded, if any.
+    pub(crate) fn hudless(&self) -> u64 {
+        self.hudless.load(Ordering::Relaxed)
+    }
+
+    /// As [`HostList::hudless`], taken.
+    pub(crate) fn take_hudless(&self) -> u64 {
+        self.hudless.swap(0, Ordering::Relaxed)
     }
 
     /// The host layout of flattened subresource `subresource` of `copy` at
@@ -14683,7 +14734,7 @@ impl Host {
 
 /// The swap chain formats a presented texture can be copied into: its own
 /// family's.
-fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     Some(match format.0 {
         27..=32 => DXGI_FORMAT_R8G8B8A8_UNORM,
         87 | 90 | 91 => DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -15518,9 +15569,17 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
+        // With VR output the picture goes through the copy below, which
+        // the layer's own frame generation would skip (`crate::vr`).
+        if crate::vr::active() && crate::dlssfg::asked_count() > 0 {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!("VR: the layer's frame generation is off while VR output is on"));
+        }
         let xefg = crate::xefg::presents();
         let dlssfg_t0 = std::time::Instant::now();
-        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
+        let dlssfg_presented = !xefg
+            && !crate::vr::active()
+            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
             p.meter.frame(p.hwnd);
@@ -15642,6 +15701,34 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
             crate::barriers::record_textures(list, &unread);
+            // The whole picture, panel and all, for the headset, and for its
+            // two eyes the colour without the interface: the copy taken in
+            // front of the interface's composite, or the first plane where
+            // the interface is a later one (`crate::vr`). `crate::vr::record`
+            // wants `back` in `COPY_DEST` and leaves it there.
+            if crate::vr::active() {
+                if state != D3D12_RESOURCE_STATE_COPY_DEST {
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                }
+                let hudless = if crate::vr::stereo() && over.is_empty() {
+                    crate::hudless::presented(texture)
+                } else {
+                    None
+                };
+                let bare = match (&hudless, over.is_empty()) {
+                    (Some(copied), _) => crate::vr::Bare::Copied(&copied.bare, copied.interface.as_ref()),
+                    (None, false) => crate::vr::Bare::Plane(shown),
+                    (None, true) => crate::vr::Bare::None,
+                };
+                crate::vr::record(&self.device, list, &back, [width, height], format, bare);
+                if let Some(copied) = hudless {
+                    // Until the list that copies from them has run.
+                    retire(copied.bare);
+                    if let Some(interface) = copied.interface {
+                        retire(interface);
+                    }
+                }
+            }
             if state != D3D12_RESOURCE_STATE_PRESENT {
                 list.ResourceBarrier(&[transition(&back, state, D3D12_RESOURCE_STATE_PRESENT)]);
             }
@@ -15658,6 +15745,7 @@ impl Host {
                     0
                 }
             };
+            crate::vr::published();
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {

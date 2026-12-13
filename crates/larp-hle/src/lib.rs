@@ -11,6 +11,8 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+pub mod aimtarget;
+pub mod arms;
 pub mod firstperson;
 mod host;
 pub mod modules;
@@ -34,6 +36,7 @@ pub use larp_gpu::cardzones;
 pub use larp_gpu::dlss;
 pub use larp_gpu::dlssfg;
 pub use larp_gpu::rr;
+pub use larp_gpu::vr;
 pub use larp_gpu::ffx;
 pub use larp_gpu::fsr;
 pub use larp_gpu::xess;

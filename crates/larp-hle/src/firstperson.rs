@@ -28,6 +28,13 @@ pub fn on() -> bool {
     ON.load(Ordering::Acquire)
 }
 
+/// First person, with the game camera on the player (not a cut scene or a
+/// loading scene that shows the player from outside): VR's hands and aim
+/// on the controllers apply then only.
+pub fn on_player() -> bool {
+    on() && crate::vehicle::camera_on_player()
+}
+
 /// At the entry of the title's camera selector: the view mode at `mode`
 /// is made first person while the option is on, and the title's own again
 /// once it is off.

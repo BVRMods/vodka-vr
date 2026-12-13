@@ -59,6 +59,10 @@ pub mod dlssfg;
 pub mod framewarp;
 pub mod rr;
 pub(crate) mod mip_bias;
+/// The programs of the title's depth of field, and its removal in VR.
+pub mod dof;
+/// The colour without the interface, copied in front of its composite, for VR.
+mod hudless;
 pub mod ffx;
 pub mod fsr;
 pub mod xess;
@@ -137,6 +141,7 @@ mod stall;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
+pub mod vr;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;

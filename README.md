@@ -48,6 +48,10 @@ To watch the opening videos, turn off **Settings → Game & Paths → Skip Intro
 
 First-person FOV requires the supported 1.0.2.1 game executable. Open **Settings → Graphics → First-person FOV** or use **F10 → Picture** in the game. Select **Default** to keep the original camera, or choose 70° to 120°. The number is the base horizontal angle on a 16:9 screen. Zoom and camera effects can change the visible angle. **F7** switches camera mode on supported builds.
 
+### VR (`LARP_VR=1`)
+
+OpenXR output to a PC VR headset (Quest Link, SteamVR, Virtual Desktop, WMR): full-view stereo at true scale with the head turning the game's camera (`F11` recentres), or `LARP_VR_MODE=screen` for a curved virtual screen. Motion controllers can act as the gamepad, with the hands and the gun following them. See [docs/vr.md](docs/vr.md).
+
 ### Linux preview
 
 Use a portable ZIP that includes the `linux` directory. Follow the [Linux guide](linux/README.md) to set up Proton with umu or a configured Wine prefix with vkd3d-proton. If you need the verified compiler, run `bash linux/setup.sh --install-compiler`. Then run `bash linux/setup.sh --check` and `bash linux/run.sh --config`. This launches the command-line runtime. Full gameplay testing is still needed.

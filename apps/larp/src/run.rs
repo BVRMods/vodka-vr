@@ -179,9 +179,11 @@ pub fn run(
         if let Some(b) = larp_game::identify(&hash) {
             match selected {
                 SelectedPrompts::Auto => {
+                    // The VR headset's controllers, when they are the game's
+                    // gamepad (`LARP_VR_CONTROLLERS`), are an Xbox pad's controls.
                     let at_start = if larp_hle::modules::gameinput::playstation::connected() {
                         Some(Style::PlayStation)
-                    } else if larp_hle::modules::gameinput::xinput_connected() {
+                    } else if larp_hle::vr::pad::wanted() || larp_hle::modules::gameinput::xinput_connected() {
                         None
                     } else if mnk::enabled() {
                         Some(Style::KeyCaps)

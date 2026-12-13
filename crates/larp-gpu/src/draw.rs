@@ -7676,6 +7676,65 @@ impl State {
         out
     }
 
+    /// With frame generation (`crate::hudless`), before a draw into one
+    /// colour target without depth: if the target is one the title
+    /// presents, the draw is told there, where the colour without the
+    /// interface is copied in front of the title's interface composite.
+    /// `triangle`: one triangle, one instance (the composite's shape).
+    /// Only copies and bracketing barriers are recorded; invoked after
+    /// `prepare` succeeds so cold pipelines are resolved and dropped draws
+    /// never trigger a copy.
+    fn before_shown_target(&self, list: &HostList, triangle: bool) {
+        if self.depth != 0 {
+            return;
+        }
+        let &[target] = self.targets.as_slice() else {
+            return;
+        };
+        let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        if p.compute || p.mesh {
+            return;
+        }
+        // For VR: the texture the composite reads, as big as its target (the
+        // interface alone), looked for only when asked.
+        let interface = || -> Option<This> {
+            let shown = crate::resource::host_resource(target as This)?;
+            // SAFETY: a live texture.
+            let size = unsafe { shown.GetDesc() };
+            for stage in &p.stages {
+                for u in &stage.translated().used {
+                    let (RootType::Table, Some(Root::Table(table))) =
+                        (u.root, self.roots_ref(false).get(usize::from(u.slot)))
+                    else {
+                        continue;
+                    };
+                    let handle = table + u64::from(u.table_offset_dwords) * 4;
+                    let Some(View::Shader(r, _)) = crate::descriptor::view(handle) else {
+                        continue;
+                    };
+                    let r = r as This;
+                    if r.is_null() || r == target as This {
+                        continue;
+                    }
+                    let Some(t) = crate::resource::host_resource(r) else {
+                        continue;
+                    };
+                    // SAFETY: a live texture.
+                    let d = unsafe { t.GetDesc() };
+                    if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                        && (d.Width, d.Height) == (size.Width, size.Height)
+                    {
+                        return Some(r);
+                    }
+                }
+            }
+            None
+        };
+        crate::hudless::before_target_draw(list, target as This, p, triangle, interface);
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -7702,6 +7761,9 @@ impl State {
             self.input_vertex = None;
         }
         if ran {
+            if crate::hudless::wanted() {
+                self.before_shown_target(list, vertices == 3 && instances == 1);
+            }
             let (count, from) = if cpu_rects {
                 (crate::indirect::expand_rect_vertices(vertices), 0)
             } else if expand_rects {
@@ -7882,6 +7944,9 @@ impl State {
         }
         let ran = !lost && self.prepare(list, !expand_rects);
         if ran {
+            if crate::hudless::wanted() {
+                self.before_shown_target(list, false);
+            }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             #[cfg(not(feature = "diagnostics"))]

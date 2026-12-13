@@ -147,6 +147,13 @@ fn stage_replacements(out: &Path, built: &[PathBuf]) {
         if sidecar.is_file() {
             stage(&dir.join("nvidia-od"), &[sidecar]);
         }
+        // The VR-only replacements (`shaders/replace-vr`).
+        let vr: Vec<PathBuf> = std::fs::read_dir(out.join("vr"))
+            .map(|entries| entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect())
+            .unwrap_or_default();
+        if !vr.is_empty() {
+            stage(&dir.join("vr"), &vr);
+        }
     }
 }
 
@@ -206,6 +213,15 @@ fn replacements() {
     let mut jobs = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     let mut built = Vec::new();
+    // `shaders/replace-vr`: programs replaced only in VR (the depth of
+    // field's composite, `crates/larp-gpu/src/dof.rs`), compiled into the
+    // folder's `vr` subfolder, which the layer reads over the folder then
+    // (`shader_replace::read_vr`). Sources only, each with both heap layouts.
+    let vr_sources = shaders.join("replace-vr");
+    let mut vr_files: Vec<PathBuf> = std::fs::read_dir(&vr_sources)
+        .map(|entries| entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect())
+        .unwrap_or_default();
+    vr_files.sort();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -243,6 +259,24 @@ fn replacements() {
             if !fresh(&od) {
                 jobs.push((path.as_path(), od, profile, "-Od"));
             }
+        }
+    }
+    // `shaders/replace-vr`: each compiled into the folder's `vr` subfolder.
+    for path in &vr_files {
+        let Some(name) = path.file_name().and_then(|s| s.to_str()).and_then(|s| s.strip_suffix(".hlsl")) else {
+            failed.push(format!("{}: shaders/replace-vr holds only <16 hex digits>.<stage>.hlsl", path.display()));
+            continue;
+        };
+        let Some(profile) = profile(name) else {
+            failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.hlsl", path.display()));
+            continue;
+        };
+        let from = modified(path);
+        let dir = out.join("vr");
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+        let to = dir.join(format!("{name}.dxil"));
+        if !modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+            jobs.push((path.as_path(), to, profile, "-O3"));
         }
     }
     compile_pending(jobs, &mut failed);

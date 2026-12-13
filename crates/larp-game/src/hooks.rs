@@ -1250,6 +1250,67 @@ pub struct Hooks {
     /// Send the mixer's zero-output branch through the stream manager's lock release.
     pub audio_mix_unlock: Option<Load>,
     pub first_person: Option<FirstPerson>,
+    /// `viewport_perspective(viewport, fov, aspect, near, far, flag)`:
+    /// every viewport's projection is set through it (near, far, vertical
+    /// field of view in degrees and aspect at viewport `+0x6D0`, the same
+    /// for the second projection at `+0x6E0` when `flag` is 0; tan of half
+    /// the field of view at `+0x6F4`, times the aspect at `+0x6F0`), then
+    /// it jumps to the matrices' builder (title+0x4FA2370), which reads them
+    /// back. Called from 32 places: the game camera, reflections, cube maps,
+    /// menu scenes. Detoured for VR `immersive` (`larp_gpu::vr::fov`).
+    pub perspective: Option<Function>,
+    /// `camera_apply(owner, frame)`: makes a viewport's camera and
+    /// projection from a camera frame (rows right, forward, up, position at
+    /// `+0x00..+0x40`; field of view, near, far at `+0x50`; flags at
+    /// `+0xA4`), calling `viewport_perspective` for it. One caller
+    /// (title+0x4A24896). Detoured for VR `immersive` 6DoF.
+    pub camera_apply: Option<Function>,
+    /// `shot_vector(weapon_info, shooter, matrix, start, end, six flags)`:
+    /// the start and end (16-byte vectors, world) of a shot or aim ray,
+    /// from the camera when the shooter is the player; the weapon's aim
+    /// (title+0x2C2FDD0, for its ray end at weapon `+0x15E0`) and firing
+    /// call it, 22 places in all. Detoured for VR controller aiming
+    /// (`larp_gpu::vr::aim`).
+    pub shot_vector: Option<Function>,
+    /// `palette_build(skeleton, out, flags, remap, count, b, b)`: a skinned
+    /// thing's bone palette for this frame, allocated in the frame's memory
+    /// (`out`: its address, then the count of 3x4 matrices) and built from
+    /// the skeleton's pose and inverse binds (title+0x4E333F0). Detoured for
+    /// the VR hands (`larp_hle::arms`: the player's arms posed onto the
+    /// controllers for it, and put back after).
+    pub palette_build: Option<Function>,
+    /// `palette_build_too(out, skeleton, remap, count, flag)`: the same
+    /// from the skeleton's object matrices (title+0x534DBA0 or inline).
+    pub palette_build_too: Option<Function>,
+    /// `gun_attach(entity, out, flag) -> bool`: an attached entity's world
+    /// matrix (64 B: three rows, then its packed place) from its parent's
+    /// and its offset, before the attachment update sets it. Detoured for
+    /// the VR hands: the player's gun in first person put on the right
+    /// controller (`larp_hle::aimtarget::gun_placed`).
+    pub gun_attach: Option<Function>,
+    /// `bone_matrix(skeleton, bone, out)`: a bone's matrix in its model's
+    /// space (64 B: three rows scaled, then its place) from the skeleton's
+    /// pose (`[S]`, past 0x30 bytes, its model-space run from entry
+    /// `[S+0x1D8]`), what draws and attaches things to a bone asks
+    /// (title+0x4EC0A70, about 150 callers). Detoured for the VR hands: what
+    /// the player wears on a wrist moved with the hand (`larp_hle::arms`).
+    pub bone_matrix: Option<Function>,
+    /// Offset in the image of the two `f32` a camera frame's sector counts
+    /// are scaled by: the frame's position row holds the place within a
+    /// sector in x, y, z and, in its fourth float's bits, the sector's x and
+    /// y as two `i16`; the viewport's camera (title+0x875BC0) is at x + sx
+    /// times the first, y + sy times the second.
+    pub camera_sector_scale: Option<usize>,
+    /// Offset in the image of the game camera's frame for the frame being
+    /// made (rows right, forward, up and position, as `camera_apply`'s), in
+    /// `.data`: `camera_apply`'s caller's caller (title+0xA81940) copies it
+    /// for the viewport, and the hair is drawn from it apart from the
+    /// viewport's camera (`larp_hle::vr::sixdof` moves it too).
+    pub camera_frame: Option<usize>,
+    /// The game's clocks, for VR `immersive` stereo in pairs
+    /// (`larp_hle::vr::sixdof`: every second frame is drawn with the world
+    /// held still, for the other eye).
+    pub game_timer: Option<GameTimer>,
     /// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03; via larpcity/larp #3362):
     /// the jump to where the title turns the last frame's camera towards
     /// this one when the turn between them is above a rate (~330 deg/s)
@@ -2170,7 +2231,77 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[4],
         },
     }),
+    perspective: Some(Function {
+        // push rsi; sub rsp, 30h.
+        rva: 0x51D_15D0,
+        entry: &[0x56, 0x48, 0x83, 0xEC, 0x30],
+        rip_relative: &[],
+    }),
+    camera_apply: Some(Function {
+        // push r15; push r14; push rsi.
+        rva: 0x87_4E80,
+        entry: &[0x41, 0x57, 0x41, 0x56, 0x56],
+        rip_relative: &[],
+    }),
+    shot_vector: Some(Function {
+        // push r15; push r14; push r13.
+        rva: 0x103_BC40,
+        entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
+        rip_relative: &[],
+    }),
+    palette_build: Some(Function {
+        // push r15; push r14; push r13.
+        rva: 0x4E3_32B0,
+        entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
+        rip_relative: &[],
+    }),
+    palette_build_too: Some(Function {
+        // push r15; push r14; push r12.
+        rva: 0x534_D620,
+        entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54],
+        rip_relative: &[],
+    }),
+    bone_matrix: Some(Function {
+        // push rsi; sub rsp, 80h.
+        rva: 0x4EC_0A70,
+        entry: &[0x56, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00],
+        rip_relative: &[],
+    }),
+    gun_attach: Some(Function {
+        // mov rax,rcx; mov rcx,rdx (then mov rdx,rax; jmp title+0x4FAA1E0).
+        rva: 0x4FA_A1D0,
+        entry: &[0x48, 0x89, 0xC8, 0x48, 0x89, 0xD1],
+        rip_relative: &[],
+    }),
+    // 32 m and 32 m.
+    camera_sector_scale: Some(0x615_9C90),
+    camera_frame: Some(0xA02_CF40),
+    game_timer: Some(GameTimer {
+        // push rsi; push rdi; push rbx; sub rsp, 70h.
+        update: Function { rva: 0x222_64D0, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x70], rip_relative: &[] },
+        last_count: 0x744_6270,
+        counter: 0x679_3550,
+        // vmovss xmm3, [rip + d] (the 1/15 s at title+0x6159EC0).
+        longest_step_load: 0x222_6045,
+    }),
 }];
+
+/// The game's clocks. `update()` (title+0x22264D0), once a frame on the
+/// game's thread, reads the counter (`counter`: the address of a function
+/// that writes its count, an `i64`, at its argument), takes the time since
+/// the count it kept at `last_count` (and keeps the new one there), and
+/// steps each clock by it (title+0x2226040: the game's, at title+0xABBEF40,
+/// and the others), times the smallest of the time scales at
+/// title+0x6DD88F0 (seven `f32`), each step kept between 1/3000 s and the
+/// longest, 1/15 s, which `longest_step_load` (8 bytes, its displacement at
+/// +4) loads from the constants.
+#[derive(Debug, Clone, Copy)]
+pub struct GameTimer {
+    pub update: Function,
+    pub last_count: usize,
+    pub counter: usize,
+    pub longest_step_load: usize,
+}
 
 /// The title's first-person view, which no control of its reaches
 /// (`larp_hle::firstperson`). Seen working in this build on foot and in a

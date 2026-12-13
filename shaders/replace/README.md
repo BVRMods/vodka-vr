@@ -7,6 +7,9 @@ container in place of the translator's code for that program. The layer finds th
 place (or `shader-replace` beside it, a distribution's), and `LARP_SHADER_REPLACE=<folder, as a Windows path>`
 names another. The mechanism, the folder's lookup and what it checks: `crates/larp-gpu/src/shader_replace.rs`.
 
+`shaders/replace-vr` holds programs replaced only in VR (`LARP_VR=1`), which takes the game's depth of field
+out (`crates/larp-gpu/src/dof.rs`). They compile into the folder's `vr` subfolder, which the layer then reads over the folder's own files; the same rules hold for them.
+
 - `<hash>`: the program's 16 lower-case hex digits as the layer's log prints them (`hash=` in "first bind",
   "shader translated").
 - `<stage>`: `compute`, `pixel`, `vertex` or `mesh` (profiles `cs_6_6`, `ps_6_6`, `vs_6_6`, `ms_6_6`; entry
