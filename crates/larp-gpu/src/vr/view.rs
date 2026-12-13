@@ -590,10 +590,44 @@ float2 crisp(float2 px) {
 // The most a ray is followed for, in blocks.
 static const uint MARCH_LIMIT = 128u;
 
+// An eye pixel covering more of the picture's pixels than this (each way)
+// takes its colour from several points across them (`footprint_colour`).
+static const float FOOTPRINT_MIN = 1.25;
+
+// The colour for the point `px` (pixels) of the picture's surface, seen
+// by an eye pixel that covers `footprint` of the picture's pixels each
+// way. About one: the colour there. More (the picture drawn wider than
+// the eye sees it, at the eye's edges most): the average of 2x2 to 4x4
+// points spread evenly over the footprint, so that no pixel of the
+// picture is skipped, which shimmers as the view moves.
+float3 footprint_colour(float2 px, float2 footprint) {
+    float m = max(footprint.x, footprint.y);
+    if (!(m > FOOTPRINT_MIN)) {
+        return decode(scene_at(crisp(px)));
+    }
+    uint n = uint(clamp(ceil(m), 2.0, 4.0));
+    float inv = 1.0 / float(n);
+    float3 sum = float3(0.0, 0.0, 0.0);
+    [loop] for (uint j = 0u; j < n; j++) {
+        [loop] for (uint i = 0u; i < n; i++) {
+            float2 off = ((float2(i, j) + 0.5) * inv - 0.5) * footprint;
+            sum += decode(scene_at(crisp(clamp(px + off, float2(0.0, 0.0), PIC - 1e-3))));
+        }
+    }
+    return sum * (inv * inv);
+}
+
 float4 view(Corner c) : SV_Target {
     float3 de = float3(lerp(EYE_TAN.x, EYE_TAN.y, c.uv.x), lerp(EYE_TAN.z, EYE_TAN.w, c.uv.y), -1.0);
     float3 d = float3(dot(ROT0, de), dot(ROT1, de), dot(ROT2, de));
     float3 o = ORIGIN;
+    // How many of the picture's pixels this eye pixel covers each way: how
+    // far its ray's direction moves through the picture to the next eye
+    // pixel's (taken here, before any branch, where the neighbours' are
+    // known). No more than 4: past that (a direction far off the
+    // picture) it is not used.
+    float2 dp = to_pixel(d);
+    float2 footprint = min(max(abs(ddx(dp)), abs(ddy(dp))), float2(4.0, 4.0));
 
     // The ray from 0.1 m out to a hundred kilometres, the part of it in
     // front of the camera.
@@ -726,7 +760,7 @@ float4 view(Corner c) : SV_Target {
         }
     }
     if (outcome == 1u) {
-        return float4(decode(scene_at(crisp(at_px))), 1.0);
+        return float4(footprint_colour(at_px, footprint), 1.0);
     }
     if (outcome == 2u && !OVERLAY) {
         // Alone: filled (`gap_fill`). Over another picture, that one
