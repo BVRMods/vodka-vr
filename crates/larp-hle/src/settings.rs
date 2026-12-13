@@ -63,10 +63,12 @@ struct Opt {
 impl Opt {
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
-        self.env
-            .as_ref()
-            .map(|e| e.1)
-            .or_else(|| self.running.map(|i| self.def.choices[i].value))
+        vr_fixed(self.def.key, larp_gpu::vr::enabled()).or_else(|| {
+            self.env
+                .as_ref()
+                .map(|e| e.1)
+                .or_else(|| self.running.map(|i| self.def.choices[i].value))
+        })
     }
 
     /// When a change takes effect in this run. One of the layer's own
@@ -185,6 +187,20 @@ fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
         t.parse::<f64>().ok()?
     };
     (v.is_finite() && (min..=max).contains(&v)).then_some(v)
+}
+
+/// The options VR turns off, whatever the file says. Each is one of the
+/// title's screen effects made for a flat screen, which in a headset move or
+/// smear the world as it goes by: its motion blur (running, driving, the
+/// camera turning), its aim and speed vignette (the edges darkened and the
+/// exposure pulled in when aiming or going fast) and its heat haze (the
+/// picture shimmering over heat).
+const VR_OFF: [&str; 3] = ["motion_blur", "aim_vignette", "heat_haze"];
+
+/// What VR (`vr`: `LARP_VR=1`) fixes an option to, whatever the file says:
+/// off, for those of [`VR_OFF`] (each a switch whose off is 0).
+fn vr_fixed(key: &str, vr: bool) -> Option<f64> {
+    (vr && VR_OFF.contains(&key)).then_some(0.0)
 }
 
 /// The environment's value for `s`, if a variable fixes it.
@@ -1270,6 +1286,19 @@ mod tests {
         press(TOGGLE);
         assert_eq!(first_person_fov(), Some(91.0));
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn vr_turns_off_its_screen_effects_and_nothing_else() {
+        for key in VR_OFF {
+            let def = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            let off = def.choices.iter().find(|c| c.text == "off").expect("off").value;
+            assert_eq!(vr_fixed(key, true), Some(off), "{key}");
+            assert_eq!(vr_fixed(key, false), None, "{key}");
+        }
+        for s in SETTINGS.iter().filter(|s| !VR_OFF.contains(&s.key)) {
+            assert_eq!(vr_fixed(s.key, true), None, "{}", s.key);
+        }
     }
 
     #[test]

@@ -2066,11 +2066,16 @@ extern "system" fn perspective(viewport: usize, fov: f32, aspect: f32, near: f32
         // The game camera's wrapper (title+0x875AF0) sets the second
         // projection (+0x6E0: near, far, field of view, aspect) itself and
         // asks this to leave it: widened the same, else what is drawn from
-        // one and decided from the other disagree at the edges.
+        // one and decided from the other disagree (at the edges, and in the
+        // motion the upscaler is given, which then drops its history: the
+        // picture goes grainy while the camera moves). It holds the previous
+        // frame's field of view, which a vehicle's camera changes with speed
+        // frame by frame: one near the one asked for is the same camera's.
         let second = (viewport + 0x6E8) as *mut f32;
         // SAFETY: the viewport the title passed, which has the field.
         unsafe {
-            if (second.read_unaligned() - asked).abs() < 0.01 {
+            let was = second.read_unaligned();
+            if was.is_finite() && (was - asked).abs() < SECOND_NEAR {
                 second.write_unaligned(fov);
             }
         }
@@ -2081,6 +2086,10 @@ extern "system" fn perspective(viewport: usize, fov: f32, aspect: f32, near: f32
         unsafe { std::mem::transmute(PERSPECTIVE.load(Ordering::Acquire)) };
     original(viewport, fov, aspect, near, far, flag)
 }
+
+/// How far (degrees) the second projection's field of view may be from the
+/// one asked for and still be widened with it ([`perspective`]).
+const SECOND_NEAR: f32 = 5.0;
 
 std::thread_local! {
     /// The camera owner whose `camera_apply` this thread is in (0: none).

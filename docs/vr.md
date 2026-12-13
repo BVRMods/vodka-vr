@@ -19,6 +19,8 @@ It has two modes (`LARP_VR_MODE`):
 
 **`Shift+F11`** cycles a test that turns off one of larp's changes to the game's drawing at a time, to find which one causes something you see: the camera moved by your head (6DoF), the widened field of view, the interface flattening (`immersive`), then all three. The console names each step; the fifth press puts everything back.
 
+**No motion blur, speed effect or heat haze in VR.** The game blurs what moves across its picture (running, driving, the camera turning), darkens the edges and pulls in the exposure when you aim or go fast, and makes the picture shimmer over heat. Made for a flat screen, in a headset they smear or pulse the whole world as it goes by. With VR on, larp turns them off whatever the Motion blur, Aim and speed vignette and Heat haze settings say.
+
 **No depth of field in VR.** The game's depth of field blurs by distance from a focus the game picks, not where you look, so nearby objects such as your hands would blur while you look straight at them. In VR larp always takes it out: the game's blur passes are not run and its composite writes the sharp picture.
 
 The headset's compositor redraws at the headset's refresh rate, so the picture stays steady when you move your head even if the game runs at 30 or 60 fps.
