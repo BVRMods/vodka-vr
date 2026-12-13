@@ -309,6 +309,11 @@ pub fn set_first_person(on: bool) {
     FIRST_PERSON.store(on, Ordering::Relaxed);
 }
 
+/// Whether the first-person option is on (`set_first_person`).
+pub(crate) fn first_person() -> bool {
+    FIRST_PERSON.load(Ordering::Relaxed)
+}
+
 /// Called from `larp-hle::modules::gameinput` whenever a real controller state
 /// is polled (`rx`, `ry` in `-1.0..=1.0`, up positive).
 pub fn record_stick(rx: f32, ry: f32) {

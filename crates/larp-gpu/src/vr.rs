@@ -63,6 +63,7 @@ mod gpu;
 mod head;
 mod hud;
 mod motion;
+pub mod third_person;
 pub mod pad;
 pub mod sixdof;
 mod view;
@@ -182,7 +183,9 @@ pub fn head_look_asked() -> bool {
 /// For the title's look function, as it fills look camera `block`: the
 /// head's turn since its last call, `(heading, pitch)` in radians (Z up:
 /// counter-clockwise seen from above, and up). `None` while the head does
-/// not turn the camera (VR off, another mode, no headset frames yet).
+/// not turn the camera (VR off, another mode, no headset frames yet), and
+/// in third person, where the camera is turned where it stands instead
+/// ([`third_person`]): the turn is taken all the same, for the head it is turned to.
 pub fn take_head_look(block: usize) -> Option<(f32, f32)> {
     if !active()
         || !head_look_asked()
@@ -191,14 +194,19 @@ pub fn take_head_look(block: usize) -> Option<(f32, f32)> {
     {
         return None;
     }
-    head::take_look(block)
+    let turn = head::take_look(block);
+    if third_person::in_place() {
+        return None;
+    }
+    turn
 }
 
 /// Whether the head pitches the title's camera now (`immersive` shown,
 /// head look on): the right stick's pitch is then left out of the title's
-/// look (`larp-hle` `mousehook`).
+/// look (`larp-hle` `mousehook`). Not in third person, where the stick
+/// still turns the camera round the player ([`third_person`]).
 pub fn head_pitches() -> bool {
-    head_look_asked() && immersive_shown()
+    head_look_asked() && immersive_shown() && !third_person::in_place()
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);

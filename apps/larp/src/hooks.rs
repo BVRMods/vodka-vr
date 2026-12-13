@@ -1853,10 +1853,11 @@ pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
     larp_hle::dlssfg::set_camera_source(camera);
     // The game camera's owner is learnt in `perspective`: it is placed for
     // either.
-    if larp_hle::vr::fov::wanted() || larp_hle::vr::sixdof::wanted() {
+    let third_person = larp_hle::vr::third_person::wanted();
+    if larp_hle::vr::fov::wanted() || larp_hle::vr::sixdof::wanted() || third_person {
         perspective_hook(blake3_hex, base);
     }
-    if larp_hle::vr::sixdof::wanted() {
+    if larp_hle::vr::sixdof::wanted() || third_person {
         camera_apply_hook(blake3_hex, base);
     }
     if larp_hle::vr::sixdof::pairs_wanted() {
@@ -2101,9 +2102,10 @@ struct CameraFrame([u8; 0xB0]);
 /// In place of `camera_apply(owner, frame)` (title+0x874E80), which makes
 /// a viewport's camera and projection from a camera frame (rows right,
 /// forward, up and position at `+0x00..+0x40`, field of view, near and far
-/// at `+0x50`): for the game camera, in VR `immersive` with
-/// `LARP_VR_6DOF=1`, the same with the position moved by the head
-/// (`larp_hle::vr::sixdof`), in a copy. The game camera's global frame the
+/// at `+0x50`): for the game camera, in VR `immersive`, the same with the
+/// camera changed, in a copy: in third person turned by the head where it
+/// stands (`larp_hle::vr::third_person`), and with `LARP_VR_6DOF=1` its position
+/// moved by the head (`larp_hle::vr::sixdof`). The game camera's global frame the
 /// copy is made from (`camera_frame`) is moved the same, for what draws
 /// from it apart from the viewport (the hair); the title's own position is
 /// remembered, so a frame still holding larp's is not moved twice, and put
@@ -2117,9 +2119,9 @@ extern "system" fn camera_applied(owner: usize, frame: *const u8) -> usize {
     let mut given = frame;
     if owner == GAME_OWNER.load(Ordering::Relaxed) && !frame.is_null() {
         // SAFETY: the title's frame, read where `camera_apply` reads it.
-        let (right, mut position) = unsafe {
+        let (right, forward, mut position) = unsafe {
             let f = frame as *const [f32; 4];
-            (f.read_unaligned(), f.add(3).read_unaligned())
+            (f.read_unaligned(), f.add(1).read_unaligned(), f.add(3).read_unaligned())
         };
         // The frame is the game camera's global one, copied: where larp
         // moved that one and the title has not made it again since, the
@@ -2136,13 +2138,25 @@ extern "system" fn camera_applied(owner: usize, frame: *const u8) -> usize {
         let bits = position[3].to_bits();
         let scale = [0, 1].map(|i| f32::from_bits(SECTOR_SCALE[i].load(Ordering::Relaxed)));
         let sector = [f32::from(bits as u16 as i16) * scale[0], f32::from((bits >> 16) as u16 as i16) * scale[1]];
-        if let Some(moved) = larp_hle::vr::sixdof::camera_position(
-            [right[0], right[1], right[2]],
-            [position[0], position[1], position[2]],
-            sector,
-        ) {
+        // Third person: turned by the head where it stands, its rows right,
+        // forward and up (their fourth floats kept).
+        let turned = larp_hle::vr::third_person::turned([forward[0], forward[1], forward[2]]);
+        if turned.is_some() {
             // SAFETY: as above, the bytes the function reads.
             unsafe { std::ptr::copy_nonoverlapping(frame, copy.0.as_mut_ptr(), 0xA8) };
+            for (row, axis) in turned.iter().flatten().enumerate() {
+                for (i, v) in axis.iter().enumerate() {
+                    copy.0[row * 0x10 + i * 4..row * 0x10 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            given = copy.0.as_ptr();
+        }
+        let right = turned.map_or([right[0], right[1], right[2]], |rows| rows[0]);
+        if let Some(moved) = larp_hle::vr::sixdof::camera_position(right, [position[0], position[1], position[2]], sector) {
+            if turned.is_none() {
+                // SAFETY: as above, the bytes the function reads.
+                unsafe { std::ptr::copy_nonoverlapping(frame, copy.0.as_mut_ptr(), 0xA8) };
+            }
             for (i, v) in moved.iter().enumerate() {
                 copy.0[0x30 + i * 4..0x34 + i * 4].copy_from_slice(&v.to_le_bytes());
             }
