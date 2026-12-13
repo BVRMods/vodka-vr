@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.0-vr.1 - VR
+
+VR for VODKA v0.7.0 through OpenXR, ported from larp-vr. See [docs/vr.md](docs/vr.md).
+
+- Immersive 3D at true scale, made from each frame and its depth, with head tracking (6DoF), or a curved virtual screen; Ctrl+F11 switches.
+- Motion controllers as the gamepad, with rumble; in first person the hands and gun follow them (experimental).
+- The HUD on its own panel, and no depth of field in VR.
+- Launcher: Play in VR right of Play, a VR tab in Settings, and updates from this fork's releases (BVRMods/vodka-vr) instead of upstream VODKA's.
+
 ## 0.7.0 - Camera controls, background saves and experimental Radeon support
 
 ### Camera and launcher

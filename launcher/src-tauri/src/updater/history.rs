@@ -5,9 +5,15 @@ use serde::de::DeserializeOwned;
 // v0.4.15 introduced the shared launcher/core build stamp.
 const FIRST_PAIRED_BUILD: &str = "0.4.15";
 
+/// A release tag: `vX.Y.Z`, or this VR fork's `vX.Y.Z-vr.N`.
 fn stable(tag: &str) -> Option<SemVer> {
     let version = parse_semver(tag)?;
-    (tag == format!("v{}.{}.{}", version.major, version.minor, version.patch)).then_some(version)
+    let core = format!("v{}.{}.{}", version.major, version.minor, version.patch);
+    let vr = version
+        .pre
+        .strip_prefix("vr.")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    (tag == core || (vr && tag == format!("{core}-{}", version.pre))).then_some(version)
 }
 
 fn rollback_version(tag: &str) -> Result<SemVer> {
@@ -48,6 +54,14 @@ fn fetch<T: DeserializeOwned>(source: Source, suffix: &str) -> Result<T> {
     let response = request
         .send()
         .with_context(|| format!("Checking {name} for releases"))?;
+    // GitHub answers `/latest` with 404 while a repository has no published
+    // (non-draft, non-prerelease) release.
+    ensure!(
+        !(source == Source::GitHub
+            && suffix == "/latest"
+            && response.status() == reqwest::StatusCode::NOT_FOUND),
+        "{REPO} has no published release yet"
+    );
     ensure!(
         response.status().is_success(),
         "{name} returned HTTP {}",
@@ -129,6 +143,9 @@ pub(super) fn release(source: Source, tag: Option<&str>) -> Result<UpdateInfo> {
 pub(super) fn rollback(tag: &str) -> Result<UpdateInfo> {
     rollback_version(tag)?;
     release(Source::GitHub, Some(tag)).or_else(|github| {
+        if !USE_MIRROR {
+            return Err(github);
+        }
         release(Source::Mirror, Some(tag)).map_err(|mirror| {
             anyhow!("Could not verify {tag}. GitHub: {github:#}. Mirror: {mirror:#}")
         })
@@ -157,6 +174,9 @@ fn list(source: Source) -> Result<Vec<UpdateInfo>> {
 
 pub fn previous_releases() -> Result<Vec<UpdateInfo>> {
     list(Source::GitHub).or_else(|github| {
+        if !USE_MIRROR {
+            return Err(github);
+        }
         list(Source::Mirror).map_err(|mirror| {
             anyhow!("Could not list releases. GitHub: {github:#}. Mirror: {mirror:#}")
         })
@@ -255,6 +275,10 @@ mod tests {
             "v0.5.0/../",
             "v0.5.0+local",
             "v0.5.1-beta",
+            "v0.5.1-vr",
+            "v0.5.1-vr.",
+            "v0.5.1-vr.x",
+            "v0.5.1-vr.1.2",
             "v0.4.14",
             "v999.0.0",
             &format!("v{CURRENT_VERSION}"),
@@ -262,6 +286,8 @@ mod tests {
             assert!(rollback_version(tag).is_err(), "{tag}");
         }
         assert!(rollback_version("v0.4.15").is_ok());
+        assert!(rollback_version("v0.6.2-vr.3").is_ok());
+        assert!(is_newer("0.7.0-vr.1", "0.7.0-vr.2") && is_newer("0.7.0-vr.9", "0.7.1-vr.1"));
     }
 
     #[test]
@@ -324,7 +350,7 @@ mod tests {
         for nullable in [false, true] {
             let mut json = serde_json::json!({
                 "tag_name":"v0.5.0", "draft":false, "prerelease":false,
-                "html_url":"https://github.com/skuza-oss/vodka/releases/tag/v0.5.0"
+                "html_url":format!("https://github.com/{REPO}/releases/tag/v0.5.0")
             });
             if nullable {
                 json["name"] = serde_json::Value::Null;

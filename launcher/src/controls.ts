@@ -81,6 +81,138 @@ export interface LaunchFieldMeta {
 const pairChoices = (...values: string[]): [string, string][] => values.map(v => [v, v])
 
 export const launchFields: LaunchFieldMeta[] = [
+  // Settings > VR (docs/vr.md): sent to the game as LARP_VR_* for Play in VR.
+  {
+    key: 'vrMode',
+    label: 'Starting mode',
+    description: 'Immersive puts you inside the game. Screen shows it on a big virtual screen. Ctrl+F11 switches while you play.',
+    control: 'segmented',
+    choices: [['immersive', 'Immersive'], ['screen', 'Screen']],
+  },
+  {
+    key: 'vrStereo',
+    label: '3D method',
+    description: 'Depth makes both eyes from each frame and is the fastest. Hybrid and Alternate have the game draw each eye in turn. Off shows one flat picture.',
+    control: 'select',
+    choices: [['depth', 'Depth'], ['hybrid', 'Hybrid'], ['alternate', 'Alternate'], ['pairs', 'Pairs (experimental)'], ['mono', 'Off']],
+  },
+  {
+    key: 'vrDepth',
+    label: 'World scale',
+    description: 'Above 1 the world feels smaller and nearer, below 1 flatter.',
+    control: 'decimal',
+    min: 0.1,
+    max: 4,
+  },
+  {
+    key: 'vrEyeScale',
+    label: 'Eye resolution',
+    description: "Size of each eye's picture, times what your headset recommends. Higher is sharper but takes GPU time from the game.",
+    control: 'decimal',
+    min: 0.3,
+    max: 1.5,
+  },
+  {
+    key: 'vrFov',
+    label: 'Field of view',
+    description: "Headset uses your headset's view plus 10 degrees. Game keeps the game's own, narrower but sharper.",
+    control: 'segmented',
+    choices: [['auto', 'Headset'], ['game', 'Game']],
+  },
+  {
+    key: 'vrSixDof',
+    label: 'Head movement',
+    description: "What leaning and ducking do. Camera moves the game's camera with your head. Picture rebuilds the view from the game's picture.",
+    control: 'segmented',
+    choices: [['1', 'Camera'], ['picture', 'Picture'], ['0', 'Off']],
+  },
+  {
+    key: 'vrPredict',
+    label: 'Motion smoothing',
+    description: "Smooths walking, driving and turning between the game's frames. Movement smooths position only.",
+    control: 'segmented',
+    choices: [['0', 'Off'], ['1', 'On'], ['move', 'Movement']],
+  },
+  {
+    key: 'vrFill',
+    label: 'Fill the edges',
+    description: "Fills the parts of your view the game's picture does not cover with what was last shown there. Off leaves them black.",
+    control: 'toggle',
+  },
+  {
+    key: 'vrRecenterDelay',
+    label: 'Recentre delay',
+    description: 'F11 recentres the view after this many seconds, with a beep each second.',
+    control: 'integer',
+    min: 0,
+    max: 10,
+    unit: 's',
+  },
+  {
+    key: 'vrHud',
+    label: 'HUD placement',
+    description: 'Floating panel shows the HUD on a see-through panel in front of you. World leaves it in the 3D scene.',
+    control: 'segmented',
+    choices: [['panel', 'Floating panel'], ['world', 'World']],
+  },
+  {
+    key: 'vrHudFollow',
+    label: 'HUD follows',
+    description: 'Room stays where you last recentred. Lazy comes back in front when you turn away. Head stays in front of your eyes.',
+    control: 'segmented',
+    choices: [['room', 'Room'], ['lazy', 'Lazy'], ['head', 'Head']],
+  },
+  {
+    key: 'vrHudDistance',
+    label: 'HUD distance',
+    description: 'How far away the HUD floats.',
+    control: 'decimal',
+    min: 0.5,
+    max: 50,
+    unit: 'm',
+  },
+  {
+    key: 'vrControllers',
+    label: 'Motion controllers',
+    description: "Use the VR controllers as the game's gamepad, with rumble.",
+    control: 'toggle',
+  },
+  {
+    key: 'vrHands',
+    label: 'Hands follow the controllers',
+    description: 'Experimental. In first person your hands and gun follow the controllers.',
+    control: 'toggle',
+  },
+  {
+    key: 'vrDistance',
+    label: 'Screen distance',
+    description: 'How far the virtual screen is from your eyes.',
+    control: 'decimal',
+    min: 0.5,
+    max: 50,
+    unit: 'm',
+  },
+  {
+    key: 'vrScreenWidth',
+    label: 'Screen width',
+    description: 'Width of the virtual screen.',
+    control: 'decimal',
+    min: 0.25,
+    max: 100,
+    unit: 'm',
+  },
+  {
+    key: 'vrCurved',
+    label: 'Curved screen',
+    description: 'Curves the screen around you. Off for a flat screen.',
+    control: 'toggle',
+  },
+  {
+    key: 'vrFollow',
+    label: 'Screen follows your head',
+    description: 'Keeps the screen in front of your eyes instead of fixed in the room.',
+    control: 'toggle',
+  },
   {
     key: 'console',
     label: 'Console Profile',
@@ -340,6 +472,7 @@ export const settingsTabs: { id: SettingsTab; label: string }[] = [
   { id: 'keybinds', label: 'Controls' },
   { id: 'game', label: 'Game & Paths' },
   { id: 'advanced', label: 'Advanced' },
+  { id: 'vr', label: 'VR' },
 ]
 
 export interface KeybindActionMeta {
@@ -494,6 +627,12 @@ export const upscalingTabFields: string[] = [
   'useMfgUnlocker',
   'reflex',
 ]
+
+/** Settings > VR, by section. */
+export const vrViewFields: string[] = ['vrMode', 'vrStereo', 'vrDepth', 'vrEyeScale', 'vrFov', 'vrSixDof', 'vrPredict', 'vrFill', 'vrRecenterDelay']
+export const vrHudFields: string[] = ['vrHud', 'vrHudFollow', 'vrHudDistance']
+export const vrControllerFields: string[] = ['vrControllers', 'vrHands']
+export const vrScreenFields: string[] = ['vrDistance', 'vrScreenWidth', 'vrCurved', 'vrFollow']
 
 /** Game & everyday paths tab (launch preference + core user directories). */
 export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix']
@@ -678,6 +817,7 @@ export const icons = {
   brand: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M7.5 7.5 12 16.5l4.5-9" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
   play: `<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.2 2.8a.6.6 0 0 1 .9-.52l8.1 4.8a.6.6 0 0 1 0 1.04l-8.1 4.8a.6.6 0 0 1-.9-.52V2.8Z"/></svg>`,
   stop: `<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1.2"/></svg>`,
+  vr: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M2.6 5.2h10.8a1 1 0 0 1 1 1v3.9a1 1 0 0 1-1 1h-3l-1.4-1.6a1.3 1.3 0 0 0-2 0l-1.4 1.6h-3a1 1 0 0 1-1-1V6.2a1 1 0 0 1 1-1Z"/><circle cx="5.2" cy="8.1" r="1" fill="currentColor" stroke="none"/><circle cx="10.8" cy="8.1" r="1" fill="currentColor" stroke="none"/></svg>`,
   shaders: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2 13.5 5.4v5.2L8 13.8 2.5 10.6V5.4L8 2.2Z"/><path d="M2.5 5.4 8 8.6l5.5-3.2M8 8.6v5.2"/></svg>`,
   settings: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4.2h11M2.5 8h11M2.5 11.8h11"/><circle cx="5.5" cy="4.2" r="1.5" fill="var(--bg-elevated)"/><circle cx="10.5" cy="8" r="1.5" fill="var(--bg-elevated)"/><circle cx="6.8" cy="11.8" r="1.5" fill="var(--bg-elevated)"/></svg>`,
   runtimes: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2 13.5 5 8 8 2.5 5 8 2Z"/><path d="M2.5 8 8 11l5.5-3"/><path d="M2.5 11 8 14l5.5-3"/></svg>`,

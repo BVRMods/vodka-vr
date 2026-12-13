@@ -16,7 +16,7 @@ export type Language =
   | 'ko'
 export type Tab = 'Play' | 'Setup' | 'Settings' | 'Mods' | 'Runtimes' | 'Console'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
-export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
+export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced' | 'vr'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
 export type AutoCenterMode = 'auto' | 'off' | 'on'
@@ -69,6 +69,24 @@ export interface LaunchOptions {
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string
+  vrMode: string
+  vrStereo: string
+  vrDepth: number
+  vrEyeScale: number
+  vrFov: string
+  vrSixDof: string
+  vrPredict: string
+  vrFill: boolean
+  vrHud: string
+  vrHudFollow: string
+  vrHudDistance: number
+  vrRecenterDelay: number
+  vrControllers: boolean
+  vrHands: boolean
+  vrDistance: number
+  vrScreenWidth: number
+  vrCurved: boolean
+  vrFollow: boolean
 }
 
 export interface Theme {

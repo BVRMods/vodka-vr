@@ -18,8 +18,11 @@ of this script.
 Builds only the portable package and removes any previous installer from dist.
 .PARAMETER AllowDirty
 Packages a checkout with uncommitted changes, including untracked files (test builds only).
+.PARAMETER OpenXrLoader
+The Khronos OpenXR loader (x64\bin\openxr_loader.dll from the OpenXR SDK release) that VR needs
+beside vodka.exe (docs/vr.md). Defaults to VODKA_OPENXR_LOADER.
 .EXAMPLE
-.\scripts\build-release.ps1 -TargetDir F:\DevCaches\vodka-fat
+.\scripts\build-release.ps1 -TargetDir F:\DevCaches\vodka-fat -OpenXrLoader C:\OpenXR-SDK\x64\bin\openxr_loader.dll
 #>
 [CmdletBinding()]
 param(
@@ -27,6 +30,7 @@ param(
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
     [switch]$AllowDirty,
+    [string]$OpenXrLoader = $env:VODKA_OPENXR_LOADER,
     [switch]$Help
 )
 
@@ -170,8 +174,19 @@ $versions = [ordered]@{
     'CHANGELOG.md' = ([regex]::Match((Get-Content -Raw -LiteralPath (Join-Path $repo 'CHANGELOG.md')), '(?m)^## (\d\S*)')).Groups[1].Value
 }
 $mismatches = @($versions.Values | Where-Object { $_ -isnot [string] -or $_ -cne $version })
-if ($version -notmatch '^\d+\.\d+\.\d+$' -or $mismatches.Count) {
+# The VR fork's releases are `X.Y.Z-vr.N` (the launcher's updater accepts those tags).
+if ($version -notmatch '^\d+\.\d+\.\d+(-vr\.\d+)?$' -or $mismatches.Count) {
     throw "Versions disagree: $(($versions.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', ')."
+}
+
+# VR needs the OpenXR loader beside vodka.exe: check it before the long build too.
+if (-not $OpenXrLoader -or -not (Test-Path -LiteralPath $OpenXrLoader -PathType Leaf) -or
+    [IO.Path]::GetFileName($OpenXrLoader) -ne 'openxr_loader.dll') {
+    throw 'Pass -OpenXrLoader (or set VODKA_OPENXR_LOADER) to the OpenXR SDK''s x64\bin\openxr_loader.dll.'
+}
+$loaderBytes = [IO.File]::ReadAllBytes($OpenXrLoader)
+if ($loaderBytes.Length -lt 64KB -or $loaderBytes[0] -ne 0x4D -or $loaderBytes[1] -ne 0x5A) {
+    throw "'$OpenXrLoader' is not a Windows DLL."
 }
 
 # Resolve the installer tool before the long build: a missing NSIS should fail now,
@@ -310,6 +325,13 @@ foreach ($source in $sources) {
         $shaderFiles[$odName] = $od
     }
 }
+# VR's replacements (`shaders/replace-vr`), compiled into the output's `vr` folder.
+$vrShaderSource = Join-Path $repo 'shaders\replace-vr'
+foreach ($source in @(Get-ChildItem -LiteralPath $vrShaderSource -File -Filter '*.hlsl')) {
+    $name = 'vr/' + [IO.Path]::ChangeExtension($source.Name, '.dxil')
+    $shaderFiles[$name] = Get-ShaderOutput $source $name
+}
+if (-not ($shaderFiles.Keys | Where-Object { $_ -like 'vr/*' })) { throw 'No VR replacement shaders found.' }
 
 $package = 'vodka-win64'
 $zipName = "$package.zip"
@@ -320,12 +342,13 @@ $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part
 $payload = Join-Path $stage $package
 $backup = Join-Path $stage 'previous'
 
-$rootFiles = @('vodka.exe', 'vodka-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md')
+$rootFiles = @('vodka.exe', 'vodka-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md', 'openxr_loader.dll')
 $subfolders = @{
     'linux' = '^((setup|run|common)\.sh|README\.md)$'
     'scripts' = '^get-runtimes\.ps1$'
-    'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS)\.txt$'
+    'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|openxr_loader\.LICENSE)\.txt$'
     'shader-replace' = '^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface)$'
+    'docs' = '^vr\.md$'
 }
 $copies = [ordered]@{
     'linux/run.sh' = 'linux\run.sh'
@@ -339,6 +362,8 @@ $copies = [ordered]@{
     'licenses/D3D12MA-LICENSE.txt' = 'crates\larp-gpu\d3d12ma\LICENSE.txt'
     'licenses/D3D12MA-NOTICES.txt' = 'crates\larp-gpu\d3d12ma\NOTICES.txt'
     'licenses/VI-Ultrawide-CREDITS.txt' = 'crates\larp-ultrawide\CREDITS.txt'
+    'licenses/openxr_loader.LICENSE.txt' = 'crates\larp-gpu\openxr\LICENSE.txt'
+    'docs/vr.md' = 'docs\vr.md'
 }
 
 # A release folder where someone installed runtimes or copied personal data is in use.
@@ -354,11 +379,11 @@ if (Test-Path -LiteralPath $release) {
         }
         if ($item.PSIsContainer -and $subfolders.ContainsKey($item.Name)) {
             foreach ($file in Get-ChildItem -LiteralPath $item.FullName -Force) {
-                if ($item.Name -eq 'shader-replace' -and $file.PSIsContainer -and $file.Name -eq 'nvidia-od' -and
+                if ($item.Name -eq 'shader-replace' -and $file.PSIsContainer -and $file.Name -in @('nvidia-od', 'vr') -and
                     -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
                     foreach ($od in Get-ChildItem -LiteralPath $file.FullName -Force) {
                         if ($od.PSIsContainer -or ($od.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-                            $od.Name -ne $shadowName) {
+                            -not $shaderFiles.Contains("$($file.Name)/$($od.Name)")) {
                             throw "Move '$($od.FullName)' out of the release folder before rebuilding."
                         }
                     }
@@ -388,6 +413,8 @@ try {
     if ($shaderFiles.Contains("nvidia-od/$shadowName")) {
         New-Item -ItemType Directory -Path (Join-Path $payload 'shader-replace\nvidia-od') | Out-Null
     }
+    New-Item -ItemType Directory -Path (Join-Path $payload 'shader-replace\vr') | Out-Null
+    Copy-Item -LiteralPath $OpenXrLoader -Destination (Join-Path $payload 'openxr_loader.dll')
     foreach ($name in $shaderFiles.Keys) {
         Copy-Item -LiteralPath $shaderFiles[$name].FullName -Destination (Join-Path $payload "shader-replace/$name")
     }
@@ -395,7 +422,7 @@ try {
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $stage $zipName
-    $entryNames = @('vodka.exe', 'vodka-launcher.exe') + @($copies.Keys) +
+    $entryNames = @('vodka.exe', 'vodka-launcher.exe', 'openxr_loader.dll') + @($copies.Keys) +
         @($shaderFiles.Keys | ForEach-Object { "shader-replace/$_" })
     $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
     try {
@@ -445,6 +472,8 @@ try {
         if ($shaderFiles.Contains("nvidia-od/$shadowName")) {
             $deletes += 'RMDir "$INSTDIR\shader-replace\nvidia-od"'
         }
+        $deletes += 'RMDir "$INSTDIR\shader-replace\vr"'
+        $deletes += 'RMDir "$INSTDIR\docs"'
         Set-Content -LiteralPath $uninstallFiles -Value $deletes -Encoding ascii
         Invoke-Build $repo @{} {
             & $makensis /V2 "/DVERSION=$version" "/DPAYLOAD=$payload" "/DICON=$icon" "/DOUTFILE=$setup" "/DUNINSTALL_FILES=$uninstallFiles" $nsi

@@ -20,6 +20,10 @@ import {
   titleSwitchOff,
   friendlyDescriptions,
   gameTabLaunchFields,
+  vrViewFields,
+  vrHudFields,
+  vrControllerFields,
+  vrScreenFields,
   dualsenseFields,
   gameTabPathKeys,
   graphicsTabFields,
@@ -897,6 +901,15 @@ function updateChrome(): void {
     quickLaunch.classList.toggle('is-running', isRunning)
     quickLaunch.disabled = stopping || starting || runtimeBusy || updateInstalling || (!isRunning && !ready)
     quickLaunch.title = !isRunning && !ready ? t('Finish setup on the Play page first') : ''
+  }
+  // Play in VR: right of Play while nothing runs; Play's button stops it.
+  const vrLaunch = el<HTMLButtonElement>('topbar-launch-vr')
+  if (vrLaunch) {
+    vrLaunch.hidden = !!process?.active
+    vrLaunch.disabled = starting || runtimeBusy || updateInstalling || !ready
+    vrLaunch.title = !ready
+      ? t('Finish setup on the Play page first')
+      : t('Play in your VR headset (OpenXR). Start its runtime first: Quest Link, SteamVR or Virtual Desktop.')
   }
 
   updateHeroButtons()
@@ -2332,6 +2345,26 @@ function drawSettingsTabContent(): void {
     return
   }
 
+  if (settingsTab === 'vr') {
+    const section = (title: string, keys: string[]) => `
+      <div class="adv-section">
+        <h3 class="adv-section-title">${esc(t(title))}</h3>
+        <div class="flat-rows">${keys.map(renderFieldByKey).join('')}</div>
+      </div>`
+    replaceContent(host, `
+      <div class="callout" role="note">
+        <div class="callout-body">
+          <span class="callout-icon">${icons.vr}</span>
+          <p class="callout-text">${tx('Used by Play in VR. While you play, F11 recentres the view and Ctrl+F11 switches between immersive and screen.')}</p>
+        </div>
+      </div>
+      <div class="flat-rows">${vrViewFields.map(renderFieldByKey).join('')}</div>
+      ${section('HUD', vrHudFields)}
+      ${section('Controllers', vrControllerFields)}
+      ${section('Virtual screen', vrScreenFields)}`)
+    return
+  }
+
   if (settingsTab === 'keybinds') {
     if (!bindingsState && !bindingsLoading && !bindingsError) {
       void refreshBindings()
@@ -3239,7 +3272,8 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
   if (revision === updateRevision && typeof chosen === 'string') await changePath(key, chosen)
 }
 
-async function launchProcess(kind: ProcessKind): Promise<void> {
+// `vr`: Play with the game's VR output on (`LARP_VR=1`, docs/vr.md).
+async function launchProcess(kind: ProcessKind, vr = false): Promise<void> {
   if (isBusyProcess() || runtimeBusy || modsBusy || updateInstalling) return
   if (!pathsReady(kind, pathStates)) return
   starting = true
@@ -3261,7 +3295,7 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
     await flushPendingWrites()
     if (needsCache && edit !== cacheEdit) return
     if (revision !== updateRevision || updateInstalling || !pathsReady(kind, pathStates)) return
-    await invoke<void>('start_process', { config, kind, changes: {} })
+    await invoke<void>('start_process', { config, kind, changes: {}, vr })
   } catch (error) {
     telemetry.startedAt = null
     setNotice(error, true)
@@ -3531,6 +3565,9 @@ async function resetActiveSettingsTab(): Promise<void> {
   } else if (settingsTab === 'upscaling') {
     tabLabel = 'Upscaling & Frame Gen'
     launchChanged = resetKeys(upscalingTabFields)
+  } else if (settingsTab === 'vr') {
+    tabLabel = 'VR'
+    launchChanged = resetKeys([...vrViewFields, ...vrHudFields, ...vrControllerFields, ...vrScreenFields])
   } else if (settingsTab === 'advanced') {
     tabLabel = 'Advanced'
     const allAdv = [
@@ -3870,6 +3907,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       if (process?.active) await stopProcess()
       else await launchProcess('play')
       break
+    case 'topbar-launch-vr':
+      if (!process?.active) await launchProcess('play', true)
+      break
     case 'stop-process':
       await stopProcess()
       break
@@ -4070,7 +4110,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
 }
 
 /* ============================================================================
- * Auto-Updater (GitHub Releases, git.gtahub.st mirror)
+ * Auto-Updater (GitHub Releases of BVRMods/vodka-vr)
  * ============================================================================ */
 
 // Lock the editable regions, keeping the progress banner and window buttons
@@ -4094,6 +4134,12 @@ function updateLocksClose(): boolean {
   return updateInstalling && (updateProgress?.stage === 'installing' || updateProgress?.stage === 'restarting')
 }
 
+// The VR fork's versions (`0.7.0-vr.1`) shown short (`0.7.0 VR1`) on the rail's
+// update button, where the full one does not fit beside its label.
+function shortVersion(version: string): string {
+  return version.replace(/-vr\.(\d+)$/, ' VR$1')
+}
+
 function drawUpdateUi(): void {
   const close = document.querySelector<HTMLButtonElement>('[data-action="win-close"]')
   if (close) close.disabled = updateLocksClose()
@@ -4105,13 +4151,14 @@ function drawUpdateUi(): void {
     if (updateInstalling) {
       railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">${tx('Updating…')}</span>`
     } else if (updateChecking) {
-      railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">${tx('Checking…')}</span>`
+      railBtn.innerHTML = `<span class="rail-update-ver">v${esc(shortVersion(version))}</span><span class="rail-update-label">${tx('Checking…')}</span>`
     } else if (updateInfo?.updateAvailable) {
-      railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">${tx('Update v{0}', updateInfo.latestVersion)}</span>`
+      railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">${tx('Update v{0}', shortVersion(updateInfo.latestVersion))}</span>`
       railBtn.title = t('VODKA v{0} is available — click to install', updateInfo.latestVersion)
     } else {
-      railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">${tx('Check updates')}</span>`
-      railBtn.title = t('VODKA v{0} — check for updates (GitHub, mirror git.gtahub.st)', version)
+      railBtn.innerHTML = `<span class="rail-update-ver">v${esc(shortVersion(version))}</span><span class="rail-update-label">${tx('Check updates')}</span>`
+      // This fork checks GitHub only (updater.rs `USE_MIRROR`).
+      railBtn.title = `VODKA v${version} · ${t('Check for updates')}`
     }
   }
 
@@ -4795,7 +4842,7 @@ function mountShell(): void {
                 <span class="rail-link-text"><strong>${tx('Support VODKA')}</strong><small>${tx('Buy me a Ko-fi')}</small></span>
               </button>
             </div>
-            <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="${tx('Check for updates (GitHub, mirror git.gtahub.st)')}">
+            <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="${tx('Check for updates')}">
               <span class="rail-update-ver">v0.2.0</span>
               <span class="rail-update-label">${tx('Check updates')}</span>
             </button>
@@ -4831,6 +4878,9 @@ function mountShell(): void {
         </button>
         <button type="button" class="btn primary btn-launch" id="topbar-launch" data-action="topbar-launch">
           ${icons.play}<span>${tx('Play')}</span>
+        </button>
+        <button type="button" class="btn btn-launch btn-launch-vr" id="topbar-launch-vr" data-action="topbar-launch-vr">
+          ${icons.vr}<span>${tx('Play in VR')}</span>
         </button>
       </footer>
     </div>

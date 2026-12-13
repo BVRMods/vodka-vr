@@ -395,6 +395,21 @@ html[dir="rtl"] .nav-item {
   opacity: 1;
 }
 
+/* The VR fork's version (`v0.7.0 VR1`) and its label do not fit side by side:
+   the version goes above the label. */
+.rail-update-btn:has(.rail-update-ver) {
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 1px;
+  padding-block: 5px;
+}
+
+.rail-update-btn:has(.rail-update-ver) .rail-update-label {
+  max-width: 100%;
+  font-size: 12px;
+}
+
 /* page */
 .workspace {
   background: var(--page);
@@ -557,6 +572,34 @@ html[dir="rtl"] .nav-item {
   background: color-mix(in srgb, var(--danger) 22%, var(--raise));
   filter: none;
   box-shadow: inset 0 0 0 1.5px var(--danger);
+}
+
+/* Play in VR: right of Play, outlined in the accent so Play stays the main one. */
+.btn.btn-launch-vr {
+  min-width: 0;
+  padding: 0 20px;
+  background: var(--raise);
+  color: var(--fg);
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+}
+
+.btn.btn-launch-vr svg {
+  width: 18px;
+  height: 18px;
+  fill: none;
+}
+
+.btn.btn-launch-vr:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 18%, var(--raise));
+}
+
+.btn.btn-launch-vr:disabled {
+  color: var(--fg-subtle);
+  box-shadow: inset 0 0 0 1.5px var(--line);
+}
+
+.btn.btn-launch-vr[hidden] {
+  display: none;
 }
 
 .btn.primary.btn-launch:disabled {
@@ -1632,6 +1675,10 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
   .rail-link {
     justify-content: center;
     padding: 0 4px;
+  }
+
+  .rail-update-btn:has(.rail-update-ver) {
+    align-items: center;
   }
 
   .rail-update-ver {

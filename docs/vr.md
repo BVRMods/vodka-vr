@@ -31,16 +31,15 @@ The headset's compositor redraws at the headset's refresh rate, so the picture s
 
 ## 1. Setup
 
-1. **Get the OpenXR loader.** Download the Khronos OpenXR SDK release (`OpenXR.Loader` NuGet package, or `openxr_loader_windows-*.zip` from <https://github.com/KhronosGroup/OpenXR-SDK-Source/releases>) and copy `x64\bin\openxr_loader.dll` next to `vodka.exe`.
+1. **Get the OpenXR loader.** The VR release has it beside `vodka.exe` already. Otherwise download the Khronos OpenXR SDK release (`OpenXR.Loader` NuGet package, or `openxr_loader_windows-*.zip` from <https://github.com/KhronosGroup/OpenXR-SDK-Source/releases>) and copy `x64\bin\openxr_loader.dll` next to `vodka.exe`.
 2. **Make your headset's runtime the active OpenXR runtime.** Meta Quest Link app: *Settings > General > OpenXR Runtime > Set Meta Quest Link as active*. SteamVR: *Settings > OpenXR > Set SteamVR as OpenXR runtime*. Virtual Desktop: use its VDXR runtime.
-3. **Start the headset runtime first** (Link / SteamVR / Virtual Desktop connected), then start the VODKA launcher with `LARP_VR=1` in its environment (the launcher passes `LARP_*` variables it does not manage on to the game), e.g.:
+3. **Start the headset runtime first** (Link / SteamVR / Virtual Desktop connected), then press **Play in VR** in the VODKA launcher, right of Play: it starts the game with `LARP_VR=1`. The VR settings are in the launcher under **Settings > VR**; it passes them to the game as the `LARP_VR_*` variables below, so for those a variable set by hand is replaced. Variables the tab doesn't have still pass through from the launcher's environment. To have plain Play start in VR too, start the launcher with `LARP_VR=1` (close any launcher already open first):
    ```powershell
    $env:LARP_VR = "1"
    & "C:\path\to\VODKA\vodka-launcher.exe"
    ```
-   Or set `LARP_VR=1` (and any `LARP_VR_*` below) as a user environment variable in Windows.
 4. Put the headset on. Press **`F11`** (with the game window focused) to put the view in front of you again: after a 3-second countdown (a beep each second, `LARP_VR_RECENTER_DELAY`), so you can sit back first. The runtime's own recenter (e.g. holding the Oculus button) does the same.
-5. For 3D, turn on an upscaler in `F10` (DLSS / FSR / DittoSR, any quality). For the virtual screen instead add `$env:LARP_VR_MODE = "screen"` before launching.
+5. For 3D, turn on an upscaler in `F10` (DLSS / FSR / DittoSR, any quality). For the virtual screen instead, set **Starting mode** to Screen in Settings > VR, or press `Ctrl+F11` while you play.
 
 The console prints `vr  headset: <name>` and `vr  session made` when it works, or `vr  off: <reason>` when it doesn't. VR never stops the game from starting: on any failure the game simply runs in its window as before.
 

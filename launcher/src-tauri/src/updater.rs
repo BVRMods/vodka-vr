@@ -20,7 +20,13 @@ mod history;
 mod install;
 pub use history::previous_releases;
 
-pub const REPO: &str = "skuza-oss/vodka";
+/// The VR fork's releases (BVRMods/vodka-vr): an update from upstream VODKA
+/// would replace `vodka.exe` with one without VR.
+pub const REPO: &str = "BVRMods/vodka-vr";
+
+/// Whether the git.gtahub.st mirror is asked when GitHub fails. It carries
+/// upstream VODKA's releases, not this fork's, so it stays off here.
+pub(crate) const USE_MIRROR: bool = false;
 
 /// Where releases are published. GitHub is asked first; the mirror on
 /// git.gtahub.st (Forgejo, same release JSON shape) is used when GitHub
@@ -41,7 +47,7 @@ impl Source {
 
     fn api(self) -> &'static str {
         match self {
-            Source::GitHub => "https://api.github.com/repos/skuza-oss/vodka/releases",
+            Source::GitHub => "https://api.github.com/repos/BVRMods/vodka-vr/releases",
             Source::Mirror => "https://git.gtahub.st/api/v1/repos/skuza/vodka/releases",
         }
     }
@@ -289,6 +295,7 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
 pub fn check() -> Result<UpdateInfo> {
     match check_source(Source::GitHub) {
         Ok(info) => Ok(info),
+        Err(github) if !USE_MIRROR => Err(github.context("Could not check GitHub for updates")),
         Err(github) => check_source(Source::Mirror).map_err(|mirror| {
             anyhow!("Could not check for updates. GitHub: {github:#}. git.gtahub.st: {mirror:#}")
         }),
@@ -454,9 +461,10 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     match (first, second) {
         (
             "vodka.exe" | "larp.exe" | "vodka-launcher.exe" | "LICENSE" | "README.md"
-            | "CHANGELOG.md",
+            | "CHANGELOG.md" | "openxr_loader.dll",
             None,
         ) => Some(clean),
+        ("docs", Some(file)) if file.as_os_str() == "vr.md" && iter.next().is_none() => Some(clean),
         ("linux", Some(file))
             if iter.next().is_none()
                 && matches!(file.as_os_str().to_str()?, "setup.sh" | "run.sh" | "common.sh" | "README.md") =>
@@ -466,10 +474,17 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
         ("scripts", Some(file)) if file.as_os_str() == "get-runtimes.ps1" && iter.next().is_none() => Some(clean),
         ("licenses", Some(file)) if iter.next().is_none() && matches!(
             file.as_os_str().to_str()?, "D3D12MA-LICENSE.txt" | "D3D12MA-NOTICES.txt" | "VI-Ultrawide-CREDITS.txt"
+                | "openxr_loader.LICENSE.txt"
         ) => Some(clean),
         ("shader-replace", Some(file)) => {
             let name = file.as_os_str().to_str()?;
-            if name == "nvidia-od" {
+            // VR's replacements (`shader-replace/vr`, docs/vr.md), read only with VR on.
+            if name == "vr" {
+                let nested = iter.next()?.as_os_str().to_str()?;
+                if !crate::pcsetup::release_shader_name(nested) {
+                    return None;
+                }
+            } else if name == "nvidia-od" {
                 let nested = iter.next()?.as_os_str().to_str()?;
                 if nested != "191ecaed66eea3b1.compute.dxil" {
                     return None;
@@ -556,7 +571,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
         Ok(package) => package,
         // GitHub answered the check but the download failed: take the same
         // version from the mirror, verified against the mirror's checksums.
-        Err(github) if info.source == Source::GitHub.name() => {
+        Err(github) if USE_MIRROR && info.source == Source::GitHub.name() => {
             let mirror = history::release(Source::Mirror, Some(&format!("v{}", info.latest_version))).map_err(|e| {
                 anyhow!("Download from GitHub failed ({github:#}); the mirror could not be reached either ({e:#})")
             })?;
@@ -678,10 +693,24 @@ mod tests {
             "shader-replace/LPT9.dxil",
             "shader-replace/0123456789abcdef.pixel.dxil::$DATA",
             "shader-replace/nvidia-od./191ecaed66eea3b1.compute.dxil",
+            "shader-replace/vr./8bdf68156179f2a0.compute.dxil",
+            "shader-replace/vr/8bdf68156179f2a0.compute.dxil ",
+            "shader-replace/vr/sub/8bdf68156179f2a0.compute.dxil",
+            "docs/vr.md.",
+            "docs/other.md",
+            "openxr_loader.dll ",
         ] {
             assert!(allowed_release_entry(path).is_none(), "{path:?}");
         }
         assert!(allowed_release_entry(r".\scripts\get-runtimes.ps1").is_some());
+        for path in [
+            "shader-replace/vr/8bdf68156179f2a0.compute.dxil",
+            "openxr_loader.dll",
+            "docs/vr.md",
+            "licenses/openxr_loader.LICENSE.txt",
+        ] {
+            assert!(allowed_release_entry(path).is_some(), "{path:?}");
+        }
     }
 
     use super::*;

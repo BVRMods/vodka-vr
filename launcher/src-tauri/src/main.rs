@@ -177,13 +177,14 @@ fn start_process(
     config: Config,
     kind: process::Kind,
     changes: Values,
+    vr: Option<bool>,
 ) -> Reply<()> {
     let _operation = state
         .operations
         .try_lock()
         .map_err(|_| "Runtime installation is in progress".to_owned())?;
     let _settings = state.settings_io.lock().unwrap();
-    reply(state.runner.start(app, &state.base, config, kind, changes))
+    reply(state.runner.start(app, &state.base, config, kind, changes, vr.unwrap_or(false)))
 }
 
 #[tauri::command]

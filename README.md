@@ -50,7 +50,7 @@ First-person FOV requires the supported 1.0.2.1 game executable. Open **Settings
 
 ### VR (`LARP_VR=1`)
 
-OpenXR output to a PC VR headset (Quest Link, SteamVR, Virtual Desktop, WMR): full-view stereo at true scale with the head turning the game's camera (`F11` recentres), or `LARP_VR_MODE=screen` for a curved virtual screen. Motion controllers can act as the gamepad, with the hands and the gun following them. See [docs/vr.md](docs/vr.md).
+OpenXR output to a PC VR headset (Quest Link, SteamVR, Virtual Desktop, WMR): full-view stereo at true scale with the head turning the game's camera (`F11` recentres), or `LARP_VR_MODE=screen` for a curved virtual screen. Motion controllers can act as the gamepad, with the hands and the gun following them. Start it with **Play in VR** in the launcher; its settings are under Settings > VR. See [docs/vr.md](docs/vr.md).
 
 ### Linux preview
 

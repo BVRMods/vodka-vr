@@ -113,6 +113,25 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
+    // Settings > VR: the game's `LARP_VR_*` switches (docs/vr.md, `process::vr_env`).
+    pub vr_mode: String,
+    pub vr_stereo: String,
+    pub vr_depth: f64,
+    pub vr_eye_scale: f64,
+    pub vr_fov: String,
+    pub vr_six_dof: String,
+    pub vr_predict: String,
+    pub vr_fill: bool,
+    pub vr_hud: String,
+    pub vr_hud_follow: String,
+    pub vr_hud_distance: f64,
+    pub vr_recenter_delay: u8,
+    pub vr_controllers: bool,
+    pub vr_hands: bool,
+    pub vr_distance: f64,
+    pub vr_screen_width: f64,
+    pub vr_curved: bool,
+    pub vr_follow: bool,
 }
 
 impl Default for LaunchOptions {
@@ -152,6 +171,25 @@ impl Default for LaunchOptions {
             dstorage_cache_gb: None,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
+            // The game's own defaults (docs/vr.md).
+            vr_mode: "immersive".into(),
+            vr_stereo: "depth".into(),
+            vr_depth: 1.0,
+            vr_eye_scale: 0.7,
+            vr_fov: "auto".into(),
+            vr_six_dof: "1".into(),
+            vr_predict: "0".into(),
+            vr_fill: true,
+            vr_hud: "panel".into(),
+            vr_hud_follow: "room".into(),
+            vr_hud_distance: 1.5,
+            vr_recenter_delay: 3,
+            vr_controllers: true,
+            vr_hands: true,
+            vr_distance: 3.0,
+            vr_screen_width: 4.0,
+            vr_curved: true,
+            vr_follow: false,
         }
     }
 }
