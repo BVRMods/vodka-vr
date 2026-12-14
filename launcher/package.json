@@ -1,6 +1,6 @@
 {
   "name": "larp-launcher",
-  "version": "0.7.1-vr.1",
+  "version": "0.7.3-vr.1",
   "private": true,
   "type": "module",
   "scripts": {

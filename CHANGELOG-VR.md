@@ -2,6 +2,12 @@
 
 VR changes in this fork. A release `X.Y.Z-vr.N` is VODKA X.Y.Z with these changes; VODKA's own changes are in [CHANGELOG.md](CHANGELOG.md).
 
+## 0.7.3-vr.1 - VR on VODKA 0.7.3
+
+- Built on VODKA 0.7.3; the changes of VODKA 0.7.2 and 0.7.3 are in [CHANGELOG.md](CHANGELOG.md).
+- Play in VR and Settings > VR are in the redesigned launcher.
+- Report issue, after a crash, opens this fork's issues.
+
 ## 0.7.1-vr.1 - VR on VODKA 0.7.1
 
 - Built on VODKA 0.7.1; its own changes are in [CHANGELOG.md](CHANGELOG.md).
