@@ -2,6 +2,10 @@
 
 VR changes in this fork. A release `X.Y.Z-vr.N` is VODKA X.Y.Z with these changes; VODKA's own changes are in [CHANGELOG.md](CHANGELOG.md).
 
+## 0.7.1-vr.1 - VR on VODKA 0.7.1
+
+- Built on VODKA 0.7.1; its own changes are in [CHANGELOG.md](CHANGELOG.md).
+
 ## 0.7.0-vr.2 - VR picture and third-person fixes
 
 - Third person: turning your head turns the camera where it stands, behind the player, on foot and in vehicles, instead of swinging it round the player. The right stick still swings it round.
