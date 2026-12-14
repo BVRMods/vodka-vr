@@ -26,12 +26,18 @@ struct Controllers {
 }
 
 impl Source for Controllers {
-    fn pad(&mut self, slot: usize) -> Option<PadState> {
+    fn pad(&mut self, slot: usize) -> Option<(PadState, u32)> {
         let host = self.host.pad(slot);
         if slot != 0 {
             return host;
         }
-        Some(at_slot_0(host, pad::pad().as_ref()))
+        // The pad there keeps its connection ID; the controllers alone have none.
+        let id = host.map_or(0, |(_, id)| id);
+        Some((at_slot_0(host.map(|(state, _)| state), pad::pad().as_ref()), id))
+    }
+
+    fn pad_is_playstation(&self, slot: usize) -> bool {
+        self.host.pad_is_playstation(slot)
     }
 
     fn keys(&mut self) -> Vec<super::KeyState> {
