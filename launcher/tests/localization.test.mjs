@@ -6,7 +6,7 @@ import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { launcherScript, modules, statements } from './launcher-source.mjs'
 import {
-  upscalingTabFields, titleSwitchOff,
+  upscalingTabFields, titleSwitchOff, titleSwitchOnByDefault, vrSliderUnits,
   launchFields, dualsenseFields, advancedEngineFields, graphicsTabFields, friendlyDescriptions, allowsNative, renderDimensions, segmentedTitleControls,
   advancedGroups, runtimeHighlights, keybindGroups, sprintModeOptions, promptStyleOptions, autoCenterOptions, autoPadLayoutControl, pathsReady,
 } from '../src/controls.ts'
@@ -193,7 +193,7 @@ test('Frame Warp and reach show localized requirements and preserve degree choic
   const state = {
     config: { launch: {} }, isNvidiaGpu: () => true, settingValue: value, displayChoice: value,
     isTitleModified: () => false, isBinarySwitchDef: () => false, percentageKeys: new Set(),
-    titleSwitchOff, segmentedTitleControls, friendlyDescriptions, TITLE_CASE: {}, icons: {},
+    titleSwitchOff, titleSwitchOnByDefault, vrSliderUnits, segmentedTitleControls, friendlyDescriptions, TITLE_CASE: {}, icons: {},
     t, esc, tx: (...args) => esc(t(...args)), renderSwitch,
   }
   runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
@@ -391,7 +391,7 @@ function requiredMessages() {
     }
     scan(root)
   }
-  for (const match of settings.matchAll(/(?:label: |untested\("[^"]+", )"([^"]+)"/g)) required.add(match[1])
+  for (const match of settings.matchAll(/(?:label: |(?:untested|vr)\("[^"]+", )"([^"]+)"/g)) required.add(match[1])
   for (const match of read('../src-tauri/src/runtimes.rs').matchAll(/detail: "([^"]+)"/g)) required.add(match[1])
   // Native diagnostics and status messages that reach the UI without a frontend literal.
   const rules = read('../src-tauri/src/process/crash.rs').split('#[cfg(test)]')[0]

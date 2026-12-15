@@ -1,7 +1,7 @@
 import { editRunner, resolvePendingImport, runRunnerAction } from './runner-actions'
 import type { DiagnosticLogLine, DiagnosticStatus } from './api/diagnostics'
 import { listenForProcessStatus } from './api/launcherShell'
-import { fovSetting, percentageKeys, titleSwitchOff } from './controls'
+import { fovSetting, percentageKeys, titleSwitchOff, titleSwitchOnByDefault, vrSliderUnits } from './controls'
 import { setNotice } from './feedback'
 import { setLanguage, t } from './i18n'
 import { type ModChange } from './mods'
@@ -228,6 +228,9 @@ function wireEvents(): void {
       if (off) {
         saveTitleSetting(key, target.checked ? 'on' : off)
         refreshSettingsViewPreservingFocus()
+      } else if (titleSwitchOnByDefault.has(key)) {
+        saveTitleSetting(key, target.checked ? 'default' : 'off')
+        refreshSettingsViewPreservingFocus()
       }
     } else if (target.dataset.setting) {
       saveTitleSetting(target.dataset.setting, target.value)
@@ -270,7 +273,7 @@ function wireEvents(): void {
       } else if (key === 'first_person_fov') {
         saveTitleSetting(key, fovSetting(state.definitions.get(key)?.choices ?? [], idx), undefined, 180)
         syncSliderInPlace(key)
-      } else if (percentageKeys.has(key)) {
+      } else if (percentageKeys.has(key) || key in vrSliderUnits) {
         const choice = state.definitions.get(key)?.choices[idx]
         if (choice) saveTitleSetting(key, choice, undefined, 180)
         syncSliderInPlace(key)

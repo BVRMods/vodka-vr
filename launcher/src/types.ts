@@ -76,7 +76,6 @@ export interface LaunchOptions {
   vrDepth: number
   vrEyeScale: number
   vrFov: string
-  vrSixDof: string
   vrPredict: string
   vrFill: boolean
   vrHud: string
@@ -89,6 +88,7 @@ export interface LaunchOptions {
   vrScreenWidth: number
   vrCurved: boolean
   vrFollow: boolean
+  vrSettingsMoved: boolean
 }
 
 export interface Theme {

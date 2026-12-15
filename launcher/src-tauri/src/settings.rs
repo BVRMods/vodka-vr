@@ -10,7 +10,7 @@ use serde::Serialize;
 #[allow(dead_code)]
 #[path = "../../../crates/larp-game/src/settings.rs"]
 mod title;
-pub use title::{Page, SETTINGS};
+pub use title::{Page, SETTINGS, Setting};
 
 pub type Values = BTreeMap<String, String>;
 pub const DEFAULT: &str = "default";
@@ -245,7 +245,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
         }
     }
 
-    for (page, section) in [(Page::Picture, "picture"), (Page::Untested, "untested")] {
+    for (page, section) in [(Page::Picture, "picture"), (Page::Untested, "untested"), (Page::Vr, "vr")] {
         let additions: Vec<_> = launcher_settings()
             .filter_map(|def| {
                 let value = changes.get(def.key)?;

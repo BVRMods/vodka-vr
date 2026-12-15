@@ -17,6 +17,7 @@ mod save_import;
 mod settings;
 mod shortcut;
 mod updater;
+mod vr_settings;
 mod window_state;
 
 #[cfg(test)]

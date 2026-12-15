@@ -13,6 +13,8 @@ import {
   renderDimensions,
   segmentedTitleControls,
   titleSwitchOff,
+  titleSwitchOnByDefault,
+  vrSliderUnits,
   type LaunchFieldMeta,
   type SegmentedOption,
 } from './controls'
@@ -49,6 +51,7 @@ const TITLE_CASE: Values = {
   high: 'High',
   ultra: 'Ultra',
   full: 'Full',
+  pairs: 'Pairs (experimental)',
 }
 
 function el<T extends HTMLElement = HTMLElement>(id: string): T | null {
@@ -320,6 +323,11 @@ function formatSliderReadout(
     const def = state.definitions.get(key)
     return percentageSlider(def?.choices ?? [], val, def?.defaultDetail ?? '100%')
   }
+  if (key in vrSliderUnits) {
+    const def = state.definitions.get(key)
+    const sl = percentageSlider(def?.choices ?? [], val, def?.defaultDetail ?? '')
+    return { ...sl, text: sl.text + vrSliderUnits[key] }
+  }
   if (key === 'first_person_fov') {
     return fovSlider(state.definitions.get(key)?.choices ?? [], val, t('Default'))
   }
@@ -431,7 +439,7 @@ function renderTitleSettingRow(def: Definition): string {
   let controlHtml = ''
   let cellClass = 'setting-control-cell'
 
-  if (!isRes && (def.key === 'upscaler_sharpening' || def.key === 'gamma' || def.key === 'first_person_fov' || percentageKeys.has(def.key))) {
+  if (!isRes && (def.key === 'upscaler_sharpening' || def.key === 'gamma' || def.key === 'first_person_fov' || percentageKeys.has(def.key) || def.key in vrSliderUnits)) {
     const sl = formatSliderReadout(def.key, current)
     controlHtml = `
       <div class="slider-control">
@@ -445,6 +453,8 @@ function renderTitleSettingRow(def: Definition): string {
     controlHtml = renderUpscalerModeSelectHtml(id, dim.disabled)
   } else if (!isRes && titleSwitchOff[def.key]) {
     controlHtml = renderSwitch('title-switch', def.key, def.label, current === 'on', dim.disabled)
+  } else if (!isRes && titleSwitchOnByDefault.has(def.key)) {
+    controlHtml = renderSwitch('title-switch', def.key, def.label, current !== 'off', dim.disabled)
   } else if (!isRes && segmentedTitleControls[def.key]) {
     const segOptions = def.key === 'frame_generation' ? frameGenerationOptions() : segmentedTitleControls[def.key]
     controlHtml = renderSegmentedHtml('setting', def.key, current, segOptions, dim.disabled)
@@ -475,7 +485,7 @@ function renderTitleSettingRow(def: Definition): string {
     <div class="setting-row ${modified ? 'is-modified' : ''} ${dim.disabled ? 'is-dimmed' : ''}" data-row-key="${esc(def.key)}">
       <div class="setting-info">
         <div class="setting-label-row">
-          ${!isRes && !titleSwitchOff[def.key] && (segmentedTitleControls[def.key] || isBinarySwitchDef(def))
+          ${!isRes && !titleSwitchOff[def.key] && !titleSwitchOnByDefault.has(def.key) && (segmentedTitleControls[def.key] || isBinarySwitchDef(def))
             ? `<span class="setting-label">${tx(def.label)}</span>`
             : `<label class="setting-label" for="${id}">${tx(def.label)}</label>`}
           <span class="mod-dot" title="${esc(t('Modified from default'))}"></span>

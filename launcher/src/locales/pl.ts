@@ -1377,8 +1377,6 @@ export default {
   "Field of view": "Pole widzenia",
   "Headset uses your headset's view plus 10 degrees. Game keeps the game's own, narrower but sharper.": "Gogle używa pola widzenia twoich gogli plus 10 stopni. Gra zachowuje pole gry, węższe, ale ostrzejsze.",
   "Headset": "Gogle",
-  "Head movement": "Ruch głowy",
-  "What leaning and ducking do. Camera moves the game's camera with your head. Picture rebuilds the view from the game's picture.": "Co robią wychylenia i kucanie. Kamera porusza kamerą gry razem z głową. Obraz odtwarza widok z obrazu gry.",
   "Picture": "Obraz",
   "Motion smoothing": "Wygładzanie ruchu",
   "Smooths walking, driving and turning between the game's frames. Movement smooths position only.": "Wygładza chodzenie, jazdę i obroty między klatkami gry. Przemieszczenie wygładza tylko pozycję.",

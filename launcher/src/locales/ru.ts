@@ -1629,8 +1629,6 @@ export default {
   "Field of view": "Поле зрения",
   "Headset uses your headset's view plus 10 degrees. Game keeps the game's own, narrower but sharper.": "Шлем использует поле зрения вашего шлема плюс 10 градусов. Игра оставляет игровое — уже, но чётче.",
   "Headset": "Шлем",
-  "Head movement": "Движения головы",
-  "What leaning and ducking do. Camera moves the game's camera with your head. Picture rebuilds the view from the game's picture.": "Что делают наклоны и приседания. Камера двигает камеру игры вместе с головой. Изображение перестраивает вид из картинки игры.",
   "Picture": "Изображение",
   "Motion smoothing": "Сглаживание движения",
   "Smooths walking, driving and turning between the game's frames. Movement smooths position only.": "Сглаживает ходьбу, езду и повороты между кадрами игры. Перемещение сглаживает только положение.",

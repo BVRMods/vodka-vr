@@ -128,7 +128,7 @@ impl Runner {
         // A launcher started with `LARP_VR=1` plays in VR too (docs/vr.md).
         let vr = (vr || std::env::var_os("LARP_VR").is_some_and(|on| on == "1")) && kind == Kind::Play;
         if vr {
-            vr_command(&mut first, &root, &config.launch)?;
+            vr_command(&mut first, &root)?;
         }
         self.check_cancelled()?;
         if kind == Kind::Play {

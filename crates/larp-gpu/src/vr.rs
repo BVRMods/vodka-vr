@@ -314,9 +314,14 @@ impl Stereo {
     }
 }
 
-/// The settings, from the environment.
+/// The settings: from the environment ([`base`]), then the settings file's
+/// VR options ([`set_option`]).
+#[derive(Clone, Copy, Debug)]
 struct Settings {
     mode: Mode,
+    /// The controllers as the title's gamepad (`LARP_VR_CONTROLLERS`,
+    /// default on; `pad::wanted`).
+    controllers: bool,
     /// From the eyes, in metres (`LARP_VR_DISTANCE`, 0.5 to 50, default 3).
     distance: f32,
     /// The screen's width, in metres (`LARP_VR_SCREEN_WIDTH`, 0.25 to 100,
@@ -361,12 +366,9 @@ struct Settings {
     /// `immersive`, experimental: the hands on the controllers, the gun in
     /// the right, its shots along it (`LARP_VR_HANDS`, default off).
     hands: bool,
-    /// `immersive`: the head's place moves the eyes too, from where it was
-    /// at the last recentre (`LARP_VR_6DOF`: the title's camera, the
-    /// default; `picture`: rebuilt from the picture only; `0`), by at most
-    /// this far, in metres (`LARP_VR_6DOF_LIMIT`, 0.05 to 2, default 1 with
-    /// the camera, 0.5 from the picture).
-    six_dof: sixdof::SixDof,
+    /// `immersive`: the head's place moves the title's camera, from where it
+    /// was at the last recentre, by at most this far, in metres
+    /// (`LARP_VR_6DOF_LIMIT`, 0.05 to 2, default 1).
     six_dof_limit: f32,
     /// `immersive`: each eye's drawing, times the runtime's recommended size
     /// (`LARP_VR_EYE_SCALE`, 0.3 to 1.5, default 0.7: the picture rarely
@@ -394,7 +396,125 @@ struct Settings {
     predict_max: f32,
 }
 
-fn settings() -> &'static Settings {
+/// One of the VR options of the settings file and the menu over the game
+/// (`larp_hle::settings`), for [`set_option`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tunable {
+    /// 0 immersive, 1 screen.
+    Mode,
+    /// 0 depth, 1 hybrid, 2 alternate, 3 pairs, 4 mono.
+    Stereo,
+    Depth,
+    EyeScale,
+    /// 0 the headset's, 1 the game's own.
+    Fov,
+    /// 0 off, 1 on, 2 movement only.
+    Predict,
+    Fill,
+    RecenterDelay,
+    /// 0 the panel, 1 the world.
+    Hud,
+    /// 0 the room, 1 lazy, 2 the head.
+    HudFollow,
+    HudDistance,
+    Controllers,
+    Hands,
+    Distance,
+    ScreenWidth,
+    Curved,
+    Follow,
+}
+
+/// The settings now: [`base`] with the file's VR options on it.
+static CHOSEN: Mutex<Option<Settings>> = Mutex::new(None);
+
+fn chosen() -> std::sync::MutexGuard<'static, Option<Settings>> {
+    CHOSEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The settings now. Those set up as VR starts (the mode, the controllers,
+/// the hands) are changed before that only (`larp_hle::settings` gives them
+/// at its load alone); the others take effect at the next headset frame.
+fn settings() -> Settings {
+    let mut settings = *chosen().get_or_insert_with(|| *base());
+    settle(&mut settings);
+    settings
+}
+
+/// Sets VR option `option` to `value` (the number of its choice, as
+/// [`Tunable`] says), or `None` back to its value from the environment.
+pub fn set_option(option: Tunable, value: Option<f64>) {
+    let base = *base();
+    let mut guard = chosen();
+    let s = guard.get_or_insert(base);
+    let was = *s;
+    let switch = |v: f64| v >= 0.5;
+    let index = |v: f64| v.round() as i64;
+    match (option, value) {
+        (Tunable::Mode, None) => s.mode = base.mode,
+        (Tunable::Mode, Some(v)) => s.mode = if index(v) == 1 { Mode::Screen } else { Mode::Immersive },
+        (Tunable::Stereo, None) => s.stereo = base.stereo,
+        (Tunable::Stereo, Some(v)) => {
+            s.stereo = match index(v) {
+                1 => Stereo::Hybrid,
+                2 => Stereo::Alternate,
+                3 => Stereo::Pairs,
+                4 => Stereo::Mono,
+                _ => Stereo::Depth,
+            }
+        }
+        (Tunable::Depth, v) => s.depth = v.map_or(base.depth, |v| (v as f32).clamp(0.1, 4.0)),
+        (Tunable::EyeScale, v) => s.eye_scale = v.map_or(base.eye_scale, |v| (v as f32).clamp(0.3, 1.5)),
+        (Tunable::Fov, None) => s.fov = base.fov,
+        (Tunable::Fov, Some(v)) => s.fov = if index(v) == 1 { fov::Wanted::Game } else { fov::Wanted::Headset },
+        (Tunable::Predict, v) => {
+            s.predict = match v.map(index) {
+                None => base.predict,
+                Some(1) => motion::Predict::All,
+                Some(2) => motion::Predict::Move,
+                Some(_) => motion::Predict::Off,
+            }
+        }
+        (Tunable::Fill, v) => s.fill = v.map_or(base.fill, switch),
+        (Tunable::RecenterDelay, v) => {
+            s.recenter_delay = v.map_or(base.recenter_delay, |v| (v as f32).clamp(0.0, 10.0))
+        }
+        (Tunable::Hud, None) => s.hud = base.hud,
+        (Tunable::Hud, Some(v)) => s.hud = if index(v) == 1 { hud::Shown::World } else { hud::Shown::Panel },
+        (Tunable::HudFollow, v) => {
+            s.hud_follow = match v.map(index) {
+                None => base.hud_follow,
+                Some(1) => hud::Follow::Lazy,
+                Some(2) => hud::Follow::Head,
+                Some(_) => hud::Follow::Room,
+            }
+        }
+        (Tunable::HudDistance, v) => {
+            s.hud_distance = v.map_or(base.hud_distance, |v| (v as f32).clamp(0.5, 50.0))
+        }
+        (Tunable::Controllers, v) => s.controllers = v.map_or(base.controllers, switch),
+        (Tunable::Hands, v) => s.hands = v.map_or(base.hands, switch),
+        (Tunable::Distance, v) => s.distance = v.map_or(base.distance, |v| (v as f32).clamp(0.5, 50.0)),
+        (Tunable::ScreenWidth, v) => s.width = v.map_or(base.width, |v| (v as f32).clamp(0.25, 100.0)),
+        (Tunable::Curved, v) => s.curved = v.map_or(base.curved, switch),
+        (Tunable::Follow, v) => s.follow = v.map_or(base.follow, switch),
+    }
+    if enabled() && format!("{was:?}") != format!("{s:?}") {
+        tracing::info!(?option, ?value, "VR: setting changed");
+    }
+}
+
+/// What one setting asks of another, as they are read: the file's own
+/// choices are kept, so they come back when the other changes again.
+fn settle(settings: &mut Settings) {
+    if settings.stereo == Stereo::Pairs {
+        // The held frames would read as the camera stopping and going.
+        settings.predict = motion::Predict::Off;
+    }
+}
+
+/// The settings from the environment, the built-in values without it.
+fn base() -> &'static Settings {
     static SETTINGS: OnceLock<Settings> = OnceLock::new();
     SETTINGS.get_or_init(|| {
         let number = |name: &str, default: f32, low: f32, high: f32| {
@@ -418,9 +538,14 @@ fn settings() -> &'static Settings {
             Ok("screen") => Mode::Screen,
             _ => Mode::Immersive,
         };
-        let six_dof = sixdof::parse(std::env::var("LARP_VR_6DOF").ok().as_deref());
-        let mut settings = Settings {
+        let settings = Settings {
             mode,
+            controllers: !matches!(
+                std::env::var("LARP_VR_CONTROLLERS")
+                    .map(|v| v.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Ok("0" | "off" | "false" | "no")
+            ),
             distance: number("LARP_VR_DISTANCE", 3.0, 0.5, 50.0),
             width: number("LARP_VR_SCREEN_WIDTH", 4.0, 0.25, 100.0),
             curved: switch("LARP_VR_CURVED", true),
@@ -437,17 +562,7 @@ fn settings() -> &'static Settings {
             hud_follow: hud::parse_follow(std::env::var("LARP_VR_HUD_FOLLOW").ok().as_deref()),
             head_look: switch("LARP_VR_HEAD_LOOK", true),
             hands: aim::parse(std::env::var("LARP_VR_HANDS").ok().as_deref()),
-            six_dof,
-            six_dof_limit: number(
-                "LARP_VR_6DOF_LIMIT",
-                if six_dof == sixdof::SixDof::Camera {
-                    1.0
-                } else {
-                    0.5
-                },
-                0.05,
-                2.0,
-            ),
+            six_dof_limit: number("LARP_VR_6DOF_LIMIT", 1.0, 0.05, 2.0),
             eye_scale: number("LARP_VR_EYE_SCALE", 0.7, 0.3, 1.5),
             recenter_delay: number("LARP_VR_RECENTER_DELAY", 3.0, 0.0, 10.0),
             stereo: match std::env::var("LARP_VR_STEREO")
@@ -466,13 +581,10 @@ fn settings() -> &'static Settings {
             predict: motion::parse(std::env::var("LARP_VR_PREDICT").ok().as_deref()),
             predict_max: number("LARP_VR_PREDICT_MAX", 0.1, 0.0, 0.25),
         };
-        if settings.stereo == Stereo::Pairs {
-            // The held frames would read as the camera stopping and going.
-            settings.predict = motion::Predict::Off;
-        }
         if enabled() {
             tracing::info!(
                 mode = ?settings.mode,
+                controllers = settings.controllers,
                 three_d = settings.three_d,
                 distance = settings.distance,
                 width = settings.width,
@@ -490,7 +602,6 @@ fn settings() -> &'static Settings {
 
                 head_look = settings.head_look,
                 hands = settings.hands,
-                six_dof = ?settings.six_dof,
                 six_dof_limit = settings.six_dof_limit,
                 eye_scale = settings.eye_scale,
                 recenter_delay = settings.recenter_delay,
@@ -1543,7 +1654,7 @@ fn run(
         max_size,
         frame,
     } = prepared;
-    let settings = settings();
+    let mut settings = settings();
     let xr_error = |what: &'static str| move |e: xr::sys::Result| format!("{what}: {e}");
     // SAFETY: the device and queue live as long as the session (this
     // thread holds references); the runtime submits to the queue, which is
@@ -1584,7 +1695,7 @@ fn run(
     } else {
         None
     };
-    let curved = cylinder && settings.curved;
+    let mut curved = cylinder && settings.curved;
     let immersive = settings.mode == Mode::Immersive;
     IMMERSIVE.store(immersive, Ordering::Release);
     let mut gpu = gpu::Gpu::new(device, queue, format)
@@ -1650,10 +1761,13 @@ fn run(
         })
         .filter(|s| s.0 > 0 && s.1 > 0)
         .unwrap_or((2048, 2048));
-    let eye_size = (
-        ((eye_size.0 as f32 * settings.eye_scale) as u32).max(256),
-        ((eye_size.1 as f32 * settings.eye_scale) as u32).max(256),
-    );
+    let recommended = eye_size;
+    let eye_size_at = |scale: f32| {
+        (
+            ((recommended.0 as f32 * scale) as u32).max(256),
+            ((recommended.1 as f32 * scale) as u32).max(256),
+        )
+    };
     // Where the screen stands in the room: the head's place and heading
     // when it was last put in front of it.
     let mut anchor: Option<xr::Posef> = None;
@@ -1697,6 +1811,10 @@ fn run(
                 _ => {}
             }
         }
+        // The file's VR options, changed from the menu while VR runs.
+        settings = self::settings();
+        curved = cylinder && settings.curved;
+        let eye_size = eye_size_at(settings.eye_scale);
         if !running {
             std::thread::sleep(Duration::from_millis(50));
             continue;
@@ -1855,7 +1973,6 @@ fn run(
                         [e.x - c.x, e.y - c.y, e.z - c.z]
                     }));
                     let reference = anchor
-                        .filter(|_| settings.six_dof != sixdof::SixDof::Off)
                         .filter(|_| {
                             at.location_flags
                                 .contains(xr::SpaceLocationFlags::POSITION_VALID)
@@ -2272,7 +2389,7 @@ fn run(
                 // `immersive`'s are; flat in both halves until the view
                 // can be made (its shaders compiling).
                 let depth_eyes = stereo
-                    .then(|| screen_eyes(&picture, eye, settings))
+                    .then(|| screen_eyes(&picture, eye, &settings))
                     .flatten()
                     .filter(|_| view_made(&mut immersive_view, device, queue, format).is_some());
                 let index = chain
@@ -2288,7 +2405,7 @@ fn run(
                     (Some((common, eyes)), Some(Some(drawing))) => {
                         drawing.draw(&picture, &common, image, &eyes, 0, None)
                     }
-                    _ => gpu.draw(&picture, image, &draws(&picture, two, eye, settings)),
+                    _ => gpu.draw(&picture, image, &draws(&picture, two, eye, &settings)),
                 };
                 chain
                     .swapchain
@@ -2993,6 +3110,30 @@ impl Chain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vr_option_set_from_the_file_changes_the_settings_and_default_brings_back_the_base() {
+        set_option(Tunable::Distance, Some(8.0));
+        set_option(Tunable::HudFollow, Some(2.0));
+        set_option(Tunable::Stereo, Some(3.0));
+        set_option(Tunable::Predict, Some(1.0));
+        let s = settings();
+        assert_eq!(s.distance, 8.0);
+        assert_eq!(s.hud_follow, hud::Follow::Head);
+        assert_eq!(s.stereo, Stereo::Pairs);
+        // Pairs holds frames: no smoothing with it, and the file's back without it.
+        assert_eq!(s.predict, motion::Predict::Off);
+        set_option(Tunable::Stereo, Some(0.0));
+        assert_eq!(settings().predict, motion::Predict::All);
+        for option in [Tunable::Distance, Tunable::HudFollow, Tunable::Stereo, Tunable::Predict] {
+            set_option(option, None);
+        }
+        let (s, base) = (settings(), *base());
+        assert_eq!(s.distance, base.distance);
+        assert_eq!(s.hud_follow, base.hud_follow);
+        assert_eq!(s.stereo, base.stereo);
+        assert_eq!(s.predict, base.predict);
+    }
 
     #[test]
     fn the_screen_shows_once_the_camera_is_a_while_off_the_player() {

@@ -1377,8 +1377,6 @@ export default {
   "Field of view": "Görüş alanı",
   "Headset uses your headset's view plus 10 degrees. Game keeps the game's own, narrower but sharper.": "Başlık, başlığınızın görüş alanını 10 derece artırarak kullanır. Oyun, oyunun kendi alanını korur; daha dar ama daha net.",
   "Headset": "Başlık",
-  "Head movement": "Baş hareketi",
-  "What leaning and ducking do. Camera moves the game's camera with your head. Picture rebuilds the view from the game's picture.": "Eğilme ve çömelmenin etkisi. Kamera, oyunun kamerasını başınızla hareket ettirir. Görüntü, görünümü oyunun görüntüsünden yeniden oluşturur.",
   "Picture": "Görüntü",
   "Motion smoothing": "Hareket yumuşatma",
   "Smooths walking, driving and turning between the game's frames. Movement smooths position only.": "Oyunun kareleri arasında yürüme, sürüş ve dönüşleri yumuşatır. Konum yalnızca konumu yumuşatır.",

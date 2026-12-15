@@ -1,5 +1,4 @@
-//! `immersive`, `LARP_VR_6DOF=1`: the head's place moves the title's own
-//! camera. The title hands its camera frame (right, forward, up and
+//! `immersive`: the head's place moves the title's own camera. The title hands its camera frame (right, forward, up and
 //! position rows, in its world, Z up) to the function that makes the game
 //! viewport's camera from it (detoured in `apps/larp` `hooks`); there the
 //! position is moved by where the head is from where it was at the last
@@ -17,24 +16,6 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::head;
-
-/// What `LARP_VR_6DOF` asks for.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum SixDof {
-    Off,
-    /// The eyes rebuilt from the picture and its depth only.
-    Picture,
-    /// The title's camera moved, the rest from the picture.
-    Camera,
-}
-
-pub(super) fn parse(text: Option<&str>) -> SixDof {
-    match text.map(|t| t.trim().to_ascii_lowercase()).as_deref() {
-        Some("0" | "off" | "no" | "false") => SixDof::Off,
-        Some("picture" | "reproject") => SixDof::Picture,
-        _ => SixDof::Camera,
-    }
-}
 
 /// Where the head was at the last recentre, in the room (the run's
 /// reference space).
@@ -161,9 +142,10 @@ pub(super) fn pairing() -> bool {
     super::settings().stereo == super::Stereo::Pairs && alternating()
 }
 
-/// Whether the hook on the game's clocks is wanted.
+/// Whether the hook on the game's clocks is wanted: with VR, as the 3D method
+/// can become `pairs` while the game runs ([`pairing`] says when it acts).
 pub fn pairs_wanted() -> bool {
-    super::enabled() && super::settings().stereo == super::Stereo::Pairs && super::settings().three_d
+    super::enabled()
 }
 
 /// At the start of the game's frame, on its thread, before its clocks are
@@ -205,7 +187,7 @@ pub fn longest_step(own: f32) -> f32 {
 
 /// Whether the head's place moves the title's camera now.
 fn placing() -> bool {
-    super::settings().six_dof == SixDof::Camera && !super::testing(super::Test::Camera) && super::immersive_shown()
+    !super::testing(super::Test::Camera) && super::immersive_shown()
 }
 
 /// Whether the title's camera is to be moved now.
@@ -213,11 +195,10 @@ fn moving() -> bool {
     placing() || alternating()
 }
 
-/// Whether the hook is wanted at all.
+/// Whether the hook is wanted at all: with VR (the head always moves the
+/// camera, and the 3D method may draw the eyes in turn).
 pub fn wanted() -> bool {
     super::enabled()
-        && (super::settings().six_dof == SixDof::Camera
-            || (super::settings().stereo.in_turn() && super::settings().three_d))
 }
 
 /// The eye for a camera given now: the other one than last time, unless the
@@ -568,14 +549,6 @@ pub(super) fn applied(position: [f32; 3]) -> ([f32; 3], Option<usize>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_setting_reads_as_asked() {
-        assert_eq!(parse(None), SixDof::Camera);
-        assert_eq!(parse(Some("1")), SixDof::Camera);
-        assert_eq!(parse(Some("picture")), SixDof::Picture);
-        assert_eq!(parse(Some("0")), SixDof::Off);
-    }
 
     #[test]
     fn a_step_in_the_room_is_a_step_along_the_camera() {

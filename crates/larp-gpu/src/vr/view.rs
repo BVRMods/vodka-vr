@@ -22,7 +22,7 @@
 //!   pixel where it crosses the surface the picture has there is the point
 //!   seen, exactly, so that near things (the arms, a gun) keep their edges.
 //!   Leaning and turning the head thus see the picture's points from where
-//!   the eye is (`LARP_VR_6DOF`); what the title's one view hides behind a
+//!   the eye is (head movement); what the title's one view hides behind a
 //!   near object is not there: it is filled with the far surface beside
 //!   it, softened.
 

@@ -81,138 +81,6 @@ export interface LaunchFieldMeta {
 const pairChoices = (...values: string[]): [string, string][] => values.map(v => [v, v])
 
 export const launchFields: LaunchFieldMeta[] = [
-  // Settings > VR (docs/vr.md): sent to the game as LARP_VR_* for Play in VR.
-  {
-    key: 'vrMode',
-    label: 'Starting mode',
-    description: 'Immersive puts you inside the game. Screen shows it on a big virtual screen. Ctrl+F11 switches while you play.',
-    control: 'segmented',
-    choices: [['immersive', 'Immersive'], ['screen', 'Screen']],
-  },
-  {
-    key: 'vrStereo',
-    label: '3D method',
-    description: 'Depth makes both eyes from each frame and is the fastest. Hybrid and Alternate have the game draw each eye in turn. Off shows one flat picture.',
-    control: 'select',
-    choices: [['depth', 'Depth'], ['hybrid', 'Hybrid'], ['alternate', 'Alternate'], ['pairs', 'Pairs (experimental)'], ['mono', 'Off']],
-  },
-  {
-    key: 'vrDepth',
-    label: 'World scale',
-    description: 'Above 1 the world feels smaller and nearer, below 1 flatter.',
-    control: 'decimal',
-    min: 0.1,
-    max: 4,
-  },
-  {
-    key: 'vrEyeScale',
-    label: 'Eye resolution',
-    description: "Size of each eye's picture, times what your headset recommends. Higher is sharper but takes GPU time from the game.",
-    control: 'decimal',
-    min: 0.3,
-    max: 1.5,
-  },
-  {
-    key: 'vrFov',
-    label: 'Field of view',
-    description: "Headset uses your headset's view plus 10 degrees. Game keeps the game's own, narrower but sharper.",
-    control: 'segmented',
-    choices: [['auto', 'Headset'], ['game', 'Game']],
-  },
-  {
-    key: 'vrSixDof',
-    label: 'Head movement',
-    description: "What leaning and ducking do. Camera moves the game's camera with your head. Picture rebuilds the view from the game's picture.",
-    control: 'segmented',
-    choices: [['1', 'Camera'], ['picture', 'Picture'], ['0', 'Off']],
-  },
-  {
-    key: 'vrPredict',
-    label: 'Motion smoothing',
-    description: "Smooths walking, driving and turning between the game's frames. Movement smooths position only.",
-    control: 'segmented',
-    choices: [['0', 'Off'], ['1', 'On'], ['move', 'Movement']],
-  },
-  {
-    key: 'vrFill',
-    label: 'Fill the edges',
-    description: "Fills the parts of your view the game's picture does not cover with what was last shown there. Off leaves them black.",
-    control: 'toggle',
-  },
-  {
-    key: 'vrRecenterDelay',
-    label: 'Recentre delay',
-    description: 'F11 recentres the view after this many seconds, with a beep each second.',
-    control: 'integer',
-    min: 0,
-    max: 10,
-    unit: 's',
-  },
-  {
-    key: 'vrHud',
-    label: 'HUD placement',
-    description: 'Floating panel shows the HUD on a see-through panel in front of you. World leaves it in the 3D scene.',
-    control: 'segmented',
-    choices: [['panel', 'Floating panel'], ['world', 'World']],
-  },
-  {
-    key: 'vrHudFollow',
-    label: 'HUD follows',
-    description: 'Room stays where you last recentred. Lazy comes back in front when you turn away. Head stays in front of your eyes.',
-    control: 'segmented',
-    choices: [['room', 'Room'], ['lazy', 'Lazy'], ['head', 'Head']],
-  },
-  {
-    key: 'vrHudDistance',
-    label: 'HUD distance',
-    description: 'How far away the HUD floats.',
-    control: 'decimal',
-    min: 0.5,
-    max: 50,
-    unit: 'm',
-  },
-  {
-    key: 'vrControllers',
-    label: 'Motion controllers',
-    description: "Use the VR controllers as the game's gamepad, with rumble.",
-    control: 'toggle',
-  },
-  {
-    key: 'vrHands',
-    label: 'Hands follow the controllers',
-    description: 'Experimental. In first person your hands and gun follow the controllers.',
-    control: 'toggle',
-  },
-  {
-    key: 'vrDistance',
-    label: 'Screen distance',
-    description: 'How far the virtual screen is from your eyes.',
-    control: 'decimal',
-    min: 0.5,
-    max: 50,
-    unit: 'm',
-  },
-  {
-    key: 'vrScreenWidth',
-    label: 'Screen width',
-    description: 'Width of the virtual screen.',
-    control: 'decimal',
-    min: 0.25,
-    max: 100,
-    unit: 'm',
-  },
-  {
-    key: 'vrCurved',
-    label: 'Curved screen',
-    description: 'Curves the screen around you. Off for a flat screen.',
-    control: 'toggle',
-  },
-  {
-    key: 'vrFollow',
-    label: 'Screen follows your head',
-    description: 'Keeps the screen in front of your eyes instead of fixed in the room.',
-    control: 'toggle',
-  },
   {
     key: 'console',
     label: 'Console Profile',
@@ -649,11 +517,24 @@ export const upscalingTabFields: string[] = [
   'frame_warp_reach',
 ]
 
-/** Settings > VR, by section. */
-export const vrViewFields: string[] = ['vrMode', 'vrStereo', 'vrDepth', 'vrEyeScale', 'vrFov', 'vrSixDof', 'vrPredict', 'vrFill', 'vrRecenterDelay']
-export const vrHudFields: string[] = ['vrHud', 'vrHudFollow', 'vrHudDistance']
-export const vrControllerFields: string[] = ['vrControllers', 'vrHands']
-export const vrScreenFields: string[] = ['vrDistance', 'vrScreenWidth', 'vrCurved', 'vrFollow']
+/** Settings > VR, by section: settings.ini's [vr] options, which F10 changes too. */
+export const vrViewFields: string[] = ['vr_mode', 'vr_stereo', 'vr_depth', 'vr_eye_scale', 'vr_fov', 'vr_predict', 'vr_fill', 'vr_recenter_delay']
+export const vrHudFields: string[] = ['vr_hud', 'vr_hud_follow', 'vr_hud_distance']
+export const vrControllerFields: string[] = ['vr_controllers', 'vr_hands']
+export const vrScreenFields: string[] = ['vr_distance', 'vr_screen_width', 'vr_curved', 'vr_follow']
+
+/** VR sizes shown as a slider over their choices, with their unit. */
+export const vrSliderUnits: Record<string, string> = {
+  vr_depth: '',
+  vr_eye_scale: '',
+  vr_recenter_delay: ' s',
+  vr_hud_distance: ' m',
+  vr_distance: ' m',
+  vr_screen_width: ' m',
+}
+
+/** VR switches that are on by default: off writes off, on writes default. */
+export const titleSwitchOnByDefault = new Set(['vr_fill', 'vr_controllers', 'vr_hands', 'vr_curved'])
 
 /** Game & everyday paths tab (launch preference + core user directories). */
 export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix', 'rainFix', 'rain_fix']
@@ -686,6 +567,23 @@ export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {
   rain_fix: 'Auto follows the launcher toggle. On or Off overrides it and is saved by F10.',
+  vr_mode: 'Immersive puts you inside the game. Screen shows it on a big virtual screen. Ctrl+F11 switches while you play.',
+  vr_stereo: 'Depth makes both eyes from each frame and is the fastest. Hybrid and Alternate have the game draw each eye in turn. Off shows one flat picture.',
+  vr_depth: 'Above 1 the world feels smaller and nearer, below 1 flatter.',
+  vr_eye_scale: "Size of each eye's picture, times what your headset recommends. Higher is sharper but takes GPU time from the game.",
+  vr_fov: "Headset uses your headset's view plus 10 degrees. Game keeps the game's own, narrower but sharper.",
+  vr_predict: "Smooths walking, driving and turning between the game's frames. Movement smooths position only.",
+  vr_fill: "Fills the parts of your view the game's picture does not cover with what was last shown there. Off leaves them black.",
+  vr_recenter_delay: 'F11 recentres the view after this many seconds, with a beep each second.',
+  vr_hud: 'Floating panel shows the HUD on a see-through panel in front of you. World leaves it in the 3D scene.',
+  vr_hud_follow: 'Room stays where you last recentred. Lazy comes back in front when you turn away. Head stays in front of your eyes.',
+  vr_hud_distance: 'How far away the HUD floats.',
+  vr_controllers: "Use the VR controllers as the game's gamepad, with rumble.",
+  vr_hands: 'Experimental. In first person your hands and gun follow the controllers.',
+  vr_distance: 'How far the virtual screen is from your eyes.',
+  vr_screen_width: 'Width of the virtual screen.',
+  vr_curved: 'Curves the screen around you. Off for a flat screen.',
+  vr_follow: 'Keeps the screen in front of your eyes instead of fixed in the room.',
   display_mode: 'Press Alt+Enter to switch between windowed and borderless.',
   hdr: 'Turn on HDR in your display settings first.',
   resolution: '',
@@ -737,6 +635,7 @@ export const titleSwitchOff: Partial<Record<string, string>> = {
   ray_reconstruction: 'off',
   neural_rendering: 'off',
   frame_warp: 'off',
+  vr_follow: 'default',
 }
 
 export const automaticSwitchOptions: SegmentedOption[] = [
@@ -804,6 +703,28 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '2', label: '2' },
   ],
   motion_blur: automaticSwitchOptions,
+  vr_mode: [
+    { value: 'default', label: 'Immersive', matches: ['default', 'immersive'] },
+    { value: 'screen', label: 'Screen' },
+  ],
+  vr_fov: [
+    { value: 'default', label: 'Headset', matches: ['default', 'headset'] },
+    { value: 'game', label: 'Game' },
+  ],
+  vr_predict: [
+    { value: 'default', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'On' },
+    { value: 'movement', label: 'Movement' },
+  ],
+  vr_hud: [
+    { value: 'default', label: 'Floating panel', matches: ['default', 'panel'] },
+    { value: 'world', label: 'World' },
+  ],
+  vr_hud_follow: [
+    { value: 'default', label: 'Room', matches: ['default', 'room'] },
+    { value: 'lazy', label: 'Lazy' },
+    { value: 'head', label: 'Head' },
+  ],
 }
 
 export function isBinarySwitchDef(def: Definition): boolean {

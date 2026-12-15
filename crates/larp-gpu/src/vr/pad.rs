@@ -87,16 +87,10 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether the controllers are to be the title's gamepad.
+/// Whether the controllers are to be the title's gamepad
+/// (`LARP_VR_CONTROLLERS`, or the settings file's `vr_controllers`).
 pub fn wanted() -> bool {
-    super::enabled()
-        && match std::env::var("LARP_VR_CONTROLLERS") {
-            Ok(v) => !matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "0" | "off" | "false" | "no"
-            ),
-            Err(_) => true,
-        }
+    super::enabled() && super::settings().controllers
 }
 
 /// The controllers now, if any is active: a reading at most this old.

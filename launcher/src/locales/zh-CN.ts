@@ -1574,8 +1574,6 @@ export default {
   "Field of view": "视野",
   "Headset uses your headset's view plus 10 degrees. Game keeps the game's own, narrower but sharper.": "头显使用你的头显视野再加 10 度。游戏保留游戏自身视野，更窄但更清晰。",
   "Headset": "头显",
-  "Head movement": "头部移动",
-  "What leaning and ducking do. Camera moves the game's camera with your head. Picture rebuilds the view from the game's picture.": "倾身和下蹲的效果。镜头让游戏镜头随头部移动。画面根据游戏画面重建视图。",
   "Picture": "画面",
   "Motion smoothing": "运动平滑",
   "Smooths walking, driving and turning between the game's frames. Movement smooths position only.": "在游戏帧之间平滑行走、驾驶和转向。位移只平滑位置。",

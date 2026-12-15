@@ -97,10 +97,10 @@ fn empty_config_has_the_windows_wire_defaults() {
     // Settings > VR (the VR fork), apart: one json! this size hits the macro recursion limit.
     let vr = json!({
         "vrMode": "immersive", "vrStereo": "depth", "vrDepth": 1.0, "vrEyeScale": 0.7,
-        "vrFov": "auto", "vrSixDof": "1", "vrPredict": "0", "vrFill": true,
+        "vrFov": "auto", "vrPredict": "0", "vrFill": true,
         "vrHud": "panel", "vrHudFollow": "room", "vrHudDistance": 1.5, "vrRecenterDelay": 3,
         "vrControllers": true, "vrHands": true, "vrDistance": 3.0, "vrScreenWidth": 4.0,
-        "vrCurved": true, "vrFollow": false
+        "vrCurved": true, "vrFollow": false, "vrSettingsMoved": false
     });
     let mut defaults = defaults;
     defaults["launch"].as_object_mut().unwrap().extend(vr.as_object().unwrap().clone());

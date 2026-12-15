@@ -90,6 +90,76 @@ pub enum Target {
     PanelScale,
     /// Live override of the launcher rain fix. Default follows LARP_RAIN_FIX.
     RainFix,
+    /// One of the VR options (`larp_gpu::vr::set_option`), read with
+    /// `LARP_VR=1` alone; its values as [`VrOption`] says.
+    Vr(VrOption),
+}
+
+/// A VR option ([`Target::Vr`]). Its default is what the game's
+/// `LARP_VR_*` variable gives, or the built-in value without one. The
+/// numbers its choices store: for a switch 0 off and 1 on; for a choice of
+/// words, the index of the word in its list; for a size, the number itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VrOption {
+    /// The mode VR starts in: 0 immersive, 1 screen.
+    Mode,
+    /// How the eyes are made: 0 depth, 1 hybrid, 2 alternate, 3 pairs, 4 off.
+    Stereo,
+    /// The world scale, times true scale.
+    Depth,
+    /// Each eye's picture, times the headset's recommended size.
+    EyeScale,
+    /// The game camera's field of view: 0 the headset's, 1 the game's own.
+    Fov,
+    /// Motion smoothing: 0 off, 1 on, 2 movement only.
+    Predict,
+    /// The edges filled with what was last there.
+    Fill,
+    /// Seconds from F11 to the recentre.
+    RecenterDelay,
+    /// The HUD: 0 on its panel, 1 in the world.
+    Hud,
+    /// How the HUD panel follows: 0 the room, 1 lazily, 2 the head.
+    HudFollow,
+    /// The HUD panel's distance, in metres.
+    HudDistance,
+    /// The controllers as the gamepad.
+    Controllers,
+    /// The hands and the gun on the controllers.
+    Hands,
+    /// The virtual screen's distance, in metres.
+    Distance,
+    /// The virtual screen's width, in metres.
+    ScreenWidth,
+    /// The virtual screen curved.
+    Curved,
+    /// The virtual screen fixed to the head.
+    Follow,
+}
+
+impl VrOption {
+    /// The text of its default, the built-in value.
+    pub const fn default_text(self) -> &'static str {
+        match self {
+            VrOption::Mode => "immersive",
+            VrOption::Stereo => "depth",
+            VrOption::Depth => "1",
+            VrOption::EyeScale => "0.7",
+            VrOption::Fov => "headset",
+            VrOption::Predict => "off",
+            VrOption::Fill => "on",
+            VrOption::RecenterDelay => "3",
+            VrOption::Hud => "panel",
+            VrOption::HudFollow => "room",
+            VrOption::HudDistance => "1.5",
+            VrOption::Controllers => "on",
+            VrOption::Hands => "on",
+            VrOption::Distance => "3",
+            VrOption::ScreenWidth => "4",
+            VrOption::Curved => "on",
+            VrOption::Follow => "off",
+        }
+    }
 }
 
 impl Target {
@@ -118,6 +188,7 @@ impl Target {
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
             Target::RainFix => Some("launcher"),
+            Target::Vr(option) => Some(option.default_text()),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
         }
     }
@@ -148,7 +219,8 @@ impl Target {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
-            | Target::RainFix => false,
+            | Target::RainFix
+            | Target::Vr(_) => false,
         }
     }
 }
@@ -267,6 +339,8 @@ pub enum Page {
     Picture,
     /// Fields the title reads whose effect on this host is not known.
     Untested,
+    /// The VR options ([`Target::Vr`]), read with `LARP_VR=1` alone.
+    Vr,
 }
 
 /// One value offered: its text in the file and the menu, and the number
@@ -349,6 +423,123 @@ const DRAW_SCALE: &[Choice] = &[
     c("125%", 1.25),
     c("150%", 1.50),
 ];
+/// Why a VR option waits for the next start.
+const VR_AT_START: &str = "set up as VR starts";
+
+const VR_MODES: &[Choice] = &[c("immersive", 0.0), c("screen", 1.0)];
+const VR_STEREO: &[Choice] = &[
+    c("depth", 0.0),
+    c("hybrid", 1.0),
+    c("alternate", 2.0),
+    c("pairs", 3.0),
+    c("off", 4.0),
+];
+const VR_FOV: &[Choice] = &[c("headset", 0.0), c("game", 1.0)];
+const VR_PREDICT: &[Choice] = &[c("off", 0.0), c("on", 1.0), c("movement", 2.0)];
+const VR_HUD: &[Choice] = &[c("panel", 0.0), c("world", 1.0)];
+const VR_HUD_FOLLOW: &[Choice] = &[c("room", 0.0), c("lazy", 1.0), c("head", 2.0)];
+const VR_DEPTH: &[Choice] = &[
+    c("0.25", 0.25),
+    c("0.5", 0.5),
+    c("0.6", 0.6),
+    c("0.7", 0.7),
+    c("0.8", 0.8),
+    c("0.9", 0.9),
+    c("1", 1.0),
+    c("1.1", 1.1),
+    c("1.2", 1.2),
+    c("1.3", 1.3),
+    c("1.4", 1.4),
+    c("1.5", 1.5),
+    c("1.75", 1.75),
+    c("2", 2.0),
+    c("2.5", 2.5),
+    c("3", 3.0),
+    c("4", 4.0),
+];
+const VR_EYE_SCALE: &[Choice] = &[
+    c("0.3", 0.3),
+    c("0.4", 0.4),
+    c("0.5", 0.5),
+    c("0.6", 0.6),
+    c("0.7", 0.7),
+    c("0.8", 0.8),
+    c("0.9", 0.9),
+    c("1", 1.0),
+    c("1.1", 1.1),
+    c("1.2", 1.2),
+    c("1.3", 1.3),
+    c("1.4", 1.4),
+    c("1.5", 1.5),
+];
+const VR_RECENTER_DELAY: &[Choice] = &[
+    c("0", 0.0),
+    c("1", 1.0),
+    c("2", 2.0),
+    c("3", 3.0),
+    c("4", 4.0),
+    c("5", 5.0),
+    c("6", 6.0),
+    c("7", 7.0),
+    c("8", 8.0),
+    c("9", 9.0),
+    c("10", 10.0),
+];
+const VR_HUD_DISTANCE: &[Choice] = &[
+    c("0.5", 0.5),
+    c("0.75", 0.75),
+    c("1", 1.0),
+    c("1.25", 1.25),
+    c("1.5", 1.5),
+    c("1.75", 1.75),
+    c("2", 2.0),
+    c("2.5", 2.5),
+    c("3", 3.0),
+    c("4", 4.0),
+    c("5", 5.0),
+];
+const VR_DISTANCE: &[Choice] = &[
+    c("0.5", 0.5),
+    c("1", 1.0),
+    c("1.5", 1.5),
+    c("2", 2.0),
+    c("2.5", 2.5),
+    c("3", 3.0),
+    c("4", 4.0),
+    c("5", 5.0),
+    c("6", 6.0),
+    c("8", 8.0),
+    c("10", 10.0),
+    c("15", 15.0),
+    c("20", 20.0),
+];
+const VR_SCREEN_WIDTH: &[Choice] = &[
+    c("1", 1.0),
+    c("1.5", 1.5),
+    c("2", 2.0),
+    c("2.5", 2.5),
+    c("3", 3.0),
+    c("4", 4.0),
+    c("5", 5.0),
+    c("6", 6.0),
+    c("8", 8.0),
+    c("10", 10.0),
+    c("15", 15.0),
+    c("20", 20.0),
+];
+
+/// A VR option of the table ([`Target::Vr`], [`Page::Vr`]).
+const fn vr(
+    key: &'static str,
+    label: &'static str,
+    about: &'static str,
+    option: VrOption,
+    choices: &'static [Choice],
+    when: When,
+) -> Setting {
+    Setting { key, page: Page::Vr, label, about, target: Target::Vr(option), choices, when, env: None }
+}
+
 const PANEL_SCALES: &[Choice] = &[
     c("75%", 0.75),
     c("100%", 1.0),
@@ -831,6 +1022,23 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("LARP_PANEL_SCALE"),
     },
+    vr("vr_mode", "Starting mode", "Immersive puts you inside the game. Screen shows it on a big virtual screen. Ctrl+F11 switches while you play.", VrOption::Mode, VR_MODES, When::Start(VR_AT_START)),
+    vr("vr_stereo", "3D method", "Depth makes both eyes from each frame and is the fastest. Hybrid and Alternate have the game draw each eye in turn. Off shows one flat picture.", VrOption::Stereo, VR_STEREO, When::Now),
+    vr("vr_depth", "World scale", "Above 1 the world feels smaller and nearer, below 1 flatter.", VrOption::Depth, VR_DEPTH, When::Now),
+    vr("vr_eye_scale", "Eye resolution", "Size of each eye's picture, times what your headset recommends. Higher is sharper but takes GPU time from the game.", VrOption::EyeScale, VR_EYE_SCALE, When::Now),
+    vr("vr_fov", "Field of view", "Headset uses your headset's view plus 10 degrees. Game keeps the game's own, narrower but sharper.", VrOption::Fov, VR_FOV, When::Now),
+    vr("vr_predict", "Motion smoothing", "Smooths walking, driving and turning between the game's frames. Movement smooths position only.", VrOption::Predict, VR_PREDICT, When::Now),
+    vr("vr_fill", "Fill the edges", "Fills the parts of your view the game's picture does not cover with what was last shown there. Off leaves them black.", VrOption::Fill, SWITCH, When::Now),
+    vr("vr_recenter_delay", "Recentre delay", "F11 recentres the view after this many seconds, with a beep each second.", VrOption::RecenterDelay, VR_RECENTER_DELAY, When::Now),
+    vr("vr_hud", "HUD placement", "Floating panel shows the HUD on a see-through panel in front of you. World leaves it in the 3D scene.", VrOption::Hud, VR_HUD, When::Now),
+    vr("vr_hud_follow", "HUD follows", "Room stays where you last recentred. Lazy comes back in front when you turn away. Head stays in front of your eyes.", VrOption::HudFollow, VR_HUD_FOLLOW, When::Now),
+    vr("vr_hud_distance", "HUD distance", "How far away the HUD floats, in metres.", VrOption::HudDistance, VR_HUD_DISTANCE, When::Now),
+    vr("vr_controllers", "Motion controllers", "Use the VR controllers as the game's gamepad, with rumble.", VrOption::Controllers, SWITCH, When::Start(VR_AT_START)),
+    vr("vr_hands", "Hands follow the controllers", "Experimental. In first person your hands and gun follow the controllers.", VrOption::Hands, SWITCH, When::Start(VR_AT_START)),
+    vr("vr_distance", "Screen distance", "How far the virtual screen is from your eyes, in metres.", VrOption::Distance, VR_DISTANCE, When::Now),
+    vr("vr_screen_width", "Screen width", "Width of the virtual screen, in metres.", VrOption::ScreenWidth, VR_SCREEN_WIDTH, When::Now),
+    vr("vr_curved", "Curved screen", "Curves the screen around you. Off for a flat screen.", VrOption::Curved, SWITCH, When::Now),
+    vr("vr_follow", "Screen follows your head", "Keeps the screen in front of your eyes instead of fixed in the room.", VrOption::Follow, SWITCH, When::Now),
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
     untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
@@ -1053,6 +1261,24 @@ mod tests {
             assert_eq!(choice.text.parse::<f64>().unwrap(), choice.value);
         }
         assert!(SETTINGS.iter().all(|s| !s.ini_only()));
+    }
+
+    #[test]
+    fn the_vr_options_are_their_own_page_with_their_defaults_offered() {
+        let vr: Vec<&Setting> = SETTINGS.iter().filter(|s| s.page == Page::Vr).collect();
+        assert_eq!(vr.len(), 17);
+        for s in vr {
+            let Target::Vr(option) = s.target else { panic!("{}", s.key) };
+            assert!(s.key.starts_with("vr_"), "{}", s.key);
+            assert!(!s.target.in_block() && !s.at_launch() && s.env.is_none(), "{}", s.key);
+            assert!(s.label.len() < 32 && lines(s.about, 74) <= 2, "{}: {}", s.key, s.about);
+            let default = option.default_text();
+            assert!(s.choices.iter().any(|c| c.text == default), "{}: {default}", s.key);
+            // The menu and the file write the text, which must read back as the same choice.
+            for (i, c) in s.choices.iter().enumerate() {
+                assert!(s.choices[..i].iter().all(|o| o.text != c.text && o.value != c.value), "{}", s.key);
+            }
+        }
     }
 
     #[test]

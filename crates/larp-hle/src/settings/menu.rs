@@ -60,9 +60,34 @@ const ABOUT_ROWS: usize = 2;
 /// Rows of when its change takes effect.
 const EFFECT_ROWS: usize = 2;
 
-const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
 const CONTROLS_PAGE: usize = 2;
-const PAGE_COUNT: usize = 3;
+const VR_PAGE: usize = 3;
+const PAGE_COUNT: usize = 4;
+
+/// The options' page of menu page `page` (not [`CONTROLS_PAGE`]).
+fn page_kind(page: usize) -> Page {
+    match page {
+        0 => Page::Picture,
+        VR_PAGE => Page::Vr,
+        _ => Page::Untested,
+    }
+}
+
+/// Whether the menu shows page `page`: the VR page only while VR is on.
+fn page_shown(page: usize) -> bool {
+    page != VR_PAGE || larp_gpu::vr::enabled()
+}
+
+/// The page next to `page` that is shown, backwards with `back`.
+fn turned(page: usize, back: bool) -> usize {
+    let mut p = page;
+    loop {
+        p = if back { (p + PAGE_COUNT - 1) % PAGE_COUNT } else { (p + 1) % PAGE_COUNT };
+        if page_shown(p) {
+            return p;
+        }
+    }
+}
 
 const AIM_SENS_STEPS: &[f32] = &[
     0.0004, 0.0006, 0.0008, 0.0010, 0.0012, 0.0015, 0.0018, 0.0022, 0.0026, 0.0030, 0.0040, 0.0050,
@@ -166,7 +191,7 @@ pub(super) struct Menu {
 /// at the launch alone.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
     (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == PAGES[page] && !s.opts[i].def.at_launch() && !s.opts[i].def.ini_only())
+        .filter(|&i| s.opts[i].def.page == page_kind(page) && !s.opts[i].def.at_launch() && !s.opts[i].def.ini_only())
         .collect()
 }
 
@@ -562,9 +587,9 @@ fn act_on_controls(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[CONTROLS_PAGE] = (at + 1) % list.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (s.menu.page + PAGE_COUNT - 1) % PAGE_COUNT;
+        s.menu.page = turned(s.menu.page, true);
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (s.menu.page + 1) % PAGE_COUNT;
+        s.menu.page = turned(s.menu.page, false);
     } else if act & CONFIRM != 0 {
         if !mnk::enabled() {
             s.menu.note = Some("Mouse & Keyboard inactive (check Enabled=1 or bindings.ini syntax).".to_owned());
@@ -637,9 +662,9 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[page] = (at + 1) % list.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
+        s.menu.page = turned(page, true);
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (page + 1) % PAGE_COUNT;
+        s.menu.page = turned(page, false);
     } else if act & CONFIRM != 0 {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
@@ -754,8 +779,12 @@ fn when_text(when: When) -> (&'static str, Tone) {
 
 fn title_bar(page: usize) -> Row {
     let mut title = vec![span(1, "Settings", Tone::Heading)];
-    let mut column = 42;
-    for (i, name) in ["Picture", "Untested", "Controls"].iter().enumerate() {
+    let names = ["Picture", "Untested", "Controls", "VR"];
+    let shown = || names.iter().enumerate().filter(|&(i, _)| page_shown(i));
+    // Each tab is its name and three columns; the last ends at the edge.
+    let width: u16 = shown().map(|(_, n)| n.len() as u16 + 3).sum();
+    let mut column = 42.min(COLUMNS + 1 - width);
+    for (i, name) in shown() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
         let text = if i == page {
             format!("[{name}]")
@@ -959,9 +988,10 @@ fn show(s: &mut State) {
     let top = s.menu.top[page];
     let mut rows = Vec::new();
     rows.push(title_bar(page));
-    let about_page = match PAGES[page] {
+    let about_page = match page_kind(page) {
         Page::Picture => "Read in the title's code.",
         Page::Untested => "Read by the title; their effect on this host is not known.",
+        Page::Vr => "The headset's options, saved for Play in VR.",
     };
     rows.push(row(
         Band::Plain,

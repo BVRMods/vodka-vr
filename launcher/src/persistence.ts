@@ -1,4 +1,4 @@
-import { segmentedTitleControls, titleSwitchOff } from './controls'
+import { segmentedTitleControls, titleSwitchOff, titleSwitchOnByDefault } from './controls'
 import { flashSaved, setNotice, updateSyncPill } from './feedback'
 import { t } from './i18n'
 import { el, formatChoiceLabel, frameGenerationOptions, settingValue } from './render'
@@ -137,7 +137,8 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   // A default write can mean Off, Borderless or Full depending on the control.
   const option = segmentedTitleControls[key]?.find(opt => opt.matches?.includes(nextValue) ?? opt.value === nextValue)
   const valLabel = option ? t(option.label)
-    : titleSwitchOff[key] === nextValue ? t('Off') : formatChoiceLabel(nextValue)
+    : titleSwitchOff[key] === nextValue ? t('Off')
+    : titleSwitchOnByDefault.has(key) && nextValue === 'default' ? t('On') : formatChoiceLabel(nextValue)
   const flashMsg = `${t(readable)}: ${valLabel}`
 
   if (debounceMs > 0) {

@@ -2277,7 +2277,7 @@ struct CameraFrame([u8; 0xB0]);
 /// forward, up and position at `+0x00..+0x40`, field of view, near and far
 /// at `+0x50`): for the game camera, in VR `immersive`, the same with the
 /// camera changed, in a copy: in third person turned by the head where it
-/// stands (`larp_hle::vr::third_person`), and with `LARP_VR_6DOF=1` its position
+/// stands (`larp_hle::vr::third_person`), and in `immersive` its position
 /// moved by the head (`larp_hle::vr::sixdof`). The game camera's global frame the
 /// copy is made from (`camera_frame`) is moved the same, for what draws
 /// from it apart from the viewport (the hair); the title's own position is

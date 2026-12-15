@@ -24,8 +24,11 @@ const title = rust('../../crates/larp-game/src/settings.rs')
 const singles = JSON.parse(bindings.match(/const SINGLE_KEY_ACTIONS:[^=]+= &(\[[^;]+\]);/)[1].replace(/,\s*\]/, ']'))
 const regular = [...title.matchAll(/key: "([^"]+)"[\s\S]*?target: ([^,\n]+)[\s\S]*?when: When::(\w+)/g)]
 const raw = [...title.matchAll(/untested\("([^"]+)".*When::(\w+)/g)]
+// The VR fork's settings.ini options, made by `vr(...)`.
+const vr = [...title.matchAll(/\bvr\("([^"]+)".*When::(\w+)/g)]
 const definitions = [
   ...regular.map(([, key]) => ({ key, advanced: false })),
+  ...vr.map(([, key]) => ({ key, advanced: false })),
   ...raw.map(([, key]) => ({ key, advanced: true })),
 ]
 
@@ -48,6 +51,7 @@ test('each editable launcher, title, path and binding setting has exactly one se
   assert.deepEqual([...startOnly].sort(), [
     ...regular.filter(m => m[3] === 'Start').map(m => m[1]),
     ...raw.filter(m => m[2] === 'Start').map(m => m[1]), 'prompts',
+    ...vr.filter(m => m[2] === 'Start').map(m => m[1]),
   ].sort())
 })
 

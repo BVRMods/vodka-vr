@@ -1590,8 +1590,6 @@ export default {
   "Field of view": "시야각",
   "Headset uses your headset's view plus 10 degrees. Game keeps the game's own, narrower but sharper.": "헤드셋은 헤드셋 시야에 10도를 더해 씁니다. 게임은 게임 자체 시야를 유지하며 더 좁지만 더 선명합니다.",
   "Headset": "헤드셋",
-  "Head movement": "머리 움직임",
-  "What leaning and ducking do. Camera moves the game's camera with your head. Picture rebuilds the view from the game's picture.": "몸을 기울이거나 숙일 때의 동작입니다. 카메라는 게임 카메라를 머리와 함께 움직입니다. 이미지는 게임 이미지로 시야를 다시 만듭니다.",
   "Picture": "이미지",
   "Motion smoothing": "모션 스무딩",
   "Smooths walking, driving and turning between the game's frames. Movement smooths position only.": "게임 프레임 사이의 걷기, 운전, 회전을 부드럽게 합니다. 이동은 위치만 부드럽게 합니다.",

@@ -116,13 +116,14 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
-    // Settings > VR: the game's `LARP_VR_*` switches (docs/vr.md, `process::vr_env`).
+    // The VR tab before it moved to settings.ini's `[vr]` section: read once by
+    // `vr_settings::migrate`, which sets `vr_settings_moved`.
+    pub vr_settings_moved: bool,
     pub vr_mode: String,
     pub vr_stereo: String,
     pub vr_depth: f64,
     pub vr_eye_scale: f64,
     pub vr_fov: String,
-    pub vr_six_dof: String,
     pub vr_predict: String,
     pub vr_fill: bool,
     pub vr_hud: String,
@@ -176,12 +177,12 @@ impl Default for LaunchOptions {
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
             // The game's own defaults (docs/vr.md).
+            vr_settings_moved: false,
             vr_mode: "immersive".into(),
             vr_stereo: "depth".into(),
             vr_depth: 1.0,
             vr_eye_scale: 0.7,
             vr_fov: "auto".into(),
-            vr_six_dof: "1".into(),
             vr_predict: "0".into(),
             vr_fill: true,
             vr_hud: "panel".into(),
@@ -303,6 +304,10 @@ impl Config {
                 if !SUPPORTED_GAME_LANGUAGES.contains(&config.launch.game_language.as_str()) {
                     config.launch.game_language = "auto".into();
                     dirty = true;
+                }
+                match crate::vr_settings::migrate(&mut config.launch, &config.paths.data_dir) {
+                    Ok(moved) => dirty |= moved,
+                    Err(error) => eprintln!("VR settings not moved to settings.ini: {error:#}"),
                 }
                 if dirty {
                     let _ = config.save(base);

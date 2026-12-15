@@ -1616,8 +1616,6 @@ export default {
   "Field of view": "Champ de vision",
   "Headset uses your headset's view plus 10 degrees. Game keeps the game's own, narrower but sharper.": "Casque utilise le champ de vision de votre casque plus 10 degrés. Jeu garde celui du jeu, plus étroit mais plus net.",
   "Headset": "Casque",
-  "Head movement": "Mouvements de la tête",
-  "What leaning and ducking do. Camera moves the game's camera with your head. Picture rebuilds the view from the game's picture.": "Ce que font les penchements et accroupissements. Caméra déplace la caméra du jeu avec votre tête. Image reconstruit la vue à partir de l'image du jeu.",
   "Picture": "Image",
   "Motion smoothing": "Lissage du mouvement",
   "Smooths walking, driving and turning between the game's frames. Movement smooths position only.": "Lisse la marche, la conduite et les rotations entre les images du jeu. Déplacement ne lisse que la position.",

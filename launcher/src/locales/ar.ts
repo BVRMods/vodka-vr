@@ -1377,8 +1377,6 @@ export default {
   "Field of view": "مجال الرؤية",
   "Headset uses your headset's view plus 10 degrees. Game keeps the game's own, narrower but sharper.": "النظارة تستخدم مجال رؤية نظارتك مع 10 درجات إضافية. اللعبة تُبقي مجال اللعبة نفسها، أضيق لكن أوضح.",
   "Headset": "النظارة",
-  "Head movement": "حركة الرأس",
-  "What leaning and ducking do. Camera moves the game's camera with your head. Picture rebuilds the view from the game's picture.": "ما يفعله الميل والانحناء. الكاميرا تحرّك كاميرا اللعبة مع رأسك. الصورة تعيد بناء المشهد من صورة اللعبة.",
   "Picture": "الصورة",
   "Motion smoothing": "تنعيم الحركة",
   "Smooths walking, driving and turning between the game's frames. Movement smooths position only.": "ينعّم المشي والقيادة والالتفاف بين إطارات اللعبة. الإزاحة تنعّم الموضع فقط.",

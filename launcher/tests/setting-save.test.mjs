@@ -3,7 +3,7 @@ import { createContext, Script } from 'node:vm'
 import test from 'node:test'
 import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
-import { friendlyDescriptions, segmentedTitleControls, titleSwitchOff } from '../src/controls.ts'
+import { friendlyDescriptions, segmentedTitleControls, titleSwitchOff, titleSwitchOnByDefault, vrSliderUnits } from '../src/controls.ts'
 import { vendor } from '../src/runtimePlan.ts'
 
 // Evaluate the real launcher handlers without booting Tauri (same pattern as rollback.test.mjs).
@@ -28,7 +28,7 @@ function launcher(hardware, saved) {
       ['frame_generation', { label: 'Frame generation' }], ['frame_generator', { key: 'frame_generator', label: 'Frame generator' }],
       ['hdr', { label: 'HDR' }], ['display_mode', { label: 'Display mode' }], ['texture_detail', { label: 'Texture detail' }],
     ]),
-    friendlyDescriptions, segmentedTitleControls, titleSwitchOff, t: text => text, flashes: [],
+    friendlyDescriptions, segmentedTitleControls, titleSwitchOff, titleSwitchOnByDefault, t: text => text, flashes: [],
     vendor, hardware, hardwarePending: true,
     flushSettingWrites(message) {
       state.flashes.push(message)
@@ -59,7 +59,7 @@ function detecting(tab, saved) {
       return key === 'frame_generator' ? (disabled ? 'generator-disabled' : 'generator-enabled') : ''
     },
     icons: {}, friendlyDescriptions: {}, esc: String, tx: String, isTitleModified: () => true,
-    percentageKeys: new Set(), displayChoice: app.settingValue, renderResolutionSelectHtml: () => '', renderUpscalerModeSelectHtml: () => '',
+    percentageKeys: new Set(), vrSliderUnits, titleSwitchOnByDefault, displayChoice: app.settingValue, renderResolutionSelectHtml: () => '', renderUpscalerModeSelectHtml: () => '',
     renderPresetRow: () => ({ hint: '', control: '' }), runtimeNote: () => '',
   })
   if (tab === 'Play') app.updateQuickGraphics()

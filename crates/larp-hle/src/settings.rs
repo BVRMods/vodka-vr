@@ -30,7 +30,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
+use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, VrOption, When, size, size_of};
 
 pub(crate) use menu::{BACK_PADS, BackPads, PAD_BACK, SCRIPT_BACK, input_with_pad_ids};
 pub use menu::{
@@ -298,7 +298,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             }
             _ => None,
         },
-        Target::FirstPersonFov | Target::NeuralRendering | Target::NeuralRenderingScale | Target::RainFix => None,
+        Target::FirstPersonFov
+        | Target::NeuralRendering
+        | Target::NeuralRenderingScale
+        | Target::RainFix
+        | Target::Vr(_) => None,
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => parse_panel_scale_env(&text),
@@ -359,7 +363,32 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
         Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
+        Target::Vr(option) => larp_gpu::vr::set_option(tunable(option), value),
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
+    }
+}
+
+/// `larp_gpu::vr`'s name for a VR option of the table (the same numbers).
+fn tunable(option: VrOption) -> larp_gpu::vr::Tunable {
+    use larp_gpu::vr::Tunable as T;
+    match option {
+        VrOption::Mode => T::Mode,
+        VrOption::Stereo => T::Stereo,
+        VrOption::Depth => T::Depth,
+        VrOption::EyeScale => T::EyeScale,
+        VrOption::Fov => T::Fov,
+        VrOption::Predict => T::Predict,
+        VrOption::Fill => T::Fill,
+        VrOption::RecenterDelay => T::RecenterDelay,
+        VrOption::Hud => T::Hud,
+        VrOption::HudFollow => T::HudFollow,
+        VrOption::HudDistance => T::HudDistance,
+        VrOption::Controllers => T::Controllers,
+        VrOption::Hands => T::Hands,
+        VrOption::Distance => T::Distance,
+        VrOption::ScreenWidth => T::ScreenWidth,
+        VrOption::Curved => T::Curved,
+        VrOption::Follow => T::Follow,
     }
 }
 
@@ -389,6 +418,7 @@ fn ours_status(target: Target) -> String {
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
+        | Target::Vr(_)
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -804,7 +834,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
-            | Target::RainFix => None,
+            | Target::RainFix
+            | Target::Vr(_) => None,
         }
     }
 }
@@ -846,7 +877,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
-            | Target::RainFix => {}
+            | Target::RainFix
+            | Target::Vr(_) => {}
         }
     }
 }
