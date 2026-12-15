@@ -27,6 +27,9 @@ struct Given {
     moved: [f32; 3],
     /// In the world, as the viewport's camera has it (the sector added).
     world: [f32; 3],
+    /// As `world`, from the middle of the head: without the eye's place
+    /// when the eyes are drawn in turn ([`last_camera`]).
+    centred: [f32; 3],
     /// The room offset it was moved by.
     by: [f32; 3],
     /// The eye it was for (alternate eyes).
@@ -257,8 +260,12 @@ pub(super) fn to_world(
 
 /// The title's game camera as last given (in the world: moved by the head,
 /// if it was).
+/// The camera last given, in the world, from the middle of the head: what
+/// is placed by the head (the hands on the controllers) is in the same
+/// place in either eye's frame when the eyes are drawn in turn, else each
+/// eye sees it moved by its own place and `hybrid` shows it twice.
 pub(super) fn last_camera() -> Option<[f32; 3]> {
-    held(&GIVEN).back().map(|g| g.world)
+    held(&GIVEN).back().map(|g| g.centred)
 }
 
 /// From the title's camera frame, on its thread: the position to give it
@@ -272,13 +279,11 @@ pub fn camera_position(right: [f32; 3], position: [f32; 3], sector: [f32; 2]) ->
     if !moving() {
         // Not moved: kept only for the head its frame was turned to.
         if super::active() && super::IMMERSIVE.load(Ordering::Relaxed) {
+            let world = [position[0] + sector[0], position[1] + sector[1], position[2]];
             remember(Given {
                 moved: position,
-                world: [
-                    position[0] + sector[0],
-                    position[1] + sector[1],
-                    position[2],
-                ],
+                world,
+                centred: world,
                 by: [0.0; 3],
                 eye: None,
                 ask,
@@ -297,18 +302,24 @@ pub fn camera_position(right: [f32; 3], position: [f32; 3], sector: [f32; 2]) ->
         ),
         None => [0.0; 3],
     };
+    let (heading, _) = head::heading_pitch(at.pose.orientation);
+    let head_w = to_world(by, heading, right, settings.depth)?;
     // An eye's place from the head's, with the eyes in turn.
     let eye = alternating().then(next_eye);
     if let Some(e) = eye {
         let off = held(&EYES)[e];
         by = [by[0] + off[0], by[1] + off[1], by[2] + off[2]];
     }
-    let (heading, _) = head::heading_pitch(at.pose.orientation);
     let w = to_world(by, heading, right, settings.depth)?;
     let moved = [position[0] + w[0], position[1] + w[1], position[2] + w[2]];
     remember(Given {
         moved,
         world: [moved[0] + sector[0], moved[1] + sector[1], moved[2]],
+        centred: [
+            position[0] + head_w[0] + sector[0],
+            position[1] + head_w[1] + sector[1],
+            position[2] + head_w[2],
+        ],
         by,
         eye,
         ask,
@@ -582,6 +593,7 @@ mod tests {
                 given.push_back(Given {
                     moved: [x, 5.0, 2.0],
                     world: [x + 3200.0, 5.0 - 64.0, 2.0],
+                    centred: [3210.032, -59.0, 2.0],
                     by: [0.0; 3],
                     eye: Some(eye),
                     ask: 100 + eye as u64,
@@ -597,6 +609,8 @@ mod tests {
         assert_eq!(found_ask([3210.064, -59.0, 2.0]), Some(101));
         assert_eq!(found_ask([10.0, 5.0, 2.0]), Some(100));
         assert_eq!(found_ask([3211.0, -59.0, 2.0]), None);
+        // The hands are placed from the middle of the head, whichever eye.
+        assert_eq!(last_camera(), Some([3210.032, -59.0, 2.0]));
         held(&GIVEN).clear();
     }
 
