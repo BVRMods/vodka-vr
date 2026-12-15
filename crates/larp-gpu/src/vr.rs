@@ -62,9 +62,11 @@ pub mod fov;
 mod gpu;
 mod head;
 mod hud;
+mod models;
 mod motion;
 pub mod third_person;
 pub mod pad;
+pub mod pointer;
 pub mod sixdof;
 mod view;
 
@@ -1587,6 +1589,13 @@ fn run(
     IMMERSIVE.store(immersive, Ordering::Release);
     let mut gpu = gpu::Gpu::new(device, queue, format)
         .map_err(|e| format!("no drawing for the headset: {e}"))?;
+    // The controllers and the pointer's beam over the screen (`models`), in
+    // a swapchain of their own; none if they cannot be drawn.
+    let mut models = controllers
+        .is_some()
+        .then(|| models::Models::new(device, queue, format))
+        .and_then(|m| m.map_err(|e| tracing::warn!("VR: the controllers are not drawn: {e}")).ok());
+    let mut models_chain: Option<Chain> = None;
     // The view's shaders take a second or more to compile: started now, on
     // their own thread, so that nothing waits for them at the first 3D
     // picture or the first switch to `immersive`.
@@ -2163,6 +2172,18 @@ fn run(
                                     ),
                                 ),
                             };
+                            let panel_height =
+                                settings.hud_width * c.size.1 as f32 / c.size.0.max(1) as f32;
+                            let in_room = if settings.hud_follow == hud::Follow::Head {
+                                head_now.map(|h| pointer::in_room(h.pose, pose))
+                            } else {
+                                Some(pose)
+                            };
+                            pointer::update(in_room.map(|pose| pointer::Surface::Quad {
+                                pose,
+                                width: settings.hud_width,
+                                height: panel_height,
+                            }));
                             Some(
                                 xr::CompositionLayerQuad::new()
                                     .layer_flags(
@@ -2307,6 +2328,71 @@ fn run(
             None => (&view, xr::Posef::IDENTITY),
         };
         let center = head::moved(center, [0.0, settings.height, 0.0]);
+        // Where the right controller points on it (the room's pose of it).
+        let center_in_room = if std::ptr::eq(space, &view) {
+            head_now.map(|h| pointer::in_room(h.pose, center))
+        } else {
+            Some(center)
+        };
+        pointer::update(center_in_room.map(|center| {
+            if curved {
+                let angle = (settings.width / settings.distance).min(std::f32::consts::PI * 1.5);
+                pointer::Surface::Cylinder {
+                    pose: center,
+                    radius: settings.distance,
+                    angle,
+                    height: settings.distance * angle / shown.aspect,
+                }
+            } else {
+                pointer::Surface::Quad {
+                    pose: head::moved(center, [0.0, 0.0, -settings.distance]),
+                    width: settings.width,
+                    height: settings.width / shown.aspect,
+                }
+            }
+        }));
+        // The controllers and the beam, over the screen.
+        let model_views = match models.as_mut() {
+            Some(m) => models_drawn(
+                m,
+                &mut models_chain,
+                &session,
+                &local,
+                &view,
+                time,
+                format,
+                fit((eye_size.0 * 2, eye_size.1), max_size),
+            ),
+            None => None,
+        };
+        let model_layers = model_views.as_ref().map(|(chain, views)| {
+            let sub = |x: u32| {
+                xr::SwapchainSubImage::new()
+                    .swapchain(&chain.swapchain)
+                    .image_array_index(0)
+                    .image_rect(xr::Rect2Di {
+                        offset: xr::Offset2Di { x: x as i32, y: 0 },
+                        extent: xr::Extent2Di {
+                            width: (chain.size.0 / 2) as i32,
+                            height: chain.size.1 as i32,
+                        },
+                    })
+            };
+            [
+                (xr::EyeVisibility::LEFT, 0),
+                (xr::EyeVisibility::RIGHT, 1),
+            ]
+            .map(|(eye, e)| {
+                let (pose, size) = models::eye_quad(&views[e], MODELS_QUAD_DISTANCE);
+                xr::CompositionLayerQuad::new()
+                    .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
+                    .space(&view)
+                    .eye_visibility(eye)
+                    .sub_image(sub(e as u32 * (chain.size.0 / 2)))
+                    .pose(pose)
+                    .size(size)
+            })
+        });
         let eyes: &[(xr::EyeVisibility, u32)] = if shown.stereo {
             &[
                 (xr::EyeVisibility::LEFT, 0),
@@ -2330,8 +2416,11 @@ fn run(
                         .aspect_ratio(shown.aspect)
                 })
                 .collect();
-            let refs: Vec<&xr::CompositionLayerBase<'_, xr::D3D12>> =
+            let mut refs: Vec<&xr::CompositionLayerBase<'_, xr::D3D12>> =
                 layers.iter().map(|l| &**l).collect();
+            if let Some(quads) = model_layers.as_ref() {
+                refs.extend(quads.iter().map(|q| &**q));
+            }
             stream
                 .end(time, xr::EnvironmentBlendMode::OPAQUE, &refs)
                 .map_err(xr_error("frame end"))?;
@@ -2350,14 +2439,99 @@ fn run(
                         })
                 })
                 .collect();
-            let refs: Vec<&xr::CompositionLayerBase<'_, xr::D3D12>> =
+            let mut refs: Vec<&xr::CompositionLayerBase<'_, xr::D3D12>> =
                 layers.iter().map(|l| &**l).collect();
+            if let Some(quads) = model_layers.as_ref() {
+                refs.extend(quads.iter().map(|q| &**q));
+            }
             stream
                 .end(time, xr::EnvironmentBlendMode::OPAQUE, &refs)
                 .map_err(xr_error("frame end"))?;
         }
     }
 }
+
+/// The controllers (and, with the pointer in use, its beam) drawn for this
+/// headset frame into their swapchain (made, or made again, `size` big:
+/// both eyes side by side), and the eyes they were drawn for, located
+/// against the head; none with no controller tracked, or if they could not
+/// be drawn.
+fn models_drawn<'a>(
+    models: &mut models::Models,
+    chain: &'a mut Option<Chain>,
+    session: &xr::Session<xr::D3D12>,
+    local: &xr::Space,
+    head_space: &xr::Space,
+    time: xr::Time,
+    format: DXGI_FORMAT,
+    size: (u32, u32),
+) -> Option<(&'a Chain, [xr::View; 2])> {
+    let right = pad::aim().map(|(aim, _)| aim);
+    let left = pad::aim_left().map(|(aim, _)| aim);
+    if right.is_none() && left.is_none() {
+        return None;
+    }
+    let (flags, views) = session
+        .locate_views(xr::ViewConfigurationType::PRIMARY_STEREO, time, local)
+        .ok()?;
+    if !flags.contains(xr::ViewStateFlags::ORIENTATION_VALID | xr::ViewStateFlags::POSITION_VALID)
+        || views.len() < 2
+    {
+        return None;
+    }
+    let views = [views[0], views[1]];
+    // The eyes against the head too: where their quads stand.
+    let (_, on_head) = session
+        .locate_views(xr::ViewConfigurationType::PRIMARY_STEREO, time, head_space)
+        .ok()?;
+    if on_head.len() < 2 {
+        return None;
+    }
+    let on_head = [on_head[0], on_head[1]];
+    let mut pieces = Vec::new();
+    if let Some(aim) = right {
+        pieces.extend(models::controller(aim));
+        if pointer::wanted() && pointer::in_use() {
+            match pointer::hit_distance() {
+                Some(d) => pieces.extend(models::beam(aim, d, true)),
+                None => pieces.extend(models::beam(aim, 3.0, false)),
+            }
+        }
+    }
+    if let Some(aim) = left {
+        pieces.extend(models::controller(aim));
+    }
+    if chain.as_ref().is_none_or(|c| c.size != size) {
+        models.idle();
+        let _ = chain.take();
+        match Chain::new(session, format, size) {
+            Ok(c) => {
+                tracing::info!(width = size.0, height = size.1, "VR: controllers' swapchain made");
+                *chain = Some(c);
+            }
+            Err(e) => {
+                tracing::warn!("VR: no swapchain for the controllers: {e}");
+                return None;
+            }
+        }
+    }
+    let c = chain.as_mut()?;
+    let index = c.swapchain.acquire_image().ok()?;
+    c.swapchain.wait_image(xr::Duration::INFINITE).ok()?;
+    let image = c.images[index as usize].clone();
+    let eyes = [models::eye_matrix(&views[0]), models::eye_matrix(&views[1])];
+    let drawn = models.draw(&image, c.size, &eyes, &pieces);
+    c.swapchain.release_image().ok()?;
+    if let Err(e) = drawn {
+        tracing::warn!("VR: the controllers were not drawn: {e}");
+        return None;
+    }
+    Some((chain.as_ref()?, on_head))
+}
+
+/// How far ahead of each eye the quad showing the controllers stands
+/// (metres): any distance shows the same picture.
+const MODELS_QUAD_DISTANCE: f32 = 1.0;
 
 /// The flat draws of a picture: one, or (`two`) the picture in both
 /// halves, each `eye` big.

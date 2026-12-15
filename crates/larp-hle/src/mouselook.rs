@@ -205,6 +205,14 @@ pub fn install_for(blake3_hex: &str, base: usize) {
         aim.native
     });
     if aim.is_none() && !head {
+        // The VR controller points on the map (`larp_gpu::vr::pointer`):
+        // the map's hooks alone.
+        if larp_gpu::vr::pointer::wanted() && blake3_hex == BUILD {
+            BASE.store(base, Ordering::Release);
+            // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
+            unsafe { install_menus(base) };
+            tracing::info!("VR pointer: the map's hooks in (no mouse aiming)");
+        }
         return;
     }
     if blake3_hex != BUILD {
@@ -255,6 +263,11 @@ pub unsafe fn install(base: usize, mouse: Option<(Option<f32>, bool, bool)>, hea
                 at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
                 "look hook installed for the VR headset's turn (LARP_VR_MODE=immersive)"
             );
+            // The VR controller points on the map.
+            if larp_gpu::vr::pointer::wanted() {
+                // SAFETY: as this function.
+                unsafe { install_menus(base) };
+            }
         }
         Ok(()) => {
             tracing::info!(
@@ -266,7 +279,7 @@ pub unsafe fn install(base: usize, mouse: Option<(Option<f32>, bool, bool)>, hea
             );
             start_raw_input_thread();
             // SAFETY: as this function.
-            if menus {
+            if menus || larp_gpu::vr::pointer::wanted() {
                 unsafe { install_menus(base) };
             }
         }
@@ -1806,6 +1819,8 @@ unsafe extern "C" fn ui_screens_before(regs: *mut Regs) {
 /// As [`install`].
 unsafe fn install_menus(base: usize) {
     MENUS_ON.store(true, Ordering::Release);
+    // The VR pointer's beam shows while the map is open.
+    larp_gpu::vr::pointer::in_use_from(|| ui_mode() == UiMode::Map);
     let same = |rva: usize, bytes: &[u8]| image_bytes(base, rva, bytes.len()) == bytes;
     // SAFETY (each hook below): the image of [`BUILD`] before the title
     // runs; each entry's prologue (or call site's target) is compared first.

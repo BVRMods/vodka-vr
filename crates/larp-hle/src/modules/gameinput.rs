@@ -1777,6 +1777,14 @@ impl Hub {
                 tracing::debug!(?input, "input: a pad is in use, keyboard fallback disabled");
             }
         }
+        // The VR pointer's click on the map, after the activity: it is the
+        // mouse's, and keeps the map's cursor where it points.
+        let vr_click = menumouse::vr_click();
+        if vr_click != 0
+            && let Some(pad) = pads[0].as_mut()
+        {
+            pad.buttons |= vr_click;
+        }
         stats::host_pads(&pads, now());
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);

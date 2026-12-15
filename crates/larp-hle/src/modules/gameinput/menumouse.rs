@@ -63,6 +63,11 @@ static MAP_CURSOR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ZOOM_WHEEL: AtomicI32 = AtomicI32::new(0);
 static DRAG: Mutex<Option<DragStep>> = Mutex::new(None);
 
+/// The client area's size at the last window message (pixels; the VR
+/// pointer's drag is counted in them).
+static CLIENT_W: AtomicI32 = AtomicI32::new(1920);
+static CLIENT_H: AtomicI32 = AtomicI32::new(1080);
+
 fn lock<T>(m: &'static Mutex<T>) -> MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -298,6 +303,10 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
     }
     let at = ((lparam & 0xffff) as u16 as i16 as i32, ((lparam >> 16) & 0xffff) as u16 as i16 as i32);
     let size = client(hwnd);
+    if let Some((w, h)) = size {
+        CLIENT_W.store(w, Ordering::Relaxed);
+        CLIENT_H.store(h, Ordering::Relaxed);
+    }
     let norm = size.map_or_else(cursor_norm, |s| norm_at(at.0, at.1, s));
     let place = |norm: [f32; 2]| {
         let moved = cursor_norm() != norm;
@@ -398,6 +407,158 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
     true
 }
 
+fn place_cursor(norm: [f32; 2]) {
+    let moved = cursor_norm() != norm;
+    CURSOR_X.store(norm[0].to_bits(), Ordering::Relaxed);
+    CURSOR_Y.store(norm[1].to_bits(), Ordering::Relaxed);
+    if moved {
+        HOVER_SEQ.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// The VR pointer moves this far (of the picture's width) before a press
+/// drags: a hand is never as still as a mouse.
+const VR_DRAG_START: f32 = 0.012;
+/// It moves this far before it takes the map's cursor back from the pad.
+const VR_MOVE_START: f32 = 0.004;
+/// The trigger presses past this, and lets go below the other.
+const VR_PRESS: f32 = 0.6;
+const VR_RELEASE: f32 = 0.35;
+/// Wheel units (120 a notch) per second, the stick held full up or down.
+const VR_ZOOM_RATE: f32 = 480.0;
+
+#[derive(Debug, Default)]
+struct VrPointer {
+    down: bool,
+    origin: [f32; 2],
+    last: [f32; 2],
+    dragged: bool,
+    /// Where the map's cursor was last taken to.
+    placed: Option<[f32; 2]>,
+    pulse_until: Option<Instant>,
+    zoom_rest: f32,
+    polled: Option<Instant>,
+}
+
+static VR: Mutex<VrPointer> = Mutex::new(VrPointer {
+    down: false,
+    origin: [0.0; 2],
+    last: [0.0; 2],
+    dragged: false,
+    placed: None,
+    pulse_until: None,
+    zoom_rest: 0.0,
+    polled: None,
+});
+
+/// What the VR pointer does with the controllers at a poll.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct VrPointed {
+    /// Buttons it presses (A for a click).
+    pub buttons: u32,
+    /// The right trigger and right stick are its, not the pad's.
+    pub takes_right: bool,
+}
+
+/// The VR pointer's click: A while its press lasts (the pad's buttons
+/// after the poll's pad activity, so it keeps the map's cursor).
+pub(crate) fn vr_click() -> u32 {
+    let vr = lock(&VR);
+    if vr.pulse_until.is_some_and(|t| Instant::now() < t) { A } else { 0 }
+}
+
+/// The VR controller as the mouse on the map (`larp_gpu::vr::pointer`):
+/// `hit` where it points on the picture, `trigger` its trigger (the left
+/// button: a click is A, a waypoint; held and moved, it pans), `stick_y`
+/// its stick up and down (zoom about where it points). Off the map, or
+/// pointing off the picture with nothing held, it leaves the pad alone.
+pub(crate) fn vr_pointer(hit: Option<[f32; 2]>, trigger: f32, stick_y: f32) -> VrPointed {
+    let mode = crate::mouselook::ui_mode();
+    let mut vr = lock(&VR);
+    vr_step(&mut vr, mode, hit, trigger, stick_y, Instant::now(), crate::mouselook::map_zoom_hooked())
+}
+
+fn vr_step(
+    vr: &mut VrPointer,
+    mode: UiMode,
+    hit: Option<[f32; 2]>,
+    trigger: f32,
+    stick_y: f32,
+    now: Instant,
+    zoom_hooked: bool,
+) -> VrPointed {
+    let dt = vr.polled.map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.1));
+    vr.polled = Some(now);
+    if mode != UiMode::Map {
+        *vr = VrPointer { polled: Some(now), ..Default::default() };
+        return VrPointed::default();
+    }
+    let far = |a: [f32; 2], b: [f32; 2], d: f32| (a[0] - b[0]).hypot(a[1] - b[1]) > d;
+    if let Some(at) = hit
+        && (vr.down || vr.placed.is_none_or(|p| far(p, at, VR_MOVE_START)) || map_cursor_active())
+    {
+        place_cursor(at);
+        vr.placed = Some(at);
+        set_map_cursor_active(true);
+    }
+    let pressed = trigger > if vr.down { VR_RELEASE } else { VR_PRESS };
+    match (pressed, vr.down, hit) {
+        (true, false, Some(at)) => {
+            vr.down = true;
+            vr.dragged = false;
+            vr.origin = at;
+            vr.last = at;
+        }
+        (true, true, Some(at)) => {
+            if !vr.dragged && far(at, vr.origin, VR_DRAG_START) {
+                vr.dragged = true;
+                tracing::info!(x = at[0], y = at[1], "VR pointer: map drag");
+            }
+            if vr.dragged && at != vr.last {
+                let (w, h) = (CLIENT_W.load(Ordering::Relaxed), CLIENT_H.load(Ordering::Relaxed));
+                let px = |a: f32, b: f32, size: i32| ((a - b) * size as f32).round() as i32;
+                let (dx, dy) = (px(at[0], vr.last[0], w), px(at[1], vr.last[1], h));
+                let mut drag = lock(&DRAG);
+                match drag.as_mut() {
+                    Some(s) => {
+                        s.cur_norm = at;
+                        s.dx_px = s.dx_px.saturating_add(dx);
+                        s.dy_px = s.dy_px.saturating_add(dy);
+                    }
+                    None => *drag = Some(DragStep { prev_norm: vr.last, cur_norm: at, dx_px: dx, dy_px: dy }),
+                }
+                vr.last = at;
+            }
+        }
+        (false, true, _) => {
+            if !vr.dragged {
+                vr.pulse_until = Some(now + PULSE);
+                tracing::info!(x = vr.origin[0], y = vr.origin[1], "VR pointer: map click (A)");
+            }
+            vr.down = false;
+            vr.dragged = false;
+        }
+        _ => {}
+    }
+    let ours = hit.is_some() || vr.down;
+    if ours && zoom_hooked && stick_y.abs() > 0.3 {
+        vr.zoom_rest += stick_y * VR_ZOOM_RATE * dt;
+        let whole = vr.zoom_rest.trunc();
+        if whole != 0.0 {
+            vr.zoom_rest -= whole;
+            ZOOM_WHEEL.fetch_add(whole as i32, Ordering::Relaxed);
+            set_map_cursor_active(true);
+        }
+    } else {
+        vr.zoom_rest = 0.0;
+    }
+    let pulsing = vr.pulse_until.is_some_and(|t| now < t);
+    if !pulsing {
+        vr.pulse_until = None;
+    }
+    VrPointed { buttons: if pulsing { A } else { 0 }, takes_right: ours }
+}
+
 /// The pad the mouse makes on the menus now; `buttons` the mouse buttons
 /// held now (bits by virtual key, as `GetAsyncKeyState` has them), so a
 /// release the window missed lets go.
@@ -455,6 +616,31 @@ pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_vr_pointer_clicks_in_place_and_drags_past_its_start() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut vr = VrPointer::default();
+        let at = [0.5, 0.5];
+        // Pointing, then a pull and let go in place: A, a moment.
+        assert!(vr_step(&mut vr, UiMode::Map, Some(at), 0.0, 0.0, ms(0), false).takes_right);
+        assert_eq!(vr_step(&mut vr, UiMode::Map, Some(at), 1.0, 0.0, ms(10), false).buttons, 0);
+        assert_eq!(vr_step(&mut vr, UiMode::Map, Some([0.505, 0.5]), 0.2, 0.0, ms(20), false).buttons, A);
+        assert_eq!(vr_step(&mut vr, UiMode::Map, Some(at), 0.0, 0.0, ms(200), false).buttons, 0);
+        // Pulled and moved past the start: a drag, no click.
+        let _ = take_drag();
+        vr_step(&mut vr, UiMode::Map, Some(at), 1.0, 0.0, ms(300), false);
+        vr_step(&mut vr, UiMode::Map, Some([0.55, 0.5]), 1.0, 0.0, ms(310), false);
+        let step = take_drag().expect("a drag step");
+        assert_eq!(step.prev_norm, at);
+        assert_eq!(step.cur_norm, [0.55, 0.5]);
+        assert_eq!(vr_step(&mut vr, UiMode::Map, Some([0.55, 0.5]), 0.0, 0.0, ms(320), false).buttons, 0);
+        // Off the map it takes nothing.
+        assert_eq!(vr_step(&mut vr, UiMode::Menu, Some(at), 1.0, 0.0, ms(400), false), VrPointed::default());
+        // Pointing off the picture with nothing held: the pad's.
+        assert!(!vr_step(&mut vr, UiMode::Map, None, 0.0, 1.0, ms(500), true).takes_right);
+    }
 
     #[test]
     fn a_poll_before_the_map_receives_button_up_must_not_lose_the_click() {

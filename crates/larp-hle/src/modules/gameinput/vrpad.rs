@@ -33,7 +33,8 @@ impl Source for Controllers {
         }
         // The pad there keeps its connection ID; the controllers alone have none.
         let id = host.map_or(0, |(_, id)| id);
-        Some((at_slot_0(host.map(|(state, _)| state), pad::pad().as_ref()), id))
+        let vr = pad::pad().map(pointed);
+        Some((at_slot_0(host.map(|(state, _)| state), vr.as_ref()), id))
     }
 
     fn pad_is_playstation(&self, slot: usize) -> bool {
@@ -55,6 +56,24 @@ impl Source for Controllers {
             }
         })
     }
+}
+
+/// The controllers with the pointer's share taken out: on the map, where
+/// the right controller points (`larp_gpu::vr::pointer`) its trigger is the
+/// mouse's left button and its stick's up and down the wheel. Its click
+/// (A) is pressed after the poll's pad activity is told
+/// (`menumouse::vr_click`): pad activity hands the map's cursor to the pad,
+/// which would put the waypoint in the middle.
+fn pointed(mut vr: pad::Pad) -> pad::Pad {
+    if !larp_gpu::vr::pointer::wanted() {
+        return vr;
+    }
+    let p = super::menumouse::vr_pointer(larp_gpu::vr::pointer::hit(), vr.right_trigger, vr.right_stick[1]);
+    if p.takes_right {
+        vr.right_trigger = 0.0;
+        vr.right_stick = [0.0, 0.0];
+    }
+    vr
 }
 
 /// Slot 0: the pad there and the controllers, either missing at rest.
