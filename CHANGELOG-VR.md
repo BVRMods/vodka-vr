@@ -2,6 +2,14 @@
 
 VR changes in this fork. A release `X.Y.Z-vr.N` is VODKA X.Y.Z with these changes; VODKA's own changes are in [CHANGELOG.md](CHANGELOG.md).
 
+## 0.7.5-vr.1 - VR settings in game, controller map pointer
+
+- Built on VODKA 0.7.5; the changes of VODKA 0.7.4 and 0.7.5 are in [CHANGELOG.md](CHANGELOG.md).
+- The VR settings are on a VR page of the in-game F10 menu and in `settings.ini` (`[vr]`), shared with the launcher's Settings > VR tab. Most take effect at once, including the 3D method, field of view, world scale and eye resolution; starting mode, motion controllers and hands apply at the next start. Settings changed in the launcher's VR tab before are carried over once.
+- Head movement is no longer a setting: in `immersive` your head always moves the game's camera.
+- The right controller points at the map: the trigger clicks (waypoints), holding it drags, the right stick zooms. Both controllers are drawn, with a beam from the right one while it points at the map.
+- Hybrid 3D no longer shows the hands and arms twice.
+
 ## 0.7.3-vr.1 - VR on VODKA 0.7.3
 
 - Built on VODKA 0.7.3; the changes of VODKA 0.7.2 and 0.7.3 are in [CHANGELOG.md](CHANGELOG.md).
