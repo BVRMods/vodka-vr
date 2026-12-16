@@ -179,7 +179,11 @@ if (-not $AllowDirty) {
 }
 
 # One version everywhere: the launcher reads its own to offer updates.
+# Supports stable X.Y.Z and SemVer prereleases X.Y.Z-beta.N / X.Y.Z-rc.N (where
+# CHANGELOG.md may already carry the base X.Y.Z section header).
 $version = Get-LauncherVersion (Join-Path $launcherDir 'src-tauri\Cargo.toml')
+$baseVersion = ($version -split '-', 2)[0]
+$changelogVersion = ([regex]::Match((Get-Content -Raw -LiteralPath (Join-Path $repo 'CHANGELOG.md')), '(?m)^## (\d\S*)')).Groups[1].Value
 $versions = [ordered]@{
     'launcher/src-tauri/Cargo.toml' = $version
     'launcher/src-tauri/Cargo.lock' = Get-LauncherVersion (Join-Path $launcherDir 'src-tauri\Cargo.lock')
