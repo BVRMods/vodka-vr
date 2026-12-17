@@ -1,6 +1,6 @@
 import {
   advancedEngineFields, advancedOverrideFields, dualsenseFields, gameTabLaunchFields,
-  gameTabPathKeys, graphicsTabFields, keybindGroups, postfxFields, settingsTabs, upscalingTabFields, worldFields,
+  gameTabPathKeys, graphicsTabFields, keybindGroups, postfxFields, settingsTabs, stickFields, upscalingTabFields, worldFields,
   vrViewFields, vrHudFields, vrControllerFields, vrScreenFields,
 } from '../../controls'
 import type { Definition, SettingsTab } from '../../types'
@@ -15,7 +15,7 @@ export function settingsSections(definitions: Iterable<Definition>, overrides: r
     quality: worldFields,
     effects: postfxFields,
     keybinds: [...Object.keys(bindingDefaults), ...keybindGroups.flatMap(group => group.actions.map(action => action.key))],
-    controller: dualsenseFields,
+    controller: [...dualsenseFields, ...stickFields],
     game: ['language', 'uiScale', 'theme', 'palette', 'version', 'rememberWindowState', 'desktopShortcut', ...overrides.map(id => 'runner-' + id), ...gameTabLaunchFields],
     folders: [...gameTabPathKeys, 'importSaves', 'driverProfile'],
     advanced: [...advancedEngineFields, ...advancedOverrideFields, 'shaderReplace'],
