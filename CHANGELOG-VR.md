@@ -2,6 +2,10 @@
 
 VR changes in this fork. A release `X.Y.Z-vr.N` is VODKA X.Y.Z with these changes; VODKA's own changes are in [CHANGELOG.md](CHANGELOG.md).
 
+## 0.7.7-vr.1 - VR on VODKA 0.7.7
+
+- Built on VODKA 0.7.7; the changes of VODKA 0.7.6 and 0.7.7 are in [CHANGELOG.md](CHANGELOG.md).
+
 ## 0.7.5-vr.1 - VR settings in game, controller map pointer
 
 - Built on VODKA 0.7.5; the changes of VODKA 0.7.4 and 0.7.5 are in [CHANGELOG.md](CHANGELOG.md).
