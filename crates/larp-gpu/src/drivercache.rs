@@ -123,6 +123,8 @@ fn try_request_pressure_retrim(
 
 /// Wakes the idle DXCache trimmer after startup when physical RAM drops
 /// under [`LOW_RAM_RETRIM_BYTES`], rate-limited to once per cooldown.
+/// Called by `heaps::second` under `ram_pressure` hysteresis; checking
+/// [`LOW_RAM_RETRIM_BYTES`] avoids re-trimming DXCache on commit-only pressure.
 pub(crate) fn on_low_ram(headroom: Option<(u64, u64)>) {
     if let Some(worker) = WORKER.get()
         && try_request_pressure_retrim(
