@@ -120,6 +120,7 @@ pub(crate) enum Kind {
 /// How many [`Kind`]s there are.
 const KINDS: usize = 6;
 const CARD_KINDS: [Kind; 3] = [Kind::Card, Kind::CardTilesFixed, Kind::CardGeometryTiles];
+const IDLE_PC_KINDS: [Kind; 2] = [Kind::ReadBack, Kind::Shared];
 
 /// A heap's size on a card with under [`SMALL_CARD`] of its own memory. A
 /// heap goes back only when every piece of it is free, and the buffers a
@@ -453,18 +454,20 @@ pub(crate) fn second() {
     if ram {
         crate::pager::reclaim_kept();
         crate::mips::trim_read_pool();
+        crate::drivercache::on_low_ram(headroom);
     }
     let video = crate::host::host().and_then(|h| h.video_memory());
     let limit = upload_spares(ram, headroom, video, UPLOAD_SPARES.load(Ordering::Relaxed));
     UPLOAD_SPARES.store(limit, Ordering::Relaxed);
     crate::detile_gpu::trim_idle();
     let pressure = limit < UPLOAD_LIMIT;
-    if !pressure && !crate::perf_flags::upload_heap_retain() {
+    let trim_upload_pool = pressure || crate::perf_flags::upload_heap_retain();
+    if !trim_upload_pool && !ram {
         return;
     }
     let now = crate::host::now_ms();
     let mut retired = Vec::new();
-    {
+    if trim_upload_pool {
         let mut pool = pool(Kind::Upload);
         let empties = pool.heaps.iter().enumerate().filter_map(|(i, h)| {
             h.as_ref().filter(|h| h.empty()).map(|h| (i, h.empty_since))
@@ -478,6 +481,19 @@ pub(crate) fn second() {
                 }
                 if !pressure {
                     break;
+                }
+            }
+        }
+    }
+    if ram {
+        for kind in IDLE_PC_KINDS {
+            let mut pool = pool(kind);
+            let growth = pool.growth;
+            for slot in &mut pool.heaps {
+                if slot.as_ref().is_some_and(|h| trim_idle_pc_spare(growth, h.empty(), h.empty_since, now, UPLOAD_IDLE_MS))
+                    && let Some(heap) = slot.take()
+                {
+                    retired.push((kind, heap));
                 }
             }
         }
@@ -733,9 +749,7 @@ fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
         if !h.empty() {
             return;
         }
-        if kind.on_card() || kind == Kind::Upload {
-            h.empty_since = Some(crate::host::now_ms());
-        }
+        h.empty_since = Some(crate::host::now_ms());
         let mut others = pool.heaps.iter().enumerate().filter_map(|(i, h)| {
             (i != heap && h.as_ref().is_some_and(Heap::empty)).then_some(i)
         });
@@ -775,6 +789,10 @@ fn card_spare_idle_ms(f: crate::cardmem::Figures, tight: bool) -> Option<u64> {
 // still be able to serve the next allocation from its spare.
 fn trim_card_spare(growth: Growth, empty: bool, empty_since: Option<u64>, now: u64, idle_ms: u64) -> bool {
     empty && growth.allowed(now) && empty_since.is_some_and(|since| now.saturating_sub(since) >= idle_ms)
+}
+
+fn trim_idle_pc_spare(growth: Growth, empty: bool, empty_since: Option<u64>, now: u64, idle_ms: u64) -> bool {
+    trim_card_spare(growth, empty, empty_since, now, idle_ms)
 }
 
 /// Releases cold, fully empty DEFAULT heaps under local memory pressure.
@@ -1065,6 +1083,36 @@ mod tests {
             assert!(!trim(Growth::Unsupported, true, Some(1_000), cold));
             assert!(!trim(Growth::RetryAfter(cold + 1), true, Some(1_000), cold));
             assert!(trim(Growth::RetryAfter(cold), true, Some(1_000), cold));
+        }
+    }
+
+    #[test]
+    fn idle_pc_spare_trims_only_after_idle_window_and_when_growth_allowed() {
+        let cold = 1_000 + UPLOAD_IDLE_MS;
+        let trim = |growth, empty, since, now| trim_idle_pc_spare(growth, empty, since, now, UPLOAD_IDLE_MS);
+        assert!(!trim(Growth::Ready, false, Some(1_000), cold));
+        assert!(!trim(Growth::Ready, true, None, cold));
+        assert!(!trim(Growth::Ready, true, Some(1_000), cold - 1));
+        assert!(trim(Growth::Ready, true, Some(1_000), cold));
+        assert!(!trim(Growth::Unsupported, true, Some(1_000), cold));
+        assert!(!trim(Growth::RetryAfter(cold + 500), true, Some(1_000), cold));
+        assert!(trim(Growth::RetryAfter(cold), true, Some(1_000), cold));
+
+        // Cutting clears `empty_since`, and giving back restores empty state for timestamping.
+        for kind in IDLE_PC_KINDS {
+            let mut heap = Heap {
+                heap: kind,
+                size: 64,
+                free: BTreeMap::from([(0, 64)]),
+                free_bytes: 64,
+                empty_since: Some(1_000),
+            };
+            let (at, n) = heap.first_fit(16).unwrap();
+            heap.cut(at, n, 16);
+            assert!(!heap.empty());
+            assert_eq!(heap.empty_since, None);
+            heap.give_back(at, 16);
+            assert!(heap.empty());
         }
     }
 

@@ -30,6 +30,9 @@ static LAST_MAPPED_MB: AtomicU64 = AtomicU64::new(0);
 // RAM ran out during a bulk build ([`pressure_now`]), and a pass is running.
 static CRITICAL: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
+const LOW_RAM_RETRIM_BYTES: u64 = 2 << 30;
+const PRESSURE_RETRIM_COOLDOWN_MS: u64 = 60_000;
+static LAST_PRESSURE_RETRIM_MS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn adaptive() -> bool {
     WORKER.get().is_some()
@@ -86,6 +89,52 @@ fn request_retrim(preloading: bool) -> bool {
     RETRIM.store(true, Ordering::Relaxed);
     PENDING.store(true, Ordering::Release);
     true
+}
+
+fn try_request_pressure_retrim(
+    preloading: bool,
+    headroom: Option<(u64, u64)>,
+    now_ms: u64,
+    last_ms: &AtomicU64,
+) -> bool {
+    if preloading {
+        return false;
+    }
+    let Some((_, physical)) = headroom else {
+        return false;
+    };
+    if physical >= LOW_RAM_RETRIM_BYTES {
+        return false;
+    }
+    let stamp = now_ms.max(1);
+    loop {
+        let prev = last_ms.load(Ordering::Acquire);
+        if prev != 0 && now_ms.saturating_sub(prev) < PRESSURE_RETRIM_COOLDOWN_MS {
+            return false;
+        }
+        if last_ms
+            .compare_exchange_weak(prev, stamp, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
+/// Wakes the idle DXCache trimmer after startup when physical RAM drops
+/// under [`LOW_RAM_RETRIM_BYTES`], rate-limited to once per cooldown.
+pub(crate) fn on_low_ram(headroom: Option<(u64, u64)>) {
+    if let Some(worker) = WORKER.get()
+        && try_request_pressure_retrim(
+            crate::pipeline::recovering_preloads(),
+            headroom,
+            crate::host::now_ms(),
+            &LAST_PRESSURE_RETRIM_MS,
+        )
+        && request_retrim(false)
+    {
+        worker.unpark();
+    }
 }
 
 fn take_retrim(look: Option<u32>) -> bool {
@@ -1971,5 +2020,33 @@ mod tests {
         assert_eq!(via_link, final_nt_path(&target).unwrap());
         assert!(via_link.ends_with("\\target\\dxcache\\"), "{via_link}");
         assert_eq!(final_nt_path(&base.join("missing")), None);
+    }
+
+    #[test]
+    fn low_ram_retrim_requires_low_physical_ram_outside_preload_and_respects_cooldown() {
+        let gib = 1u64 << 30;
+        let last = AtomicU64::new(0);
+        assert!(!try_request_pressure_retrim(true, Some((8 * gib, gib)), 10_000, &last));
+        assert_eq!(last.load(Ordering::Relaxed), 0);
+        assert!(!try_request_pressure_retrim(false, None, 10_000, &last));
+        // Commit-only pressure must not re-trim file-backed DXCache pages.
+        assert!(!try_request_pressure_retrim(false, Some((512 << 20, 4 * gib)), 10_000, &last));
+        assert!(!try_request_pressure_retrim(false, Some((8 * gib, LOW_RAM_RETRIM_BYTES)), 10_000, &last));
+        assert_eq!(last.load(Ordering::Relaxed), 0);
+
+        // Low physical RAM outside preloading triggers once, then respects cooldown.
+        assert!(try_request_pressure_retrim(false, Some((8 * gib, 3 * gib / 2)), 10_000, &last));
+        assert_eq!(last.load(Ordering::Relaxed), 10_000);
+        assert!(!try_request_pressure_retrim(false, Some((8 * gib, gib)), 69_999, &last));
+        assert!(try_request_pressure_retrim(false, Some((8 * gib, gib)), 70_000, &last));
+        assert_eq!(last.load(Ordering::Relaxed), 70_000);
+
+        // An early t = 0 stamp still activates the cooldown window.
+        let zero_last = AtomicU64::new(0);
+        assert!(try_request_pressure_retrim(false, Some((8 * gib, gib)), 0, &zero_last));
+        assert_eq!(zero_last.load(Ordering::Relaxed), 1);
+        assert!(!try_request_pressure_retrim(false, Some((8 * gib, gib)), 0, &zero_last));
+        assert!(!try_request_pressure_retrim(false, Some((8 * gib, gib)), 500, &zero_last));
+        assert!(try_request_pressure_retrim(false, Some((8 * gib, gib)), 60_001, &zero_last));
     }
 }
