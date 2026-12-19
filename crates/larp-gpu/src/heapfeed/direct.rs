@@ -192,8 +192,8 @@ impl Stripe {
         });
     }
 
-    /// Take `taken` carried a copy into the stripe that had no upload memory
-    /// and never runs: its mark waits on, for the next take that has one.
+    /// Take `taken` carried a copy into the stripe that had no upload memory:
+    /// its mark waits on, for the next take, which carries it again.
     fn lost(&self, taken: usize) {
         let _ = self.copy.fetch_update(AcqRel, Acquire, |mark| {
             (mark & PENDING != 0 && mark <= pending(taken)).then_some(pending(taken + 1))
@@ -1176,6 +1176,82 @@ mod sharded_tests {
         let queued = std::mem::take(&mut shards()[0].lock().unwrap().queued);
         let ranges: Vec<_> = queued.iter().map(|q| (q.at as usize, (q.at + q.len) as usize)).collect();
         assert_eq!(ranges, [(16, OWN.0), (OWN.1, HEAP - 16)]);
+    }
+
+    /// Small writes whose submission had no upload memory go up with the next
+    /// one that has, under an unrelated copy into the same stripe too, and the
+    /// stripe is written in place only once their bytes are there.
+    #[test]
+    #[ignore = "requires a D3D12 host for upload memory, and the process to itself"]
+    fn small_writes_without_upload_memory_go_up_with_the_next_submission() {
+        use super::super::{
+            Heap, REFUSE_CHUNKS, SMALL_MAX, Shadow, cards_own, feed, queued, send, shards, written_in_place,
+        };
+        use super::{MARKS, cut_locked, start};
+        const HEAP: usize = 2 * SPAN;
+        let (mut title, card) = (vec![0u8; HEAP], vec![0u8; HEAP]);
+        let base = title.as_ptr() as usize;
+        let map = card.as_ptr() as usize;
+        // Behind a cut that is never executed, so everything is queued.
+        cut_locked(1);
+        start(HEAP, map, true);
+        let (buffer, _) = crate::host::host().unwrap().upload_buffer(crate::hostmem::Pool::Upload, HEAP as u64).unwrap();
+        let shadow = std::sync::Arc::new(Shadow::pieces(buffer, base as u64, HEAP as u64));
+        feed().heap = Some(Heap { start: base, end: base + HEAP, shadow });
+        let announce = |title: &mut [u8], (from, to): (usize, usize), value: u8| {
+            // SAFETY: a range of `title`; the feed reads it by its address.
+            unsafe { std::ptr::write_bytes(title.as_mut_ptr().add(from), value, to - from) };
+            written_in_place(&shards()[0], 0, base, (base + from, base + to), Event::WriteBack, SMALL_MAX);
+        };
+        // The copies of a submission, onto the card.
+        let submit = |number: u64, memory: bool| {
+            let mut ranges = Vec::new();
+            REFUSE_CHUNKS.set(!memory);
+            send(number, |copies| {
+                for copy in copies {
+                    let mut data = std::ptr::null_mut();
+                    // SAFETY: an upload buffer that holds the range, and the
+                    // range of `card`, which nobody else uses now.
+                    unsafe {
+                        copy.from.Map(0, None, Some(&mut data)).unwrap();
+                        let from = data.cast::<u8>().add(copy.offset as usize);
+                        std::ptr::copy_nonoverlapping(from, (map + copy.at as usize) as *mut u8, copy.len as usize);
+                        copy.from.Unmap(0, None);
+                    }
+                    ranges.push((copy.at as usize, (copy.at + copy.len) as usize));
+                }
+            });
+            ranges.sort_unstable();
+            ranges
+        };
+        let mark = || MARKS.get().unwrap().stripes[0].copy.load(Ordering::Relaxed);
+        // SAFETY: a byte of `card`, written through its address.
+        let on_card = |at: usize| unsafe { std::ptr::read_volatile((map + at) as *const u8) };
+
+        announce(&mut title, (100, 200), 1);
+        announce(&mut title, (400, 500), 2);
+        assert_eq!(submit(2, false), []);
+        assert!(queued() && mark() & PENDING != 0);
+        // Again without memory, with a newer write over a part of the first.
+        // A large copy into the stripe has memory of its own and goes up: the
+        // stripe waits for the small ones all the same.
+        announce(&mut title, (150, 250), 3);
+        announce(&mut title, (50_000, 60_000), 5);
+        assert_eq!(submit(3, false), [(50_000, 60_000)]);
+        assert!(queued() && mark() & PENDING != 0);
+        // Now an unrelated copy into the stripe has memory. Meanwhile the
+        // card was given a part of the second range.
+        cards_own(&[(base + 450, base + 500)]);
+        announce(&mut title, (40_000, 40_100), 4);
+        let sent = submit(4, true);
+        assert!(sent.iter().all(|&(from, to)| to <= 450 || from >= 500), "{sent:?}");
+        for at in 0..HEAP {
+            let want = if (450..500).contains(&at) { 0 } else { title[at] };
+            assert_eq!(on_card(at), want, "byte {at} after {sent:?}");
+        }
+        assert_eq!((on_card(120), on_card(200), on_card(449), on_card(40_050)), (1, 3, 2, 4));
+        assert_eq!((queued(), mark()), (false, 4));
+        feed().heap = None;
     }
 
     const THREADS: usize = 4;
