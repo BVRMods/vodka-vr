@@ -15977,6 +15977,28 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
     }
 }
 
+#[inline]
+fn depth_read_sticky() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| opt_flag("LARP_DEPTH_READ_STICKY"))
+}
+
+/// HostList::uses counts transitions out of the shared shader/depth
+/// read class into a write. A layer-owned texture can also transition
+/// in own_back at segment end without advancing that count. Never let
+/// a ready bit or a cached Steady answer outlive that transition.
+#[inline]
+fn steady_texture_read(
+    side: &crate::descriptor::host::TextureSide, placed: bool, flags: u32, rest: Option<u32>, sticky: bool,
+) -> bool {
+    const DEPTH_STENCIL: u32 = 0x2;
+    !placed && side.alias.is_none() && if sticky {
+        rest.is_none() && !side.cast && side.twin.is_none()
+    } else {
+        flags & DEPTH_STENCIL == 0
+    }
+}
+
 /// `staged`: the staged view the list took for `view`. What its making
 /// resolved is used in place of resolving the view again: a buffer view's
 /// copy (`crate::descriptor::stage`'s `Answer`), and what a use of a texture
@@ -16178,12 +16200,7 @@ fn readable(
                     const SHADER_READ: u32 = 0x40 | 0x80;
                     list.uses(this, copy, SHADER_READ);
                 }
-                // Read again in the list, the note stands until a texture
-                // of the list is written: but a view placed by the title,
-                // an alias's copy, and a depth texture (a draw between may
-                // write it) are asked at every use.
-                const DEPTH_STENCIL: u32 = 0x2;
-                if placed.is_none() && alias.is_none() && copy.flags() & DEPTH_STENCIL == 0 {
+                if steady_texture_read(side, placed.is_some(), copy.flags(), copy.rest(), depth_read_sticky()) {
                     steady = Some(Steady::Texture);
                 }
             }
@@ -17600,6 +17617,48 @@ mod tests {
         assert!(world.elapsed().is_some());
         assert!(!world.presented(0));
         assert_eq!(world.elapsed(), None);
+    }
+
+    #[test]
+    fn depth_srv_stands_through_read_only_depth_until_write_or_reset() {
+        use crate::host::use_class;
+        let side = crate::descriptor::host::TextureSide::default();
+        assert_eq!(depth_read_sticky(), opt_flag("LARP_DEPTH_READ_STICKY"));
+        assert!(!steady_texture_read(&side, false, 2, None, false));
+        assert!(steady_texture_read(&side, false, 2, None, true));
+        let mut seen = Seen::default();
+        seen.texture.set(3);
+        let read = |seen: &mut Seen, writes| {
+            seen.ready_with(3, ResourceType::Srv, true, |s| s.sync_textures(writes))
+        };
+        let shader = use_class(0x40 | 0x80);
+        assert_eq!(read(&mut seen, 0), Some(Lasts::Textures));
+        assert_eq!(use_class(DEPTH_READ), shader);
+        assert_eq!(read(&mut seen, 0), Some(Lasts::Textures));
+        assert_ne!(use_class(DEPTH_WRITE), shader);
+        assert_eq!(read(&mut seen, 1), None);
+        seen.texture.set(3);
+        assert_eq!(read(&mut seen, 1), Some(Lasts::Textures));
+        seen.clear();
+        assert_eq!(read(&mut seen, 0), None);
+    }
+
+    #[test]
+    fn segment_rest_and_special_reads_cannot_leave_texture_readiness() {
+        let mut side = crate::descriptor::host::TextureSide::default();
+        for flags in [0, 2] {
+            for rest in [0, DEPTH_WRITE, DEPTH_READ, 0x40 | 0x80] {
+                assert!(!steady_texture_read(&side, false, flags, Some(rest), true));
+            }
+            assert!(!steady_texture_read(&side, true, flags, None, true));
+            side.cast = true;
+            assert!(!steady_texture_read(&side, false, flags, None, true));
+            side.cast = false;
+            side.alias = Some(1);
+            assert!(!steady_texture_read(&side, false, flags, None, true));
+            side.alias = None;
+        }
+        assert!(steady_texture_read(&side, false, 0, Some(0), false));
     }
 
     #[test]
