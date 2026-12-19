@@ -103,6 +103,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_CARD_PRELUDE",
     "LARP_SAFECOPY_SSE2_CUTOFF",
     "LARP_SAFECOPY_COMPACT",
+    // Whether the title's cache write-back loop runs after its range is
+    // heard (`apps/larp` `heap_events`): no byte of any buffer follows.
+    "LARP_SKIP_TITLE_CLWB",
     "LARP_DESCRIPTOR_SINGLE_PASS",
     "LARP_DSTORAGE_STARVATION_GUARD",
     "LARP_OPUS_AVX2_SILK",
@@ -1455,6 +1458,29 @@ mod tests {
             let mut changed = base.clone();
             changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             assert_eq!(base.identity(), changed.identity());
+        }
+    }
+
+    /// Which thread copies title bytes when, and whether a cache write-back
+    /// runs: the same bytes reach the same buffers, and no shader or
+    /// pipeline follows from any of them.
+    #[test]
+    fn title_copy_switches_preserve_blob_and_manifest_identity() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in ["LARP_SKIP_TITLE_CLWB"] {
+            assert!(RUNTIME_ONLY.contains(&key), "{key}");
+            // (Only the names listed: another that begins the same is not excused.)
+            assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))), "{key}");
+            for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
+                assert!(!affects_blobs(OsStr::new(&spelling)), "{spelling}");
+                for value in ["0", "1", "off", "on", ""] {
+                    let mut changed = base.clone();
+                    changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
+                    assert_eq!(base.identity(), changed.identity(), "{spelling}={value}");
+                    assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+                }
+            }
         }
     }
 
