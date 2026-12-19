@@ -894,7 +894,9 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     released.extend(trim_unlocked(&SUBMIT_COALESCE, |sc| sc.staging.trim(finished, now)).unwrap_or_default());
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "fed graphics heap: released idle upload arenas");
-        crate::host::release_later(released);
+        // SAFETY: plain queries of live buffers.
+        let bytes = released.iter().map(|arena| unsafe { arena.GetDesc() }.Width).sum();
+        crate::host::release_later(released, bytes);
     }
 }
 
