@@ -875,39 +875,46 @@ fn feature_bytes(work: [u32; 2]) -> u64 {
     (vram::model().neural_pass_mib(pixels(work) as f64) as u64).saturating_mul(1 << 20)
 }
 
-/// Base textures and one feature are enough to start, even when the saved
-/// request is 3x. The shared estimate already includes the base textures.
+/// Preserve the single-pass startup and recovery threshold: two work
+/// textures and a full-size resolve. NGX decides if its own model fits.
 fn base_bytes(size: [u32; 2], work: [u32; 2]) -> u64 {
-    // The resolve always has the full display size, even when the model
-    // works at quarter resolution. Account for its extra pixels separately.
-    let resolve_delta = pixels(size).saturating_sub(pixels(work)).saturating_mul(4);
-    feature_bytes(work)
-        .max(pixels(work).saturating_mul(12))
-        .saturating_add(resolve_delta)
+    pixels(size)
+        .saturating_mul(4)
+        .saturating_add(pixels(work).saturating_mul(8))
 }
 
 fn fits_budget(memory: Option<Figures>, size: [u32; 2], work: [u32; 2]) -> bool {
-    memory.is_some_and(|f| f.budget.saturating_sub(f.used) >= base_bytes(size, work))
+    memory.is_some_and(|f| f.budget > f.used && f.budget - f.used >= base_bytes(size, work))
 }
 
-/// Check only missing resources against the effective, launch-capped budget.
-/// Leave the streaming margin intact and reserve room for every remaining
-/// feature. A third pass reuses the second pass's ping texture.
-fn fits_extra_passes(
+/// Keep the working prefix and add as many passes as the current budget
+/// permits. Only optional passes need the streaming margin (at least 256
+/// MiB). Passes two and three share one ping texture.
+fn budgeted_passes(
     memory: Option<Figures>,
     work: [u32; 2],
-    missing: u32,
+    built: u32,
+    target: u32,
     needs_ping: bool,
-) -> bool {
+) -> u32 {
+    let Some(f) = memory else { return built };
+    let ceiling = f.target().min(f.budget.saturating_sub(256 << 20));
+    let room = ceiling.saturating_sub(f.used);
     let ping = if needs_ping {
         pixels(work).saturating_mul(4)
     } else {
         0
     };
-    let needed = feature_bytes(work)
-        .saturating_mul(u64::from(missing))
-        .saturating_add(ping);
-    memory.is_some_and(|f| f.target().saturating_sub(f.used) >= needed)
+    let feature = feature_bytes(work);
+    (built + 1..=target)
+        .rev()
+        .find(|&n| {
+            feature
+                .saturating_mul(u64::from(n - built))
+                .saturating_add(ping)
+                <= room
+        })
+        .unwrap_or(built)
 }
 
 fn pass_limit(dedicated_bytes: u64, requested: u32) -> u32 {
@@ -1254,8 +1261,8 @@ struct State {
     session: Option<Arc<runtime::Backend>>,
     /// One isolated NGX feature per stacked pass so each pass keeps clean temporal history.
     features: Vec<Feature>,
-    /// An optional pass that fails stays off until the next rebuild or
-    /// explicit pass-count change. The saved preference remains intact.
+    /// Current build target. The presenter remembers memory reductions
+    /// across rebuilds without changing the saved preference.
     features_target: Option<u32>,
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn Any + Send>)>,
@@ -1321,8 +1328,63 @@ fn pressured(level: u32, memory: Option<crate::cardmem::Figures>) -> bool {
     level >= 3 || memory.is_some_and(|f| f.over_budget())
 }
 
+/// A pass-count edit can clear the target while the old stack is still
+/// live. A partial build can also have a target but no extra features yet.
+fn can_shed(built: usize, target: Option<u32>) -> bool {
+    built > 1 || (built == 1 && target.is_some_and(|n| n > PASSES_MIN))
+}
+
+/// Only the list that last used the discarded passes must finish. New
+/// single-pass lists keep retiring their own inputs while we wait.
+#[derive(Clone, Copy)]
+enum Shedding {
+    Retiring(u64),
+    Settling(u64),
+}
+
+#[derive(Default)]
+struct PassBudget {
+    /// (Debounced user request, affordable passes), retained across teardown.
+    limit: Option<(u32, u32)>,
+    shedding: Option<Shedding>,
+}
+
+impl PassBudget {
+    fn allowed(&mut self, requested: u32) -> u32 {
+        if let Some((previous, limit)) = self.limit {
+            if previous == requested {
+                return limit;
+            }
+            self.limit = None;
+        }
+        requested
+    }
+
+    fn shed(&mut self, requested: u32, sent: u64) {
+        self.limit = Some((requested, PASSES_MIN));
+        self.shedding = Some(Shedding::Retiring(sent));
+    }
+
+    fn settling(&mut self, frame: u64, finished: u64) -> bool {
+        // Streaming pressure normally falls by one level per 150 calm
+        // frames. Allow both 4 -> 3 and 3 -> 2 after the memory is freed.
+        const SETTLE_FRAMES: u64 = 300;
+        match self.shedding {
+            Some(Shedding::Retiring(sent)) if finished >= sent => {
+                self.shedding = Some(Shedding::Settling(frame));
+            }
+            Some(Shedding::Settling(start)) if frame.saturating_sub(start) > SETTLE_FRAMES => {
+                self.shedding = None;
+            }
+            _ => {}
+        }
+        self.shedding.is_some()
+    }
+}
+
 #[derive(Default)]
 struct Presenter {
+    pass_budget: PassBudget,
     state: Option<State>,
     recovery: Option<Recovery>,
     // Escalate only if the last retry immediately ran out of room again.
@@ -1330,6 +1392,10 @@ struct Presenter {
 }
 
 static STATE: Mutex<Presenter> = Mutex::new(Presenter {
+    pass_budget: PassBudget {
+        limit: None,
+        shedding: None,
+    },
     state: None,
     recovery: None,
     last_retry: None,
@@ -1357,11 +1423,15 @@ impl Presenter {
     fn memory_blocked(
         &mut self,
         frame: u64,
+        finished: u64,
         level: u32,
         memory: Option<crate::cardmem::Figures>,
         size: [u32; 2],
         work: [u32; 2],
     ) -> bool {
+        if self.pass_budget.settling(frame, finished) {
+            return false;
+        }
         let bad = pressured(level, memory);
         if bad {
             self.start_recovery(frame);
@@ -1369,11 +1439,7 @@ impl Presenter {
         let Some(recovery) = &mut self.recovery else {
             return false;
         };
-        let good = !bad
-            && self.state.is_none()
-            && memory.is_some_and(|f| {
-                f.budget.saturating_sub(f.used) >= base_bytes(size, work).saturating_add(256 << 20)
-            });
+        let good = !bad && self.state.is_none() && fits_budget(memory, size, work);
         if recovery.observe(frame, good) {
             self.last_retry = Some((frame, recovery.required));
             self.recovery = None;
@@ -1383,6 +1449,8 @@ impl Presenter {
     }
 
     fn stop(&mut self) {
+        // The fence belongs to this state. The reduced pass limit survives.
+        self.pass_budget.shedding = None;
         suspend();
         if NEEDS_CLEANUP.load(Relaxed) {
             release(&mut self.state);
@@ -1791,6 +1859,7 @@ pub(crate) fn present(
     }
     let mut presenter = held(&STATE);
     let frame = crate::frame::current();
+    let finished = presenter.state.as_mut().map_or(0, State::reap);
     let level = crate::cardmem::pressure_level();
     let memory = crate::cardmem::figures();
     // Shed optional work first. If pressure interrupts a partial build,
@@ -1798,11 +1867,11 @@ pub(crate) fn present(
     if pressured(level, memory)
         && let Some(s) = &mut presenter.state
         && let Some(made) = s.made_for
-        && let Some(target) = s.features_target
-        && target > PASSES_MIN
-        && !s.features.is_empty()
+        && can_shed(s.features.len(), s.features_target)
     {
-        let building = s.features.len() < target as usize;
+        let building = s
+            .features_target
+            .is_some_and(|n| s.features.len() < n as usize);
         s.set_target(PASSES_MIN);
         tracing::warn!("DLSS neural rendering: dropping extra passes under GPU memory pressure");
         if building {
@@ -1814,7 +1883,17 @@ pub(crate) fn present(
                 &Tuning::current(preset, f32::from_bits(detail)),
             );
         }
-    } else if presenter.memory_blocked(frame, level, memory, size, work_size(size, scale())) {
+        let requested = s.pass_count.applied;
+        let sent = s.sent;
+        presenter.pass_budget.shed(requested, sent);
+    } else if presenter.memory_blocked(
+        frame,
+        finished,
+        level,
+        memory,
+        size,
+        work_size(size, scale()),
+    ) {
         pause(MEMORY);
         presenter.stop();
         return None;
@@ -1848,7 +1927,7 @@ pub(crate) fn present(
         shown,
         size,
         format,
-        &mut presenter.state,
+        &mut presenter,
         evidence,
         &mut enhanced,
     );
@@ -1900,10 +1979,15 @@ fn evaluate(
     shown: &HostTexture,
     size: [u32; 2],
     format: DXGI_FORMAT,
-    guard: &mut Option<State>,
+    presenter: &mut Presenter,
     evidence: &runtime::Evidence,
     enhanced: &mut Option<Arc<HostTexture>>,
 ) {
+    let Presenter {
+        state: guard,
+        pass_budget,
+        ..
+    } = presenter;
     let current = epoch();
     if current == 0 {
         return;
@@ -1920,7 +2004,6 @@ fn evaluate(
         give_up("no fence could be made".to_owned());
         return;
     };
-    s.reap();
     if s.epoch != current {
         s.epoch = current;
         s.gap = true;
@@ -1929,6 +2012,7 @@ fn evaluate(
     let applied = s.resolution.update(scale(), now);
     let previous_passes = s.pass_count.applied;
     let applied_passes = s.pass_count.update(passes(), now);
+    let allowed_passes = pass_budget.allowed(applied_passes);
     if previous_passes != applied_passes {
         s.features_target = None;
     }
@@ -2019,15 +2103,15 @@ fn evaluate(
             s.gap = true;
             return;
         }
-        let target = if applied_passes == PASSES_MIN {
+        let target = if allowed_passes == PASSES_MIN {
             PASSES_MIN
         } else {
-            pass_limit(host.adapter_memory(), applied_passes)
+            pass_limit(host.adapter_memory(), allowed_passes)
         };
         s.set_target(target);
         s.feature_cfg_for = Some(applied_cfg);
     }
-    let target_passes = s.features_target.unwrap_or(PASSES_MIN);
+    let mut target_passes = s.features_target.unwrap_or(PASSES_MIN);
     if s.features.len() < target_passes as usize {
         // Build at most one NGX feature per present frame and let the previous
         // pass finish on the GPU first, avoiding multi-pass presenter stalls
@@ -2052,12 +2136,6 @@ fn evaluate(
             }
         }
         if s.features.is_empty() {
-            // A preset/detail rebuild retains the textures. After retirement
-            // check only the model's share of the single-pass estimate.
-            let needed = feature_bytes(work).saturating_sub(pixels(work).saturating_mul(12));
-            if !fresh_figures().is_some_and(|f| f.budget.saturating_sub(f.used) >= needed) {
-                return pause(MEMORY);
-            }
             host.log_video_memory("right before the DLSS neural rendering feature is made");
         }
         let pass_index = s.features.len() as u32;
@@ -2066,18 +2144,20 @@ fn evaluate(
             // completed. A rebuild may already own it. Never retry a denied
             // allocation in the same build.
             let needs_ping = s.textures.as_ref().is_some_and(|t| t.ping.is_none());
-            if !fits_extra_passes(
-                fresh_figures(),
-                work,
-                target_passes - pass_index,
-                needs_ping,
-            ) {
+            let affordable =
+                budgeted_passes(fresh_figures(), work, pass_index, target_passes, needs_ping);
+            if affordable < target_passes {
                 tracing::warn!(
                     requested = applied_passes,
-                    "DLSS neural rendering: low GPU memory, continuing at 1x"
+                    passes = affordable,
+                    "DLSS neural rendering: low GPU memory, limiting stacked passes"
                 );
-                s.set_target(PASSES_MIN);
-                return s.finish_build(host, made, format, &tuning);
+                pass_budget.limit = Some((applied_passes, affordable));
+                if affordable == pass_index {
+                    return s.finish_build(host, made, format, &tuning);
+                }
+                target_passes = affordable;
+                s.set_target(affordable);
             }
             if needs_ping {
                 let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -2580,33 +2660,81 @@ mod tests {
     fn recovery_requires_distinct_good_frames_and_room_for_the_current_size() {
         let mut p = Presenter::default();
         let size = [128, 128];
-        let need = base_bytes(size, size) + (256 << 20);
+        let need = base_bytes(size, size);
         let fit = figures(need + 1, 1);
-        assert!(!p.memory_blocked(0, 2, None, size, size));
-        assert!(!p.memory_blocked(0, 2, figures(1, 1), size, size));
-        assert!(p.memory_blocked(0, 2, figures(1, 2), size, size));
+        assert!(!p.memory_blocked(0, 0, 2, None, size, size));
+        assert!(!p.memory_blocked(0, 0, 2, figures(1, 1), size, size));
+        assert!(p.memory_blocked(0, 0, 2, figures(1, 2), size, size));
         for level in [3, 4] {
-            assert!(p.memory_blocked(0, level, fit, size, size));
+            assert!(p.memory_blocked(0, 0, level, fit, size, size));
         }
         for frame in 1..=299 {
-            assert!(p.memory_blocked(frame, 2, fit, size, size));
-            assert!(p.memory_blocked(frame, 2, fit, size, size));
+            assert!(p.memory_blocked(frame, 0, 2, fit, size, size));
+            assert!(p.memory_blocked(frame, 0, 2, fit, size, size));
         }
         assert_eq!(p.recovery.as_ref().unwrap().good, 299);
-        assert!(p.memory_blocked(299, 3, fit, size, size));
-        assert!(p.memory_blocked(299, 2, fit, size, size));
+        assert!(p.memory_blocked(299, 0, 3, fit, size, size));
+        assert!(p.memory_blocked(299, 0, 2, fit, size, size));
         assert_eq!(p.recovery.as_ref().unwrap().good, 0);
         for bad in [None, figures(0, 0), figures(1, 1), figures(need, 1)] {
-            assert!(p.memory_blocked(300, 2, bad, size, size));
+            assert!(p.memory_blocked(300, 0, 2, bad, size, size));
         }
-        assert!(p.memory_blocked(301, 2, fit, size, size));
-        assert!(p.memory_blocked(302, 2, fit, [256, 128], size));
+        assert!(p.memory_blocked(301, 0, 2, fit, size, size));
+        assert!(p.memory_blocked(302, 0, 2, fit, [256, 128], size));
         assert_eq!(p.recovery.as_ref().unwrap().good, 0);
         for frame in 303..602 {
-            assert!(p.memory_blocked(frame, 2, fit, size, size));
+            assert!(p.memory_blocked(frame, 0, 2, fit, size, size));
         }
-        assert!(!p.memory_blocked(602, 2, fit, size, size));
+        assert!(!p.memory_blocked(602, 0, 2, fit, size, size));
         assert!(p.recovery.is_none());
+    }
+
+    #[test]
+    fn pressure_can_shed_partial_builds_and_stacks_awaiting_a_pass_count_edit() {
+        assert!(!can_shed(0, Some(3)));
+        assert!(!can_shed(1, None));
+        assert!(!can_shed(1, Some(1)));
+        assert!(can_shed(1, Some(3)));
+        assert!(can_shed(2, Some(2)));
+        assert!(can_shed(3, None));
+    }
+
+    #[test]
+    fn shedding_waits_for_the_discarded_passes_then_rechecks_pressure_at_one_pass() {
+        let size = [1920, 1080];
+        let fit = figures(8 << 30, 7 << 30);
+        for sustained in [false, true] {
+            let mut p = Presenter::default();
+            p.pass_budget.shed(3, 42);
+            // Pressure may outlast several presents and the retirement
+            // itself. No pause or recovery countdown while the GPU catches up.
+            for frame in 1..=5 {
+                assert!(!p.memory_blocked(frame, 41, 4, figures(1, 2), size, size));
+            }
+            for frame in 6..=306 {
+                let finished = 42 + frame - 6;
+                let level = if frame < 156 { 4 } else { 3 };
+                assert!(!p.memory_blocked(frame, finished, level, fit, size, size));
+                assert_eq!(p.pass_budget.allowed(3), 1);
+                assert!(p.recovery.is_none());
+            }
+            let level = if sustained { 3 } else { 2 };
+            assert_eq!(
+                p.memory_blocked(307, 343, level, fit, size, size),
+                sustained
+            );
+            assert_eq!(p.recovery.is_some(), sustained);
+            assert!(p.pass_budget.shedding.is_none());
+            if sustained {
+                // A fresh state after recovery must still start at 1x.
+                for frame in 308..608 {
+                    assert_eq!(p.memory_blocked(frame, 0, 2, fit, size, size), frame < 607);
+                }
+            }
+            assert_eq!(p.pass_budget.allowed(3), 1);
+            assert_eq!(p.pass_budget.allowed(2), 2);
+            assert_eq!(p.pass_budget.allowed(3), 3);
+        }
     }
 
     #[test]
@@ -3037,33 +3165,48 @@ mod tests {
     }
 
     #[test]
-    fn stacking_budgets_missing_features_and_exactly_one_ping() {
+    fn single_pass_admission_and_recovery_only_require_the_base_textures() {
+        let budget = 8 << 30;
+        let size = [1920, 1080];
+        let base = 1920 * 1080 * 12;
+        assert_eq!(base_bytes(size, size), base);
+        assert_eq!(
+            base_bytes(size, [960, 540]),
+            1920 * 1080 * 4 + 960 * 540 * 8
+        );
+        let fit = figures(budget, budget - base);
+        assert!(fits_budget(fit, size, size));
+        assert!(!fits_budget(figures(budget, budget - base + 1), size, size));
+        let mut p = Presenter::default();
+        assert!(p.memory_blocked(0, 0, 3, fit, size, size));
+        for frame in 1..=300 {
+            assert_eq!(p.memory_blocked(frame, 0, 2, fit, size, size), frame < 300);
+        }
+    }
+
+    #[test]
+    fn stacking_uses_the_largest_affordable_prefix_and_exactly_one_ping() {
         let work = [1920, 1080];
         let feature = 420 << 20;
         let ping = 1920 * 1080 * 4;
-        let budget = 10 << 30;
-        let target = figures(budget, 0).unwrap().target();
-        let room = |bytes| {
-            Some(Figures {
-                system: 16 << 30,
-                budget,
-                used: target - bytes,
-            })
-        };
-        assert_eq!(base_bytes(work, work), feature);
-        assert!(!fits_budget(figures(feature - 1, 0), work, work));
-        assert!(fits_budget(figures(feature, 0), work, work));
-        assert!(!fits_extra_passes(None, work, 1, true));
-        for missing in [1, 2] {
-            let need = feature * u64::from(missing) + ping;
-            assert!(!fits_extra_passes(room(need - 1), work, missing, true));
-            assert!(fits_extra_passes(room(need), work, missing, true));
+        for (budget, reserve) in [(10 << 30, 320 << 20), (7 << 30, 256 << 20)] {
+            let room = |bytes| figures(budget, budget - reserve - bytes);
+            let from_one = |bytes| budgeted_passes(room(bytes), work, 1, 3, true);
+            assert_eq!(from_one(feature + ping - 1), 1);
+            assert_eq!(from_one(feature + ping), 2);
+            assert_eq!(from_one(feature * 2 + ping - 1), 2);
+            assert_eq!(from_one(feature * 2 + ping), 3);
+            assert_eq!(
+                budgeted_passes(room(feature * 2 + ping), work, 1, 2, true),
+                2
+            );
+            // A tighter sample before pass three keeps pass two and its ping.
+            assert_eq!(budgeted_passes(room(feature - 1), work, 2, 3, false), 2);
+            assert_eq!(budgeted_passes(room(feature), work, 2, 3, false), 3);
+            assert_eq!(budgeted_passes(room(300 << 20), [960, 540], 2, 3, false), 3);
         }
-        // After pass 2, only the third feature is outstanding.
-        assert!(fits_extra_passes(room(feature), work, 1, false));
-        assert!(!fits_extra_passes(room(feature - 1), work, 1, false));
-        assert!(!fits_extra_passes(room(feature), work, 1, true));
-        assert!(fits_extra_passes(room(300 << 20), [960, 540], 1, false));
+        assert_eq!(budgeted_passes(None, work, 1, 3, true), 1);
+        assert_eq!(budgeted_passes(None, work, 2, 3, false), 2);
     }
 
     #[test]
