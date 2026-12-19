@@ -98,6 +98,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_INDIRECT_ADAPTIVE_SPLIT",
     "LARP_CLAMP_HOIST",
     "LARP_BIND_UNIFIED",
+    "LARP_INLINE_COMPUTE_V2", "LARP_INLINE_GRAPHICS_BIND",
     "LARP_TEXTURE_ASYNC_UPLOAD",
     "LARP_CARD_PRELUDE",
     "LARP_SAFECOPY_SSE2_CUTOFF",
@@ -965,7 +966,15 @@ fn affects_blobs(key: &OsStr) -> bool {
 fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut env: Vec<_> = vars
         .filter(|(key, value)| {
-            affects_blobs(key) && (!key.eq_ignore_ascii_case(OsStr::new("LARP_INLINE_COMPUTE_BIND")) || value == "1")
+            // Runtime carrier selection leaves base translation alone. Only
+            // enabled variants require preparing a different set of PSOs.
+            if ["LARP_INLINE_COMPUTE_BIND", "LARP_INLINE_COMPUTE_V2", "LARP_INLINE_GRAPHICS_BIND"]
+                .iter().any(|name| key.eq_ignore_ascii_case(OsStr::new(name)))
+            {
+                value == "1"
+            } else {
+                affects_blobs(key)
+            }
         })
         .map(|(key, value)| (key.as_encoded_bytes().to_vec(), value.as_encoded_bytes().to_vec()))
         .collect();
@@ -1471,6 +1480,11 @@ mod tests {
 
     #[test]
     fn inline_compute_only_changes_warm_identity_when_enabled() {
+        for name in ["LARP_INLINE_COMPUTE_V2", "LARP_INLINE_GRAPHICS_BIND"] {
+            let env = |v: &str| blob_env([(OsString::from(name), OsString::from(v))].into_iter());
+            assert!(env("0").is_empty() && env("off").is_empty());
+            assert_eq!(env("1").len(), 1);
+        }
         let env = |v: &str| blob_env([(OsString::from("LARP_INLINE_COMPUTE_BIND"), OsString::from(v))].into_iter());
         assert!(env("0").is_empty());
         assert!(env("off").is_empty());

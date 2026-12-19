@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, PCSTR};
 
 use super::{Shader, Translated};
-use crate::host::host;
+use super::inline_v2::diagnostics as tracing;
 
 pub(crate) use super::make::{QuadVariant, quad_variant};
 
@@ -656,6 +656,8 @@ pub(crate) fn table_srv_range_flags(
 pub(crate) struct Plan {
     /// Immutable for the selected translation, including any lean retry.
     pub(crate) inline: Option<Box<InlinePlan>>,
+    /// Retain the requirement even if a malformed stage fails to decode.
+    pub(crate) needs_inline_v2: bool,
     /// Derived from the finished stage, shared by pipelines using this
     /// translation. Root parameter numbers vary, title table slots do not.
     promoted_slots: OnceLock<Option<smallvec::SmallVec<[u8; 4]>>>,
@@ -709,6 +711,7 @@ pub(crate) struct TablePlan {
 }
 
 pub(crate) struct InlinePlan {
+    pub(crate) v2: bool,
     pub(crate) views: Box<[InlineView]>,
     pub(crate) reads: Box<[ViewUse]>,
     pub(crate) tables: u8,
@@ -728,10 +731,20 @@ impl InlinePlan {
     pub(super) fn decode(s: &larp_shader::emit::HostShader) -> Option<Self> {
         use super::inline_cs::{BASE, FED, UAV, tagged, valid_shape};
         use larp_shader::{HwStage, ResourceType, RootType};
-        if s.stage != HwStage::Cs || !s.packed_shifts || !s.user_data.iter().any(|u| tagged(u.root))
-            || s.user_data.iter().any(|u| u.index >= 64) || s.root_dwords() > 64
+        use super::inline_v2;
+        let v2 = s.user_data.iter().any(|u| inline_v2::tagged(u.root));
+        if v2 {
+            if !matches!(s.stage, HwStage::Cs | HwStage::Vs | HwStage::Ps | HwStage::Ms)
+                || s.half_accesses != 0 || s.user_data.iter().any(|u| tagged(u.root))
+                || s.promoted_bundle as usize > s.promoted_table_srvs.len()
+                || s.stage != HwStage::Cs && (!s.promoted_table_uavs.is_empty() || !s.root_uavs.is_empty())
+            { return None }
+        } else if s.stage != HwStage::Cs || !s.packed_shifts || !s.user_data.iter().any(|u| tagged(u.root))
             || s.root_srvs.contains(&larp_shader::emit::SLOT_TABLES)
             || !s.promoted_table_srvs.is_empty() || !s.promoted_table_uavs.is_empty()
+        { return None }
+        if s.user_data.is_empty()
+            || s.user_data.iter().any(|u| u.index >= 64) || s.root_dwords() > 64
             || !s.root_indexed_views.is_empty() || !s.half_views.is_empty()
         {
             return None;
@@ -742,10 +755,14 @@ impl InlinePlan {
         for u in &s.user_data {
             if indices & (1 << u.index) != 0 { return None }
             indices |= 1 << u.index;
-            if !tagged(u.root) { continue }
+            if !tagged(u.root) && !inline_v2::tagged(u.root) { continue }
             let RootType::Other(tag) = u.root else { return None };
             let (class, shape) = (tag & !255, tag as u8);
-            if !valid_shape(class, shape) || !u.dword.is_multiple_of(8) || views.len() >= VIEW_INPUTS
+            if !(valid_shape(class, shape) || inline_v2::valid_shape(class, shape))
+                || class == inline_v2::UAV && (s.stage != HwStage::Cs || !s.promoted_table_uavs.is_empty())
+                || v2 && s.promoted_table_srvs.iter().chain(&s.promoted_table_uavs)
+                    .any(|&(_, slot, entry, _)| slot == u.slot && entry == u.dword / 8)
+                || !u.dword.is_multiple_of(8) || views.len() >= VIEW_INPUTS
                 || views.iter().any(|v| v.slot == u.slot && v.entry == u.dword / 8)
             {
                 return None;
@@ -754,8 +771,8 @@ impl InlinePlan {
             views.push(InlineView {
                 slot: u.slot, entry: u.dword / 8, index: u.index as u8, shape,
                 kind: match class {
-                    BASE | FED => ResourceType::Srv,
-                    UAV => ResourceType::Uav,
+                    BASE | FED | inline_v2::SRV => ResourceType::Srv,
+                    UAV | inline_v2::UAV => ResourceType::Uav,
                     _ => return None,
                 },
                 fed: class == FED,
@@ -765,7 +782,11 @@ impl InlinePlan {
         views.sort_unstable_by_key(|v| (v.kind == ResourceType::Uav, v.index));
         let reads = views.iter().take_while(|v| v.kind == ResourceType::Srv)
             .enumerate().map(|(i, v)| ViewUse { slot: v.slot, entry: v.entry, input: i as u8 }).collect();
-        Some(Self { views: views.into_boxed_slice(), reads, tables })
+        if v2 {
+            let first = s.user_data.iter().filter(|u| !inline_v2::tagged(u.root)).map(|u| u.index).max()? + 1;
+            if views.iter().enumerate().any(|(i,v)| u32::from(v.index) != first + i as u32) { return None }
+        }
+        Some(Self { v2, views: views.into_boxed_slice(), reads, tables })
     }
 }
 
@@ -796,7 +817,8 @@ impl Plan {
             .collect();
         slots.sort_unstable();
         slots.dedup();
-        let inline = if host.stage == larp_shader::HwStage::Cs && super::inline_cs::opted_in() {
+        let needs_inline_v2 = host.user_data.iter().any(|u| super::inline_v2::tagged(u.root));
+        let inline = if needs_inline_v2 || host.stage == larp_shader::HwStage::Cs && super::inline_cs::opted_in() {
             InlinePlan::decode(host).map(Box::new)
         } else {
             None
@@ -855,6 +877,7 @@ impl Plan {
             .collect();
         Plan {
             inline,
+            needs_inline_v2,
             promoted_slots: OnceLock::new(),
             lists: host.root_srvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
@@ -1111,6 +1134,7 @@ pub(crate) enum ViewGroup {
     TableSrv,
     BundleSrv,
     Cbv,
+    Inline,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1126,7 +1150,7 @@ pub(crate) struct StageViews {
     uses: Box<[ViewUse]>,
     /// Static list entries that also feed a promotion in this pipeline.
     pub(crate) list_sources: Box<[ViewUse]>,
-    ends: [usize; 4],
+    ends: [usize; 5],
 }
 
 impl StageViews {
@@ -1154,7 +1178,7 @@ fn derive_view_uses(stages: &[Stage]) -> Box<[StageViews]> {
             continue;
         }
         let mut uses = Vec::new();
-        let mut ends = [0; 4];
+        let mut ends = [0; 5];
         let mut input = |slot, entry| {
             let key = (slot, entry);
             let ordinal = if let Some(i) = sources.iter().position(|&other| other == key) {
@@ -1177,6 +1201,10 @@ fn derive_view_uses(stages: &[Stage]) -> Box<[StageViews]> {
         ends[2] = uses.len();
         uses.extend(stage.promoted_cbvs.iter().map(|&(slot, entry, _)| input(slot, entry)));
         ends[3] = uses.len();
+        if let Some(plan) = stage.plan.inline.as_ref().filter(|p| p.v2) {
+            uses.extend(plan.reads.iter().map(|v| input(v.slot, v.entry)));
+        }
+        ends[4] = uses.len();
         plans.push(StageViews { uses: uses.into_boxed_slice(), ends, ..Default::default() });
     }
     if !shared || sources.len() > VIEW_INPUTS {
@@ -1359,11 +1387,16 @@ fn with_inline_retry<T>(f: impl FnOnce() -> T) -> T {
 /// Retry only an invalid layout that still has promotions to remove.
 /// A lean build cannot take this path again.
 fn retry_lean(can_reduce: bool, error: &windows::core::Error) -> bool {
-    error.code() == windows::Win32::Foundation::E_INVALIDARG && (can_reduce || INLINE_RETRY.replace(false))
+    !super::inline_v2::trying_pair() && error.code() == windows::Win32::Foundation::E_INVALIDARG
+        && (can_reduce || INLINE_RETRY.replace(false))
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<BuiltPipeline> {
+    if super::inline_v2::trying_pair() {
+        tracing::debug!(?shaders, reason, "inline v2 candidate refused");
+        return None;
+    }
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&reason) {
@@ -1388,9 +1421,19 @@ impl HostPipeline {
         let lean = if guarded { LeanStages::All } else { LeanStages::None };
         let build = || BuiltPipeline::build(shaders, g, quad, false, lean);
         let inline_only = !guarded && matches!(shaders, [cs] if cs.stage == "compute"
-            && super::inline_cs::enabled()
+            && (super::inline_cs::enabled() || super::inline_v2::compute())
             && cs.translated().is_some_and(|t| !t.host.has_promotions() && t.plan().inline.is_some()));
-        let built = if inline_only { with_inline_retry(build) } else { build() }?;
+        let candidate = if !guarded && !quad && super::inline_v2::graphics()
+            && g.is_some_and(|g| g.topology.0 != RECTANGLES)
+        {
+            super::inline_v2::try_pair(shaders, |selected| BuiltPipeline::build(selected, g, false, false, lean))
+        } else { None };
+        let built = match candidate {
+            Some(p) => p,
+            None if super::inline_v2::graphics() && blobs::passed_over() => return None,
+            None if inline_only => with_inline_retry(build)?,
+            None => build()?,
+        };
         // Derive bind-only metadata after all root-budget and fallback retries.
         for stage in &built.stages {
             stage.plan.promoted_slots.get_or_init(|| {
@@ -1417,6 +1460,7 @@ use super::{blobs, quad_mask_stage, samplers};
 mod builder {
 use super::*;
 use super::BuiltPipeline as HostPipeline;
+use super::tracing::{self, pipeline_host as host};
 
 impl HostPipeline {
     /// With `fallback`, replaced stages run their translation instead; with
@@ -2800,7 +2844,7 @@ fn root_signature(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn guard_shader(stage: &'static str, hash: &str) -> Arc<Shader> {
@@ -2817,7 +2861,7 @@ mod tests {
         })
     }
 
-    fn binding_stage(stores: bool) -> Stage {
+    pub(in crate::pipeline) fn binding_stage(stores: bool) -> Stage {
         use larp_shader::emit::{SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, sites::SLOT_RTAS};
         let shader = guard_shader("pixel", "0000000000000000");
         let translated = Translated {
