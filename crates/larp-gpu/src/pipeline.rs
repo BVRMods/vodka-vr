@@ -614,7 +614,7 @@ pub(crate) mod inline_cs {
     fn key(container: &[u8], base: &HostShader, settings: &[u8; 32]) -> CacheKey {
         static PASS: OnceLock<blake3::Hash> = OnceLock::new();
         let mut h = blake3::Hasher::new();
-        h.update(PASS.get_or_init(|| blake3::hash(include_bytes!("pipeline.rs"))).as_bytes());
+        h.update(PASS.get_or_init(|| super::inline_v2::legacy_pass()).as_bytes());
         h.update(emit::key::SOURCES_DIGEST.as_bytes());
         h.update(settings);
         h.update(blake3::hash(container).as_bytes());
@@ -1659,6 +1659,8 @@ pub(crate) mod inline_cs {
     }
 }
 
+pub(crate) mod inline_v2;
+
 /// A translated shader and the console resources its code reads.
 pub(crate) struct Translated {
     pub(crate) host: larp_shader::emit::HostShader,
@@ -2188,6 +2190,7 @@ fn replace(
     let replaced = select_replacement(without, stripped, || crate::shader_replace::apply(hash, stage, host).is_some())?;
     if stage == "compute" && !without && !replaced && !stripped
         && let Some(s) = inline_cs::specialize(container, hash, host)
+            .or_else(|| inline_v2::specialize(container, hash, host))
     {
         *host = s;
     }

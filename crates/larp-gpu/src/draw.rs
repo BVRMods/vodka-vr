@@ -8229,7 +8229,9 @@ impl State {
                 None
             };
             self.sent.sync_epochs(compute, epochs(), p.static_data_params, p.rtas_params);
-            let has_promoted_views = !stage.promoted_table_srvs.is_empty()
+            let v2 = plan.inline.as_deref().filter(|p| p.v2);
+            let mut tokens = inline_bind::Tokens::default();
+            let has_promoted_views = v2.is_some() || !stage.promoted_table_srvs.is_empty()
                 || stage.promoted_bundle.is_some()
                 || !stage.promoted_table_uavs.is_empty()
                 || stage.promoted_uav_bundle.is_some();
@@ -8448,6 +8450,12 @@ impl State {
                             unsafe { self.sent.set(list, compute, param, Arg::Table, handle.ptr) };
                         }
                     }
+                    if let Some(plan) = v2
+                        && !self.inline_views(list, list_ctx, compute, plan, &mut tokens, &mut inputs, uses(ViewGroup::Inline), false)
+                    {
+                        self.scratch.made = made;
+                        return false;
+                    }
                     if let Some(bundle) = &stage.promoted_bundle {
                         let batch = (bundle.entries.len() <= BUNDLE_RECORDS && usize::from(bundle.count) <= BUNDLE_RECORDS)
                             .then(|| inputs.gather(self, list, compute, Some(heap), uses(ViewGroup::BundleSrv))).flatten();
@@ -8477,6 +8485,12 @@ impl State {
                         // SAFETY: an open list; `bundle.count` consecutive slots of the
                         // bound view heap, each a shape-verified live (or null) SRV.
                         unsafe { self.sent.set(list, compute, bundle.param, Arg::Table, handle_ptr) };
+                    }
+                    if let Some(plan) = v2
+                        && !self.inline_views(list, list_ctx, compute, plan, &mut tokens, &mut inputs, &[], true)
+                    {
+                        self.scratch.made = made;
+                        return false;
                     }
                     if !promoted_read_only {
                         inputs.invalidate();
@@ -8626,7 +8640,8 @@ impl State {
                         continue;
                     }
                     if let RootType::Other(kind) = u.root {
-                        if plan.inline.is_some() && crate::pipeline::inline_cs::tagged(u.root) { continue }
+                        if plan.inline.is_some() && (crate::pipeline::inline_cs::tagged(u.root)
+                            || crate::pipeline::inline_v2::tagged(u.root)) { continue }
                         values[u.index as usize] =
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
                         continue;
@@ -8642,7 +8657,9 @@ impl State {
                     };
                 }
                 if let Some(inline) = &plan.inline {
-                    if !compute || !self.inline_compute(list, list_ctx, inline, values, &mut inputs, counting) {
+                    if inline.v2 {
+                        tokens.write(inline, values);
+                    } else if !compute || !self.inline_compute(list, list_ctx, inline, values, &mut inputs, counting) {
                         self.scratch.made = made;
                         return false;
                     }
@@ -8898,6 +8915,7 @@ impl State {
         }
         // Only here: a bind given up on above records no dispatch.
         if counting {
+            inline_bind::bound(p, compute);
             let repeat = self.counted.bound(list_id, p.pso.as_raw() as usize);
             crate::tablefill::add(crate::tablefill::N::ComputeRepeat, u64::from(repeat));
         }
@@ -12563,6 +12581,9 @@ impl State {
                 self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             }
             stood?;
+            if plan.inline.as_ref().is_some_and(|i| i.v2) && crate::cardzones::times() {
+                inline_bind::list(compute, !captured && placed.is_some());
+            }
             if let Some(placed) = placed {
                 starts.push(placed);
             } else {
