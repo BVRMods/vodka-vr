@@ -140,6 +140,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_THIN_TRACE_MS",
     "LARP_PSO_BIND_TRACE_US",
     "LARP_PSO_PREBIND",
+    "LARP_PSO_ACTIVITY",
     "LARP_BG_ECORES",
     "LARP_PIPELINE_BANNER",
     // Scheduling and input switches do not change a PSO (hodenbaer #1201).
@@ -1159,6 +1160,7 @@ mod tests {
         for key in [
             "LARP_INSTANCE_LIST_GUARD", "LARP_RECORD_POOL", "LARP_NR_DIRECT_LEGACY",
             "LARP_LIGHTING_SPLIT", "LARP_P11_SPLIT", "LARP_FRAME_CATCH_UP", "LARP_PSO_FIRST_BIND_LOCK",
+            "LARP_PSO_ACTIVITY",
         ] {
             for spelling in [key.to_owned(), key.replace("LARP_", "Larp_")] {
                 assert!(!affects_blobs(OsStr::new(&spelling)));

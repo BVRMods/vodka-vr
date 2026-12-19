@@ -2526,6 +2526,34 @@ impl ProgressWindow {
     }
 }
 
+/// Shader translation misses alone cannot identify driver work. A cached
+/// load also enters the driver, and a warm skip may never reach it. Sample
+/// cumulative counts on the existing progress thread so even a one-job
+/// burst entirely between ticks remains visible. No per-draw instrumentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SteadyActivity {
+    finished: u64,
+    waiting: u64,
+    making: u64,
+    made_here: u64,
+    loaded: u64,
+    made: u64,
+    skipped: u64,
+    shader_misses: u64,
+}
+
+impl SteadyActivity {
+    fn due(self, last: &mut Option<(Self, Instant)>, now: Instant) -> bool {
+        if let Some((previous, at)) = *last
+            && self == previous && now.duration_since(at) < Duration::from_secs(1)
+        {
+            return false;
+        }
+        *last = Some((self, now));
+        true
+    }
+}
+
 /// Starts the thread that shows the queue's progress across the top of
 /// the picture while pipelines are being made, a bar and "made / of" for
 /// the batch since the queue was last empty, and that ends the hold.
@@ -2539,6 +2567,8 @@ fn progress(baseline: ProgressCounts) {
         let mut shown = None;
         let mut window = ProgressWindow::new(baseline);
         let mut stall = StallWatch::default();
+        let trace_activity = std::env::var_os("LARP_PSO_ACTIVITY").is_some_and(|v| v == "1");
+        let mut last_activity = None;
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let waiting = WAITING.load(Ordering::Relaxed);
@@ -2546,8 +2576,23 @@ fn progress(baseline: ProgressCounts) {
             let made = finished.saturating_sub(batch_from);
             let of = made.saturating_add(waiting);
             // Advance even while hidden so one batch cannot label the next.
-            let text = window.tick(ProgressCounts::sample(), waiting, of, LISTING.load(Ordering::Acquire));
+            let counts = ProgressCounts::sample();
+            let text = window.tick(counts, waiting, of, LISTING.load(Ordering::Acquire));
             let hold = HOLD.load(Ordering::Relaxed);
+            if trace_activity && !hold {
+                let activity = SteadyActivity {
+                    finished, waiting, making: making_now(), made_here: MADE_HERE.load(Ordering::Relaxed),
+                    loaded: counts.loads, made: counts.makes, skipped: counts.passes, shader_misses: counts.misses,
+                };
+                if activity.due(&mut last_activity, Instant::now()) {
+                    tracing::info!(
+                        finished, waiting, making = activity.making, made_here = activity.made_here,
+                        loaded_with_blob = activity.loaded, made_without = activity.made,
+                        skipped_with_blob = activity.skipped, shader_misses = activity.shader_misses,
+                        "pipelines: steady activity (cumulative, waiting and making live)"
+                    );
+                }
+            }
             // Report once per stall, even with the banner hidden.
             stall.check(waiting, finished, Instant::now(), || report_stall(waiting, finished));
             if waiting == 0 {
@@ -4277,6 +4322,28 @@ mod tests {
         assert_eq!(WAITING.load(Ordering::Relaxed), 0);
         assert_eq!(BUSY.load(Ordering::Relaxed), 0);
         assert_eq!(FINISHED.load(Ordering::Relaxed), before + 2);
+    }
+
+    #[test]
+    fn steady_activity_reports_warm_loads_short_jobs_and_idle_heartbeats() {
+        let mut last = None;
+        let start = Instant::now();
+        let mut sample = SteadyActivity {
+            finished: 10, waiting: 0, making: 0, made_here: 0, loaded: 4, made: 0, skipped: 6, shader_misses: 0,
+        };
+        assert!(sample.due(&mut last, start));
+        assert!(!sample.due(&mut last, start + Duration::from_millis(999)));
+        let tick = start + Duration::from_secs(1);
+        assert!(sample.due(&mut last, tick));
+        sample.loaded += 1;
+        assert!(sample.due(&mut last, tick));
+        sample.finished += 1;
+        assert!(sample.due(&mut last, tick));
+        sample.making = 1;
+        assert!(sample.due(&mut last, tick));
+        sample.made += 1;
+        assert!(sample.due(&mut last, tick));
+        assert!(!sample.due(&mut last, tick));
     }
 
     #[test]
