@@ -506,6 +506,57 @@ mod tests {
     }
 
     #[test]
+    fn off_by_default_switches_need_an_explicit_on() {
+        assert!(!default_off(None));
+        for v in ["", "0", "off", "no", "false", "unknown", "2"] {
+            assert!(!default_off(Some(v)), "{v:?}");
+        }
+        for v in ["1", " on ", "TRUE", "\tYes\n"] {
+            assert!(default_off(Some(v)), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn task_yield_checks_cover_the_call_the_claim_and_the_sleep_tail() {
+        let [caller, claim, tail] = &TASK_YIELD_CHECKS;
+        let rel32 = |check: &ByteCheck, at: usize| {
+            let rel = i32::from_le_bytes(check.expected[at..at + 4].try_into().unwrap());
+            (check.rva + at + 4).wrapping_add_signed(rel as isize)
+        };
+        // The call whose return address the `Sleep` hook sees.
+        let call = TASK_YIELD_RETURN - 5 - caller.rva;
+        assert_eq!(caller.expected[call], 0xE8);
+        let callee = rel32(caller, call + 1);
+        assert_eq!(callee, 0x0011_FA20);
+        assert!(caller.rva + caller.expected.len() > TASK_YIELD_RETURN);
+        // The claim is checked from the end of the callee's TLS load to its
+        // `ret`: the flag taken (`je`) goes on to the tail without a call.
+        assert_eq!(claim.rva, callee + TLS_LOAD_LEN);
+        let n = claim.expected.len();
+        assert_eq!(claim.expected[n - 13..n - 7], [0xF0, 0x44, 0x0F, 0xB0, 0x04, 0x11]);
+        assert_eq!(claim.expected[n - 7..n - 5], [0x0F, 0x84]);
+        assert_eq!(rel32(claim, n - 5), tail.rva);
+        assert_eq!(claim.expected[n - 1], 0xC3);
+        // The tail: `Sleep(0)` by a jump through the import slot.
+        assert_eq!(tail.expected[..5], [0x31, 0xC9, 0x48, 0xFF, 0x25]);
+        assert_eq!(rel32(tail, 5), 0x0679_3B98);
+
+        // Any changed byte leaves the title's yield alone.
+        for check in &TASK_YIELD_CHECKS {
+            let local = ByteCheck { rva: 0, ..*check };
+            let mut image = check.expected.to_vec();
+            // SAFETY: the fixture maps the entire range at offset zero.
+            let verify = |bytes: &[u8]| unsafe { verify_byte_checks(bytes.as_ptr() as usize, &[local]) };
+            verify(&image).unwrap();
+            for i in 0..image.len() {
+                image[i] ^= 1;
+                assert!(verify(&image).unwrap_err().contains(check.name));
+                image[i] ^= 1;
+            }
+        }
+    }
+
+    #[test]
     fn mirror_checks_reject_changed_helpers_and_caller_bytes() {
         let before = LIGHT_2WAY_TARGET_CHECKS.iter().find(|c| c.rva == 0x025E_851B).unwrap();
         let after = LIGHT_2WAY_TARGET_CHECKS.iter().find(|c| c.rva == 0x025E_8533).unwrap();
@@ -2262,6 +2313,54 @@ const P11_TARGET_CHECKS: [ByteCheck; 7] = [
     },
 ];
 
+// The recording task's `Sleep(0)` (`LARP_SUBRENDER_SKIP_YIELD`). A phase
+// function (`0x986af0`) begins with `call 0x11fa20(1)`, which stores the
+// index in the thread's TLS block, claims byte 1 of a flag table with
+// `lock cmpxchg` and, when it took the flag, tail-jumps to `0x4fb0e90`:
+// `xor ecx, ecx; jmp [Sleep]`. The worker that takes the flag so gives up
+// its time slice in the middle of a recording task, while the render thread
+// waits for that task. With the switch that one `Sleep(0)` returns at once
+// (`larp_hle::modules::waits`): it is known by its return address and
+// honoured only inside `lpt_exec_task`. The TLS store, the claim and the
+// phase run as the title wrote them.
+
+/// Where that `Sleep(0)` returns: the instruction after
+/// `0x986afe: call 0x11fa20`, reached through two tail jumps.
+const TASK_YIELD_RETURN: usize = 0x0098_6B03;
+const TASK_YIELD_CHECKS: [ByteCheck; 3] = [
+    // push rsi; push rdi; sub rsp, 0x28; mov rsi, rcx; mov ecx, 1;
+    // call 0x11fa20; mov edx, [rsi + 8]; mov rcx, rsi; mov r8b, 1
+    ByteCheck {
+        name: "task yield caller",
+        rva: 0x0098_6AF0,
+        expected: &[
+            0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCE, 0xB9, 0x01, 0x00, 0x00, 0x00,
+            0xE8, 0x1D, 0x8F, 0x79, 0xFF, 0x8B, 0x56, 0x08, 0x48, 0x89, 0xF1, 0x41, 0xB0, 0x01,
+        ],
+    },
+    // `0x11fa20` after its TLS array load (9 bytes, which `larp_loader::tls`
+    // rewrites when the image's TLS index is not 0):
+    // lea rdx, [rip + 0x987a6ec]; mov r8b, 1; mov rax, [rax];
+    // mov [rax + 0xff0], ecx; mov ecx, ecx; xor eax, eax;
+    // lock cmpxchg [rcx + rdx], r8b; je 0x4fb0e90; ret
+    ByteCheck {
+        name: "task yield flag claim",
+        rva: 0x0011_FA29,
+        expected: &[
+            0x48, 0x8D, 0x15, 0xEC, 0xA6, 0x87, 0x09, 0x41, 0xB0, 0x01, 0x48, 0x8B, 0x00, 0x89, 0x88, 0xF0, 0x0F, 0x00,
+            0x00, 0x89, 0xC9, 0x31, 0xC0, 0xF0, 0x44, 0x0F, 0xB0, 0x04, 0x11, 0x0F, 0x84, 0x44, 0x14, 0xE9, 0x04, 0xC3,
+        ],
+    },
+    // xor ecx, ecx; jmp [rip + 0x17e2cff]: the import slot of `Sleep` (`0x6793b98`).
+    ByteCheck {
+        name: "task yield sleep",
+        rva: 0x04FB_0E90,
+        expected: &[0x31, 0xC9, 0x48, 0xFF, 0x25, 0xFF, 0x2C, 0x7E, 0x01],
+    },
+];
+/// The checks passed and `waits` has the place: `lpt_exec_task` marks its scope.
+static SKIP_YIELD_ARMED: AtomicBool = AtomicBool::new(false);
+
 /// Subrender worker-queue scheduling mode (`LARP_SUBRENDER_LPT`):
 /// - `Off`: passthrough FIFO (baseline).
 /// - `TopN(n)`: hoist the `n` heaviest ready phases to the front of the
@@ -3233,6 +3332,18 @@ fn lighting_boost_enabled() -> bool {
 
 fn default_on(value: Option<&str>) -> bool {
     !value.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|s| v.trim().eq_ignore_ascii_case(s)))
+}
+
+/// For a switch that is off unless asked for.
+fn default_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|s| v.trim().eq_ignore_ascii_case(s)))
+}
+
+/// `LARP_SUBRENDER_SKIP_YIELD` (off unless `1`): the `Sleep(0)` at
+/// [`TASK_YIELD_RETURN`] returns at once inside a recording task.
+fn subrender_skip_yield_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| default_off(std::env::var("LARP_SUBRENDER_SKIP_YIELD").ok().as_deref()))
 }
 
 fn lighting_split_enabled() -> bool {
@@ -4912,7 +5023,11 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
 
     // SAFETY: `base + 0x43c4370` is `subrender_exec_task`.
     let exec: extern "system" fn(usize, usize, usize) -> u64 = unsafe { std::mem::transmute(base + 0x43C_4370) };
-    let res = exec(task, gctx, async_ctx);
+    let res = {
+        // The scope in which `waits` skips the task's `Sleep(0)`.
+        let _task = SKIP_YIELD_ARMED.load(Ordering::Relaxed).then(larp_hle::modules::waits::RecordingTask::enter);
+        exec(task, gctx, async_ctx)
+    };
 
     let dt = if t0 != 0 { light_prof_now_us().saturating_sub(t0) } else { 0 };
     if track_ema
@@ -5016,7 +5131,14 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
     let want_p11_split = p11_split_enabled();
     let want_light_boost = lighting_boost_enabled();
     let want_rt_boost = rt_phase_boost_enabled();
-    let want_exec = want_lpt || want_light_split || want_p11_split || want_light_boost || want_rt_boost || lighting_prof_enabled();
+    let want_skip_yield = subrender_skip_yield_enabled();
+    let want_exec = want_lpt
+        || want_light_split
+        || want_p11_split
+        || want_light_boost
+        || want_rt_boost
+        || want_skip_yield
+        || lighting_prof_enabled();
     if !want_exec {
         tracing::info!("subrender LPT/splits: all features disabled by environment");
         return;
@@ -5197,9 +5319,27 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
             }
         }
 
+        // 6. The recording task's `Sleep(0)`. The exec wrapper marks the
+        //    task's scope, so without it nothing is armed.
+        if want_skip_yield && exec_ok {
+            match verify_byte_checks(base, &TASK_YIELD_CHECKS) {
+                Ok(()) => {
+                    larp_hle::modules::waits::skip_task_yield_at(TASK_YIELD_RETURN);
+                    SKIP_YIELD_ARMED.store(true, Ordering::Release);
+                    tracing::info!(
+                        "subrender yield skip: Sleep(0) at title+{TASK_YIELD_RETURN:#x} returns at once inside recording tasks (LARP_SUBRENDER_SKIP_YIELD)"
+                    );
+                }
+                Err(e) => tracing::warn!("subrender yield skip: not armed, the title's Sleep(0) stays: {e}"),
+            }
+        } else if want_skip_yield {
+            tracing::warn!("subrender yield skip: exec hook missing, the title's Sleep(0) stays");
+        }
+
         tracing::info!(
-            "subrender LPT: mode={mode:?} wave_lpt={lpt_wave_ok} dyn_pop={} workers={threads} lighting_boost={want_light_boost} rt_p78_boost={want_rt_boost}",
+            "subrender LPT: mode={mode:?} wave_lpt={lpt_wave_ok} dyn_pop={} workers={threads} lighting_boost={want_light_boost} rt_p78_boost={want_rt_boost} skip_yield={}",
             CREDIT_HOOKS_READY.load(Ordering::Relaxed) && lpt_dynamic_pop_enabled(),
+            SKIP_YIELD_ARMED.load(Ordering::Relaxed),
         );
     }
 }
