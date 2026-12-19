@@ -165,8 +165,9 @@
 //! reserve, which the next textures take. With the use past the target
 //! from other pools that asks for more free space than the reserve, down
 //! to nothing kept: a heap all of whose textures went is given back to the
-//! system by the allocator. The measure is the heaps' free space and not
-//! the system's figure alone, because a dropped texture's piece goes back
+//! system by the allocator. Below 15 GiB, holes in partly occupied heaps
+//! receive no credit by default: DXGI still counts the entire allocation.
+//! Larger cards credit free space because a dropped texture's piece goes back
 //! to its heap and the heap stays while a texture is in it: the memory in
 //! use does not fall at once, and dropping while it is above a limit
 //! emptied the store (in a driven run with a limit of 15 GB, 3.4 GB of kept
@@ -2800,14 +2801,22 @@ impl Store {
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
-        if asked == 0 {
+        if going >= asked || self.kept.is_empty() {
             return;
         }
-        let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
+        static CREDIT: OnceLock<Option<String>> = OnceLock::new();
+        let setting = CREDIT.get_or_init(|| std::env::var("LARP_KEPT_HOLES_CREDIT").ok());
+        let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
+        let holes = if credits_holes(dedicated, setting.as_deref()) {
+            let Some([heaps, taken]) = crate::texheap::bytes() else { return };
+            heaps.saturating_sub(taken)
+        } else {
+            0
+        };
+        let mut short = kept_deficit(asked, going, holes);
+        while short > 0 {
             let Some(bytes) = self.drop_oldest(frame) else { break };
-            free += bytes;
+            short = short.saturating_sub(bytes);
         }
     }
 
@@ -2859,6 +2868,21 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
     }
+}
+
+/// Adapted from larp-more-better v0.7.0 via recompdev/tequila f4227ff
+/// (GPL-3.0-or-later). Keep legacy credit on 16 GB cards, which can
+/// report slightly under 16 GiB, and when physical memory is unknown.
+fn credits_holes(dedicated: u64, setting: Option<&str>) -> bool {
+    match setting.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => dedicated == 0 || dedicated >= 15 << 30,
+    }
+}
+
+fn kept_deficit(asked: u64, going: u64, holes: u64) -> u64 {
+    asked.saturating_sub(going).saturating_sub(holes)
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
@@ -5122,7 +5146,10 @@ mod row_tests {
 
 #[cfg(test)]
 mod kept_limit_tests {
-    use super::{AtomicU64, CompactionMode, Mips, Relaxed, RwLock, compaction_mode, compaction_pressure, kept_limit, try_trim};
+    use super::{
+        AtomicU64, CompactionMode, Mips, Relaxed, RwLock, compaction_mode, compaction_pressure, credits_holes,
+        kept_deficit, kept_limit, try_trim,
+    };
     use crate::cardmem::{Figures, compaction_threshold_for};
 
     #[test]
@@ -5195,6 +5222,27 @@ mod kept_limit_tests {
         let over = scan(f.target() + 1, false).unwrap();
         assert!(over);
         assert!(crate::texheap::compaction_wanted(40 * B, 37 * B, B, over));
+    }
+
+    #[test]
+    fn kept_deficit_saturates_and_counts_retiring_bytes_on_all_cards() {
+        assert_eq!(kept_deficit(64, 0, 0), 64);
+        assert_eq!(kept_deficit(64, 16, 0), 48);
+        assert_eq!(kept_deficit(64, 16, 48), 0);
+        assert_eq!(kept_deficit(64, u64::MAX, 1), 0);
+    }
+
+    #[test]
+    fn kept_holes_credit_follows_physical_vram_and_explicit_overrides() {
+        let threshold = 15 << 30;
+        for (size, credit) in [(0, true), (8 << 30, false), (12 << 30, false),
+            (threshold - 1, false), (threshold, true), (16 << 30, true)]
+        {
+            assert_eq!(credits_holes(size, None), credit);
+            assert_eq!(credits_holes(size, Some("auto")), credit);
+            assert!(credits_holes(size, Some(" 1 ")));
+            assert!(!credits_holes(size, Some("0")));
+        }
     }
 
     #[test]

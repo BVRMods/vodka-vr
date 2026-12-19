@@ -79,6 +79,8 @@ Texture2D<float4> rough_in : register(t2);
 Texture2D<float4> specular_in : register(t3);
 Texture2D<float> hit_in : register(t4);
 Texture2D<float4> color_in : register(t5);
+Texture2D<float> reactive_in : register(t6);
+Texture2D<float> transparency_in : register(t7);
 RWTexture2D<float4> albedo_out : register(u0);
 RWTexture2D<float4> specular_out : register(u1);
 RWTexture2D<float4> normals_out : register(u2);
@@ -132,7 +134,14 @@ void main(uint3 id : SV_DispatchThreadID) {
         float3 c = color_in[id.xy].rgb;
         float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
         float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
-        reactive_out[id.xy] = saturate((luma - 4.0) / 12.0) * 0.85;
+        float bias = saturate((luma - 4.0) / 12.0) * 0.85;
+        if ((flags & 4u) != 0u) {
+            bias = max(bias, saturate(reactive_in[id.xy]));
+        }
+        if ((flags & 8u) != 0u) {
+            bias = max(bias, saturate(transparency_in[id.xy]));
+        }
+        reactive_out[id.xy] = bias;
     }
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
@@ -156,7 +165,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
 #if SPECULAR == 2
     float3 x2 = specular * specular;
-    specular = x2 * (2.0 - x2);
+    // Match the title's F0 decode in f0c91b4d2578f5bf (#4265).
+    specular = x2 * (2.0 - specular);
 #endif
     float n_dot_v = nov;
     if (camera != 0) {
@@ -175,8 +185,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 
 /// The 32-bit root constants at `b0`.
 const CONSTANTS: u32 = 16;
-/// The table's shader resource views, `t0..t5`, from its start.
-const SRVS: u32 = 6;
+/// The table's shader resource views, `t0..t7`, from its start.
+const SRVS: u32 = 8;
 /// The table's unordered access views, `u0..u4`, after the SRVs.
 const UAVS: u32 = 5;
 
@@ -273,8 +283,8 @@ pub(super) fn view_format(input: &Input<'_>) -> DXGI_FORMAT {
     if super::typeless(own.0 as u32) { DXGI_FORMAT(input.view_format as i32) } else { own }
 }
 
-/// The views of one conversion: the six inputs' and the five outputs'.
-const VIEWS: u32 = 11;
+/// A ring slot holds the entire descriptor table.
+const VIEWS: u32 = SRVS + UAVS;
 /// The slots of views the ring starts with: a slot is taken each
 /// conversion and free again once the list that named it has run, so a
 /// slot per frame the card may still be on, with room to spare.
@@ -529,6 +539,7 @@ fn make_views(
     inputs: &[Input<'_>; 4],
     hit: Option<&ID3D12Resource>,
     color: Option<&ID3D12Resource>,
+    masks: &crate::dlss::RrMasks,
     outputs: &[Option<&ID3D12Resource>; 5],
 ) -> D3D12_GPU_DESCRIPTOR_HANDLE {
     let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -550,6 +561,10 @@ fn make_views(
         device.CreateShaderResourceView(hit, Some(&srv(hit_format)), at(4));
         let color_format = color.map_or(FORMAT, |c| c.GetDesc().Format);
         device.CreateShaderResourceView(color, Some(&srv(color_format)), at(5));
+        for (i, mask) in masks.iter().enumerate() {
+            let (resource, format) = mask.as_ref().map_or((None, REACTIVE_FORMAT), |(r, f)| (Some(r), *f));
+            device.CreateShaderResourceView(resource, Some(&srv(format)), at(6 + i));
+        }
         for (i, (output, guide)) in outputs.iter().zip(GUIDES).enumerate() {
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: guide.format(),
@@ -565,9 +580,12 @@ fn make_views(
 /// The outputs in the order of the shader's `u0..u4`.
 const GUIDES: [Guide; 5] = [Guide::Albedo, Guide::Specular, Guide::Normals, Guide::Hit, Guide::Reactive];
 
-fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: bool) -> [u32; CONSTANTS as usize] {
+fn constants(
+    render: [u32; 2], view: Option<super::View>, hit: bool, reactive: bool, masks: [bool; 2],
+) -> [u32; CONSTANTS as usize] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
-    let flags = u32::from(hit) | (u32::from(reactive) << 1);
+    let flags = u32::from(hit) | (u32::from(reactive) << 1)
+        | (u32::from(reactive && masks[0]) << 2) | (u32::from(reactive && masks[1]) << 3);
     let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, flags];
     if let Some(v) = camera {
         for (row, axis) in v.view_to_world.iter().take(3).enumerate() {
@@ -600,8 +618,12 @@ pub(super) fn record(
     let present = [Some(&outputs.albedo), Some(&outputs.specular), Some(&outputs.normals), outputs.hit.as_ref(), outputs.reactive.as_ref()];
     let (heap, slot) =
         views_slot(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
-    let table = make_views(&host.device, &heap, slot, inputs, hit, color, &present);
-    let words = constants(render, view, hit.is_some(), color.is_some());
+    let masks = crate::dlss::take_rr_masks();
+    let table = make_views(&host.device, &heap, slot, inputs, hit, color, &masks, &present);
+    let words = constants(render, view, hit.is_some(), color.is_some(), masks.each_ref().map(Option::is_some));
+    for (texture, _) in masks.iter().flatten() {
+        list.keep(texture);
+    }
     for tex in present.iter().flatten() {
         list.keep(*tex);
     }
@@ -609,6 +631,8 @@ pub(super) fn record(
 
     let (to_uav, to_srv) = barriers_for(&present);
     list.note_gpu_work();
+    // Drain the title masks' transitions before this pass reads them.
+    list.flush_pending_barriers();
     record_textures(&list.list, &to_uav);
     // SAFETY: open command list, the ring's shader-visible heap & compiled root signature/PSO.
     unsafe {
@@ -697,6 +721,17 @@ mod tests {
     }
 
     #[test]
+    fn mask_combine_uses_independent_inputs_only_with_a_reactive_output() {
+        for (masks, flags) in [([false, false], 2), ([true, false], 6), ([false, true], 10), ([true, true], 14)] {
+            assert_eq!(constants([1280, 720], None, false, true, masks)[15], flags);
+            assert_eq!(constants([1280, 720], None, true, false, masks)[15], 1);
+        }
+        assert!(block_after("if ((flags & 4u) != 0u) {").contains("reactive_in[id.xy]"));
+        assert!(block_after("if ((flags & 8u) != 0u) {").contains("transparency_in[id.xy]"));
+        assert!(SOURCE.contains("specular = x2 * (2.0 - specular);"));
+    }
+
+    #[test]
     fn oct24_extracts_x_from_low_12_bits_and_y_from_high_12_bits() {
         assert!(SOURCE.contains("float2((float)(p & 0xfff), (float)((p >> 12) & 0xfff))"));
         let decode = |gba: [u8; 3]| -> [f32; 3] {
@@ -729,18 +764,18 @@ mod tests {
     }
 
     #[test]
-    fn ring_holds_eleven_views_a_slot() {
-        assert_eq!(VIEWS, 11);
-        assert_eq!(ring_descriptors(RING_SLOTS), 11 * RING_SLOTS as u32);
-        assert_eq!(ring_descriptors(2 * RING_SLOTS), 22 * RING_SLOTS as u32);
+    fn ring_holds_thirteen_views_a_slot() {
+        assert_eq!(VIEWS, 13);
+        assert_eq!(ring_descriptors(RING_SLOTS), 13 * RING_SLOTS as u32);
+        assert_eq!(ring_descriptors(2 * RING_SLOTS), 26 * RING_SLOTS as u32);
     }
 
     #[test]
     fn a_slot_starts_a_whole_slot_of_views_after_the_one_before() {
         let step = 32;
         assert_eq!(slot_offset(0, step), 0);
-        assert_eq!(slot_offset(1, step), 11 * 32);
-        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 11 * 32);
+        assert_eq!(slot_offset(1, step), 13 * 32);
+        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 13 * 32);
     }
 
     #[test]
