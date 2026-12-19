@@ -554,6 +554,208 @@ impl CopyBatch {
     }
 }
 
+/// `LARP_PRELUDE_UPLOADS` (on unless `0`, `off`, `false` or `no`): the small
+/// uploads ahead of a submission's lists are recorded on the graphics queue,
+/// in the submission's own `ExecuteCommandLists` call ([`UploadPrelude`]).
+/// Off, every upload goes to the copy queue, as before.
+fn prelude_uploads_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| prelude_uploads_setting(std::env::var("LARP_PRELUDE_UPLOADS").ok().as_deref()))
+}
+
+fn prelude_uploads_setting(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+}
+
+/// Where one drain of uploads goes ([`upload_route`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UploadRoute {
+    /// A list at the front of the submission's own call ([`UploadPrelude`]).
+    Prelude,
+    /// The copy queue ([`CopyBatch`]), which every host queue goes behind.
+    CopyQueue,
+}
+
+/// The route of a drain of `bytes` of `class`.
+///
+/// `prelude`: `None` where the submission has no helper lists in its own
+/// call (the compute queue's, a present's own, the timing run); else whether
+/// it holds uploads it has not sent yet. `plain`: every destination is a
+/// committed or placed buffer in a default heap ([`plain_buffer`]).
+///
+/// The copy queue keeps what it is good at and what must not move:
+/// - pieces, whose destinations are reserved buffers mapped in tiles;
+/// - a drain of [`EARLY_COPY_BYTES`] or more, which is real transfer the
+///   copy engine does beside the graphics queue's work. Not once the
+///   prelude holds uploads: the drain may write bytes one of them wrote,
+///   and the copy queue would run it first;
+/// - a destination that is not plain. A tiled one stays under its vendor's
+///   order of mappings and copies ([`Host::tiles_send`]), and one in memory
+///   the CPU maps is not known to take the state change that the lists
+///   behind the prelude need.
+fn upload_route(on: bool, prelude: Option<bool>, class: CopyClass, bytes: u64, plain: bool) -> UploadRoute {
+    let Some(holds) = prelude.filter(|_| on) else {
+        return UploadRoute::CopyQueue;
+    };
+    if class == CopyClass::Pieces || !plain || (bytes >= EARLY_COPY_BYTES && !holds) {
+        return UploadRoute::CopyQueue;
+    }
+    UploadRoute::Prelude
+}
+
+/// Whether `buffer` is a committed or placed buffer in a default heap: one
+/// whose copies the graphics queue can take in a prelude list and hand to
+/// the lists behind it in the common state. Not a reserved buffer (the
+/// query fails for it) and not one in memory the CPU maps.
+fn plain_buffer(buffer: &ID3D12Resource) -> bool {
+    let mut heap = D3D12_HEAP_PROPERTIES::default();
+    // SAFETY: a plain query of a live resource.
+    unsafe { buffer.GetHeapProperties(Some(&mut heap), None) }.is_ok() && heap.Type == D3D12_HEAP_TYPE_DEFAULT
+}
+
+/// Uploads recorded on the graphics queue for the front of a submission's
+/// own `ExecuteCommandLists` call, in place of a list on the copy queue.
+///
+/// Each submission that had uploads closed a copy list, sent it in a call
+/// of its own, signalled the copy queue's fence and put a wait for it on
+/// its own queue: 13.7 copy-queue calls a frame for 10.6 submissions in
+/// one capture, about 25 small copies each, most of whose time on the copy
+/// engine the graphics queue spent waiting. Recorded here, the same copies
+/// run first in the call the submission makes anyway.
+///
+/// What holds as on the copy queue:
+/// - A drain's copies write disjoint bytes ([`copy_stream::prepare`]).
+/// - Drains share a list while their destinations stay apart; one that
+///   writes bytes an earlier one wrote starts the next list, so the two
+///   are never copies of one list ([`CopyBatch::heap`] likewise).
+/// - The lists go ahead of every other list of the call
+///   ([`Host::close_prelude_uploads`]): a texture copy or a card copy that
+///   reads one of these buffers sees every upload of the submission, as it
+///   did, whichever was taken first.
+///
+/// What is new: a destination's first copy promotes it from the common
+/// state to the copy state, where it would stay to the end of the call.
+/// So each drain ends by moving its destinations back (`finish`), as the
+/// readback objects' list does ([`Host::readback_up_send`]), and the lists
+/// behind promote them again for what they read.
+struct UploadPrelude<L = Small> {
+    open: Option<L>,
+    /// Lists ended at a drain that met their bytes, oldest first.
+    ended: Vec<L>,
+    /// Where the open list's copies write.
+    written: copy_stream::Written,
+    counts: [u64; 2 * COPY_CLASSES],
+}
+
+impl<L> Default for UploadPrelude<L> {
+    fn default() -> Self {
+        Self { open: None, ended: Vec::new(), written: copy_stream::Written::default(), counts: [0; 2 * COPY_CLASSES] }
+    }
+}
+
+impl<L> UploadPrelude<L> {
+    /// Whether it holds a list not taken yet ([`UploadPrelude::take`]).
+    fn holds(&self) -> bool {
+        self.open.is_some() || !self.ended.is_empty()
+    }
+
+    /// Records one drain of `n` uploads. `emit` records a copy (upload,
+    /// destination offset, source offset, length) and says the class to
+    /// count it under, if any. `finish` ends the drain: it gets one upload
+    /// per destination that was written.
+    fn record_with(
+        &mut self,
+        n: usize,
+        upload: impl Fn(usize) -> copy_stream::Upload,
+        open: impl FnOnce() -> L,
+        mut emit: impl FnMut(&mut L, usize, u64, u64, u64) -> Option<CopyClass>,
+        finish: impl FnOnce(&mut L, &[usize]),
+    ) {
+        let plan = copy_stream::prepare(n, &upload);
+        if plan.is_empty() {
+            return;
+        }
+        if self.written.meets(n, &upload) {
+            self.end_list();
+        }
+        let list = self.open.get_or_insert_with(open);
+        // (destination, upload): a drain names few destinations, in runs.
+        let mut written: smallvec::SmallVec<[(usize, usize); 8]> = smallvec::SmallVec::new();
+        crate::submitzones::host(|| {
+            plan.emit(&upload, |index, at, offset, len| {
+                if let Some(class) = emit(list, index, at, offset, len) {
+                    self.counts[2 * class as usize] += 1;
+                    self.counts[2 * class as usize + 1] += len;
+                }
+                let to = upload(index).to;
+                if written.last().is_none_or(|&(last, _)| last != to) {
+                    written.push((to, index));
+                }
+            });
+            written.sort_unstable();
+            written.dedup_by_key(|w| w.0);
+            let uploads: smallvec::SmallVec<[usize; 8]> = written.iter().map(|w| w.1).collect();
+            finish(list, &uploads);
+        });
+        self.written.add(n, &upload);
+    }
+
+    fn end_list(&mut self) {
+        self.ended.extend(self.open.take());
+        self.written.clear();
+    }
+
+    /// The lists in the order they run, and what they hold per
+    /// [`CopyClass`] (copies, bytes). Holds nothing afterwards.
+    fn take(&mut self) -> (Vec<L>, [u64; 2 * COPY_CLASSES]) {
+        self.end_list();
+        (std::mem::take(&mut self.ended), std::mem::take(&mut self.counts))
+    }
+}
+
+/// The graphics fence value behind the prelude uploads sent last, and the
+/// value the copy queue was told to wait for.
+///
+/// A buffer the prelude wrote may be written next by the copy queue: by a
+/// drain too large for the prelude, or for a submission with no prelude.
+/// The copy queue runs beside the graphics queue, so its newer bytes could
+/// land first and be overwritten by the older upload. It waits for this
+/// mark first ([`Host::copies_behind_uploads`]), as it does for a heap
+/// scatter ([`HeapScatter::before_heap_copy`]). The other direction needs
+/// nothing new: every submission goes behind the copy queue's work
+/// ([`Host::behind_copies`]).
+struct UploadMark {
+    sent: AtomicU64,
+    waited: AtomicU64,
+}
+
+impl UploadMark {
+    const fn new() -> Self {
+        Self { sent: AtomicU64::new(0), waited: AtomicU64::new(0) }
+    }
+
+    fn sent(&self, graphics_mark: u64) {
+        self.sent.fetch_max(graphics_mark, Ordering::Release);
+    }
+
+    /// Whether a mark was sent that the copy queue was not put behind yet.
+    fn unwaited(&self) -> bool {
+        self.sent.load(Ordering::Acquire) > self.waited.load(Ordering::Relaxed)
+    }
+
+    /// Under the submission lock: `wait` for the mark sent last, unless the
+    /// copy queue waits for it already or `completed` has reached it.
+    fn wait(&self, completed: impl FnOnce() -> u64, wait: impl FnOnce(u64)) {
+        wait_for_scatter(&self.waited, self.sent.load(Ordering::Acquire), completed, wait);
+    }
+}
+
+static PRELUDE_UPLOADS: UploadMark = UploadMark::new();
+
+/// Since the last frame line: per [`CopyClass`], the copies recorded in
+/// preludes and their bytes; then the prelude lists that held them.
+static PRELUDE_UPLOAD_COUNTS: [AtomicU64; 2 * COPY_CLASSES + 1] = [const { AtomicU64::new(0) }; 2 * COPY_CLASSES + 1];
+
 /// One upload's surviving destination bytes, `[from, to)`.
 #[derive(Clone, Copy)]
 struct CopySpan {
@@ -761,6 +963,222 @@ mod copy_span_tests {
     }
 }
 
+#[cfg(test)]
+mod prelude_upload_tests {
+    use super::{
+        CopyClass, EARLY_COPY_BYTES, UploadMark, UploadPrelude, UploadRoute, copy_stream, prelude_uploads_setting,
+        upload_route, uploads_first,
+    };
+    use std::cell::Cell;
+
+    const UPLOADS: [CopyClass; 3] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken];
+    const SIZES: [u64; 6] = [0, 1, 4096, EARLY_COPY_BYTES - 1, EARLY_COPY_BYTES, u64::MAX];
+
+    #[test]
+    fn small_uploads_to_plain_buffers_take_the_prelude() {
+        for class in UPLOADS {
+            for bytes in [0, 1, 4096, EARLY_COPY_BYTES - 1] {
+                for holds in [false, true] {
+                    assert_eq!(upload_route(true, Some(holds), class, bytes, true), UploadRoute::Prelude, "{bytes}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_drain_of_2_mib_or_more_keeps_the_copy_queue() {
+        assert_eq!(EARLY_COPY_BYTES, 2 << 20);
+        for class in UPLOADS {
+            assert_eq!(upload_route(true, Some(false), class, (2 << 20) - 1, true), UploadRoute::Prelude);
+            for bytes in [2 << 20, (2 << 20) + 1, 64 << 20, u64::MAX] {
+                assert_eq!(upload_route(true, Some(false), class, bytes, true), UploadRoute::CopyQueue, "{bytes}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_bulk_drain_follows_uploads_the_prelude_still_holds() {
+        // The copy queue would run it ahead of the older bytes it may overwrite.
+        for class in UPLOADS {
+            assert_eq!(upload_route(true, Some(true), class, 64 << 20, true), UploadRoute::Prelude);
+            assert_eq!(upload_route(true, Some(true), class, 64 << 20, false), UploadRoute::CopyQueue);
+        }
+        assert_eq!(upload_route(true, Some(true), CopyClass::Pieces, 64 << 20, true), UploadRoute::CopyQueue);
+    }
+
+    #[test]
+    fn geometry_pieces_keep_the_copy_queue() {
+        for bytes in SIZES {
+            for holds in [false, true] {
+                for plain in [false, true] {
+                    let route = upload_route(true, Some(holds), CopyClass::Pieces, bytes, plain);
+                    assert_eq!(route, UploadRoute::CopyQueue, "{bytes} {holds} {plain}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tiled_and_cpu_mapped_destinations_keep_the_copy_queue() {
+        // Whatever the vendor's order of mappings and copies is: a reserved
+        // buffer never reaches a prelude list.
+        for class in UPLOADS {
+            for bytes in SIZES {
+                for holds in [false, true] {
+                    assert_eq!(upload_route(true, Some(holds), class, bytes, false), UploadRoute::CopyQueue);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_submission_without_a_prelude_keeps_the_copy_queue() {
+        for class in UPLOADS {
+            for bytes in SIZES {
+                assert_eq!(upload_route(true, None, class, bytes, true), UploadRoute::CopyQueue);
+            }
+        }
+    }
+
+    #[test]
+    fn larp_prelude_uploads_0_restores_the_copy_queue() {
+        for value in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("2")] {
+            assert!(prelude_uploads_setting(value), "{value:?}");
+        }
+        for value in ["0", " 0 ", "off", "OFF", "false", "False", "no"] {
+            assert!(!prelude_uploads_setting(Some(value)), "{value}");
+        }
+        for class in [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces] {
+            for bytes in SIZES {
+                for prelude in [None, Some(false), Some(true)] {
+                    for plain in [false, true] {
+                        assert_eq!(upload_route(false, prelude, class, bytes, plain), UploadRoute::CopyQueue);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A recorded list: a copy is (destination, upload, offset, length), the
+    /// end of a drain's writes to a destination (destination, `DONE`, 0, 0).
+    type List = Vec<(usize, usize, u64, u64)>;
+    const DONE: usize = usize::MAX;
+
+    fn drain(
+        prelude: &mut UploadPrelude<List>,
+        opens: &Cell<usize>,
+        class: Option<CopyClass>,
+        spans: &[(usize, u64, u64)],
+    ) {
+        prelude.record_with(
+            spans.len(),
+            |i| copy_stream::Upload { to: spans[i].0, from: 100 + i, at: spans[i].1, offset: 0, len: spans[i].2, class: 0 },
+            || {
+                opens.set(opens.get() + 1);
+                Vec::new()
+            },
+            |list, i, at, _, len| {
+                list.push((spans[i].0, i, at, len));
+                class
+            },
+            |list, written| list.extend(written.iter().map(|&i| (spans[i].0, DONE, 0, 0))),
+        );
+    }
+
+    #[test]
+    fn drains_share_one_prelude_list_until_one_meets_earlier_bytes() {
+        let mut prelude = UploadPrelude::default();
+        let opens = Cell::new(0);
+        drain(&mut prelude, &opens, Some(CopyClass::Heap), &[]);
+        assert!(!prelude.holds());
+        assert_eq!(opens.get(), 0);
+        drain(&mut prelude, &opens, Some(CopyClass::Heap), &[(1, 0, 16), (1, 32, 16)]);
+        drain(&mut prelude, &opens, Some(CopyClass::Object), &[(2, 0, 8)]);
+        // Touching what was written is not meeting it.
+        drain(&mut prelude, &opens, Some(CopyClass::Heap), &[(1, 16, 8)]);
+        assert_eq!(opens.get(), 1);
+        assert!(prelude.holds());
+        // These bytes were written by the first drain: the next list.
+        drain(&mut prelude, &opens, Some(CopyClass::Heap), &[(1, 40, 4)]);
+        assert_eq!(opens.get(), 2);
+        // And what the first list wrote no longer counts against the second.
+        drain(&mut prelude, &opens, Some(CopyClass::Taken), &[(1, 0, 4)]);
+        assert_eq!(opens.get(), 2);
+        let (lists, counts) = prelude.take();
+        assert_eq!(lists, [
+            vec![(1, 0, 0, 16), (1, 1, 32, 16), (1, DONE, 0, 0), (2, 0, 0, 8), (2, DONE, 0, 0), (1, 0, 16, 8), (1, DONE, 0, 0)],
+            vec![(1, 0, 40, 4), (1, DONE, 0, 0), (1, 0, 0, 4), (1, DONE, 0, 0)],
+        ]);
+        assert_eq!(counts, [4, 44, 1, 8, 1, 4, 0, 0]);
+        assert!(!prelude.holds());
+        assert_eq!(prelude.take(), (Vec::new(), [0; 8]));
+    }
+
+    #[test]
+    fn a_drain_returns_each_destination_it_wrote_once_behind_its_copies() {
+        let mut prelude = UploadPrelude::default();
+        let opens = Cell::new(0);
+        // Out of order, one destination twice over the same bytes (the last
+        // upload wins), and an upload of nothing to a destination of its own.
+        drain(&mut prelude, &opens, Some(CopyClass::Object), &[(5, 0, 4), (6, 0, 4), (5, 8, 4), (5, 0, 4), (7, 0, 0)]);
+        let (lists, counts) = prelude.take();
+        let [list] = lists.try_into().unwrap();
+        let (mut copies, ends): (List, List) = list.iter().partition(|entry| entry.1 != DONE);
+        copies.sort_unstable();
+        assert_eq!(copies, [(5, 2, 8, 4), (5, 3, 0, 4), (6, 1, 0, 4)]);
+        assert_eq!(ends, [(5, DONE, 0, 0), (6, DONE, 0, 0)]);
+        // Every return follows every copy.
+        assert!(list[..3].iter().all(|entry| entry.1 != DONE));
+        assert_eq!(counts, [0, 0, 3, 12, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_slot_clear_and_the_upload_into_the_slot_run_in_that_order_in_lists_of_their_own() {
+        let mut prelude = UploadPrelude::default();
+        let opens = Cell::new(0);
+        drain(&mut prelude, &opens, None, &[(9, 0, 64), (8, 0, 64)]);
+        drain(&mut prelude, &opens, Some(CopyClass::Object), &[(9, 0, 16)]);
+        let (lists, counts) = prelude.take();
+        assert_eq!(lists.len(), 2);
+        assert!(lists[0].contains(&(9, 0, 0, 64)) && lists[0].contains(&(9, DONE, 0, 0)));
+        assert_eq!(lists[1], [(9, 0, 0, 16), (9, DONE, 0, 0)]);
+        // The clears are not counted as uploads of a class.
+        assert_eq!(counts, [0, 0, 1, 16, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn prelude_uploads_go_ahead_of_every_helper_list() {
+        // The texture list was taken first and may read what the uploads write.
+        let mut lists = vec!["textures", "readback objects"];
+        uploads_first(&mut lists, vec!["slot clears", "heap and objects"]);
+        assert_eq!(lists, ["slot clears", "heap and objects", "textures", "readback objects"]);
+        uploads_first(&mut lists, Vec::new());
+        assert_eq!(lists.len(), 4);
+    }
+
+    #[test]
+    fn the_copy_queue_waits_once_for_an_unfinished_upload_mark() {
+        let mark = UploadMark::new();
+        let mut waits = Vec::new();
+        assert!(!mark.unwaited());
+        mark.wait(|| panic!("no uploads were sent"), |v| waits.push(v));
+        mark.sent(7);
+        assert!(mark.unwaited());
+        mark.wait(|| 6, |v| waits.push(v));
+        assert!(!mark.unwaited());
+        mark.wait(|| panic!("already behind it"), |v| waits.push(v));
+        // An older mark does not move it back.
+        mark.sent(5);
+        assert!(!mark.unwaited());
+        // One the graphics queue has reached needs no wait.
+        mark.sent(9);
+        assert!(mark.unwaited());
+        mark.wait(|| 9, |v| waits.push(v));
+        assert!(!mark.unwaited());
+        assert_eq!(waits, [7]);
+    }
+}
+
 /// The report's line of the copy queue, per frame: copies and
 /// megabytes by [`CopyClass`], lists and fence signals, and the host
 /// submissions put behind it ([`Host::behind_copies`]) with those it had
@@ -768,11 +1186,27 @@ mod copy_span_tests {
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let p: [u64; 2 * COPY_CLASSES + 1] = std::array::from_fn(|i| PRELUDE_UPLOAD_COUNTS[i].swap(0, Ordering::Relaxed));
+    let n = |v: u64| v as f64 / frames;
+    let mb = |v: u64| v as f64 / 1e6 / frames;
+    if p.iter().any(|&v| v != 0) {
+        let class = |k: CopyClass| (n(p[2 * k as usize]), mb(p[2 * k as usize + 1]));
+        let [h, o, t] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken].map(class);
+        tracing::debug!(
+            "uploads in the submissions' own calls per frame: copies (MB) of the fed graphics heap {:.1} ({:.2}), of \
+             buffer objects {:.1} ({:.2}), of taken buffers {:.1} ({:.2}); {:.1} lists",
+            h.0,
+            h.1,
+            o.0,
+            o.1,
+            t.0,
+            t.1,
+            n(p[2 * COPY_CLASSES]),
+        );
+    }
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
         return;
     }
-    let n = |v: u64| v as f64 / frames;
-    let mb = |v: u64| v as f64 / 1e6 / frames;
     let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
     let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
     tracing::debug!(
@@ -10389,11 +10823,22 @@ struct PreludeSends {
     heap_scatter: Option<&'static HeapScatter>,
     /// Reserved by card_before, the last producer before send_groups.
     card_send: Option<u64>,
+    /// Uploads being recorded for the front of `lists` ([`UploadPrelude`]),
+    /// and the submission their lists are kept for.
+    uploads: UploadPrelude,
+    uploads_for: u64,
+    /// `lists` starts with upload lists that were not sent yet.
+    uploads_listed: bool,
 }
 
 impl PreludeSends {
     fn is_empty(&self) -> bool {
-        self.lists.is_empty()
+        self.lists.is_empty() && !self.uploads.holds()
+    }
+
+    /// Whether it holds uploads that were not sent yet, recorded or listed.
+    fn holds_uploads(&self) -> bool {
+        self.uploads_listed || self.uploads.holds()
     }
 
     fn push(&mut self, list: ID3D12CommandList) {
@@ -10404,6 +10849,10 @@ impl PreludeSends {
         if let Some(scatter) = self.heap_scatter.take() {
             debug_assert_ne!(graphics_mark, 0);
             scatter.sent_graphics_fence.fetch_max(graphics_mark, Ordering::Release);
+        }
+        if std::mem::take(&mut self.uploads_listed) {
+            debug_assert_ne!(graphics_mark, 0);
+            PRELUDE_UPLOADS.sent(graphics_mark);
         }
         crate::mips::sent(&self.mips_sent);
         self.mips_sent.clear();
@@ -10445,6 +10894,20 @@ fn publish_card_send(order: &mut u64, number: u64) {
 /// upload boundary must never satisfy a title write.
 fn submission_marks(marks: &[u64], fence: u64, split: bool) -> (u64, &[u64]) {
     (marks.first().copied().unwrap_or(fence), &marks[usize::from(split)..])
+}
+
+/// `uploads` go ahead of every helper list in `lists`, in their own order
+/// ([`Host::close_prelude_uploads`]).
+fn uploads_first<T>(lists: &mut Vec<T>, uploads: Vec<T>) {
+    lists.splice(0..0, uploads);
+}
+
+/// Whether `send`'s bytes may go up in a prelude list ([`upload_route`]):
+/// to a plain buffer, from another. A slice of a slab the CPU maps is not
+/// plain, and may be copied from the slab it lies in, which one list
+/// cannot hold in both copy states.
+fn prelude_destination(send: &crate::shadow::OwnedSend) -> bool {
+    send.copy.direct_lease().is_none() && send.upload != send.copy.buffer && plain_buffer(&send.copy.buffer)
 }
 
 /// Prepends `prefix` to `target` (preserving relative order in both) and
@@ -10940,7 +11403,12 @@ impl Host {
     /// behind every compute flight the card may still run: the layer copies
     /// it back behind its writers, and no rule of the title's read so far
     /// orders a CPU write into it against that.
-    fn small_send(&self, number: u64, coalesce: Option<&mut PreludeSends>, batch: &mut CopyBatch) {
+    ///
+    /// With [`prelude_uploads_on`], those of plain destinations that are
+    /// not bulk go ahead of the lists in the submission's own call instead
+    /// ([`upload_route`]), and only later compute submissions are ordered
+    /// behind them ([`Host::sends_signal`]).
+    fn small_send(&self, number: u64, mut coalesce: Option<&mut PreludeSends>, batch: &mut CopyBatch) {
         let _zone = larp_tracy::zone!("small_send");
         let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
         if owned.is_empty() {
@@ -10950,7 +11418,7 @@ impl Host {
         // prelude check and owned_sends. Its clear precedes publication,
         // so recheck after taking the upload queue and before recording.
         if crate::ownedslab::zeros_waiting() {
-            self.flush_slab_zeros(number, batch);
+            self.flush_slab_zeros(number, batch, coalesce.as_deref_mut());
         }
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
         // Flush any pending alias-pool tile mappings on the graphics queue
@@ -10962,17 +11430,45 @@ impl Host {
         }
         crate::poolheap::send(self);
         if !up.is_empty() {
-            let copies: Vec<_> = up
-                .iter()
-                .map(|send| CopyUp {
+            fn copy(send: &crate::shadow::OwnedSend) -> CopyUp<&ID3D12Resource> {
+                CopyUp {
                     class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
                     to: &send.copy.buffer,
                     from: &send.upload,
                     offset: send.offset,
                     at: send.dst_at,
                     len: send.len,
-                })
-                .collect();
+                }
+            }
+            // Which destinations a prelude list can take. A destination is
+            // plain or not for good, so its uploads keep their order
+            // whichever way the others go. Asked only where the answer is
+            // used: a prelude to record in, or one's uploads to go behind.
+            let on = coalesce.is_some() && prelude_uploads_on();
+            let plain: Vec<bool> =
+                if on || PRELUDE_UPLOADS.unwaited() { up.iter().map(prelude_destination).collect() } else { Vec::new() };
+            let any_plain = plain.contains(&true);
+            let bytes: u64 = up.iter().zip(&plain).filter(|(_, plain)| **plain).map(|(send, _)| send.len).sum();
+            let holds = coalesce.as_deref().map(PreludeSends::holds_uploads);
+            let route = upload_route(on, holds, CopyClass::Object, bytes, any_plain);
+            let mut copies = Vec::with_capacity(up.len());
+            match coalesce.as_deref_mut().filter(|_| route == UploadRoute::Prelude) {
+                Some(prelude) => {
+                    let mut ahead = Vec::with_capacity(up.len());
+                    for (send, &plain) in up.iter().zip(&plain) {
+                        if plain { ahead.push(copy(send)) } else { copies.push(copy(send)) }
+                    }
+                    self.prelude_uploads(number, &ahead, prelude, false);
+                }
+                None => {
+                    copies.extend(up.iter().map(copy));
+                    if any_plain {
+                        // On the copy queue this time: behind what a
+                        // prelude wrote to these buffers before.
+                        self.copies_behind_uploads();
+                    }
+                }
+            }
             batch.record(self, &copies, true);
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
@@ -11078,8 +11574,22 @@ impl Host {
             if self.heap_scatter_send(number, copies, prelude.as_deref_mut()) {
                 return;
             }
+            if let Some(sends) = prelude.as_deref_mut()
+                && prelude_uploads_on()
+                && let Some(heap) = copies.first().map(|copy| copy.to)
+            {
+                let bytes: u64 = copies.iter().map(|copy| copy.len).sum();
+                let plain = copies.iter().all(|copy| copy.to == heap) && plain_buffer(heap);
+                if upload_route(true, Some(sends.holds_uploads()), CopyClass::Heap, bytes, plain) == UploadRoute::Prelude {
+                    self.prelude_uploads(number, copies, sends, true);
+                    return;
+                }
+            }
+            // The copy queue runs beside the graphics queue: what the
+            // prelude holds for the heap goes out first, and the copy queue
+            // behind it ([`UploadMark`]).
             if let Some(sends) = prelude
-                && sends.heap_scatter.is_some()
+                && (sends.heap_scatter.is_some() || sends.holds_uploads())
             {
                 batch.flush(self, number);
                 self.flush_prelude_sends(submitted, sends);
@@ -11087,6 +11597,7 @@ impl Host {
             if let Some(scatter) = HEAP_SCATTER.get().and_then(Option::as_ref) {
                 scatter.before_heap_copy(self);
             }
+            self.copies_behind_uploads();
             // Separate drains can overwrite the same bytes, and copies in one
             // list have no order. Only then do they need an execution
             // boundary. They share the final signal.
@@ -11222,6 +11733,143 @@ impl Host {
         true
     }
 
+    /// A list for the uploads ahead of a submission's lists in its own call
+    /// ([`UploadPrelude`]), open.
+    fn prelude_upload_list(&self) -> Small {
+        let Some(small) = self.small_list() else {
+            fail(format_args!("no host list for the uploads ahead of a submission's lists"));
+        };
+        crate::cardzones::layer(&small.1, false, "layer: uploads ahead of the lists");
+        small
+    }
+
+    /// Records `copies` for the front of submission `number`'s own call
+    /// ([`UploadPrelude`]), each destination moved back to the common state
+    /// behind its copies. `heap`: they write the fed graphics heap, whose
+    /// element grids the lists behind may read ([`scatter_alias_barrier`]).
+    /// The caller keeps the buffers until the submission has finished, as
+    /// for the copy queue. Every compute queue submission from here on goes
+    /// behind them ([`Host::sends_signal`]).
+    fn prelude_uploads<R: std::borrow::Borrow<ID3D12Resource>>(
+        &self,
+        number: u64,
+        copies: &[CopyUp<R>],
+        prelude: &mut PreludeSends,
+        heap: bool,
+    ) {
+        let _zone = larp_tracy::zone!("prelude uploads");
+        self.sends_made.store(true, Ordering::Relaxed);
+        prelude.uploads_for = number;
+        prelude.uploads.record_with(
+            copies.len(),
+            |i| copies[i].upload(),
+            || self.prelude_upload_list(),
+            |(_, list), i, at, offset, len| {
+                let copy = &copies[i];
+                // SAFETY: the caller keeps both buffers until this submission
+                // finishes. The list stays open until the prelude's uploads
+                // are closed.
+                unsafe { list.CopyBufferRegion(copy.to.borrow(), at, copy.from.borrow(), offset, len) };
+                Some(copy.class)
+            },
+            |(_, list), written| {
+                let common = |&i: &usize| {
+                    transition(copies[i].to.borrow(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)
+                };
+                let mut barriers: smallvec::SmallVec<[D3D12_RESOURCE_BARRIER; 8]> = written.iter().map(common).collect();
+                if heap && crate::shadow::fed_heap_has_element_aliases() {
+                    barriers.extend(written.iter().map(|&i| scatter_alias_barrier(copies[i].to.borrow())));
+                }
+                // SAFETY: live buffers, each promoted to the copy state by
+                // the copies above and no further.
+                unsafe { list.ResourceBarrier(&barriers) };
+            },
+        );
+    }
+
+    /// Records the clears of reused slots (`crate::ownedslab`) for the front
+    /// of submission `number`'s own call, as [`Host::prelude_uploads`]
+    /// records uploads: `len` bytes of `source` to the start of each of
+    /// `zeros`.
+    fn prelude_zeros(&self, number: u64, zeros: &[(ID3D12Resource, u64)], source: &ID3D12Resource, prelude: &mut PreludeSends) {
+        self.sends_made.store(true, Ordering::Relaxed);
+        prelude.uploads_for = number;
+        prelude.uploads.record_with(
+            zeros.len(),
+            |i| copy_stream::Upload {
+                to: zeros[i].0.as_raw() as usize,
+                from: source.as_raw() as usize,
+                at: 0,
+                offset: 0,
+                len: zeros[i].1,
+                class: CopyClass::Object as usize,
+            },
+            || self.prelude_upload_list(),
+            |(_, list), i, at, offset, len| {
+                // SAFETY: the source is permanent. The caller retires every
+                // destination to this submission's end.
+                unsafe { list.CopyBufferRegion(&zeros[i].0, at, source, offset, len) };
+                None
+            },
+            |(_, list), written| {
+                let common =
+                    |&i: &usize| transition(&zeros[i].0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+                let barriers: smallvec::SmallVec<[D3D12_RESOURCE_BARRIER; 8]> = written.iter().map(common).collect();
+                // SAFETY: as in `prelude_uploads`.
+                unsafe { list.ResourceBarrier(&barriers) };
+            },
+        );
+    }
+
+    /// The uploads recorded for `prelude` so far are closed and put at the
+    /// front of its lists, ahead of every helper list taken before or after
+    /// them: on the copy queue they ran before the whole call, and a helper
+    /// list may read what they write. Called before the prelude's lists go
+    /// to the queue, and once the submission's last drain is taken.
+    fn close_prelude_uploads(&self, prelude: &mut PreludeSends) {
+        let (lists, counts) = prelude.uploads.take();
+        if lists.is_empty() {
+            return;
+        }
+        let mut closed = Vec::with_capacity(lists.len());
+        for (lease, list) in lists {
+            crate::cardzones::layer_close(&list);
+            // SAFETY: an open list of ours on its own lease, kept below.
+            let done = crate::submitzones::host(|| unsafe { list.Close() }.and_then(|()| list.cast::<ID3D12CommandList>()));
+            match done {
+                Ok(done) => closed.push(Some(done)),
+                Err(e) => fail_hr(e.code(), format_args!("the uploads ahead of a submission's lists could not be closed ({e})")),
+            }
+            crate::cardzones::layer_prepend(&list, crate::queues::GRAPHICS);
+            keep_small(prelude.uploads_for, (lease, list), Vec::new());
+        }
+        PRELUDE_UPLOAD_COUNTS[2 * COPY_CLASSES].fetch_add(closed.len() as u64, Ordering::Relaxed);
+        for (counter, count) in PRELUDE_UPLOAD_COUNTS.iter().zip(counts) {
+            if count != 0 {
+                counter.fetch_add(count, Ordering::Relaxed);
+            }
+        }
+        uploads_first(&mut prelude.lists, closed);
+        prelude.uploads_listed = true;
+    }
+
+    /// The copy queue runs nothing sent to it from here on before the
+    /// graphics queue has run the prelude uploads sent so far
+    /// ([`UploadMark`]). Under the submission lock.
+    fn copies_behind_uploads(&self) {
+        let fence = &self.fences[crate::queues::GRAPHICS];
+        PRELUDE_UPLOADS.wait(
+            // SAFETY: plain query of a live host fence.
+            || unsafe { fence.GetCompletedValue() },
+            |value| {
+                // SAFETY: the mark's signal is on the graphics queue already.
+                if let Err(e) = unsafe { self.copy_queue.Wait(fence, value) } {
+                    fail_hr(e.code(), format_args!("the copy queue could not wait for a submission's uploads ({e})"));
+                }
+            },
+        );
+    }
+
     /// A list of the copy queue's for [`Host::copy_send`], open on one of
     /// this thread's copy allocators: one whose submission has finished, or
     /// a new one. [`keep_copy`] keeps it once it is closed and sent.
@@ -11254,7 +11902,7 @@ impl Host {
         let number = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         retire((from.clone(), to.clone()));
         if crate::ownedslab::zeros_waiting() {
-            self.flush_slab_zeros(number, &mut CopyBatch::new());
+            self.flush_slab_zeros(number, &mut CopyBatch::new(), None);
         }
         self.copy_send(number, &[CopyUp { class: CopyClass::Object, from, to, offset: 0, at: 0, len }]);
         self.signal_copies();
@@ -11274,12 +11922,28 @@ impl Host {
         bury(number);
     }
 
-    fn flush_slab_zeros(&self, number: u64, batch: &mut CopyBatch) {
+    fn flush_slab_zeros(&self, number: u64, batch: &mut CopyBatch, prelude: Option<&mut PreludeSends>) {
         let zeros = crate::ownedslab::take_pending_zeros();
         if zeros.is_empty() {
             return;
         }
         let source = crate::ownedslab::zero_source().expect("reused slots require a zero source");
+        // In the submission's own call the clears need no call of their
+        // own: an upload into a cleared slot starts the next list
+        // ([`UploadPrelude`]), and both run on one queue in that order.
+        if let Some(prelude) = prelude
+            && prelude_uploads_on()
+            && upload_route(true, Some(true), CopyClass::Object, 0, zeros.iter().all(|z| plain_buffer(&z.0)))
+                == UploadRoute::Prelude
+        {
+            self.prelude_zeros(number, &zeros, source, prelude);
+            // Like other copy destinations, kept until this submission has
+            // finished.
+            retire(zeros);
+            return;
+        }
+        // Behind what a prelude wrote to these slots' buffers before.
+        self.copies_behind_uploads();
         let (_, list) = batch.open.get_or_insert_with(|| {
             self.copy_list().unwrap_or_else(|| fail(format_args!("no list for copy slab clears")))
         });
@@ -12133,10 +12797,12 @@ impl Host {
     /// submit under `QUEUE_ORDER` behind earlier sends).
     fn flush_prelude_sends(&self, submitted: &mut [u64; 2], prelude: &mut PreludeSends) {
         debug_assert!(prelude.card_send.is_none());
+        self.close_prelude_uploads(prelude);
         if prelude.is_empty() {
             return;
         }
-        if prelude.heap_scatter.is_some() || SLAB_ZEROS_UNWAITED.load(Ordering::Relaxed) {
+        // Uploads go behind the copy queue's writes of the same buffers.
+        if prelude.heap_scatter.is_some() || prelude.uploads_listed || SLAB_ZEROS_UNWAITED.load(Ordering::Relaxed) {
             self.behind_copies(crate::queues::GRAPHICS);
         }
         crate::cardzones::layers_flush_prepended(self, crate::queues::GRAPHICS);
@@ -12147,7 +12813,7 @@ impl Host {
         prelude.lists.clear();
         // Outside send_groups, fallback copies need a real mark now.
         // Keep sends_made set for further uploads from card_before.
-        let mark = if prelude.heap_scatter.is_some() {
+        let mark = if prelude.heap_scatter.is_some() || prelude.uploads_listed {
             let mark = self.signal(submitted, crate::queues::GRAPHICS)
                 .unwrap_or_else(|e| fail_hr(e.code(), format_args!("heap scatter signal failed ({e})")));
             self.card_sent_at(crate::queues::GRAPHICS, mark);
@@ -14124,11 +14790,13 @@ impl Host {
         let mut copy_batch = CopyBatch::new();
         if !own {
             if crate::ownedslab::zeros_waiting() {
-                self.flush_slab_zeros(this_submission, &mut copy_batch);
+                self.flush_slab_zeros(this_submission, &mut copy_batch, prelude_sends.as_mut());
             }
             // A deferred graphics scatter cannot overlap preparation. Let
             // the final drain coalesce those writes with the ones made here.
-            if crate::heapfeed::queued() && !(prelude_sends.is_some() && heap_scatter_on()) {
+            // Uploads in the submission's own call likewise: nothing of
+            // them can start before the call, and one drain makes one list.
+            if crate::heapfeed::queued() && !(prelude_sends.is_some() && (heap_scatter_on() || prelude_uploads_on())) {
                 crate::submitzones::to(crate::submitzones::Place::SmallSend);
                 self.heap_send(&mut submitted, this_submission, prelude_sends.as_mut(), &mut copy_batch, HeapDrain::Early);
             }
@@ -14423,7 +15091,7 @@ impl Host {
         // Take the pieces and their mappings alongside the other late uploads.
         crate::submitzones::to(crate::submitzones::Place::PiecesSend);
         if crate::ownedslab::zeros_waiting() {
-            self.flush_slab_zeros(this_submission, &mut copy_batch);
+            self.flush_slab_zeros(this_submission, &mut copy_batch, prelude_sends.as_mut());
         }
         self.pieces_send(this_submission, &mut copy_batch);
         // Taken buffers' and buffer objects' bytes
@@ -14438,6 +15106,11 @@ impl Host {
             self.heap_send(&mut submitted, this_submission, prelude_sends.as_mut(), &mut copy_batch, HeapDrain::Final);
         }
         copy_batch.flush(self, this_submission);
+        // The last drain is taken: the uploads recorded for this call go to
+        // the front of its helper lists.
+        if let Some(prelude) = &mut prelude_sends {
+            self.close_prelude_uploads(prelude);
+        }
         // `LARP_HEAP_DIRECT` / `LARP_OBJECT_DIRECT`: past the last take of
         // queued heap copies and object uploads, cut this submission so writes
         // in place decided before it land before the GPU sees it.

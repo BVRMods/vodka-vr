@@ -269,6 +269,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_HEAP_DIRECT",
     "LARP_HEAP_SCATTER",
     "LARP_HEAP_GAP",
+    // Which queue runs the same upload copies.
+    "LARP_PRELUDE_UPLOADS",
     "LARP_DSTORAGE_STORE_ZLIB",
     "LARP_DSTORAGE_ZLIB_CAP_MB",
     "LARP_INFLATE",
@@ -1130,6 +1132,7 @@ mod tests {
             "LARP_STRIPED_SWEEP", "LARP_UPLOAD_TAILS",
             "LARP_DISABLE_ECOQOS", "LARP_PROMOTED_STAGE_CACHE",
             "LARP_HEAP_PASS_DEFER_WAIT", "LARP_ENTRY_BUSY_DIRECT", "LARP_HEAP_SCATTER", "LARP_HEAP_GAP",
+            "LARP_PRELUDE_UPLOADS",
             "LARP_ASYNC_PRELUDE_SPLIT", "LARP_CARD_CLOCK",
             "LARP_DSTORAGE_STORE_ZLIB", "LARP_DSTORAGE_ZLIB_CAP_MB", "LARP_INFLATE", "LARP_DSTORAGE_CACHE_CHECK",
             "LARP_STAGED_MEMO", "LARP_TRANSIENT_TABLE_CACHE", "LARP_BUNDLE_RECORD_CACHE", "LARP_DSP_SIMD", "LARP_COALESCE_MIXED_BARRIERS",
@@ -1238,6 +1241,24 @@ mod tests {
             for value in ["0", "1", "256"] {
                 let mut changed = base.clone();
                 changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+                assert_eq!(base.identity(), changed.identity());
+                assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+            }
+        }
+    }
+
+    #[test]
+    fn prelude_uploads_switch_preserves_blob_and_manifest_identity() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let key = "LARP_PRELUDE_UPLOADS";
+        assert!(RUNTIME_ONLY.contains(&key));
+        assert!(affects_blobs(OsStr::new("LARP_PRELUDE_UPLOADS_EXTRA")));
+        for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
+            assert!(!affects_blobs(OsStr::new(&spelling)));
+            for value in ["0", "1", "off", "on"] {
+                let mut changed = base.clone();
+                changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
                 assert_eq!(base.identity(), changed.identity());
                 assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
             }
