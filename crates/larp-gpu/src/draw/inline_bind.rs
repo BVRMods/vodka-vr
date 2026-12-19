@@ -68,6 +68,13 @@ type ViewContext<'a> =
     (&'a crate::descriptor::Heap, &'a crate::descriptor::host::HostHeap, usize, Option<(u32, u32)>, u64, u64);
 
 impl State {
+    /// Inline-only stages have no promoted ranges left to enter the normal
+    /// table preamble. Refresh their shared resolver caches on every bind.
+    fn prepare_inline_views(&mut self, refresh: (u64, u64), seq: u64, moved: u64) {
+        self.staged_memo.observe_move(moved);
+        self.prepare_table_srv_cache(refresh, seq, moved);
+    }
+
     pub(super) fn inline_compute(
         &mut self,
         list: &HostList,
@@ -77,7 +84,10 @@ impl State {
         inputs: &mut ResolveOnce,
         counting: bool,
     ) -> bool {
+        use crate::descriptor::stage;
         let Some((heap, host, key, region, _, _)) = context else { return false };
+        self.seen.textures_now(list);
+        self.prepare_inline_views(list.refresh_key(), stage::seq(), stage::moved());
         // The local ordinals are disjoint from the pipeline's other consumer
         // groups. Only share transient reads, never the result of a UAV action.
         inputs.invalidate();
@@ -147,6 +157,33 @@ mod tests {
 
     fn view(index: u8, kind: ResourceType) -> InlineView {
         InlineView { slot: 0, entry: index.into(), index, shape: 11, kind, fed: kind == ResourceType::Srv }
+    }
+
+    #[test]
+    fn inline_cs_rebind_refreshes_slots_and_retries_published_placeholders() {
+        use crate::descriptor::stage;
+        let mut state = State::default();
+        let key = (7, 3, 1, 11);
+        let missing = (7, 4, 1, 11);
+        let bind = |s: &mut State, refresh, moved| s.prepare_inline_views((12, refresh), 2, moved);
+        bind(&mut state, 4, 1);
+        state.table_srv_slot_cache.insert(key, PromotedTableSlot::buffer(17, 4));
+        state.placeholder_slots.insert(missing, PlaceholderSlot { slot: 18, bias: 0 });
+        let epoch = state.staged_memo.epoch;
+        // Publication retires placeholders even without a refresh or move.
+        stage::note_published();
+        bind(&mut state, 4, 1);
+        assert!(state.placeholder_slots.is_empty());
+        assert_eq!(state.table_srv_slot_cache[&key].slot, 17);
+        assert_eq!(state.staged_memo.epoch, epoch);
+
+        state.placeholder_slots.insert(missing, PlaceholderSlot { slot: 19, bias: 0 });
+        bind(&mut state, 5, 1);
+        assert!(state.placeholder_slots.is_empty() && state.table_srv_slot_cache.is_empty());
+        state.table_srv_slot_cache.insert(key, PromotedTableSlot::buffer(20, 8));
+        bind(&mut state, 5, 2);
+        assert_ne!(state.staged_memo.epoch, epoch);
+        assert!(state.table_srv_slot_cache.is_empty());
     }
 
     #[test]

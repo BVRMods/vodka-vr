@@ -472,34 +472,35 @@ pub(crate) mod inline_cs {
     }
 
     fn start(n: &NativeProgram, count: usize) -> Option<u32> {
+        let larp_shader::native::StageIo::Cs(cs) = &n.io else { return None };
         let end = n
             .layout
             .iter()
             .map(|p| u32::from(p.user_data).checked_add(p.sgprs))
-            .try_fold(0, |max: u32, end| Some(max.max(end?)))?;
+            .try_fold(u32::from(cs.initialized_sgprs()), |max, end| Some(max.max(end?)))?;
         // Spilled programs are structure builders and have already been refused.
         (end.checked_add(count as u32)? <= emit::ROOT_SIGNATURE_DWORDS).then_some(end)
     }
 
-    fn lower(c: &Container, n: &NativeProgram, s: &HostShader) -> Option<HostShader> {
-        let mut p = larp_shader::spill::build(n).ok()?;
-        let st = larp_shader::structure::structure(&p).ok()?;
-        let mut r = resource::track(&p, &n.layout, n.stage, Some(&st)).ok()?;
-        let io = larp_shader::io::raise(&p, n).ok()?;
-        let (views, loads) = candidates(s, n, &p, &r)?;
-        let first = start(n, views.len())?;
-        let mut native = n.clone();
+    fn register_inputs(
+        native: &mut NativeProgram,
+        p: &mut Program,
+        r: &mut Resources,
+        count: usize,
+        loads: Vec<(resource::Site, usize)>,
+    ) -> Option<u32> {
+        let first = start(native, count)?;
         let param = native.layout.len();
         native.layout.push(RootParam {
             root: RootType::Constants,
             user_data: first as u8,
-            sgprs: views.len() as u32,
+            sgprs: count as u32,
             table_offset_dwords: 0,
             base_register: 0,
             slot: u8::MAX,
         });
         // Do not change spill classification by appending a synthetic input.
-        if larp_shader::spill::is_spilled(&native) {
+        if larp_shader::spill::is_spilled(native) {
             return None;
         }
         let next = p
@@ -514,8 +515,19 @@ pub(crate) mod inline_cs {
             }))
             .max()?
             .checked_add(1)?;
-        for i in 0..views.len() as u32 {
-            r.params.push((Value(next.checked_add(i)?), param, i));
+        // A retry (including implicit widening or lane pairing on Wave32)
+        // rebuilds Resources from Program, sizing its SSA arrays from the
+        // defined values. Define each word there too, outside all guest and
+        // system inputs. Re-tracking an SMEM address from Constants then
+        // yields a non-table address, which cannot pass the list fold.
+        for i in 0..count as u32 {
+            let value = Value(next.checked_add(i)?);
+            let reg = Reg::S(native.stage.user_sgpr((first + i) as u8));
+            if p.inputs.iter().any(|&(input, _)| input == reg) {
+                return None;
+            }
+            p.inputs.push((reg, value));
+            r.params.push((value, param, i));
         }
         // Give each fixed descriptor one distinct uniform b0 source. Lowering
         // owns user_at, shape/props, coherent flags, handle and offset semantics.
@@ -537,6 +549,17 @@ pub(crate) mod inline_cs {
             *offset = 0;
             r.scalar.iter_mut().find(|x| x.0 == (b, i))?.1.dynamic = Some(v);
         }
+        Some(first)
+    }
+
+    fn lower(c: &Container, n: &NativeProgram, s: &HostShader) -> Option<HostShader> {
+        let mut p = larp_shader::spill::build(n).ok()?;
+        let st = larp_shader::structure::structure(&p).ok()?;
+        let mut r = resource::track(&p, &n.layout, n.stage, Some(&st)).ok()?;
+        let io = larp_shader::io::raise(&p, n).ok()?;
+        let (views, loads) = candidates(s, n, &p, &r)?;
+        let mut native = n.clone();
+        let first = register_inputs(&mut native, &mut p, &mut r, views.len(), loads)?;
         let mut out = emit::emit(c, &native, &p, &st, &io, &r).ok()?;
         if !out.packed_shifts
             || out.half_accesses != 0
@@ -662,10 +685,19 @@ pub(crate) mod inline_cs {
         (crate::shader_cache::abi_digest(&s) == abi).then_some(s)
     }
 
+    // The synthetic SMEM base hides table_place from subsequent lowering.
+    // Water's ray-ID check and the UINT tile classifiers need that place.
+    // Keep all active per-program rules (including code patches, LanePairs
+    // and WaveWide) on their original translation, even for a disk hit.
+    fn excluded_program(container: &[u8], hash: &str) -> bool {
+        matches!(hash, "2f03a2df10503cef" | "9991e29feaa26e3e" | "9a33a94e28209a2f")
+            || emit::rules_for(container) != [0; 32]
+    }
+
     pub(super) fn specialize(container: &[u8], hash: &str, base: &HostShader) -> Option<HostShader> {
         if !enabled()
             || !eligible(base)
-            || matches!(hash, "2f03a2df10503cef" | "9991e29feaa26e3e")
+            || excluded_program(container, hash)
             || crate::shader_replace::has(hash, "compute")
             || crate::shader_replace::heap_structures(hash)
             || emit::sites::listed(u64::from_str_radix(hash, 16).ok()?)
@@ -765,6 +797,7 @@ pub(crate) mod inline_cs {
         Shifted(usize),
         Address(usize),
         TableBinding,
+        TableCreated,
         TableHandle,
         Loaded(usize),
     }
@@ -786,6 +819,7 @@ pub(crate) mod inline_cs {
         removed: bool,
         raw_load: Option<usize>,
         live_calls: Vec<usize>,
+        phi_inputs: Vec<usize>,
         flags: Option<usize>,
         skip_function: Option<usize>,
         clear_raw: Option<usize>,
@@ -850,8 +884,60 @@ pub(crate) mod inline_cs {
             Some(())
         }
 
+        // Replacing a definition with an integer identity is safe only if
+        // every use is also folded. Check actual value operands, excluding
+        // literal indices, types and block labels (see bitcode::Module).
+        fn check_uses(&mut self, code: u64, a: &[u64]) -> Option<()> {
+            use ValueKind::*;
+            let id = self.values.len();
+            let operands = match code {
+                1 | 10 => return Some(()),
+                11 if a.len() == 1 => return Some(()),
+                11 => 2..3,
+                2 | 28 | 38 | 44 => 0..2,
+                3 | 20 | 26 => 0..1,
+                29 | 46 => 0..3,
+                34 => 3..a.len(),
+                43 => 2..a.len(),
+                16 => {
+                    // Phi operands are signed distances and can refer to
+                    // later instructions. Check them at the end of the body.
+                    for &rel in a.get(1..)?.iter().step_by(2) {
+                        let n = (rel >> 1) as usize;
+                        self.phi_inputs.push(if rel & 1 == 0 {
+                            id.checked_sub(n)?
+                        } else {
+                            id.checked_add(n)?
+                        });
+                    }
+                    return Some(());
+                }
+                _ => return None,
+            };
+            let arg = |i| self.values.get(id.checked_sub(*a.get(i)? as usize)?);
+            for i in operands {
+                let expected = match arg(i)? {
+                    TableBinding => 217,
+                    TableCreated => 216,
+                    TableHandle => 139,
+                    Loaded(_) if code == 26 && a.get(1) == Some(&0) => continue,
+                    Loaded(_) => return None,
+                    _ => continue,
+                };
+                if code != 34
+                    || i != 5
+                    || !matches!(arg(4)?, Int(op) if *op == expected)
+                    || self.types.get(*a.get(2)? as usize)?.as_ref()? == &self.void?
+                {
+                    return None;
+                }
+            }
+            Some(())
+        }
+
         fn instruction(&mut self, code: &mut u64, a: &mut Vec<u64>) -> Option<()> {
             use ValueKind::*;
+            self.check_uses(*code, a)?;
             let id = self.values.len();
             let abs = |k: usize| id.checked_sub(*a.get(k)? as usize);
             let arg = |k| self.values.get(abs(k)?).copied();
@@ -887,13 +973,13 @@ pub(crate) mod inline_cs {
                         Int(217) => match arg(5)? {
                             TableBinding => {
                                 copy = self.zero;
-                                TableBinding
+                                TableCreated
                             }
                             UserBinding => UserBinding,
                             _ => Unknown,
                         },
                         Int(216) => match arg(5)? {
-                            TableBinding => {
+                            TableCreated => {
                                 copy = self.zero;
                                 TableHandle
                             }
@@ -937,11 +1023,31 @@ pub(crate) mod inline_cs {
             };
             let root = *records.get(pos + 1)?.1.first()? as usize;
             let srvs = (*records.get(root)?.1.first()? as usize).checked_sub(1)?;
-            let entries = &mut records.get_mut(srvs)?.1;
-            if self.list >= entries.len() {
+            let id = *records.get(srvs)?.1.get(self.list)?;
+            // A positional match alone could silently strip an unrelated
+            // SRV if the emitter ever changes its metadata ordering.
+            let (3, srv) = records.get((id as usize).checked_sub(1)?)? else { return None };
+            let i32_field = |i: usize| {
+                let md = (*srv.get(i)? as usize).checked_sub(1)?;
+                let (2, value) = records.get(md)? else { return None };
+                let &[ty, id] = value.as_slice() else { return None };
+                if ty as usize != self.int32? {
+                    return None;
+                }
+                let ValueKind::Int(n) = self.values.get(id as usize)? else { return None };
+                Some(*n)
+            };
+            if srv.len() != 9
+                || i32_field(0)? as usize != self.list
+                || i32_field(3)? != emit::ROOT_CBV_SPACE
+                || i32_field(4)? != u32::from(SLOT_TABLES)
+                || i32_field(5)? != 1
+                || i32_field(6)? != 11
+            {
                 return None;
             }
-            let id = entries.remove(self.list);
+            let entries = &mut records.get_mut(srvs)?.1;
+            entries.remove(self.list);
             if entries.is_empty() {
                 records[root].1[0] = 0;
             } else {
@@ -1035,6 +1141,14 @@ pub(crate) mod inline_cs {
                         }
                     }
                     _ => return None,
+                }
+            }
+            if block == 12 {
+                for &id in &self.phi_inputs {
+                    use ValueKind::*;
+                    if matches!(self.values.get(id)?, TableBinding | TableCreated | TableHandle | Loaded(_)) {
+                        return None;
+                    }
                 }
             }
             if block == 15 {
@@ -1192,6 +1306,115 @@ pub(crate) mod inline_cs {
         }
 
         #[test]
+        fn inline_compute_water_resolve_keeps_static_ray_id_and_radiance_places() {
+            // The fallback taps and integer ray-ID view both depend on
+            // table_place. Even an otherwise ordinary CS must be excluded.
+            assert!(!excluded_program(EMPTY.raw, "0000000000000000"));
+            assert!(excluded_program(EMPTY.raw, "9a33a94e28209a2f"));
+        }
+
+        fn retrack_wave_form(lane_pairs: bool) {
+            let mut n = fixture(true);
+            let StageIo::Cs(cs) = &mut n.io else { unreachable!() };
+            cs.rsrc2 |= 1 << 7; // s7 is the group X id, never an inline input.
+            // v_cmpx_gt_u32 s0, v0 and s_cbranch_execz over the UAV
+            // store. LanePairs widens this skip, WaveWide starts unseeded.
+            let skip = [0x7da8_0000u32, 0xbf88_0002];
+            n.code.splice(40..40, skip.into_iter().flat_map(u32::to_le_bytes));
+            let (s, mut p, mut r) = base(&n);
+            let (views, loads) = candidates(&s, &n, &p, &r).unwrap();
+            let first = register_inputs(&mut n, &mut p, &mut r, views.len(), loads).unwrap();
+            assert_eq!(first, 8);
+            // Reproduce lane_pairs' seed and widen_loop's initial pass.
+            // These re-trace the altered Program without the original r.params.
+            let mut wide = std::collections::HashSet::new();
+            if lane_pairs {
+                let st = larp_shader::structure::structure(&p).unwrap();
+                wide.extend((0..p.blocks.len()).filter(|&b| st.wave_any[b].is_some()));
+                assert!(!wide.is_empty());
+            }
+            let st = larp_shader::structure::structure_wide(&p, &wide).unwrap();
+            let retracked = resource::track(&p, &n.layout, n.stage, Some(&st)).unwrap();
+            for (i, &param) in r.params.iter().rev().take(views.len()).rev().enumerate() {
+                assert!(p.inputs.contains(&(Reg::S(first as u8 + i as u8), param.0)));
+                assert!(retracked.params.contains(&param));
+            }
+            assert!(retracked.scalar.iter().any(|(_, a)| a.param == resource::MEMORY));
+            assert!(candidates(&s, &n, &p, &retracked).is_none());
+        }
+
+        #[test]
+        fn inline_compute_lane_pairs_retracking_refuses_non_table_inputs() {
+            retrack_wave_form(true);
+        }
+
+        #[test]
+        fn inline_compute_wave_wide_retracking_refuses_non_table_inputs() {
+            retrack_wave_form(false);
+        }
+
+        #[test]
+        fn inline_compute_fold_refuses_unexpected_list_handle_consumers() {
+            use ValueKind::*;
+            // Relative IDs for one callee, two opcodes and the list handle.
+            let mut fold = Fold {
+                types: vec![Some(1), Some(0)],
+                void: Some(0),
+                values: vec![Unknown, Int(139), Int(66), TableHandle],
+                ..Fold::default()
+            };
+            assert!(fold.check_uses(34, &[0, 1 << 15, 0, 4, 3, 1]).is_some());
+            for mut call in [
+                vec![0, 1 << 15, 0, 4, 2, 1],    // unexpected dx.op
+                vec![0, 1 << 15, 1, 4, 2, 1],    // void call
+                vec![0, 1 << 15, 0, 4, 3, 4, 1], // wrong argument
+            ] {
+                assert!(fold.instruction(&mut 34, &mut call).is_none());
+            }
+            assert!(fold.instruction(&mut 29, &mut vec![4, 1, 4]).is_none());
+        }
+
+        #[test]
+        fn inline_compute_fold_verifies_the_srv_space_and_register_before_removal() {
+            let named = |name: &[u8]| (4, name.iter().copied().map(u64::from).collect::<Vec<_>>());
+            // MD nodes use one-based references. Named nodes and the SSA
+            // value in an MD_VALUE record use zero-based IDs.
+            let records = vec![
+                (2, vec![1, 0]),
+                (2, vec![1, 1]),
+                (2, vec![1, 2]),
+                (2, vec![1, 3]),
+                (2, vec![1, 4]),
+                (3, vec![1, 0, 0, 2, 3, 4, 5, 1, 0]),
+                (3, vec![6]),
+                (3, vec![7, 0, 0, 0]),
+                (3, vec![1, 2]),
+                (3, vec![0, 0, 0, 0, 9]),
+                named(b"dx.resources"),
+                (10, vec![7]),
+                named(b"dx.entryPoints"),
+                (10, vec![9]),
+            ];
+            for (space, slot, valid) in [
+                (emit::ROOT_CBV_SPACE, 252, true),
+                (emit::ROOT_CBV_SPACE + 1, 252, false),
+                (emit::ROOT_CBV_SPACE, 251, false),
+            ] {
+                let mut fold = Fold {
+                    int32: Some(1),
+                    values: [0, space, slot, 1, 11].map(ValueKind::Int).to_vec(),
+                    ..Fold::default()
+                };
+                let mut md = records.clone();
+                assert_eq!(fold.strip_srv(&mut md).is_some(), valid);
+                assert_eq!(fold.removed, valid);
+                if !valid {
+                    assert_eq!(md, records)
+                }
+            }
+        }
+
+        #[test]
         fn inline_compute_rejects_joined_dynamic_half_and_spilled_sources() {
             let mut n = fixture(false);
             let (mut s, p, mut r) = base(&n);
@@ -1281,7 +1504,21 @@ pub(crate) mod inline_cs {
 
         #[test]
         #[ignore = "requires a local created-shaders.bin, D3D12 device and DXIL validator"]
-        fn inline_compute_offline_native_sample() {
+        fn inline_compute_offline_native_corpus() {
+            use std::sync::{Mutex, Once};
+
+            #[derive(Default, Debug)]
+            struct Report {
+                tested: usize,
+                untranslated: usize,
+                replacements: usize,
+                candidates: usize,
+                unchanged: usize,
+                converted: usize,
+                writes: usize,
+                lists: usize,
+            }
+
             // Follow preparation in the application. The adapter and its
             // descriptor heap limit must be known before the first emission.
             let device = crate::shader_cache::pipeline_host().unwrap();
@@ -1289,69 +1526,108 @@ pub(crate) mod inline_cs {
             let bytes = std::fs::read(std::env::var_os("LARP_INLINE_TEST_CONTAINERS").unwrap()).unwrap();
             assert_eq!(&bytes[..8], b"VICPSHD1");
             let mut tail = &bytes[8..];
-            let mut validator =
-                emit::validator::Validator::load(emit::validator::Validator::default_path().as_deref())
-                    .unwrap();
-            let on = enabled();
-            let mut tested = 0;
-            let mut eligible = 0;
-            let mut converted = 0;
-            let mut writes = 0;
-            let mut lists = 0;
-            while tail.len() >= 4 && tested < 256 {
+            let mut records = Vec::new();
+            while !tail.is_empty() {
                 let size = u32::from_le_bytes(tail[..4].try_into().unwrap()) as usize;
-                let Some((bytes, rest)) = tail[4..].split_at_checked(size) else { break };
+                let (container, rest) = tail[4..].split_at(size);
                 tail = rest;
-                if emit::translation_stage(bytes) != Ok(HwStage::Cs) {
-                    continue;
-                }
-                tested += 1;
-                let Ok(s) = crate::shader_cache::warm_container(bytes) else { continue };
-                if !super::eligible(&s) {
-                    continue;
-                }
-                eligible += 1;
-                let hex = blake3::hash(bytes).to_hex();
-                if crate::shader_replace::has(&hex[..16], "compute") {
-                    continue;
-                }
-                let out = super::super::shader_for_preparation(bytes, &hex[..16], Ok(s.clone())).unwrap();
-                if out != s {
-                    assert!(on && out.user_data.iter().any(|u| tagged(u.root)));
-                    if converted == 0 {
-                        // The offline adapter and the normal lazy translation
-                        // must select the same b0 ABI and PSO key.
+                records.push(container);
+            }
+            let on = enabled();
+            println!("records={} inline={on} wave32={}", records.len(), emit::host_uses_wave32());
+            let pending = Mutex::new(records.into_iter());
+            let reports = [Mutex::new(Report::default()), Mutex::new(Report::default())];
+            let compare_live = Once::new();
+            let worker = || {
+                let mut validator =
+                    emit::validator::Validator::load(emit::validator::Validator::default_path().as_deref())
+                        .unwrap();
+                loop {
+                    let Some(bytes) = pending.lock().unwrap().next() else { break };
+                    if emit::translation_stage(bytes) != Ok(HwStage::Cs) {
+                        continue;
+                    }
+                    let hex = blake3::hash(bytes).to_hex();
+                    let hash = &hex[..16];
+                    let by_hash = emit::rules_for(bytes) != [0; 32];
+                    // Check the recorded examples even when a replacement
+                    // takes precedence over the native program on this GPU.
+                    if matches!(hash, "9a33a94e28209a2f" | "804b342cb4b9d1e9" | "0a5ecfee6b79e13b") {
+                        assert!(by_hash && excluded_program(bytes, hash), "{hash}");
+                        println!("CS {hash} retains its hash-specific lowering");
+                    }
+                    let report = &reports[usize::from(by_hash)];
+                    {
+                        let mut r = report.lock().unwrap();
+                        r.tested += 1;
+                        if r.tested.is_multiple_of(500) {
+                            println!("CS by_hash={by_hash} {r:?}");
+                        }
+                    }
+                    if crate::shader_replace::has(hash, "compute") {
+                        report.lock().unwrap().replacements += 1;
+                        continue;
+                    }
+                    let Ok(s) = crate::shader_cache::warm_container(bytes) else {
+                        report.lock().unwrap().untranslated += 1;
+                        continue;
+                    };
+                    if !eligible(&s) {
+                        continue;
+                    }
+                    report.lock().unwrap().candidates += 1;
+                    let out = super::super::shader_for_preparation(bytes, hash, Ok(s.clone())).unwrap();
+                    // Validate both paths, including programs retained because
+                    // of hash-specific rules, retries or an incomplete proof.
+                    if let Err(e) = validator.validate(&mut out.dxil.clone()) {
+                        eprintln!("CS {hash} inline={} DXIL validation failed: {e}", out != s);
+                        continue;
+                    }
+                    if let Err(e) = device.compute_pipeline(&out) {
+                        eprintln!("CS {hash} inline={} pipeline creation failed: {e}", out != s);
+                        continue;
+                    }
+                    if out == s {
+                        report.lock().unwrap().unchanged += 1;
+                        continue;
+                    }
+                    assert!(on && !by_hash && out.user_data.iter().any(|u| tagged(u.root)), "{hash}");
+                    compare_live.call_once(|| {
                         let live = super::super::shader("compute", bytes);
                         let t = live.translated().unwrap();
                         assert!(t.plan().inline.is_some() && !t.plan().lists);
-                        assert_eq!(crate::shader_cache::abi_digest(&t.host), crate::shader_cache::abi_digest(&out));
+                        assert_eq!(
+                            crate::shader_cache::abi_digest(&t.host),
+                            crate::shader_cache::abi_digest(&out)
+                        );
                         assert!(live.dxil_bytes(false, false).unwrap().as_ref() == out.dxil);
                         let old = super::super::blobs::name("compute", b"", &[&s.dxil], "");
                         let new = super::super::blobs::name("compute", b"", &[&out.dxil], "");
-                        println!("CS {} base={old} inline={new}", &hex[..16]);
+                        println!("CS {hash} base={old} inline={new}");
                         assert_ne!(old, new);
-                    }
-                    validator
-                        .validate(&mut out.dxil.clone())
-                        .unwrap_or_else(|e| panic!("{}: {e}", &hex[..16]));
-                    device.compute_pipeline(&out).unwrap_or_else(|e| panic!("{}: {e}", &hex[..16]));
+                    });
                     let k = key(bytes, &s, &[0; 32]);
-                    assert!(
-                        decode(&k, &s, &encode(&k, &out).unwrap()).as_ref() == Some(&out),
-                        "{}",
-                        &hex[..16]
-                    );
+                    assert!(decode(&k, &s, &encode(&k, &out).unwrap()).as_ref() == Some(&out), "{hash}");
                     assert!(out.root_dwords() <= 64);
-                    converted += 1;
-                    writes += usize::from(!s.promoted_table_uavs.is_empty());
-                    lists += usize::from(s.root_srvs.contains(&SLOT_TABLES));
+                    let mut r = report.lock().unwrap();
+                    r.converted += 1;
+                    r.writes += usize::from(!s.promoted_table_uavs.is_empty());
+                    r.lists += usize::from(s.root_srvs.contains(&SLOT_TABLES));
                 }
+            };
+            std::thread::scope(|scope| {
+                for _ in 0..std::thread::available_parallelism().map_or(1, usize::from).min(6) {
+                    std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(scope, worker).unwrap();
+                }
+            });
+            let [plain, rules] = reports.map(|r| r.into_inner().unwrap());
+            println!("CS plain {plain:?}\nCS by_hash {rules:?}");
+            assert!(plain.tested > 0 && plain.candidates > 0);
+            for r in [&plain, &rules] {
+                assert_eq!(r.unchanged + r.converted, r.candidates);
             }
-            println!(
-                "CS tested={tested} candidates={eligible} validated={converted} UAV={writes} lists={lists}"
-            );
-            assert!(tested > 0 && eligible > 0);
-            assert_eq!(writes > 0, on);
+            assert_eq!(plain.writes > 0, on);
+            assert_eq!(rules.converted, 0);
         }
 
         #[test]
