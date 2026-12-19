@@ -6,7 +6,7 @@ use serde::de::DeserializeOwned;
 const FIRST_PAIRED_BUILD: &str = "0.4.15";
 
 /// A release tag: `vX.Y.Z`, or this VR fork's `vX.Y.Z-vr.N`.
-fn stable(tag: &str) -> Option<SemVer> {
+pub(super) fn stable(tag: &str) -> Option<SemVer> {
     let version = parse_semver(tag)?;
     let core = format!("v{}.{}.{}", version.major, version.minor, version.patch);
     let vr = version
@@ -27,10 +27,7 @@ fn rollback_version(tag: &str) -> Result<SemVer> {
 }
 
 pub(super) fn response_text(response: reqwest::blocking::Response, limit: u64) -> Result<String> {
-    ensure!(
-        allowed_update_url(response.url().as_str()),
-        "Unexpected release host"
-    );
+    ensure!(allowed_response_url(response.url()), "Unexpected release host");
     let mut text = String::new();
     response.take(limit + 1).read_to_string(&mut text)?;
     ensure!(
