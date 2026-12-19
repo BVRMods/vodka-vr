@@ -1027,6 +1027,100 @@ pub(crate) struct HostPipeline {
     pub(crate) first_bind: FirstBind,
     pub(crate) static_data_params: u64,
     pub(crate) rtas_params: u64,
+    /// Parallel to built.stages, empty if there are no shared inputs.
+    pub(crate) view_uses: Box<[StageViews]>,
+}
+
+/// Index into the finished stage's consumer arrays. They already carry
+/// the exact parameter, shape, shift and byte bound. Keep that single
+/// source of truth instead of encoding a second set of binding rules.
+#[derive(Clone, Copy)]
+pub(crate) enum ViewGroup {
+    RootSrv,
+    TableSrv,
+    BundleSrv,
+    Cbv,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ViewUse {
+    pub(crate) slot: u8,
+    pub(crate) entry: u32,
+    /// Pipeline-wide ordinal for the *input record*, never a host view.
+    pub(crate) input: u8,
+}
+
+#[derive(Default)]
+pub(crate) struct StageViews {
+    uses: Box<[ViewUse]>,
+    /// Static list entries that also feed a promotion in this pipeline.
+    pub(crate) list_sources: Box<[ViewUse]>,
+    ends: [usize; 4],
+}
+
+impl StageViews {
+    pub(crate) fn group(&self, group: ViewGroup) -> &[ViewUse] {
+        let i = group as usize;
+        let start = if i == 0 { 0 } else { self.ends[i - 1] };
+        &self.uses[start..self.ends[i]]
+    }
+}
+
+pub(crate) const VIEW_INPUTS: usize = 32;
+
+/// Called once after all fallback and root-budget retries. Each range is
+/// in exact consumer order. No new plan map or sorting on recording threads.
+fn derive_view_uses(stages: &[Stage]) -> Box<[StageViews]> {
+    let mut sources = smallvec::SmallVec::<[(u8, u32); 16]>::new();
+    let mut shared = false;
+    let mut plans = Vec::new();
+    for stage in stages {
+        let t = stage.translated();
+        if t.replaced || stage.plan.memory || stage.plan.structures || stage.heap_structures
+            || stage.plan.tables.iter().any(|p| p.every_slot || !p.indexed.is_empty() || !p.halves.is_empty())
+        {
+            plans.push(StageViews::default());
+            continue;
+        }
+        let mut uses = Vec::new();
+        let mut ends = [0; 4];
+        let mut input = |slot, entry| {
+            let key = (slot, entry);
+            let ordinal = if let Some(i) = sources.iter().position(|&other| other == key) {
+                shared = true;
+                i
+            } else {
+                shared |= stages.iter().any(|s| s.plan.lists && s.plan.tables.iter().any(|p| p.slot == slot));
+                sources.push(key);
+                sources.len() - 1
+            };
+            ViewUse { slot, entry, input: ordinal.min(VIEW_INPUTS) as u8 }
+        };
+        uses.extend(stage.promoted_srvs.iter().map(|&(_, slot, entry, ..)| input(slot, entry)));
+        ends[0] = uses.len();
+        uses.extend(stage.promoted_table_srvs.iter().map(|&(_, slot, entry, ..)| input(slot, entry)));
+        ends[1] = uses.len();
+        if let Some(bundle) = &stage.promoted_bundle {
+            uses.extend(bundle.entries.iter().map(|&(_, _, slot, entry, _)| input(slot, entry)));
+        }
+        ends[2] = uses.len();
+        uses.extend(stage.promoted_cbvs.iter().map(|&(slot, entry, _)| input(slot, entry)));
+        ends[3] = uses.len();
+        plans.push(StageViews { uses: uses.into_boxed_slice(), ends, ..Default::default() });
+    }
+    if !shared || sources.len() > VIEW_INPUTS {
+        return Box::default();
+    }
+    for (stage, views) in stages.iter().zip(&mut plans) {
+        if stage.plan.lists {
+            views.list_sources = sources.iter().enumerate().filter_map(|(input, &(slot, entry))| {
+                let table = stage.plan.tables.iter().find(|p| p.slot == slot)?;
+                (entry < 64 && !table.every_slot && table.indexed.is_empty() && table.halves.is_empty())
+                    .then_some(ViewUse { slot, entry, input: input as u8 })
+            }).collect();
+        }
+    }
+    plans.into_boxed_slice()
 }
 
 impl std::ops::Deref for HostPipeline {
@@ -1216,7 +1310,12 @@ impl HostPipeline {
             });
         }
         let (static_data_params, rtas_params) = derive_static_param_masks(&built.stages);
-        Some(HostPipeline { built, first_bind: FirstBind::default(), static_data_params, rtas_params })
+        let view_uses = if crate::draw::bind_unified() {
+            derive_view_uses(&built.stages)
+        } else {
+            Box::default()
+        };
+        Some(HostPipeline { built, first_bind: FirstBind::default(), static_data_params, rtas_params, view_uses })
     }
 }
 
@@ -2687,6 +2786,25 @@ mod tests {
             lean: false,
             plan,
         }
+    }
+
+    #[test]
+    fn unified_view_uses_share_sources_across_final_stage_destinations() {
+        let first = binding_stage(false);
+        let mut next = binding_stage(false);
+        next.promoted_srvs[0].4 = 20;
+        next.promoted_table_srvs[0].3 = 7;
+        next.promoted_cbvs[0].1 = 2;
+        let plans = derive_view_uses(&[first, next]);
+        assert_eq!(plans.len(), 2);
+        let source = plans[0].group(ViewGroup::RootSrv)[0];
+        for plan in &plans {
+            for group in [ViewGroup::RootSrv, ViewGroup::TableSrv, ViewGroup::BundleSrv] {
+                assert_eq!(plan.group(group), &[source]);
+            }
+        }
+        assert_ne!(plans[0].group(ViewGroup::Cbv)[0].input, plans[1].group(ViewGroup::Cbv)[0].input);
+        assert_ne!(plans[0].group(ViewGroup::Cbv)[0].input, source.input);
     }
 
     #[test]

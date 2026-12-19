@@ -26,7 +26,7 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 use crate::object::This;
-use crate::pipeline::host::{HostPipeline, QuadVariant, RectMode};
+use crate::pipeline::host::{HostPipeline, QuadVariant, RectMode, ViewGroup, ViewUse, VIEW_INPUTS};
 use crate::shadow::UploadUnavailable;
 use crate::tablefill::Described;
 
@@ -259,6 +259,11 @@ fn quad_report(frames: f64) {
         total(Made),
         total(MadeStage),
     );
+}
+
+pub(crate) fn bind_unified() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| opt_flag("LARP_BIND_UNIFIED"))
 }
 
 /// Default-on runtime optimization flag (mirrors Whiskey's `optimization`).
@@ -835,6 +840,7 @@ struct DrawFlags {
     bundle_subranges: bool,
     array_views: bool,
     transient_mode: TransientMode,
+    unified: bool,
     cbv_scratch_reuse: bool,
 }
 
@@ -850,6 +856,7 @@ impl Default for DrawFlags {
             bundle_subranges: *SUBRANGES.get_or_init(|| opt_flag("LARP_BUNDLE_SUBRANGES")),
             array_views: *ARRAYS.get_or_init(|| opt_flag("LARP_ARRAY_VIEWS")),
             transient_mode: transient_mode(),
+            unified: bind_unified(),
             cbv_scratch_reuse: State::cbv_scratch_reuse_enabled(),
         }
     }
@@ -1319,6 +1326,187 @@ struct TableScratch {
     viewed: Vec<(u32, ResourceType, usize)>,
     kinds: Vec<Option<ResourceType>>,
     snapshot: TableSnapshot,
+}
+
+/// The immutable part of a promoted input. Each consumer still checks its
+/// own bounds, role, shape and shift, and executes its original resource
+/// work. In particular this never holds a Taken, a GPU VA or a ready bit.
+#[derive(Clone, Copy)]
+struct ResolvedInput {
+    decoded: Option<DecodedRecord>,
+    bytes: Option<(u64, u32)>,
+}
+
+impl ResolvedInput {
+    #[inline]
+    fn of(words: [u64; 4]) -> Self {
+        let decoded = crate::descriptor::record_from_words(words);
+        let bytes = match decoded {
+            Some(DecodedRecord::Staged(r)) => crate::descriptor::stage::carried_bytes(&r),
+            _ => None,
+        };
+        Self { decoded, bytes }
+    }
+}
+
+/// Stack scratch for a single bind. The pipeline assigns ordinals once.
+/// Only transient fills are immutable through a bind. Persistent or
+/// unnoted tables keep the existing reads, locks and fallback paths.
+struct ResolveOnce<'p> {
+    list_sources: &'p [ViewUse],
+    scope: Option<PromotedStageEpoch>,
+    captured: [u64; 4],
+    valid: u32,
+    inputs: [std::mem::MaybeUninit<([u64; 4], ResolvedInput)>; VIEW_INPUTS],
+}
+
+impl ResolveOnce<'_> {
+    fn new(scope: Option<PromotedStageEpoch>) -> Self {
+        Self { list_sources: &[], scope, captured: [0; 4], valid: 0, inputs: [std::mem::MaybeUninit::uninit(); VIEW_INPUTS] }
+    }
+
+    fn scope(state: &State, list: &HostList) -> PromotedStageEpoch {
+        use crate::descriptor::stage;
+        let (list_id, refresh_epoch) = list.refresh_key();
+        PromotedStageEpoch {
+            list_id, refresh_epoch, indirect_epoch: list.indirect_epoch(),
+            stage_seq: stage::seq(), stage_moved: stage::moved(), published: stage::published(),
+            texture_writes: list.texture_writes(), objects_emptied: crate::bufobj::opened(),
+            live_serial: state.live.serial(), heap_key: state.heaps[0],
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.valid = 0;
+        self.captured = [0; 4];
+        self.scope = None;
+    }
+
+    fn current(&mut self, now: PromotedStageEpoch) -> bool {
+        if self.scope != Some(now) {
+            // Never give an earlier snapshot the revision of a later stage.
+            self.invalidate();
+            return false;
+        }
+        true
+    }
+
+    fn captured(&mut self, slot: u8) {
+        self.captured[usize::from(slot / 64)] |= 1 << (slot % 64);
+    }
+
+    fn get(&self, view: &ViewUse) -> Option<&([u64; 4], ResolvedInput)> {
+        let i = usize::from(view.input);
+        if self.valid & (1 << i) == 0 {
+            return None;
+        }
+        // SAFETY: publish sets the bit only after writing this element.
+        Some(unsafe { self.inputs[i].assume_init_ref() })
+    }
+
+    fn publish(&mut self, i: u8, words: [u64; 4]) {
+        self.publish_resolved(i, words, ResolvedInput::of(words));
+    }
+
+    fn publish_resolved(&mut self, i: u8, words: [u64; 4], input: ResolvedInput) {
+        self.inputs[usize::from(i)].write((words, input));
+        self.valid |= 1 << i;
+    }
+
+    /// Choose the fast path for one consumer group before its first
+    /// effect. Fill only missing ordinals via the striped batch reader.
+    fn gather<'a>(
+        &'a mut self, state: &State, list: &HostList, compute: bool,
+        heap: Option<&crate::descriptor::Heap>, uses: &'a [ViewUse],
+    ) -> Option<ResolvedBatch<'a>> {
+        self.gather_with(state, compute, heap?, uses, || Self::scope(state, list))
+    }
+
+    fn gather_with<'a>(
+        &'a mut self, state: &State, compute: bool, heap: &crate::descriptor::Heap,
+        uses: &'a [ViewUse], sample: impl Fn() -> PromotedStageEpoch,
+    ) -> Option<ResolvedBatch<'a>> {
+        if uses.is_empty() || self.scope.is_none() || !self.current(sample()) {
+            return None;
+        }
+        let roots = state.roots_ref(compute);
+        let slots = &state.table_slots[usize::from(compute)];
+        let gathered = self.collect(uses, |slot, entry, captured| {
+            let &Root::Table(table) = roots.get(usize::from(slot))? else { return None };
+            let source = slots.get(usize::from(slot))?;
+            if table == 0 || table != source.table || !matches!(source.described, Described::Transient(_))
+                || heap.handle(heap.index(table)?)? != table || entry >= view_records_in(heap, table)
+            {
+                return None;
+            }
+            let words = if captured {
+                let b = &source.built;
+                let i = usize::from(*b.at.get(entry as usize)?).checked_sub(1)?;
+                if !b.made || entry_kind(b.entries[i]) == ResourceType::Uav {
+                    return None;
+                }
+                Some(*b.records.get(i)?)
+            } else {
+                None
+            };
+            Some((table.checked_add(u64::from(entry) * 32)?, words))
+        });
+        if gathered.is_none() {
+            self.invalidate();
+            return None;
+        }
+        if !self.current(sample()) {
+            return None;
+        }
+        Some(ResolvedBatch { inputs: self, uses })
+    }
+
+    fn collect(
+        &mut self, uses: &[ViewUse],
+        mut source: impl FnMut(u8, u32, bool) -> Option<(u64, Option<[u64; 4]>)>,
+    ) -> Option<()> {
+        let mut handles = [0; VIEW_INPUTS];
+        let mut ordinals = [0; VIEW_INPUTS];
+        let mut pending = 0u32;
+        let mut n = 0;
+        for &ViewUse { slot, entry, input } in uses {
+            let bit = 1u32 << input;
+            if (self.valid | pending) & bit != 0 {
+                continue;
+            }
+            let captured = self.captured[usize::from(slot / 64)] & (1 << (slot % 64)) != 0;
+            let (handle, snapshot) = source(slot, entry, captured)?;
+            if let Some(words) = snapshot {
+                self.publish(input, words);
+            } else {
+                handles[n] = handle;
+                ordinals[n] = input;
+                pending |= bit;
+                n += 1;
+            }
+        }
+        if n != 0 {
+            let mut records = [std::mem::MaybeUninit::uninit(); VIEW_INPUTS];
+            crate::descriptor::read_records_handles_uninit(&handles[..n], &mut records[..n]);
+            for i in 0..n {
+                // SAFETY: the batch initialized the entire n-record prefix.
+                self.publish(ordinals[i], unsafe { records[i].assume_init() });
+            }
+        }
+        Some(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ResolvedBatch<'a> {
+    inputs: &'a ResolveOnce<'a>,
+    uses: &'a [ViewUse],
+}
+
+impl ResolvedBatch<'_> {
+    fn input(self, i: usize) -> ResolvedInput {
+        self.inputs.get(&self.uses[i]).expect("gather initialized every input").1
+    }
 }
 
 /// One bind's records. Persistent reads stay under the rewrite guard.
@@ -6615,8 +6803,30 @@ impl State {
     /// (`crate::tablefill::noted`, on the thread that filled it: a list
     /// written down is translated on another, `crate::list::thin`).
     pub(crate) fn set_table_noted(&mut self, compute: bool, slot: u32, handle: u64, noted: Option<u64>) {
-        let slots = &mut self.table_slots[usize::from(compute)];
         let s = slot as usize;
+        if self.flags.unified && let Some(layout) = noted {
+            // A refill through another root (even the other bind point)
+            // can replace just part of a standing table. Keep its carry
+            // candidate, but require a new striped snapshot on next use.
+            let mut end = None;
+            for (bp, slots) in self.table_slots.iter_mut().enumerate() {
+                for (index, old) in slots.iter_mut().enumerate() {
+                    if (bp, index) == (usize::from(compute), s)
+                        || !old.built.made || !matches!(old.described, Described::Transient(_))
+                        || handle >= old.table.saturating_add(u64::from(old.built.count) * 32)
+                    {
+                        continue;
+                    }
+                    let end = *end.get_or_insert_with(|| crate::tablefill::transient_slots(layout)
+                        .map_or(u64::MAX, |n| handle.saturating_add(u64::from(n) * 32)));
+                    if old.table < end {
+                        old.built.prior = true;
+                        old.built.made = false;
+                    }
+                }
+            }
+        }
+        let slots = &mut self.table_slots[usize::from(compute)];
         if slots.len() <= s {
             slots.resize_with(s + 1, SlotTable::default);
         }
@@ -7569,7 +7779,14 @@ impl State {
         let promoted_cache_on = self.flags.promoted_stage_cache;
         let pso_raw = p.pso.as_raw() as usize;
         let mut writes_or_replaced = false;
-        for stage in &p.stages {
+        let mut inputs = ResolveOnce::new((self.flags.unified && !p.view_uses.is_empty())
+            .then(|| ResolveOnce::scope(self, list)));
+        let input_heap = list_ctx.map(|ctx| ctx.0).or_else(|| {
+            (inputs.scope.is_some() && self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This))
+        });
+        for (stage_index, stage) in p.stages.iter().enumerate() {
+            inputs.list_sources = p.view_uses.get(stage_index).map_or(&[], |v| &v.list_sources);
+            let uses = |group| p.view_uses.get(stage_index).map_or(&[][..], |stage| stage.group(group));
             let t = stage.translated();
             let plan = &stage.plan;
             // Diagnostics, with the fed heap's check: what the stage's roots
@@ -7606,7 +7823,7 @@ impl State {
                     use crate::tablefill::{N, add};
                     add(if compute { N::ListStagesCompute } else { N::ListStagesGraphics }, 1);
                 }
-                self.table_lists(list, t, plan, compute, list_ctx, &mut made)
+                self.table_lists(list, t, plan, compute, list_ctx, &mut made, &mut inputs)
             } else {
                 #[cfg(feature = "diagnostics")]
                 if !plan.table_used.is_empty() {
@@ -7726,7 +7943,8 @@ impl State {
                 const PROMOTED_BATCH: usize = 24;
                 if !stage.promoted_srvs.is_empty() {
                     let mut srv_buf = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; PROMOTED_BATCH];
-                    let (srv_records, srv_valid) = if stage.promoted_srvs.len() >= 2
+                    let batch = inputs.gather(self, list, compute, input_heap, uses(ViewGroup::RootSrv));
+                    let (srv_records, srv_valid) = if batch.is_none() && stage.promoted_srvs.len() >= 2
                         && stage.promoted_srvs.len() <= PROMOTED_BATCH
                     {
                         let n = stage.promoted_srvs.len();
@@ -7757,7 +7975,9 @@ impl State {
                     };
                     for (idx, &(srv_idx, table_slot, entry, max_bytes, param)) in stage.promoted_srvs.iter().enumerate() {
                         let mut steady = true;
-                        let pre_read = (idx < 32 && srv_valid & (1u32 << idx) != 0).then(|| srv_records[idx]);
+                        let pre_read = batch.map(|b| b.input(idx)).or_else(|| {
+                            (idx < 32 && srv_valid & (1u32 << idx) != 0).then(|| ResolvedInput::of(srv_records[idx]))
+                        });
                         let Ok((gpu, bias)) = self.promoted_srv_gpu_with(
                             list, compute, table_slot, entry, max_bytes, pre_read, &mut steady,
                         ) else {
@@ -7788,7 +8008,8 @@ impl State {
                     let mut seen_synced = true;
                     if !stage.promoted_table_srvs.is_empty() {
                         let mut tsrv_buf = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; PROMOTED_BATCH];
-                        let (tsrv_records, tsrv_valid) = if stage.promoted_table_srvs.len() >= 2
+                        let batch = inputs.gather(self, list, compute, input_heap, uses(ViewGroup::TableSrv));
+                        let (tsrv_records, tsrv_valid) = if batch.is_none() && stage.promoted_table_srvs.len() >= 2
                             && stage.promoted_table_srvs.len() <= PROMOTED_BATCH
                         {
                             let n = stage.promoted_table_srvs.len();
@@ -7818,7 +8039,9 @@ impl State {
                             stage.promoted_table_srvs.iter().enumerate()
                         {
                             let mut steady = true;
-                            let pre_read = (idx < 32 && tsrv_valid & (1u32 << idx) != 0).then(|| tsrv_records[idx]);
+                            let pre_read = batch.map(|b| b.input(idx)).or_else(|| {
+                                (idx < 32 && tsrv_valid & (1u32 << idx) != 0).then(|| ResolvedInput::of(tsrv_records[idx]))
+                            });
                             let Some((handle, bias)) = self
                                 .promoted_table_view_slot(
                                     list,
@@ -7854,6 +8077,8 @@ impl State {
                         }
                     }
                     if let Some(bundle) = &stage.promoted_bundle {
+                        let batch = (bundle.entries.len() <= BUNDLE_RECORDS && usize::from(bundle.count) <= BUNDLE_RECORDS)
+                            .then(|| inputs.gather(self, list, compute, Some(heap), uses(ViewGroup::BundleSrv))).flatten();
                         let mut steady = true;
                         let Some(first) = self.promoted_bundle_slot(
                             list,
@@ -7863,6 +8088,7 @@ impl State {
                             staged_here,
                             compute,
                             bundle,
+                            batch,
                             ResourceType::Srv,
                             &mut promoted_srv_shifts,
                             &mut seen_synced,
@@ -7879,6 +8105,9 @@ impl State {
                         // SAFETY: an open list; `bundle.count` consecutive slots of the
                         // bound view heap, each a shape-verified live (or null) SRV.
                         unsafe { self.sent.set(list, compute, bundle.param, Arg::Table, handle_ptr) };
+                    }
+                    if !promoted_read_only {
+                        inputs.invalidate();
                     }
                     if !stage.promoted_table_uavs.is_empty() {
                         let mut tuav_buf = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; PROMOTED_BATCH];
@@ -7913,7 +8142,8 @@ impl State {
                         {
                             let mut unused_steady = false;
                             let mut uav_synced = false;
-                            let pre_read = (idx < 32 && tuav_valid & (1u32 << idx) != 0).then(|| tuav_records[idx]);
+                            let pre_read = (idx < 32 && tuav_valid & (1u32 << idx) != 0)
+                                .then(|| ResolvedInput::of(tuav_records[idx]));
                             let Some((slot, bias)) = self.promoted_table_view_slot(
                                 list,
                                 host,
@@ -7954,6 +8184,7 @@ impl State {
                             staged_here,
                             compute,
                             uav_bundle,
+                            None,
                             ResourceType::Uav,
                             &mut promoted_srv_shifts,
                             &mut uav_synced,
@@ -8146,6 +8377,9 @@ impl State {
                     unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                 }
             }
+            if writes || t.stores_images || t.replaced || plan.memory || plan.structures {
+                inputs.invalidate();
+            }
             if !stage.promoted_cbvs.is_empty() {
                 if let Some((set_idx, way_idx)) = cached_promoted_slot {
                     let entry = self.promoted_stage_cache.entry(set_idx, way_idx);
@@ -8159,7 +8393,8 @@ impl State {
                 } else {
                     const CBV_BATCH: usize = 24;
                     let mut cbv_buf = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; CBV_BATCH];
-                    let (cbv_records, cbv_valid) = if stage.promoted_cbvs.len() >= 2
+                    let batch = inputs.gather(self, list, compute, input_heap, uses(ViewGroup::Cbv));
+                    let (cbv_records, cbv_valid) = if batch.is_none() && stage.promoted_cbvs.len() >= 2
                         && stage.promoted_cbvs.len() <= CBV_BATCH
                     {
                         let n = stage.promoted_cbvs.len();
@@ -8190,7 +8425,9 @@ impl State {
                     };
                     for (idx, &(table_slot, entry, param)) in stage.promoted_cbvs.iter().enumerate() {
                         let mut steady = true;
-                        let pre_read = (idx < 32 && cbv_valid & (1u32 << idx) != 0).then(|| cbv_records[idx]);
+                        let pre_read = batch.map(|b| b.input(idx)).or_else(|| {
+                            (idx < 32 && cbv_valid & (1u32 << idx) != 0).then(|| ResolvedInput::of(cbv_records[idx]))
+                        });
                         let Ok(gpu) =
                             self.promoted_cbv_gpu_tracked(list, compute, table_slot, entry, pre_read, &mut steady)
                         else {
@@ -10289,20 +10526,20 @@ impl State {
         compute: bool,
         table_slot: u8,
         entry: u32,
-        pre_read: Option<[u64; 4]>,
+        pre_read: Option<ResolvedInput>,
         steady_out: &mut bool,
     ) -> Result<u64, UploadUnavailable> {
-        let words = match pre_read {
-            Some(words) => words,
+        let input = match pre_read {
+            Some(input) => input,
             None => {
                 let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_slot)) else {
                     return Ok(crate::shadow::zeros().unwrap_or(0));
                 };
                 let handle = table.wrapping_add(u64::from(entry) * 32);
-                crate::descriptor::record_words(handle)
+                ResolvedInput::of(crate::descriptor::record_words(handle))
             }
         };
-        let (address, size) = match crate::descriptor::record_from_words(words) {
+        let (address, size) = match input.decoded {
             Some(crate::descriptor::DecodedRecord::Constant(address, size)) => (address, size),
             Some(crate::descriptor::DecodedRecord::Staged(r)) => match crate::descriptor::view_of_record(&r) {
                 Some(View::Constant(address, size)) => (address, size),
@@ -10473,7 +10710,7 @@ impl State {
         table_slot: u8,
         entry: u32,
         max_bytes: u32,
-        pre_read: Option<[u64; 4]>,
+        pre_read: Option<ResolvedInput>,
         steady_out: &mut bool,
     ) -> Result<(u64, u32), UploadUnavailable> {
         let mut zeros = |why: PromotedNull| {
@@ -10482,17 +10719,17 @@ impl State {
             (crate::shadow::zeros().unwrap_or(0), 0u32)
         };
         let need = u64::from(max_bytes.max(16));
-        let words = match pre_read {
-            Some(words) => words,
+        let input = match pre_read {
+            Some(input) => input,
             None => {
                 let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_slot)) else {
                     return Ok(zeros(PromotedNull::Described));
                 };
                 let handle = table.wrapping_add(u64::from(entry) * 32);
-                crate::descriptor::record_words(handle)
+                ResolvedInput::of(crate::descriptor::record_words(handle))
             }
         };
-        let Some(decoded) = crate::descriptor::record_from_words(words) else {
+        let Some(decoded) = input.decoded else {
             return Ok(zeros(PromotedNull::Described));
         };
         let r = match decoded {
@@ -10505,7 +10742,7 @@ impl State {
                     self.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::buffer_seq());
                     inc_promoted_srv(7);
                     return Ok((
-                        self.promoted_cbv_gpu_tracked(list, compute, table_slot, entry, Some(words), steady_out)?,
+                        self.promoted_cbv_gpu_tracked(list, compute, table_slot, entry, Some(input), steady_out)?,
                         0,
                     ));
                 }
@@ -10528,7 +10765,7 @@ impl State {
             }
         };
         // Fast path 1: fed graphics heap (`carried_bytes`, zero locks, zero staging).
-        if let Some((at, len)) = crate::descriptor::stage::carried_bytes(&r) {
+        if let Some((at, len)) = input.bytes {
             if len == 0 || !at.is_multiple_of(4) {
                 return Ok(zeros(PromotedNull::Described));
             }
@@ -10881,6 +11118,7 @@ impl State {
         staged_here: Option<(u32, u32)>,
         compute: bool,
         bundle: &crate::pipeline::host::BundlePlan,
+        resolved: Option<ResolvedBatch<'_>>,
         kind: ResourceType,
         shifts_out: &mut u32,
         seen_synced: &mut bool,
@@ -10888,7 +11126,14 @@ impl State {
     ) -> Option<u32> {
         let mut records_buf = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; BUNDLE_RECORDS];
         let can_cache_records = kind == ResourceType::Srv && staged_here.is_some() && self.flags.bundle_record_cache;
-        let records: &[[u64; 4]] = if (can_cache_records || bundle.entries.len() >= 2)
+        let records: &[[u64; 4]] = if let Some(batch) = resolved {
+            let n = batch.uses.len();
+            for (dst, view) in records_buf[..n].iter_mut().zip(batch.uses) {
+                dst.write(batch.inputs.get(view)?.0);
+            }
+            // SAFETY: the entire n-record prefix was initialized above.
+            unsafe { std::slice::from_raw_parts(records_buf.as_ptr().cast::<[u64; 4]>(), n) }
+        } else if (can_cache_records || bundle.entries.len() >= 2)
             && let Some(filled) = self.read_bundle_records_uninit(compute, heap, bundle, &mut records_buf)
         {
             filled
@@ -10912,7 +11157,9 @@ impl State {
         let slots = bundle_slots(bundle.count, &mut inline, &mut wide);
         // Cache only the bundle's contribution, never shifts from earlier roots.
         let mut shifts = 0;
-        let mut pre_read = records.iter().copied();
+        let mut pre_read = records.iter().enumerate().map(|(i, &words)| {
+            resolved.map_or_else(|| ResolvedInput::of(words), |batch| batch.input(i))
+        });
         let all = resolve_bundle_entries(
             bundle,
             slots,
@@ -11084,7 +11331,7 @@ impl State {
         encoded_shape: u8,
         kind: ResourceType,
         in_bundle: bool,
-        pre_read: Option<[u64; 4]>,
+        pre_read: Option<ResolvedInput>,
         seen_synced: &mut bool,
         steady_out: &mut bool,
     ) -> Option<(u32, u32)> {
@@ -11100,8 +11347,8 @@ impl State {
         } else {
             encoded_shape & 0x7F
         };
-        let words = if let Some(words) = pre_read {
-            words
+        let input = if let Some(input) = pre_read {
+            input
         } else {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_slot)) else {
                 if uav {
@@ -11118,9 +11365,9 @@ impl State {
                 return self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Described, steady_out);
             }
             let handle = table.wrapping_add(u64::from(entry) * 32);
-            crate::descriptor::record_words(handle)
+            ResolvedInput::of(crate::descriptor::record_words(handle))
         };
-        let Some(decoded) = crate::descriptor::record_from_words(words) else {
+        let Some(decoded) = input.decoded else {
             if uav {
                 inc_promoted_more(UAV_NO_RECORD, 1);
             }
@@ -11171,7 +11418,7 @@ impl State {
 
         // Fast path 1 (RawBuffer on fed graphics heap): zero copies, zero barriers,
         // exact hardware `NumElements` bounds checking on `copy.buffer()`.
-        if is_raw_srv && let Some((at, len)) = stage::carried_bytes(&r) {
+        if is_raw_srv && let Some((at, len)) = input.bytes {
             if len == 0 || !at.is_multiple_of(4) {
                 inc_promoted_table_srv(7);
                 return self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Described, steady_out);
@@ -11564,13 +11811,14 @@ impl State {
         compute: bool,
         list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, Option<(u32, u32)>, u64, u64)>,
         made: &mut Vec<(u8, u32)>,
+        inputs: &mut ResolveOnce,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(feature = "diagnostics")]
         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
         let handle = self.with_table_scratch(|state, scratch| {
-            state.stage_lists(list, t, plan, compute, list_ctx, made, scratch)
+            state.stage_lists(list, t, plan, compute, list_ctx, made, scratch, inputs)
         });
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
@@ -11680,6 +11928,7 @@ impl State {
         list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, Option<(u32, u32)>, u64, u64)>,
         made: &mut Vec<(u8, u32)>,
         scratch: &mut TableScratch,
+        inputs: &mut ResolveOnce,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -11823,7 +12072,7 @@ impl State {
                 stood = self.try_stand(&mut built, |state, built| {
                     state.stand(
                         list, host, heap, heap_key, staged_here, (table, first, described), now, reads,
-                        built, snapshot, &table_plan.half_dwords, slot,
+                        built, snapshot, &table_plan.half_dwords, slot, inputs,
                     )
                 });
                 rebuilt.insert(built)
@@ -12120,6 +12369,7 @@ impl State {
         snapshot: &mut TableSnapshot,
         halves: &[u32],
         slot: u8,
+        inputs: &mut ResolveOnce,
     ) -> Option<()> {
         use crate::tablefill::{self, N};
         let in_heap = view_records_in(heap, table);
@@ -12137,6 +12387,7 @@ impl State {
             && built.heap == heap_key
             && built.writes == writes;
         let prior = !stands && std::mem::take(&mut built.prior);
+        let mut shape = None;
         let count = if stands {
             built.count
         } else {
@@ -12147,8 +12398,25 @@ impl State {
             }
             built.entries.clear();
             built.bytes.clear();
-            tablefill::entries(described, &mut built.entries)?
+            if self.flags.unified && halves.is_empty() && reads.picks.is_empty() && reads.slot_bits.is_some()
+                && matches!(described, Described::Transient(_)) && heap.handle(first) == Some(table)
+            {
+                let (count, compiled) = tablefill::entries_for_bind(described, &mut built.entries, in_heap)?;
+                shape = compiled;
+                count
+            } else {
+                tablefill::entries(described, &mut built.entries)?
+            }
         };
+        if !stands && inputs.scope.is_some() {
+            if shape.is_some() {
+                // Consumed only after stand and the entire stage list succeed.
+                inputs.captured(slot);
+            } else {
+                // No sharing through a conflicting or unrecognized layout.
+                inputs.invalidate();
+            }
+        }
         // tablefill::entries excludes indices >= count. Only use the
         // unchecked layout batch when the entire new layout fits.
         let all_in_heap = count <= in_heap;
@@ -12159,7 +12427,6 @@ impl State {
         // the rewrite lock. Live still protects the staged slots we resolve.
         drop(guard);
         let title = |k: u32| (k < in_heap).then(|| first + k);
-        let record_at = |i: usize| snapshot.entries[i];
         // Sample after the striped snapshot. Never give an answer from an
         // older movement epoch the newer stamp, including a prior carry.
         let scope = StagedScope {
@@ -12228,12 +12495,15 @@ impl State {
                 && built.entries.len() == built.before.len()
                 && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & TABLE_SHAPE == 0);
             if !from_before {
-                built.words.clear();
-                built.words.resize(count.max(1) as usize, host.title_null());
-                built.at.clear();
-                built.at.resize(built.words.len(), 0);
-                // Non-carry builds overwrite every record from `snapshot.entries`
-                // in one contiguous copy after the loop succeeds (no zero-fill).
+                if let Some(shape) = &shape {
+                    shape.prepare(&mut built.words, &mut built.at, host.title_null());
+                } else {
+                    built.words.clear();
+                    built.words.resize(count.max(1) as usize, host.title_null());
+                    built.at.clear();
+                    built.at.resize(built.words.len(), 0);
+                }
+                // Adopt the complete snapshot only after every entry succeeds.
                 built.records.clear();
             }
             // What lasted until a count that moved is owed again by a
@@ -12248,11 +12518,22 @@ impl State {
             let (mut carried, mut next_bytes) = (0u64, 0);
             let mut lasts_mask = 0u8;
             built.found.clear();
+            // Small static projections name only shared read inputs.
+            // Keep the original layout order and carry predicates. Holes,
+            // unlisted entries and UAVs never publish an answer here.
+            let mut share = 0u64;
+            let mut ordinal = [0u8; 64];
+            if shape.is_some() && inputs.scope.is_some() {
+                for view in inputs.list_sources.iter().filter(|v| v.slot == slot) {
+                    share |= 1 << view.entry;
+                    ordinal[view.entry as usize] = view.input;
+                }
+            }
             for i in 0..built.entries.len() {
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let title = title(k);
-                let record = record_at(i);
+                let record = snapshot.entries[i];
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
@@ -12289,12 +12570,11 @@ impl State {
                 if from_before {
                     built.mark_found(k);
                 }
-                let decoded = crate::descriptor::record_from_words(record);
-                let staged = match decoded.as_ref() {
-                    Some(crate::descriptor::DecodedRecord::Staged(record)) => Some(record),
-                    _ => None,
-                };
-                let entry = match bytes_word_from_record(list, host, &mut self.fed_held, staged) {
+                let input = ResolvedInput::of(record);
+                if share != 0 && k < 64 && share & (1 << k) != 0 && entry_kind(e) != ResourceType::Uav {
+                    inputs.publish_resolved(ordinal[k as usize], record, input);
+                }
+                let entry = match bytes_word_from_span(list, host, &mut self.fed_held, input.bytes) {
                     Some(word) => {
                         built.bytes.push(k);
                         // A rebuilt bytes entry may have a different 32-byte
@@ -12306,13 +12586,26 @@ impl State {
                         }
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
-                    None => self.list_entry(list, title, host, heap_key, staged_here, entry_kind(e), reads.has(k), kept, decoded)?,
+                    None => self.list_entry(list, title, host, heap_key, staged_here, entry_kind(e), reads.has(k), kept, input.decoded)?,
                 };
-                changed |= built.write_entry(i, if from_before { layout } else { 0 }, record, &entry);
+                if shape.is_some() && !from_before {
+                    // The compiled map is complete. No need to read a
+                    // discarded word, rebuild the map or stage another image.
+                    built.words[k as usize] = entry.word;
+                    built.entries[i] = walked(e, &entry);
+                } else {
+                    changed |= built.write_entry(i, if from_before { layout } else { 0 }, record, &entry);
+                }
                 built.note_owed(k, entry.owed, entry.lasts, &mut lasts_mask);
             }
             if !from_before && layout != 0 {
-                built.records.extend_from_slice(&snapshot.entries[..built.entries.len()]);
+                if shape.is_some() && built.bytes.is_empty() {
+                    // No private byte views or halves will consume the
+                    // snapshot. Transfer its WB allocation directly to carry.
+                    std::mem::swap(&mut built.records, &mut snapshot.entries);
+                } else {
+                    built.records.extend_from_slice(&snapshot.entries[..built.entries.len()]);
+                }
             }
             built.lasts_mask = lasts_mask;
             if !from_before || changed {
@@ -12373,7 +12666,7 @@ impl State {
                     Own::None => None,
                     own => Some((own, *word)),
                 };
-                let decoded = crate::descriptor::record_from_words(record_at(i));
+                let decoded = crate::descriptor::record_from_words(snapshot.entries[i]);
                 let entry = self.list_entry(list, title(k), host, heap_key, staged_here, entry_kind(*e), reads.has(k), kept, decoded)?;
                 changed |= entry.word != *word;
                 *word = entry.word;
@@ -12427,7 +12720,7 @@ impl State {
             let i = usize::from(built.at[k as usize]) - 1;
             let e = built.entries[i];
             worked += 1;
-            let decoded = crate::descriptor::record_from_words(record_at(i));
+            let decoded = crate::descriptor::record_from_words(snapshot.entries[i]);
             if Own::of(e) == Own::Deferred {
                 // This entry still needs its descriptor. Reuse the other
                 // entries even if no single slots remain for a full rebuild.
@@ -14455,17 +14748,16 @@ fn entry_kind(entry: u32) -> ResourceType {
 #[cfg(feature = "diagnostics")]
 fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
     let r = crate::descriptor::staged_record(handle)?;
-    bytes_word_from_record(list, host, &mut (0, 0), Some(&r))
+    bytes_word_from_span(list, host, &mut (0, 0), crate::descriptor::stage::carried_bytes(&r))
 }
 
-fn bytes_word_from_record(
+fn bytes_word_from_span(
     list: &HostList,
     host: &crate::descriptor::host::HostHeap,
     fed_held: &mut (u64, usize),
-    record: Option<&crate::descriptor::Record>,
+    span: Option<(u64, u32)>,
 ) -> Option<u32> {
-    let r = record?;
-    let (at, len) = crate::descriptor::stage::carried_bytes(r)?;
+    let (at, len) = span?;
     let units = host.heap_view(at, len)?;
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
     hold_fed_once(fed_held, list, copy, at, u64::from(len), Who::TableSrv);
@@ -15296,6 +15588,193 @@ mod tests {
         assert_eq!(split_buffer(&View::Placed(false, resource, d), Srv, 4), Some(4096));
         d[4] = 1;
         assert_eq!(split_buffer(&View::Placed(false, resource, d), Srv, 4), None);
+    }
+
+    #[test]
+    fn unified_inputs_share_striped_reads_across_consumers_and_stages() {
+        let scope = PromotedStageEpoch { list_id: 2, heap_key: 8, live_serial: 7, ..Default::default() };
+        let mut inputs = ResolveOnce::new(Some(scope));
+        let a = ViewUse { slot: 5, entry: 2, input: 0 };
+        let b = ViewUse { slot: 3, entry: 1, input: 1 };
+        let records = [[7u64; 4], [9; 4]];
+        inputs.captured(a.slot);
+        let mut reads = 0;
+        inputs.collect(&[a, a, b, b], |slot, _, captured| {
+            reads += 1;
+            assert_eq!(captured, slot == a.slot);
+            Some((records[1].as_ptr() as u64, captured.then_some(records[0])))
+        }).unwrap();
+        assert_eq!(reads, 2);
+        assert!(inputs.current(scope));
+        inputs.collect(&[b, a], |_, _, _| panic!("second stage gathered again")).unwrap();
+        assert_eq!(inputs.get(&a).unwrap().0, records[0]);
+        assert_eq!(inputs.get(&b).unwrap().0, records[1]);
+        let next = ResolveOnce::new(Some(scope));
+        assert!(next.get(&a).is_none(), "no carry of bind-local answers");
+    }
+
+    #[test]
+    fn unified_real_gather_uses_fresh_carry_and_falls_back_before_effects() {
+        let mut state = State::default();
+        let mut heap = crate::descriptor::test_view_heap();
+        let mut records = [[0u64; 4]; 32];
+        heap.start = records.as_mut_ptr() as u64;
+        let mut layout = [0u8; 28];
+        layout[8] = 3;
+        layout[11] = 1;
+        layout[26] = 2;
+        let note = Some(layout.as_ptr() as u64);
+        state.set_table_noted(false, 0, heap.start, note);
+        let slot = &mut state.table_slots[0][0];
+        slot.built.made = true;
+        slot.built.entries = vec![2];
+        slot.built.at = vec![0, 0, 1];
+        slot.built.records = vec![[9; 4]];
+        let scope = PromotedStageEpoch::default();
+        let view = ViewUse { slot: 0, entry: 2, input: 0 };
+        let uses = [view, view];
+        let mut inputs = ResolveOnce::new(Some(scope));
+        inputs.captured(0);
+        let batch = inputs.gather_with(&state, false, &heap, &uses, || scope).unwrap();
+        assert_eq!(batch.inputs.get(&view).unwrap().0, [9; 4]);
+
+        // A new bind cannot use an old Built snapshot on the strength of
+        // the address alone. Verify the normal striped path with a real CBV.
+        let handle = records[2].as_mut_ptr() as u64;
+        crate::descriptor::create_cbv(std::ptr::null_mut(), &[0x4000, 0, 256, 0], handle);
+        let mut fresh = ResolveOnce::new(Some(scope));
+        let batch = fresh.gather_with(&state, false, &heap, &uses, || scope).unwrap();
+        for i in 0..2 {
+            assert!(matches!(batch.input(i).decoded, Some(DecodedRecord::Constant(0x4000, 256))));
+        }
+        let mut off = ResolveOnce::new(None);
+        assert!(off.gather_with(&state, false, &heap, &uses, || panic!("disabled")).is_none());
+
+        // No sharing across an in-flight revocation, a missing root, a
+        // persistent table, a partial slot or a conflicted write entry.
+        let tick = std::cell::Cell::new(0);
+        let mut moved = ResolveOnce::new(Some(scope));
+        assert!(moved.gather_with(&state, false, &heap, &uses, || {
+            PromotedStageEpoch { stage_moved: tick.replace(1), ..scope }
+        }).is_none());
+        assert!(moved.get(&view).is_none());
+        let other = ViewUse { slot: 1, input: 1, ..view };
+        assert!(fresh.gather_with(&state, false, &heap, &[view, other], || scope).is_none());
+        assert!(fresh.get(&view).is_none());
+        let rejected = |state: &State, captured| {
+            let mut inputs = ResolveOnce::new(Some(scope));
+            if captured {
+                inputs.captured(0);
+            }
+            assert!(inputs.gather_with(state, false, &heap, &uses, || scope).is_none());
+        };
+        state.table_slots[0][0].built.entries[0] |= crate::tablefill::UAV << crate::tablefill::CLASS_SHIFT;
+        rejected(&state, true);
+        state.table_slots[0][0].described = Described::Persistent(0);
+        rejected(&state, false);
+        state.set_table_noted(false, 0, heap.start + 4, note);
+        rejected(&state, false);
+    }
+
+    #[test]
+    fn unified_inputs_reject_moves_revocation_and_all_write_epochs() {
+        let scope = PromotedStageEpoch::default();
+        let view = ViewUse { slot: 255, entry: 2, input: 31 };
+        for changed in [
+            PromotedStageEpoch { stage_moved: 1, ..scope }, PromotedStageEpoch { published: 1, ..scope },
+            PromotedStageEpoch { stage_seq: 1, ..scope }, PromotedStageEpoch { refresh_epoch: 1, ..scope },
+            PromotedStageEpoch { indirect_epoch: 1, ..scope }, PromotedStageEpoch { texture_writes: 1, ..scope },
+            PromotedStageEpoch { objects_emptied: 1, ..scope }, PromotedStageEpoch { live_serial: 1, ..scope },
+            PromotedStageEpoch { heap_key: 1, ..scope }, PromotedStageEpoch { list_id: 1, ..scope },
+        ] {
+            let mut inputs = ResolveOnce::new(Some(scope));
+            inputs.captured(view.slot);
+            inputs.publish(view.input, [7; 4]);
+            assert!(!inputs.current(changed));
+            assert_eq!(inputs.captured, [0; 4]);
+            assert!(inputs.get(&view).is_none());
+            assert!(!inputs.current(scope), "a stale answer was restamped");
+        }
+    }
+
+    #[test]
+    fn unified_partial_overlap_invalidates_both_bind_points_and_keeps_carry() {
+        let mut state = State::default();
+        state.flags.unified = true;
+        let mut layout = [0u8; 24];
+        layout[8] = 3;
+        let note = Some(layout.as_ptr() as u64);
+        for (compute, addr) in [(false, 0x1000), (true, 0x1080)] {
+            state.set_table_noted(compute, 0, addr, note);
+            let b = &mut state.table_slots[usize::from(compute)][0].built;
+            b.made = true;
+            b.count = 3;
+            b.words = vec![7, 8, 9];
+        }
+        state.set_table_noted(false, 1, 0x10e0, note);
+        assert!(state.table_slots.iter().all(|slots| slots[0].built.made));
+        state.set_table_noted(true, 1, 0x1040, note);
+        for slots in &state.table_slots {
+            let b = &slots[0].built;
+            assert!(b.prior && !b.made);
+            assert_eq!(b.words, [7, 8, 9]);
+        }
+    }
+
+    #[test]
+    fn unified_off_matches_legacy_partial_carry_and_read_write_alias_order() {
+        let mut layout = [0u8; 36];
+        layout[8] = 5;
+        layout[11] = 2;
+        layout[13] = 1;
+        layout[26] = 3;
+        layout[30] = 0;
+        layout[34] = 2;
+        let description = Described::Transient(layout.as_ptr() as u64);
+        let run = |enabled: bool| {
+            let mut b = Built::default();
+            let (n, shape) = crate::tablefill::entries_for_bind(description, &mut b.entries, if enabled { 5 } else { 0 }).unwrap();
+            assert_eq!(shape.is_some(), enabled);
+            if let Some(shape) = &shape {
+                shape.prepare(&mut b.words, &mut b.at, 99);
+            } else {
+                b.words.resize(n as usize, 99);
+                b.at.resize(n as usize, 0);
+            }
+            b.prepare_snapshots(1);
+            for i in 0..3 {
+                let e = Entry { word: 10 + i as u32, own: Own::None, lasts: Lasts::Textures, owed: false };
+                b.write_entry(i, 1, [i as u64 + 1; 4], &e);
+            }
+            b.before = b.entries.clone();
+            b.reset_owing();
+            let mut lasts = 0;
+            b.carry_entry(0, 3, b.before[0], 1 << Lasts::Textures as u8, &mut lasts);
+            let changed = Entry { word: 42, own: Own::View, lasts: Lasts::List, owed: false };
+            b.write_entry(1, 1, [7; 4], &changed);
+            b.carry_entry(2, 2, b.before[2], 0, &mut lasts);
+            assert!(b.owes(3) && !b.owes(0));
+            assert_eq!(b.words, [42, 99, 12, 10, 99]);
+            assert_eq!(b.records, [[1; 4], [7; 4], [3; 4]]);
+            let mut effects = Vec::new();
+            let mut slot = PromotedTableSlot { slot: 3, bias: 0, steady: None, texture_writes: 0 };
+            let mut inputs = ResolveOnce::new(enabled.then_some(PromotedStageEpoch::default()));
+            let view = ViewUse { slot: 0, entry: 3, input: 0 };
+            for kind in [ResourceType::Srv, ResourceType::Uav, ResourceType::Srv] {
+                if kind == ResourceType::Uav {
+                    inputs.invalidate();
+                } else if inputs.scope.is_some() {
+                    inputs.collect(&[view], |_, _, _| Some((0, Some(b.records[0])))).unwrap();
+                }
+                slot.reuse(kind, false, 0, || {
+                    effects.push(kind);
+                    Ok(None)
+                }).unwrap();
+            }
+            assert_eq!(effects, [ResourceType::Srv, ResourceType::Uav, ResourceType::Srv]);
+            (b.words, b.at, b.entries, b.records, b.owing, effects)
+        };
+        assert_eq!(run(true), run(false));
     }
 
     #[test]

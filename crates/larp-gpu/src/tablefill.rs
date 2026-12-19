@@ -26,7 +26,8 @@
 //! (`State::table_lists`), which drops a draw that reads a table nothing
 //! described: there is no derivation from title memory to fall back on.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
@@ -118,6 +119,15 @@ pub(crate) fn unfilled(table: u64) -> Described {
 /// [`CLASS_SHIFT`]), read from its layout now. None for no description or
 /// no layout. An entry at or past the table's size is left out (said once).
 pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
+    entries_for_bind(described, out, 0).map(|(n, _)| n)
+}
+
+/// The same decoder is authoritative on a miss, including persistent
+/// layouts and the compacted output of malformed layouts. A zero limit
+/// explicitly requests that path.
+pub(crate) fn entries_for_bind(
+    described: Described, out: &mut Vec<u32>, limit: u32,
+) -> Option<(u32, Option<Rc<LayoutShape>>)> {
     let (layout, persistent) = match described {
         Described::None => return None,
         Described::Transient(layout) => (layout, false),
@@ -147,13 +157,112 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     };
     #[cfg(feature = "replay")]
     let start = out.len();
-    let slots = decode(header, words, out);
+    let shape = (!persistent && count != 0 && u32::from(count) <= limit && count <= 1024
+        && byte(10) | byte(12) | byte(14) == 0)
+        .then(|| LayoutShape::lookup(layout, header, words)).flatten();
+    let slots = if let Some(shape) = &shape {
+        out.extend_from_slice(&shape.entries);
+        u32::from(count)
+    } else {
+        decode(header, words, out)
+    };
     #[cfg(feature = "replay")]
     replay::record(header, persistent, words, slots, &out[start..]);
-    Some(slots)
+    Some((slots, shape))
 }
 
-#[derive(Clone, Copy)]
+/// Immutable, recorder-local interpretation of the title's layout. The
+/// entry packs slot (hence byte offset = slot * 32) and class, in original
+/// execution order. Runs only describe coverage, never reorder effects.
+pub(crate) struct LayoutShape {
+    header: Layout,
+    source: Box<[[u8; 4]]>,
+    entries: Box<[u32]>,
+    at: Box<[u16]>,
+    runs: Box<[std::ops::Range<u16>]>,
+}
+
+impl LayoutShape {
+    fn lookup(layout: u64, header: Layout, words: &[[u8; 4]]) -> Option<Rc<Self>> {
+        // A bounded content-checked cache per recorder. The pointer is
+        // only a bucket hint. Reusing a layout address cannot alias data.
+        const SETS: usize = 64;
+        thread_local! {
+            static SHAPES: RefCell<[Option<Rc<LayoutShape>>; SETS]> =
+                const { RefCell::new([const { None }; SETS]) };
+        }
+        SHAPES.with_borrow_mut(|cache| {
+            let bucket = &mut cache[((layout >> 4) ^ (layout >> 12)) as usize % SETS];
+            if let Some(old) = bucket && old.header == header && old.source.as_ref() == words {
+                return Some(old.clone());
+            }
+            let shape = Rc::new(Self::compile(header, words)?);
+            *bucket = Some(shape.clone());
+            Some(shape)
+        })
+    }
+
+    fn compile(header: Layout, words: &[[u8; 4]]) -> Option<Self> {
+        if words.is_empty() || words.len() > usize::from(header.count) {
+            return None;
+        }
+        let mut entries = Vec::with_capacity(words.len());
+        decode(header, words, &mut entries);
+        if entries.len() != words.len() {
+            return None;
+        }
+        let mut at = vec![0; usize::from(header.count)];
+        for (i, &e) in entries.iter().enumerate() {
+            let index = &mut at[(e & INDEX) as usize];
+            if *index != 0 {
+                return None;
+            }
+            *index = i as u16 + 1;
+        }
+        let mut runs = Vec::new();
+        let mut k = 0;
+        while k < at.len() {
+            if at[k] == 0 {
+                k += 1;
+                continue;
+            }
+            let start = k;
+            while k < at.len() && at[k] != 0 {
+                k += 1;
+            }
+            runs.push(start as u16..k as u16);
+        }
+        Some(Self {
+            header, source: words.into(), entries: entries.into_boxed_slice(),
+            at: at.into_boxed_slice(), runs: runs.into_boxed_slice(),
+        })
+    }
+
+    /// Full builds overwrite every covered slot. Null only the holes in
+    /// the reused CPU image, then publish once after all entries succeed.
+    pub(crate) fn prepare(&self, words: &mut Vec<u32>, at: &mut Vec<u16>, null: u32) {
+        at.clear();
+        at.extend_from_slice(&self.at);
+        words.resize(at.len(), null);
+        let mut end = 0;
+        for run in &self.runs {
+            words[end..usize::from(run.start)].fill(null);
+            end = usize::from(run.end);
+        }
+        words[end..].fill(null);
+    }
+}
+
+/// A transient note comes from the same live title layout as `entries`.
+pub(crate) fn transient_slots(layout: u64) -> Option<u16> {
+    if layout == 0 {
+        return None;
+    }
+    // SAFETY: the title keeps the layout live through translation.
+    Some(unsafe { ((layout + 8) as *const u16).read_unaligned() })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Layout {
     count: u16,
     // Layout bytes +10,+11,+12,+13,+15. Transient fills skip +10 and +12.
@@ -238,6 +347,48 @@ fn append_valid_entries(mut words: &[[u8; 4]], count: u32, runs: [usize; 3], out
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn unified_layout_content_runs_and_legacy_fallback() {
+        let mut layout = [0u8; 40];
+        layout[8] = 7;
+        layout[11] = 2;
+        layout[13] = 1;
+        layout[15] = 1;
+        for (i, k) in [4, 1, 2, 5].into_iter().enumerate() {
+            layout[26 + 4 * i] = k;
+        }
+        let check = |data: &[u8], limit| {
+            let description = Described::Transient(data.as_ptr() as u64);
+            let mut got = vec![77];
+            let mut expected = got.clone();
+            let (count, shape) = entries_for_bind(description, &mut got, limit).unwrap();
+            assert_eq!(Some(count), entries(description, &mut expected));
+            assert_eq!(got, expected);
+            shape
+        };
+        let shape = check(&layout, 7).unwrap();
+        assert!(Rc::ptr_eq(&shape, &check(&layout, 7).unwrap()));
+        assert_eq!(&*shape.runs, &[1..3, 4..6]);
+        let (mut words, mut at) = (vec![99; 9], vec![]);
+        shape.prepare(&mut words, &mut at, 42);
+        assert_eq!(at, [0, 2, 3, 0, 1, 4, 0]);
+        assert_eq!(words, [42, 99, 99, 42, 99, 99, 42]);
+        assert!(check(&layout, 6).is_none());
+        assert!(check(&layout, 0).is_none());
+        layout[24] = 1;
+        assert!(!Rc::ptr_eq(&shape, &check(&layout, 7).unwrap()));
+        layout[34] = 1; // conflict across classes
+        assert!(check(&layout, 7).is_none());
+        layout[34] = 7; // out of range
+        assert!(check(&layout, 7).is_none());
+        layout[34] = 2;
+        for i in [10, 12, 14] {
+            layout[i] = 1;
+            assert!(check(&layout, 7).is_none());
+            layout[i] = 0;
+        }
+    }
 
     #[test]
     fn bulk_decode_appends_entries_and_fallback_omits_invalid_slots() {

@@ -95,6 +95,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RT_PREBUILD_MEMO",
     "LARP_INDIRECT_ADAPTIVE_SPLIT",
     "LARP_CLAMP_HOIST",
+    "LARP_BIND_UNIFIED",
     "LARP_TEXTURE_ASYNC_UPLOAD",
     "LARP_CARD_PRELUDE",
     "LARP_SAFECOPY_SSE2_CUTOFF",
@@ -1023,6 +1024,15 @@ mod tests {
     }
 
     #[test]
+    fn clamp_hoist_and_unified_bind_do_not_key_shader_or_pipeline_settings() {
+        for name in ["LARP_CLAMP_HOIST", "LARP_BIND_UNIFIED"] {
+            for value in ["0", "1"] {
+                assert!(blob_env([(OsString::from(name), OsString::from(value))].into_iter()).is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn the_environment_leaves_out_runtime_knobs() {
         let vars = [
             "LARP_LOADED_DETILE", "LARP_SDL", "LARP_HDR_PAPER_WHITE", "LARP_HDR_MAX_NITS",
@@ -1032,7 +1042,7 @@ mod tests {
             "LARP_FED_DIRECT", "LARP_RT_TRANSIENT_POOL",
             "LARP_RT_COMPACT_SEGREGATE", "LARP_RT_SCOPED_BARRIERS", "LARP_GUARD_RT_DISPATCH",
             "LARP_RT_PREBUILD_MEMO", "LARP_INDIRECT_ADAPTIVE_SPLIT", "LARP_CLAMP_HOIST",
-            "LARP_TEXTURE_ASYNC_UPLOAD", "LARP_CARD_PRELUDE",
+            "LARP_TEXTURE_ASYNC_UPLOAD", "LARP_CARD_PRELUDE", "LARP_BIND_UNIFIED",
             "LARP_SAFECOPY_SSE2_CUTOFF", "LARP_DSTORAGE_STARVATION_GUARD", "LARP_OPUS_AVX2_SILK", "LARP_HOT_FLAGS_CACHE",
             "LARP_THIN_BOOST_CAP_STREAMING", "LARP_THIN_STEAL_SMALLEST", "LARP_THIN_PREFIX_FLUSH",
             "LARP_STAGE_QUICK_META", "LARP_COPY_SIMPLE_FAST_WRITE", "LARP_COMPACT_TRANSIENT_CACHE",
