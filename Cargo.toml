@@ -46,9 +46,6 @@ zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
-# OpenXR, for VR output (`larp-gpu` `vr.rs`, `LARP_VR=1`), with the loader
-# (`openxr_loader.dll`) opened at run time (MIT OR Apache-2.0).
-openxr = { version = "0.22.0", default-features = false, features = ["loaded"] }
 # The `larp` binary's global allocator (MIT; Microsoft's mimalloc, built
 # from C++ source with the host compiler, no malloc override).
 mimalloc = { version = "0.1.52", default-features = false }
