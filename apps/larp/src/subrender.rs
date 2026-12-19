@@ -794,6 +794,7 @@ mod tests {
         assert_eq!(target_of(SITE_LOCK), 0x04E9_B640);
         assert_eq!(target_of(SITE_POP_LOCK), 0x04E9_B640);
         assert_eq!(target_of(SITE_EXEC), 0x043C_4370);
+        assert_eq!(target_of(SITE_WORKER_DONE), 0x0000_5930);
         assert_eq!(target_of(SITE_WAVE_WAIT), WAVE_WAIT_RVA);
         assert_eq!(target_of(SITE_LIGHT_VP), 0x0500_3EE0);
         assert_eq!(target_of(SITE_LIGHT_3F), 0x0036_9A50);
@@ -1458,6 +1459,42 @@ mod tests {
         assert!(dep_hoistable(true, true, true));
         assert!(dep_hoistable(true, false, false));
         assert!(!dep_hoistable(false, false, true));
+    }
+
+    #[test]
+    fn wave_boost_signals_before_one_restore_and_retries_failed_boosts() {
+        let saved = Cell::new(None);
+        let signals = Cell::new(0);
+        begin_wave_boost(&saved, || None);
+        assert_eq!(saved.get(), None);
+        begin_wave_boost(&saved, || Some(-1));
+        for _ in 0..8 {
+            begin_wave_boost(&saved, || panic!("already boosted"));
+        }
+        let result = finish_wave_boost(&saved, || {
+            signals.set(signals.get() + 1);
+            0 // even a failed SetEvent must restore the original priority
+        }, |old| {
+            assert_eq!(signals.get(), 1);
+            assert_eq!(old, -1);
+        });
+        assert_eq!(result, 0);
+        assert_eq!(saved.get(), None);
+        assert_eq!(finish_wave_boost(&saved, || 7, |_| panic!("empty wave")), 7);
+        begin_wave_boost(&saved, || Some(0));
+        finish_wave_boost(&saved, || (), |old| assert_eq!(old, 0));
+    }
+
+    #[test]
+    fn worker_done_is_the_unlocked_sentinel_exit_before_park_or_shutdown() {
+        let [branch, task, event, exit] = WORKER_DONE_CHECKS;
+        assert_eq!(branch.rva + branch.expected.len() + usize::from(branch.expected[9]), event.rva);
+        assert_eq!(branch.expected[8], 0x74);
+        assert_eq!(task.rva, SITE_EXEC.rva + 5);
+        assert_eq!(event.rva + event.expected.len(), SITE_WORKER_DONE.rva);
+        assert_eq!(SITE_WORKER_DONE.rva + 5, exit.rva);
+        let rel = i32::from_le_bytes(exit.expected[8..12].try_into().unwrap());
+        assert_eq!((exit.rva + 12).wrapping_add_signed(rel as isize), 0x043C_4215);
     }
 
     #[test]
@@ -2311,6 +2348,26 @@ const SITE_LOCK: CallSitePatch = CallSitePatch { name: "lpt_lock_and_wake", rva:
 const SITE_WAKE: CallSitePatch = CallSitePatch { name: "lpt_defer_wake", rva: 0x43C_407A, expected: [0xE8, 0xB1, 0x18, 0xC4, 0xFB] };
 const SITE_POP_LOCK: CallSitePatch = CallSitePatch { name: "lpt_worker_lock_and_pick", rva: 0x43C_42AC, expected: [0xE8, 0x8F, 0x73, 0xAD, 0x00] };
 const SITE_EXEC: CallSitePatch = CallSitePatch { name: "lpt_exec_task", rva: 0x43C_430F, expected: [0xE8, 0x5C, 0x00, 0x00, 0x00] };
+// After unlocking the queue, only a NULL pop branches to the worker's
+// done event. The call returns to the run flag check before park or exit.
+const SITE_WORKER_DONE: CallSitePatch = CallSitePatch {
+    name: "lpt_worker_done", rva: 0x43C_4346, expected: [0xE8, 0xE5, 0x15, 0xC4, 0xFB],
+};
+const WORKER_DONE_CHECKS: [ByteCheck; 4] = [
+    ByteCheck {
+        name: "pop unlock and sentinel branch", rva: 0x43C_42DC,
+        expected: &[0xE8, 0x4F, 0x73, 0xAD, 0x00, 0x4D, 0x85, 0xF6, 0x74, 0x5C],
+    },
+    ByteCheck {
+        name: "task done and next pop", rva: 0x43C_4314,
+        expected: &[0x49, 0x8B, 0x4E, 0x18, 0xE8, 0x13, 0x16, 0xC4, 0xFB, 0xE9, 0xFC, 0xFE, 0xFF, 0xFF],
+    },
+    ByteCheck { name: "worker done event", rva: 0x43C_4342, expected: &[0x49, 0x8B, 0x4F, 0x10] },
+    ByteCheck {
+        name: "worker continue or exit", rva: 0x43C_434B,
+        expected: &[0x41, 0x8A, 0x47, 0x38, 0xA8, 0x01, 0x0F, 0x85, 0xBE, 0xFE, 0xFF, 0xFF],
+    },
+];
 
 // The end of a wave in `run_phases` (`LARP_SUBRENDER_DEFER_WAKE`). For each
 // worker it woke, the render thread takes the queue mutex (`SITE_LOCK`),
@@ -5369,6 +5426,39 @@ fn restore_current_thread_priority(old: Option<i32>) {
     let _ = old;
 }
 
+// The exec hook returns *before* the title signals the task's done event.
+// Dropping priority there can deschedule the producer with Render still
+// waiting. A verified sentinel hook lets the worker keep +1 through its
+// remaining pops and restore after signaling completion, outside all locks.
+// Higher explicit priorities stay confined to their original task.
+static WAVE_BOOST_ARMED: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static WAVE_PRIORITY: Cell<Option<i32>> = const { Cell::new(None) };
+}
+
+fn begin_wave_boost(saved: &Cell<Option<i32>>, boost: impl FnOnce() -> Option<i32>) {
+    if saved.get().is_none() {
+        saved.set(boost());
+    }
+}
+
+fn finish_wave_boost<R>(saved: &Cell<Option<i32>>, signal: impl FnOnce() -> R, restore: impl FnOnce(i32)) -> R {
+    let result = signal();
+    if let Some(old) = saved.take() {
+        restore(old);
+    }
+    result
+}
+
+extern "system" fn lpt_worker_done(event: usize) -> usize {
+    let base = LPT_BASE.load(Ordering::Acquire);
+    // SAFETY: SITE_WORKER_DONE calls this same verified SetEvent wrapper.
+    let signal: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + 0x5930) };
+    WAVE_PRIORITY.with(|saved| {
+        finish_wave_boost(saved, || signal(event), |old| restore_current_thread_priority(Some(old)))
+    })
+}
+
 /// What a worker is about to run.
 /// `light`: 0 = other, 1 = Part A / A1, 2 = Part B, 3 = Part C, 4 = lighting unsplit, 5 = Part A2 (4-way).
 /// `p11`:   0 = other, 1 = P11 Part A, 2 = P11 Part B, 3 = P11 unsplit.
@@ -5458,7 +5548,12 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
     let tier = if light_part != 0 { LIGHT_TIER.load(Ordering::Acquire) } else { 0 };
     let is_4way = tier == 4;
     let prev_prio = if rt_boost || (is_lighting && lighting_boost_enabled() && light_kind != 3) {
-        boost_current_thread_priority()
+        if WAVE_BOOST_ARMED.load(Ordering::Acquire) {
+            WAVE_PRIORITY.with(|saved| begin_wave_boost(saved, boost_current_thread_priority));
+            None
+        } else {
+            boost_current_thread_priority()
+        }
     } else {
         None
     };
@@ -5590,10 +5685,10 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
             }
         }
     }
-    restore_current_thread_priority(prev_prio);
     if TLS_DYN_HOISTED.with(|c| c.replace(false)) {
         release_credit(&ACTIVE_DYN_HOISTED);
     }
+    restore_current_thread_priority(prev_prio);
     res
 }
 
@@ -5660,6 +5755,21 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
                 false
             }
         };
+
+        if exec_ok && (want_light_boost || want_rt_boost)
+            && default_off(std::env::var("LARP_SUBRENDER_WAVE_BOOST").ok().as_deref())
+            && boost_priority() == Some(THREAD_PRIORITY_ABOVE_NORMAL)
+        {
+            let placed = verify_byte_checks(base, &WORKER_DONE_CHECKS)
+                .and_then(|()| install_sites(base, &[(SITE_WORKER_DONE, call(lpt_worker_done as *const () as usize))]));
+            match placed {
+                Ok(()) => {
+                    WAVE_BOOST_ARMED.store(true, Ordering::Release);
+                    tracing::info!("subrender: restore +1 boosts after worker completion (LARP_SUBRENDER_WAVE_BOOST)");
+                }
+                Err(e) => tracing::warn!("subrender: worker completion hook unavailable, retaining task boosts: {e}"),
+            }
+        }
 
         // 2. Wave-level LPT reordering + dynamic ready-aware worker pop. The
         //    credits hoisted tasks take are released by the exec wrapper, so
