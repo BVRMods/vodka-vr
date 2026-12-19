@@ -11085,11 +11085,21 @@ impl State {
 
     /// The slot of `view`, a raw view into the fed graphics heap for the
     /// title range `key` names, kept for that range (`fed_table_srv_cache`)
-    /// only if it shows the view.
+    /// only if it shows the view. A refused one is not steady either: the
+    /// stage's and the bundle's records of what they bound keep only steady
+    /// bindings, and must not keep this slot.
     #[inline]
-    fn keep_fed_raw(&mut self, key: (usize, u64, u32), view: RawSlot, bias: u32, in_bundle: bool) -> u32 {
-        if let Some(slot) = view.shown() {
-            self.fed_table_srv_cache.insert(key, slot, bias, in_bundle);
+    fn keep_fed_raw(
+        &mut self,
+        key: (usize, u64, u32),
+        view: RawSlot,
+        bias: u32,
+        in_bundle: bool,
+        steady_out: &mut bool,
+    ) -> u32 {
+        match view.shown() {
+            Some(slot) => self.fed_table_srv_cache.insert(key, slot, bias, in_bundle),
+            None => *steady_out = false,
         }
         view.slot()
     }
@@ -12286,7 +12296,7 @@ impl State {
                         avail + u64::from(bias),
                         in_bundle,
                     )?;
-                    let slot = self.keep_fed_raw(fed_key, view, bias, in_bundle);
+                    let slot = self.keep_fed_raw(fed_key, view, bias, in_bundle, steady_out);
                     inc_promoted_table_srv(1);
                     return Some((slot, bias));
                 }
@@ -17349,10 +17359,16 @@ mod tests {
         // direct bind and for a bundle's.
         let range = (7, 0x5000, 64);
         for in_bundle in [false, true] {
-            assert_eq!(state.keep_fed_raw(range, refused, 4, in_bundle), 9);
+            // Not steady: the promoted stage cache and a bundle's record
+            // keep steady bindings alone.
+            let mut steady = true;
+            assert_eq!(state.keep_fed_raw(range, refused, 4, in_bundle, &mut steady), 9);
+            assert!(!steady, "a refused slot is no steady binding");
             assert_eq!(state.fed_table_srv_cache.get(range, in_bundle), None);
         }
-        assert_eq!(state.keep_fed_raw(range, made, 4, true), 10);
+        let mut steady = true;
+        assert_eq!(state.keep_fed_raw(range, made, 4, true, &mut steady), 10);
+        assert!(steady, "a view that was made stays as steady as it was");
         assert_eq!(state.fed_table_srv_cache.get(range, true), Some((10, 4)));
         // A promoted table's entry (`table_srv_slot_cache`).
         let entry = (7, 3, 1, 11);
