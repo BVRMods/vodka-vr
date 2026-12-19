@@ -281,6 +281,119 @@ static STAGED_MEMO_MISSES: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
 static TABLE_CONST_RAW_HITS: AtomicU64 = AtomicU64::new(0);
 
+/// Where a slot of a list's own gets a shader view made: the split of the
+/// frame line's `srv_creates` ([`srv_line`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+enum SrvSite {
+    /// A raw view of constants: a card snapshot's, or the copy in the
+    /// list's scratch memory.
+    Constants = 0,
+    /// A promoted table's buffer through a raw view: an upload block's or
+    /// its host copy's.
+    TableBuffer = 1,
+    /// A raw view into the fed graphics heap.
+    FedHeap = 2,
+    /// A view as the title describes it, held by the list.
+    Held = 3,
+    /// A null view, or a placeholder for a view that could not be made.
+    Null = 4,
+    /// The raw view of a chunk of the list's scratch memory, which a stage
+    /// reads its tables' lists through.
+    Scratch = 5,
+}
+
+const SRV_SITES: usize = 6;
+/// A view made of what a slot of the same host list shows already.
+const SRV_REPEATS: usize = SRV_SITES;
+/// A view not made: the slot that shows it was found ([`HostViewKey`]).
+const SRV_REUSED: usize = SRV_SITES + 1;
+
+/// Since the last frame line, with the card's time by what ran
+/// (`LARP_CARD_TIMES`): the views made by [`SrvSite`], then
+/// [`SRV_REPEATS`] and [`SRV_REUSED`].
+static SRV_COUNTS: [AtomicU64; SRV_SITES + 2] = [const { AtomicU64::new(0) }; SRV_SITES + 2];
+
+/// Counts one of [`SRV_COUNTS`]. Nothing but the test of the switch where
+/// the card's time is not asked for.
+#[inline(always)]
+fn count_srv(index: usize) {
+    if crate::cardzones::times() {
+        SRV_COUNTS[index].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// With `LARP_CARD_TIMES`, behind the frame line: the shader views made at
+/// the lists' own slots per frame, by where ([`SrvSite`]); how many of them
+/// showed what a slot of the same host list showed already; and how many
+/// were not made because that slot was found ([`HostViewKey`]). With
+/// `LARP_VIEW_CACHE_HOST_KEY=0` the repeats are what the cache would save,
+/// counted for raw views alone (a typed view's key costs a lookup).
+pub(crate) fn srv_line(frames: f64) {
+    if !crate::cardzones::times() {
+        return;
+    }
+    let c: [u64; SRV_SITES + 2] = std::array::from_fn(|i| SRV_COUNTS[i].swap(0, Ordering::Relaxed));
+    if c.iter().all(|&v| v == 0) {
+        return;
+    }
+    let n = |i: usize| c[i] as f64 / frames;
+    let site = |s: SrvSite| n(s as usize);
+    tracing::info!(
+        "shader views made at the lists' own slots per frame (LARP_CARD_TIMES): srv_creates by site: raw constants \
+         {:.1}, promoted table buffers {:.1}, fed-heap raw views {:.1}, held typed views {:.1}, null and placeholder \
+         {:.1}, scratch chunks {:.1}; srv_repeat_in_list={:.1} srv_reused_in_list={:.1} (host-keyed cache {})",
+        site(SrvSite::Constants),
+        site(SrvSite::TableBuffer),
+        site(SrvSite::FedHeap),
+        site(SrvSite::Held),
+        site(SrvSite::Null),
+        site(SrvSite::Scratch),
+        n(SRV_REPEATS),
+        n(SRV_REUSED),
+        if host_view_cache_enabled() { "on" } else { "off" },
+    );
+}
+
+/// What a view made at a slot of a host list's own points at, on the host.
+/// A descriptor is a function of that alone, so a slot that shows it serves
+/// every later entry that resolves to the same thing, for as long as the
+/// host list keeps its slots: whatever the title wrote, moved or let go in
+/// between. The epochs of the title's side decide which host buffer and
+/// offset a record means now. They do not decide what a slot shows.
+///
+/// `resource` is what the list holds for the view until it has run
+/// ([`State::held`]), so nothing else is at that address while an entry
+/// stands: the slice's allocation for a view into a slab the CPU maps (many
+/// slices share one buffer), else the resource.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum HostViewKey {
+    /// A raw view of `len` bytes from `offset`, and whether its CPU shadow
+    /// was written with it (a slot made for a direct bind alone has none).
+    Raw { heap: usize, resource: usize, offset: u64, len: u64, write_shadow: bool },
+    /// A shader view of a host texture, as the title describes it (none:
+    /// the texture's own description).
+    View { heap: usize, resource: usize, desc: Option<[u32; 10]> },
+}
+
+impl HostViewKey {
+    fn heap(&self) -> usize {
+        match *self {
+            HostViewKey::Raw { heap, .. } | HostViewKey::View { heap, .. } => heap,
+        }
+    }
+}
+
+/// `LARP_VIEW_CACHE_HOST_KEY` (default on; `0`, `off` or `false` turns it
+/// off): a host list finds the slots it made by what they show
+/// ([`HostViewKey`]), not by the title's epochs. Off, a raw view of constants
+/// alone is found again, and only until the next write, copy or barrier
+/// (`State::table_const_raw_srv`), as before.
+fn host_view_cache_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| opt_flag("LARP_VIEW_CACHE_HOST_KEY"))
+}
+
 static PROMOTED_SRV_STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 static PROMOTED_TABLE_SRV_STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 /// Bundles bound from the list's cache, bundles made, views copied into
@@ -797,7 +910,14 @@ pub(crate) struct State {
     /// Raw slots always expire on an indirect epoch change.
     const_raw_srv: crate::host::FastMap<(usize, u64, u32), u32>,
     /// Heap, resource, byte offset, raw length and whether a CPU shadow was written.
+    /// Used with [`DrawFlags::host_view_cache`] off alone, where it expires
+    /// with `const_raw_srv`: on, [`State::host_views`] has these views.
     table_const_raw_srv: crate::host::FastMap<(usize, usize, u64, u64, bool), u32>,
+    /// The slots of the host list's own by what they show ([`HostViewKey`]):
+    /// kept until the list gives its slots back, as `byte_views` is, and
+    /// across every epoch of the title's side. With the cache off and the
+    /// card's time asked for, only what was shown, to count repeats.
+    host_views: crate::host::FastMap<HostViewKey, u32>,
     /// `(HostList::id, refresh_epoch, stage::buffer_seq, objects_emptied)` for which
     /// `srv_gpu_cache` holds resolved 16-byte-aligned `(gpu_va, bias)` pairs for
     /// promoted static constant-offset table buffer SRVs keyed by `(i, generation, max_bytes)`.
@@ -861,6 +981,8 @@ struct DrawFlags {
     transient_mode: TransientMode,
     unified: bool,
     cbv_scratch_reuse: bool,
+    /// [`host_view_cache_enabled`].
+    host_view_cache: bool,
 }
 
 impl Default for DrawFlags {
@@ -877,6 +999,7 @@ impl Default for DrawFlags {
             transient_mode: transient_mode(),
             unified: bind_unified(),
             cbv_scratch_reuse: State::cbv_scratch_reuse_enabled(),
+            host_view_cache: host_view_cache_enabled(),
         }
     }
 }
@@ -3130,6 +3253,8 @@ impl State {
         self.cbv_gpu_cache.clear();
         self.const_raw_srv.clear();
         self.table_const_raw_srv.clear();
+        // The slots they name are given back.
+        self.host_views.clear();
         self.srv_cache_key = (0, 0, 0, 0);
         self.srv_gpu_cache.clear();
         self.fed_srv_pad_cache.clear();
@@ -6431,6 +6556,7 @@ impl State {
             cbv_gpu_cache,
             const_raw_srv,
             table_const_raw_srv,
+            host_views,
             srv_cache_key,
             srv_gpu_cache,
             fed_srv_pad_cache,
@@ -6553,6 +6679,7 @@ impl State {
         cbv_gpu_cache.clear();
         const_raw_srv.clear();
         table_const_raw_srv.clear();
+        host_views.clear();
         *srv_cache_key = (0, 0, 0, 0);
         srv_gpu_cache.clear();
         fed_srv_pad_cache.clear();
@@ -6706,6 +6833,7 @@ impl State {
             cbv_gpu_cache: _,
             const_raw_srv: _,
             table_const_raw_srv: _,
+            host_views: _,
             srv_cache_key: _,
             srv_gpu_cache: _,
             fed_srv_pad_cache: _,
@@ -10731,6 +10859,14 @@ impl State {
 
     /// A deferred fill replays into the same retained scratch. On a barrier,
     /// revalidate just the requested source. Raw slots remain snapshots.
+    ///
+    /// `const_raw_srv` goes with the scope and the epoch: it says which
+    /// slot a title address has, and a later write means a new snapshot at
+    /// a new place. `table_const_raw_srv` went with it though it names the
+    /// host buffer, offset and length a slot shows, which no write changes:
+    /// [`State::host_views`] has taken its place and is not cleared here,
+    /// only where the host list's slots go. (With the cache off the old map
+    /// is used and expires as it did.)
     fn prepare_cbv_cache(&mut self, refresh: (u64, u64), indirect_epoch: u64, seq: u64) {
         let key = (refresh.0, refresh.1, seq);
         let scope_changed = self.cbv_cache_key != key;
@@ -10763,10 +10899,19 @@ impl State {
         }
     }
 
+    /// What the list holds for a view of `buffer` until it has run: the
+    /// slice's allocation where it is one of a slab's, else the buffer.
+    /// Distinct slices share a COM pointer.
+    #[inline]
+    fn hold_id(buffer: &ID3D12Resource, direct_lease: Option<&Arc<DirectLease>>) -> usize {
+        direct_lease.map_or_else(|| buffer.as_raw() as usize, |lease| Arc::as_ptr(lease) as usize)
+    }
+
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn write_raw_srv(
         &mut self,
+        site: SrvSite,
         host: &crate::descriptor::host::HostHeap,
         slot: u32,
         buffer: &ID3D12Resource,
@@ -10775,14 +10920,101 @@ impl State {
         len: u64,
         write_shadow: bool,
     ) {
-        // Distinct slices share a COM pointer. Deduplicate by the allocation
-        // we keep alive until this list retires, including across list cuts.
-        let id = direct_lease.map_or_else(|| buffer.as_raw() as usize, |lease| Arc::as_ptr(lease) as usize);
+        // Deduplicate by the allocation we keep alive until this list
+        // retires, including across list cuts.
+        let id = Self::hold_id(buffer, direct_lease);
         self.held_raw_bufs.hold(id, || {
             self.held.push(HeldResource(KeptResource::new(buffer.clone(), direct_lease.cloned())));
         });
         host.raw_at_fast(slot, buffer, offset, len, write_shadow, false);
         crate::tablefill::add(crate::tablefill::N::SrvCreates, 1);
+        count_srv(site as usize);
+    }
+
+    /// The slot of the host list's own that shows `key`, if one was made
+    /// and the list still has it ([`HostViewKey`]). Never with the cache off.
+    #[inline]
+    fn reused_view(&self, key: &HostViewKey) -> Option<u32> {
+        if !self.flags.host_view_cache {
+            return None;
+        }
+        let slot = *self.host_views.get(key)?;
+        count_srv(SRV_REUSED);
+        Some(slot)
+    }
+
+    /// `slot` of the host list's own now shows `key`, and the list holds
+    /// what the key names. With the cache off only repeats are counted, and
+    /// only where they are printed.
+    #[inline]
+    fn made_view(&mut self, key: HostViewKey, slot: u32) {
+        if self.flags.host_view_cache {
+            self.host_views.insert(key, slot);
+        } else if crate::cardzones::times() && self.host_views.insert(key, slot).is_some() {
+            count_srv(SRV_REPEATS);
+        }
+    }
+
+    /// A slot of the list's own, in the view heap `heap_key`, that shows
+    /// `len` bytes from `offset` of `buffer` as a raw view, and whether it
+    /// was made now: the slot that shows them already where the host list
+    /// has one ([`HostViewKey::Raw`]), with nothing written and nothing new
+    /// held (its first use holds the buffer until the list has run). None
+    /// if no single slot is free.
+    #[allow(clippy::too_many_arguments)]
+    fn raw_view(
+        &mut self,
+        site: SrvSite,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        buffer: &ID3D12Resource,
+        direct_lease: Option<&Arc<DirectLease>>,
+        offset: u64,
+        len: u64,
+        write_shadow: bool,
+    ) -> Option<(u32, bool)> {
+        let resource = Self::hold_id(buffer, direct_lease);
+        let key = HostViewKey::Raw { heap: heap_key, resource, offset, len, write_shadow };
+        if let Some(slot) = self.reused_view(&key) {
+            return Some((slot, false));
+        }
+        let slot = self.single(heap_key, host)?;
+        self.write_raw_srv(site, host, slot, buffer, direct_lease, offset, len, write_shadow);
+        self.made_view(key, slot);
+        Some((slot, true))
+    }
+
+    /// The host texture a shader view of the title's shows, with the key of
+    /// that view ([`HostViewKey::View`]): known before the view is made for a
+    /// texture object's alone. A buffer's view and a view of memory the
+    /// title placed are resolved where they are made
+    /// (`crate::descriptor::host`), so they are made every time. Not asked
+    /// with the cache off: the lookup is one more than before.
+    #[inline]
+    fn typed_view_key(&self, heap_key: usize, view: &View) -> Option<(HostViewKey, ID3D12Resource)> {
+        if !self.flags.host_view_cache {
+            return None;
+        }
+        let View::Shader(resource, desc) = view else { return None };
+        let copy = crate::resource::host_copy(*resource as This)?;
+        let key = HostViewKey::View { heap: heap_key, resource: copy.texture.as_raw() as usize, desc: *desc };
+        Some((key, copy.texture.clone()))
+    }
+
+    /// `slot` was made for a view whose key was `key` before it was made
+    /// ([`State::typed_view_key`]). Kept only where the view itself was
+    /// made (not a placeholder or a null view in its place, which the next
+    /// entry must try again), and with the texture the key names held by
+    /// the list beside the one the view was made of: the address in the key
+    /// is then that texture's for as long as the entry stands.
+    #[inline]
+    fn made_typed_view(&mut self, key: Option<(HostViewKey, ID3D12Resource)>, kind: HeldViewKind, slot: u32) {
+        if let Some((key, texture)) = key
+            && kind == HeldViewKind::Made
+        {
+            self.held.push(HeldResource(KeptResource::plain(texture)));
+            self.made_view(key, slot);
+        }
     }
 
     /// Cache only the descriptor. Always resolve the source, request its
@@ -10815,9 +11047,19 @@ impl State {
         len: u64,
         in_bundle: bool,
     ) -> Option<(u32, bool)> {
+        if self.flags.host_view_cache {
+            let found = self.raw_view(SrvSite::Constants, heap_key, host, buffer, direct_lease, offset, len, in_bundle);
+            #[cfg(feature = "diagnostics")]
+            if matches!(found, Some((_, false))) {
+                TABLE_CONST_RAW_HITS.fetch_add(1, Ordering::Relaxed);
+            }
+            return found;
+        }
         self.table_raw_slot((heap_key, buffer.as_raw() as usize, offset, len, in_bundle), |state| {
             let slot = state.single(heap_key, host)?;
-            state.write_raw_srv(host, slot, buffer, direct_lease, offset, len, in_bundle);
+            state.write_raw_srv(SrvSite::Constants, host, slot, buffer, direct_lease, offset, len, in_bundle);
+            let resource = Self::hold_id(buffer, direct_lease);
+            state.made_view(HostViewKey::Raw { heap: heap_key, resource, offset, len, write_shadow: in_bundle }, slot);
             Some(slot)
         })
     }
@@ -11330,6 +11572,7 @@ impl State {
         let slot = self.single(heap_key, host)?;
         host.null_srv_of_shape(slot, encoded_shape);
         crate::tablefill::add(crate::tablefill::N::SrvCreates, 1);
+        count_srv(SrvSite::Null as usize);
         self.null_shape_slots.insert((heap_key, encoded_shape), slot);
         Some(slot)
     }
@@ -11804,9 +12047,10 @@ impl State {
                 if let Some((buf, off, _, to)) = list.scratch_view(u64::from(size)) {
                     let buf = buf.to_owned();
                     list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
-                    let slot = self.single(heap_key, host)?;
                     // const_raw_srv is shared by direct and bundled bindings.
-                    self.write_raw_srv(host, slot, &buf, None, off, u64::from(size), true);
+                    // (A snapshot at a new place in the scratch memory: a
+                    // view no slot of the list shows yet.)
+                    let (slot, _) = self.raw_view(SrvSite::Constants, heap_key, host, &buf, None, off, u64::from(size), true)?;
                     self.const_raw_srv.insert(key, slot);
                     inc_promoted_table_srv(3);
                     return Some((slot, 0));
@@ -11839,16 +12083,16 @@ impl State {
                 let avail = copy.left(at).min(u64::from(len));
                 if offset >= u64::from(bias) && avail > 0 {
                     hold_fed_once(&mut self.fed_held, list, copy, at, avail, Who::TableSrv);
-                    let slot = self.single(heap_key, host)?;
-                    self.write_raw_srv(
+                    let (slot, _) = self.raw_view(
+                        SrvSite::FedHeap,
+                        heap_key,
                         host,
-                        slot,
                         &copy.buffer,
                         copy.direct_lease(),
                         offset - u64::from(bias),
                         avail + u64::from(bias),
                         in_bundle,
-                    );
+                    )?;
                     self.fed_table_srv_cache.insert(fed_key, slot, bias, in_bundle);
                     inc_promoted_table_srv(1);
                     return Some((slot, bias));
@@ -12132,9 +12376,17 @@ impl State {
                 let bias = (offset & 15) as u32;
                 let avail = u64::from(len).min(block_left);
                 if offset >= u64::from(bias) && avail >= 4 {
-                    let slot = self.single(heap_key, host)?;
                     // Both fallback raw paths share table_srv_slot_cache with bundles.
-                    self.write_raw_srv(host, slot, &buf, None, offset - u64::from(bias), avail + u64::from(bias), true);
+                    let (slot, _) = self.raw_view(
+                        SrvSite::TableBuffer,
+                        heap_key,
+                        host,
+                        &buf,
+                        None,
+                        offset - u64::from(bias),
+                        avail + u64::from(bias),
+                        true,
+                    )?;
                     return Some(self.insert_promoted_raw_srv(slot_key, slot, bias, steady_out));
                 }
             }
@@ -12155,16 +12407,16 @@ impl State {
                     let offset = shadow.offset(address);
                     let bias = (offset & 15) as u32;
                     if offset >= u64::from(bias) {
-                        let slot = self.single(heap_key, host)?;
-                        self.write_raw_srv(
+                        let (slot, _) = self.raw_view(
+                            SrvSite::TableBuffer,
+                            heap_key,
                             host,
-                            slot,
                             &shadow.buffer,
                             shadow.direct_lease(),
                             offset - u64::from(bias),
                             refresh_len + u64::from(bias),
                             true,
-                        );
+                        )?;
                         return Some(self.insert_promoted_raw_srv(slot_key, slot, bias, steady_out));
                     }
                 }
@@ -12175,14 +12427,24 @@ impl State {
                 return self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Missed, steady_out);
             }
         }
-        let slot = self.single(heap_key, host)?;
-        let made = if is_raw_uav {
-            host.make_held_raw_uav(slot, &view)
-        } else {
-            host.make_held(slot, &view)
+        // (A raw view of an unordered-access buffer is not what the
+        // title's description alone says: never found by it.)
+        let typed = if is_raw_uav { None } else { self.typed_view_key(heap_key, &view) };
+        let (slot, made) = match typed.as_ref().and_then(|(key, _)| self.reused_view(key)) {
+            Some(slot) => (slot, HeldViewKind::Made),
+            None => {
+                let slot = self.single(heap_key, host)?;
+                let made = if is_raw_uav {
+                    host.make_held_raw_uav(slot, &view)
+                } else {
+                    host.make_held(slot, &view)
+                };
+                let made = self.finish_held_view(heap_key, slot, made).ok()?;
+                Self::count_srv_write(&view, made);
+                self.made_typed_view(typed, made, slot);
+                (slot, made)
+            }
         };
-        let made = self.finish_held_view(heap_key, slot, made).ok()?;
-        Self::count_srv_write(&view);
         // The staged path tracks its own readiness in Seen.
         let steady = if already_readable { None } else { readable(list, kind, &view, None).ok()? };
         let actual = host.slot_shape(slot);
@@ -13400,7 +13662,8 @@ impl State {
                 let view = self.single(heap_key, host)?;
                 // SAFETY: a live buffer.
                 let width = unsafe { buffer.GetDesc() }.Width;
-                self.write_raw_srv(host, view, buffer, None, 0, width, false);
+                // (`list_views` finds it by its chunk: one view a chunk.)
+                self.write_raw_srv(SrvSite::Scratch, host, view, buffer, None, 0, width, false);
                 self.list_views.insert((heap_key, chunk), view);
                 self.last_list_view = (heap_key, chunk, view);
                 Some(())
@@ -13640,7 +13903,7 @@ impl State {
                                 None => {
                                     let index = self.single(heap_key, host)?;
                                     host.make_null_for(index, &view);
-                                    Self::count_srv_write(&view);
+                                    Self::count_null_write(&view);
                                     index
                                 }
                             };
@@ -13911,26 +14174,45 @@ impl State {
         let index = self.single(heap_key, host)?;
         host.null_raw_at(index);
         crate::tablefill::add(crate::tablefill::N::SrvCreates, 1);
+        count_srv(SrvSite::Null as usize);
         self.list_views.insert((heap_key, 0), index);
         Some(index)
     }
 
     /// Ok(None) means no slot is free. An upload refusal leaves the
     /// unpublished slot available to the next entry in this same list.
+    ///
+    /// A shader view of a texture object the host list shows already at a
+    /// slot of its own is that slot, with nothing made
+    /// ([`State::typed_view_key`]).
     fn held_view(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap, view: &View) -> Lookup<u32> {
+        let typed = self.typed_view_key(heap_key, view);
+        if let Some(index) = typed.as_ref().and_then(|(key, _)| self.reused_view(key)) {
+            return Ok(Some(index));
+        }
         let Some(index) = self.single(heap_key, host) else { return Ok(None) };
-        self.finish_held_view(heap_key, index, host.make_held(index, view))?;
-        Self::count_srv_write(view);
+        let kind = self.finish_held_view(heap_key, index, host.make_held(index, view))?;
+        Self::count_srv_write(view, kind);
+        self.made_typed_view(typed, kind, index);
         Ok(Some(index))
     }
 
     // Successful null and placeholder SRVs also write a descriptor. A
     // refused upload, a CBV/UAV or a cache hit did not create an SRV.
+    // (`kind`: what was written, for the split by site.)
     #[inline]
-    fn count_srv_write(view: &View) {
+    fn count_srv_write(view: &View, kind: HeldViewKind) {
         if matches!(view, View::Placed(false, ..) | View::Shader(..)) {
             crate::tablefill::add(crate::tablefill::N::SrvCreates, 1);
+            let site = if kind == HeldViewKind::Made { SrvSite::Held } else { SrvSite::Null };
+            count_srv(site as usize);
         }
+    }
+
+    /// [`State::count_srv_write`] for a null view made in a view's place.
+    #[inline]
+    fn count_null_write(view: &View) {
+        Self::count_srv_write(view, HeldViewKind::DescribedNull);
     }
 
     /// Promoted and ordinary views publish their slot only on success.
@@ -14010,6 +14292,8 @@ impl State {
         self.list_views.retain(|&(heap, _), index| keep(heap, *index));
         self.byte_views.retain(|&(heap, ..), index| keep(heap, *index));
         self.table_const_raw_srv.retain(|&(heap, ..), index| keep(heap, *index));
+        // (What these slots' views held goes with `held` below.)
+        self.host_views.retain(|key, index| keep(key.heap(), *index));
         self.const_raw_srv.retain(|&(heap, ..), index| keep(heap, *index));
         self.table_srv_slot_cache.retain(|&(heap, ..), binding| keep(heap, binding.slot));
         self.last_list_view = (0, 0, 0);
@@ -16744,9 +17028,17 @@ mod tests {
         assert_eq!(readable_calls, 5);
     }
 
+    /// With `LARP_VIEW_CACHE_HOST_KEY=0`, as before it: a raw view of
+    /// constants is found again by its host buffer, offset and length, but
+    /// only until the title's side moves on (a refresh, a write, copy or
+    /// barrier, another recording). The descriptor did not change then; the
+    /// map was cleared with `const_raw_srv`, which had to be. With the
+    /// cache on these views are in `host_views` and outlive every epoch
+    /// (`host_keyed_views_outlive_the_titles_epochs_and_go_with_the_lists_slots`).
     #[test]
     fn table_const_raw_srv_reuses_within_epoch_and_invalidates_on_refresh_or_indirect_epoch() {
         let mut state = State::default();
+        state.flags.host_view_cache = false;
         state.singles = SingleSlots { heap: 7, remaining: 9..32 };
         let key = (7, 0x1004, 256, 256, false);
         let bind = |s: &mut State, key| s.table_raw_slot(key, |s| s.singles.take(7)).unwrap();
@@ -16777,6 +17069,95 @@ mod tests {
         state.table_const_raw_srv.insert(key, 9);
         state.clear();
         assert!(state.table_const_raw_srv.is_empty());
+        // Off, no slot is ever found by what it shows.
+        let shown = HostViewKey::Raw { heap: 7, resource: 0x1004, offset: 256, len: 256, write_shadow: false };
+        state.made_view(shown, 9);
+        assert_eq!(state.reused_view(&shown), None);
+        assert!(state.host_views.is_empty() || crate::cardzones::times());
+    }
+
+    /// The slot a host list made for a view, found by what the view points
+    /// at on the host: (found or taken, whether it was made now).
+    fn host_view(s: &mut State, key: HostViewKey) -> (u32, bool) {
+        match s.reused_view(&key) {
+            Some(slot) => (slot, false),
+            None => {
+                let slot = s.singles.take(7).unwrap();
+                s.made_view(key, slot);
+                (slot, true)
+            }
+        }
+    }
+
+    #[test]
+    fn host_keyed_views_outlive_the_titles_epochs_and_go_with_the_lists_slots() {
+        let mut state = State::default();
+        state.flags.host_view_cache = true;
+        state.singles = SingleSlots { heap: 7, remaining: 9..32 };
+        let raw = HostViewKey::Raw { heap: 7, resource: 0x1004, offset: 256, len: 256, write_shadow: false };
+        let typed = HostViewKey::View { heap: 7, resource: 0x2000, desc: Some([3; 10]) };
+        state.prepare_cbv_cache((12, 4), 8, 2);
+        assert_eq!(host_view(&mut state, raw), (9, true));
+        assert_eq!(host_view(&mut state, typed), (10, true));
+        // A title key over the same epochs, to see them pass.
+        state.const_raw_srv.insert((7, 0x9004, 64), 31);
+        // Every epoch of the title's side: a refresh, a write, copy or
+        // barrier, a descriptor write by any thread, a view moved, an
+        // object emptied, and the next recording a carrier put in the list.
+        for (list, refresh, indirect, seq) in [(12, 5, 8, 2), (12, 5, 9, 2), (12, 5, 9, 3), (13, 5, 9, 3), (13, 5, 0, 3)] {
+            state.prepare_cbv_cache((list, refresh), indirect, seq);
+            state.prepare_srv_cache((list, refresh), indirect, seq);
+            state.prepare_table_srv_cache((list, refresh), seq, seq + 1);
+            state.seen.objects_emptied += 1;
+            state.invalidate_bundle_views();
+            assert!(state.const_raw_srv.is_empty(), "a title address finds a slot only inside its epoch");
+            assert_eq!(host_view(&mut state, raw), (9, false));
+            assert_eq!(host_view(&mut state, typed), (10, false));
+            state.const_raw_srv.insert((7, 0x9004, 64), 31);
+        }
+        // Anything else the view could point at is another view.
+        let others = [
+            HostViewKey::Raw { heap: 8, resource: 0x1004, offset: 256, len: 256, write_shadow: false },
+            HostViewKey::Raw { heap: 7, resource: 0x1005, offset: 256, len: 256, write_shadow: false },
+            HostViewKey::Raw { heap: 7, resource: 0x1004, offset: 272, len: 256, write_shadow: false },
+            HostViewKey::Raw { heap: 7, resource: 0x1004, offset: 256, len: 240, write_shadow: false },
+            // A slot made for a direct bind alone has no CPU shadow.
+            HostViewKey::Raw { heap: 7, resource: 0x1004, offset: 256, len: 256, write_shadow: true },
+            HostViewKey::View { heap: 8, resource: 0x2000, desc: Some([3; 10]) },
+            HostViewKey::View { heap: 7, resource: 0x2001, desc: Some([3; 10]) },
+            HostViewKey::View { heap: 7, resource: 0x2000, desc: Some([4; 10]) },
+            HostViewKey::View { heap: 7, resource: 0x2000, desc: None },
+            // A raw view and a typed one of one resource are two views.
+            HostViewKey::View { heap: 7, resource: 0x1004, desc: None },
+        ];
+        for other in others {
+            assert_eq!(state.reused_view(&other), None, "{other:?}");
+        }
+        // A table that could not be finished gives its slots back, and
+        // with them what was found by them. Slots taken before it stay.
+        let (late_raw, late_typed) = (others[2], others[8]);
+        assert!(state
+            .try_table_slots(|s| {
+                assert_eq!(host_view(s, raw), (9, false));
+                assert_eq!(host_view(s, late_raw), (11, true));
+                assert_eq!(host_view(s, late_typed), (12, true));
+                assert_eq!(host_view(s, late_raw), (11, false));
+                None
+            })
+            .is_none());
+        assert_eq!(state.host_views.len(), 2);
+        assert_eq!(host_view(&mut state, raw), (9, false));
+        assert_eq!(host_view(&mut state, typed), (10, false));
+        // The same slots, taken again for views made again.
+        assert_eq!(host_view(&mut state, late_typed), (11, true));
+        assert_eq!(host_view(&mut state, late_raw), (12, true));
+        // The host list's slots go: nothing is found by them after.
+        state.tables_done();
+        assert!(state.host_views.is_empty());
+        assert_eq!(state.reused_view(&raw), None);
+        state.made_view(raw, 9);
+        state.clear();
+        assert!(state.host_views.is_empty());
     }
 
     #[test]
@@ -18102,6 +18483,8 @@ mod tests {
         s.dynamic.push((0x33, 100, 8));
         s.byte_views.insert((0x33, [1, 2, 3, 4], 0), 101);
         s.list_views.insert((0x33, 0xbeef), 102);
+        let shown = HostViewKey::Raw { heap: 0x33, resource: 0x1004, offset: 64, len: 256, write_shadow: true };
+        s.host_views.insert(shown, 103);
         s.own_cache_list = 5;
         s.own_table_cache.insert((0xbeef, 0, 1), (0xbeef, 64, 8));
         s.fed_srv_pad_cache.insert((0x1004, 4, 16), 0x2100);
@@ -18141,6 +18524,7 @@ mod tests {
         assert_eq!(s.dynamic, [(0x33, 100, 8)], "not given back while the list may run");
         assert_eq!(s.byte_views[&(0x33, [1, 2, 3, 4], 0)], 101);
         assert_eq!(s.list_views[&(0x33, 0xbeef)], 102);
+        assert_eq!(s.host_views[&shown], 103, "the slot still shows it");
         assert_eq!((s.own_cache_list, s.own_table_cache[&(0xbeef, 0, 1)]), (5, (0xbeef, 64, 8)));
         assert_eq!(s.fed_srv_pad_cache[&(0x1004, 4, 16)], 0x2100);
         assert!(s.kept_list == 5 && s.kept_ptrs.contains(&0x1234) && s.noted_pipelines.contains(&0x1234));
