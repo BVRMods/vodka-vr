@@ -461,7 +461,7 @@ fn derive(
         .iter()
         .find(|u| u.root == RootType::Other(emit::USER_ZERO))
         .map(|u| u.index);
-    if base.stage != HwStage::Cs && emit::host_nvidia() && zero.is_none() {
+    if base.stage != HwStage::Cs && crate::vendor::dynamic_graphics_user_rows() && zero.is_none() {
         return Err(Reason::Abi);
     }
     out.dxil = dxil::rewrite(dxil, &moves, base.user_data_dwords(), out.user_data_dwords(), zero)

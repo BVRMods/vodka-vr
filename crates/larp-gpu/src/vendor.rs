@@ -442,6 +442,12 @@ pub(crate) fn nvidia() -> bool {
     policy().vendor == Vendor::Nvidia
 }
 
+/// Graphics shaders on NVIDIA use a runtime-zero CBV row offset (#2811).
+/// Queries the published translator fact so offline/stand-in and live hosts agree.
+pub(crate) fn dynamic_graphics_user_rows() -> bool {
+    emit::host_nvidia()
+}
+
 /// For wording only: the host device is on an RTX 50 GPU, which has every
 /// DLSS frame generation rate natively.
 pub(crate) fn blackwell_gpu() -> bool {
