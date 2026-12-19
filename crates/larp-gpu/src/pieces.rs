@@ -1103,6 +1103,12 @@ enum SystemRead {
 /// again, or says the copy is not readable, which is the pager's contract
 /// for an address gone stale. Outside the arena, and with
 /// [`read_in_place`] off, the guarded reader alone.
+///
+/// A copy not all readable goes up as zeros, every byte of `into`: either
+/// reader may have written part of it before it stopped, and the rest is
+/// whatever the upload memory held before. The piece may still be live
+/// (the read can fail for a page not there yet), and its upload is sent
+/// all the same.
 fn read_system(system: usize, into: &mut [u8]) -> (bool, SystemRead) {
     let in_arena = read_in_place() && crate::pager::in_arena(system, into.len());
     read_system_with(
@@ -1129,13 +1135,19 @@ fn read_system_with(
     in_place: impl FnOnce(*const u8, *mut u8, usize) -> bool,
     guarded: impl FnOnce(*const u8, &mut [u8]) -> bool,
 ) -> (bool, SystemRead) {
-    if !in_arena {
-        return (guarded(system as *const u8, into), SystemRead::Guarded);
-    }
-    if in_place(system as *const u8, into.as_mut_ptr(), into.len()) {
+    let how = if !in_arena {
+        SystemRead::Guarded
+    } else if in_place(system as *const u8, into.as_mut_ptr(), into.len()) {
         return (true, SystemRead::InPlace);
+    } else {
+        SystemRead::Faulted
+    };
+    let read = guarded(system as *const u8, into);
+    if !read {
+        // Never part of a copy beside what the upload memory held before.
+        into.fill(0);
     }
-    (guarded(system as *const u8, into), SystemRead::Faulted)
+    (read, how)
 }
 
 /// Only queued bytes leave with a drain. Other producers may still be
@@ -1546,9 +1558,59 @@ mod system_read_tests {
         );
         assert_eq!(how, (true, SystemRead::Faulted));
         assert_eq!(into, src, "bytes written before the fault are left in the upload");
-        // Gone for the kernel too: not readable, and said to have faulted.
-        let how = read_system_with(src.as_ptr() as usize, &mut into, true, |_, _, _| false, |_, _| false);
+    }
+
+    /// A copy that faults in place after part of it is written, with the
+    /// guarded reader failing too after part of it: nothing of either part
+    /// and nothing the upload memory held before is left, and the upload
+    /// of the piece, still live, is published with zeros.
+    #[test]
+    fn a_copy_neither_reader_can_read_goes_up_as_zeros_for_a_piece_still_live() {
+        let src = source(5000);
+        // Upload memory used before.
+        let mut into = vec![0xddu8; src.len()];
+        let pending = Mutex::new(PendingUploads::<u64, ()>::new());
+        let drained = Condvar::new();
+        let mut reservation = reserve(&pending, &drained, src.len() as u64, || unreachable!());
+        let how = read_system_with(
+            src.as_ptr() as usize,
+            &mut into,
+            true,
+            |from, to, len| {
+                // SAFETY: the test's buffers, `len` bytes each.
+                unsafe { std::ptr::copy_nonoverlapping(from, to, len / 2) };
+                false
+            },
+            |_, into| {
+                let part = into.len() / 4;
+                into[..part].fill(0xee);
+                false
+            },
+        );
         assert_eq!(how, (false, SystemRead::Faulted));
+        assert_eq!(into, vec![0u8; src.len()], "part of a copy, or bytes of an earlier upload, would go up");
+        // The piece is still live: its upload is published, as `go_up` does.
+        let copy = crate::host::CopyUp { class: crate::host::CopyClass::Pieces, to: 42, from: 7, offset: 0, at: 0, len: src.len() as u64 };
+        reservation.publish(copy, None);
+        drop(reservation);
+        let (mut copies, mut holds) = (Vec::new(), Vec::new());
+        drain_into(&Mutex::new(None), &pending, &drained, &mut copies, &mut holds);
+        assert_eq!(copies.iter().map(|c| (c.to, c.from, c.len)).collect::<Vec<_>>(), [(42, 7, src.len() as u64)]);
+        assert_eq!(into, vec![0u8; src.len()]);
+        // The guarded reader alone, failing after part of it: zeros too.
+        into.fill(0xdd);
+        let how = read_system_with(
+            src.as_ptr() as usize,
+            &mut into,
+            false,
+            |_, _, _| panic!("read in place outside the arena"),
+            |_, into| {
+                into[..100].fill(0xee);
+                false
+            },
+        );
+        assert_eq!(how, (false, SystemRead::Guarded));
+        assert_eq!(into, vec![0u8; src.len()]);
     }
 
     #[test]
@@ -1568,8 +1630,9 @@ mod system_read_tests {
                 },
             );
             assert_eq!(how, (readable, SystemRead::Guarded));
+            // Readable: the bytes. Not: zeros, whatever the reader left.
+            assert_eq!(into, if readable { src.clone() } else { vec![0u8; src.len()] });
         }
-        assert_eq!(into, src);
         // (No arena is open in a test process: the real reader goes the
         // same way.)
         into.fill(0);
@@ -1609,6 +1672,7 @@ mod system_read_tests {
         // SAFETY: a page of our allocation.
         assert_ne!(unsafe { VirtualFree(base.add(PAGE).cast(), PAGE, MEM_DECOMMIT) }, 0);
         assert_eq!(real(base as usize, &mut into), (false, SystemRead::Faulted));
+        assert_eq!(into, vec![0u8; 3 * PAGE], "the page read before the fault is left in the upload");
         // What lies before the page is still read in place.
         let mut first = vec![0u8; PAGE];
         assert_eq!(real(base as usize, &mut first), (true, SystemRead::InPlace));

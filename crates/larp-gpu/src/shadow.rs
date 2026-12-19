@@ -181,6 +181,11 @@ pub(crate) struct Shadow {
     /// upload carried, for a close that would send the same again
     /// ([`unchanged`]).
     sent: unchanged::Sent,
+    /// Held by a close of the copy that reads with the uploads' lock let go
+    /// ([`close_off_lock`]), from before its cut until its bytes are in
+    /// its piece: closes of one copy cut and read one after the other.
+    /// Taken before `OWNED_SENDS`, never with it held.
+    closing: Mutex<()>,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -2620,6 +2625,7 @@ impl Shadow {
             uploaded: None,
             object_direct: None,
             sent: unchanged::Sent::new(),
+            closing: Mutex::new(()),
             readback: None,
             held: Default::default(),
             slab: None,
@@ -5119,8 +5125,8 @@ mod unchanged {
         }
 
         /// The upload cut as `cut` carried bytes that hash to `hash`. Kept
-        /// unless a later upload's hash is: two closes of one copy may end
-        /// their reads in either order.
+        /// unless a later upload's hash is (closes of one copy read one
+        /// after the other, `Shadow::closing`; this holds without it too).
         pub(super) fn carried(&self, cut: u64, hash: u64) {
             let mut s = self.state();
             if s.known.is_none_or(|(known, _)| known < cut) {
@@ -5161,7 +5167,9 @@ mod unchanged {
 
     /// A close of `shadow` that looks ([`Look::Probe`]): whether its title
     /// bytes, read now, are those its newest upload carried, so that
-    /// nothing goes up (counted). Takes no lock of the uploads.
+    /// nothing goes up (counted). Takes no lock of the uploads. Called with
+    /// the copy's own lock held (`Shadow::closing`), as every close that
+    /// notes the object's bytes for the check is.
     pub(super) fn same(shadow: &Shadow) -> bool {
         let Some(object) = &shadow.uploaded else { return false };
         count(HASHED_BYTES, shadow.len);
@@ -5618,16 +5626,16 @@ fn first_sends(
 /// `Host::small_send`). Upload memory is made with the lock let go
 /// (`crate::staging`): the submitting thread waits for this lock.
 ///
-/// A close ([`copy_off_lock`]): the piece is cut and the upload queued in
-/// one section of [`OWNED_SENDS`], and the bytes are read into the piece
-/// with the lock let go, before this returns. The uploads go to the card
-/// in the order they were cut, whichever threads make them and whichever
-/// read ends first, and a take waits for the readers of what it took
-/// ([`Writers`]). So an upload holds bytes read after its own cut: as new
-/// as the close that made it or newer, never older. Two closes of one copy
-/// may read at once; the later cut lands later on the card, and it read
-/// after its own close. Title threads and the submitting thread no longer
-/// wait for one another's copies behind the lock.
+/// A close ([`copy_off_lock`], [`close_off_lock`]): the piece is cut and
+/// the upload queued in one section of [`OWNED_SENDS`], and the bytes are
+/// read into the piece with the lock let go, before this returns. The
+/// uploads go to the card in the order they were cut, whichever threads
+/// make them and whichever read ends first, and a take waits for the
+/// readers of what it took ([`Writers`]). Closes of one copy go one after
+/// the other (`Shadow::closing`): a later upload of a copy is cut after
+/// the one before it has read, and holds later bytes, as before. Closes
+/// of different copies read at once, and title threads and the submitting
+/// thread no longer wait for one another's copies behind the lock.
 ///
 /// The cut, the read and the queueing stay one section of the lock, a
 /// later upload holding later bytes, for a first upload (which nests the
@@ -5645,20 +5653,69 @@ fn owned_upload(shadow: Arc<Shadow>, why: Upload) {
         write.finish();
         return;
     }
-    let off_lock =
-        matches!(why, Upload::Written) && shadow.object_direct.is_none() && shadow.readback.is_none() && copy_off_lock();
+    if matches!(why, Upload::Written) && shadow.object_direct.is_none() && shadow.readback.is_none() && copy_off_lock() {
+        return close_off_lock(&shadow, why);
+    }
+    let mut made: Option<crate::staging::Made> = None;
+    loop {
+        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        match sends.staging.cut_from(shadow.len, &mut made) {
+            Ok(piece) => {
+                owned_upload_held(sends, piece, shadow, why);
+                // (Made for another length: dropped unlocked.)
+                drop(made);
+                return;
+            }
+            Err(want) => {
+                drop(sends);
+                drop(made.take());
+                match want.make_for_close() {
+                    Some(m) => made = Some(m),
+                    None => {
+                        no_upload(&shadow);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// [`owned_upload`] of a close that reads with [`OWNED_SENDS`] let go.
+///
+/// The copy's own lock (`Shadow::closing`) is held from before the cut
+/// until the bytes are in the piece, so two closes of one copy never read
+/// at once: the second is cut only when the first has read, into the
+/// list's generation as it is then. Without it a take between the two
+/// would send the first one's upload while it could still be reading
+/// bytes the title wrote for the second. What each close notes of its
+/// bytes (the check's hash in diagnostics builds, `crate::bufobj`; the
+/// hash kept for [`unchanged`]) is noted under it too, in the order of
+/// the cuts. It is taken before `OWNED_SENDS` and never with it held, and
+/// nothing waits for a thread that holds it but a later close of the same
+/// copy: a take waits only for closes that have cut ([`Writers`]), and one
+/// waiting for this lock has not.
+///
+/// (A write of the title's into the object while a close of it reads still
+/// lands in that close's upload in part, as it always could: the read was
+/// never atomic against the title's own writes. The close that follows the
+/// write sends all of it.)
+fn close_off_lock(shadow: &Arc<Shadow>, why: Upload) {
+    let _closing = shadow.closing.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(test)]
+    close_upload_tests::closing();
     // `LARP_UNLOCK_SKIP_UNCHANGED`: a buffer object whose bytes are those
     // its newest upload carried sends nothing, and takes no lock of the
     // uploads.
-    let look = if off_lock { unchanged::look(&shadow) } else { unchanged::Look::Plain };
-    if matches!(look, unchanged::Look::Probe) && unchanged::same(&shadow) {
+    let look = unchanged::look(shadow);
+    if matches!(look, unchanged::Look::Probe) && unchanged::same(shadow) {
         return;
     }
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         match sends.staging.cut_from(shadow.len, &mut made) {
-            Ok(piece) if off_lock => {
+            Ok(piece) => {
                 let (data, cut) = queue(&mut sends, piece, shadow.clone());
                 let writing = OWNED_WRITERS.enter(sends.generation);
                 drop(sends);
@@ -5674,16 +5731,10 @@ fn owned_upload(shadow: Arc<Shadow>, why: Upload) {
                 #[cfg(test)]
                 close_upload_tests::copying();
                 let hashed = matches!(look, unchanged::Look::Learn);
-                if let Some(hash) = fill(&shadow, why, into, hashed) {
+                if let Some(hash) = fill(shadow, why, into, hashed) {
                     shadow.sent.carried(cut, hash);
                 }
                 drop(writing);
-                return;
-            }
-            Ok(piece) => {
-                owned_upload_held(sends, piece, shadow, why);
-                // (Made for another length: dropped unlocked.)
-                drop(made);
                 return;
             }
             Err(want) => {
@@ -5692,7 +5743,7 @@ fn owned_upload(shadow: Arc<Shadow>, why: Upload) {
                 match want.make_for_close() {
                     Some(m) => made = Some(m),
                     None => {
-                        no_upload(&shadow);
+                        no_upload(shadow);
                         return;
                     }
                 }
@@ -7382,6 +7433,19 @@ mod close_upload_tests {
         }
     }
 
+    thread_local! {
+        /// Run by this thread's next close once it holds its copy's own
+        /// lock, before it cuts.
+        static CLOSING: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    }
+
+    /// A close on this thread holds its copy's lock and is about to cut.
+    pub(super) fn closing() {
+        if let Some(then) = CLOSING.take() {
+            then();
+        }
+    }
+
     /// The uploads' list with plain memory for title bytes and pieces: what
     /// `OWNED_SENDS` keeps, and the closes and takes as [`owned_upload`]
     /// and [`owned_sends`] make them.
@@ -7404,6 +7468,13 @@ mod close_upload_tests {
         /// in one section, then `title` copied into the piece with the lock
         /// let go, `midway` run at its middle.
         fn close(&self, piece: usize, title: &[AtomicU8], midway: impl FnOnce()) {
+            self.close_of(&Mutex::new(()), piece, title, midway)
+        }
+
+        /// [`Model::close`] of the object whose own lock is `object`, held
+        /// from before the cut until the bytes are in the piece.
+        fn close_of(&self, object: &Mutex<()>, piece: usize, title: &[AtomicU8], midway: impl FnOnce()) {
+            let _closing = object.lock().unwrap();
             let writing = {
                 let mut list = self.list.lock().unwrap();
                 list.0.push(piece);
@@ -7588,6 +7659,68 @@ mod close_upload_tests {
         assert_eq!(card, [2; LEN]);
     }
 
+    /// Two closes of one object with a take between their cuts: the take
+    /// ends the generation while the first close is half copied, and the
+    /// title writes the object and closes it again. The second close is
+    /// not cut while the first still reads, so the take that got the first
+    /// never sends it beside an upload of the same object still being
+    /// read for, and the second, whole, is the next take's.
+    #[test]
+    fn a_second_close_of_an_object_is_cut_only_when_the_first_has_read_across_a_take() {
+        const LEN: usize = 4096;
+        let model = Model::new(2, LEN);
+        let object = title(LEN, 1);
+        let lock = Mutex::new(());
+        let (midway, resume) = (Barrier::new(2), Barrier::new(2));
+        let closing = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                model.close_of(&lock, 0, &object, || {
+                    midway.wait();
+                    resume.wait();
+                })
+            });
+            midway.wait();
+            // The first close has cut in generation 0 and is half copied.
+            // A take ends that generation and waits for it.
+            let take = scope.spawn(|| model.take());
+            let began = std::time::Instant::now();
+            while model.writers.blocked.load(Ordering::Acquire) == 0 && began.elapsed() < Duration::from_secs(10) {
+                std::thread::yield_now();
+            }
+            assert_eq!(model.list.lock().unwrap().1, 1, "the take ended generation 0");
+            // The title writes the object and closes it again.
+            let second = scope.spawn(|| {
+                for b in &object {
+                    b.store(2, Ordering::Relaxed);
+                }
+                closing.store(true, Ordering::Release);
+                model.close_of(&lock, 1, &object, || {});
+            });
+            while !closing.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(model.list.lock().unwrap().0.is_empty(), "the second close cut while the first was still reading");
+            assert_eq!(model.writers.writing[1].load(Ordering::Acquire), 0, "the second close is no writer yet");
+            assert!(!take.is_finished() && !second.is_finished());
+            resume.wait();
+            first.join().unwrap();
+            assert_eq!(take.join().unwrap(), [0], "the take that ended generation 0 got the first close alone");
+            second.join().unwrap();
+        });
+        assert_eq!(model.take(), [1], "the second close is the next take's");
+        assert_eq!(model.bytes(1), [2; LEN], "read whole, after the first close had read");
+        // (The title wrote while the first close read: that upload holds
+        // bytes of before and after the write, none older than its cut.)
+        assert!(model.bytes(0).iter().all(|&b| b == 1 || b == 2));
+        let mut card = [0u8; LEN];
+        for upload in [model.bytes(0), model.bytes(1)] {
+            card.copy_from_slice(&upload);
+        }
+        assert_eq!(card, [2; LEN]);
+    }
+
     /// The bytes of `send` in its upload memory.
     #[cfg(windows)]
     fn uploaded(send: &OwnedSend) -> Vec<u8> {
@@ -7636,6 +7769,7 @@ mod close_upload_tests {
     impl Drop for Taken {
         fn drop(&mut self) {
             COPYING.set(None);
+            CLOSING.set(None);
             unregister_from(buffers_mut, self.0, self.0 as u64, crate::descriptor::stage::changed, drop);
             crate::regions::untake(self.0);
         }
@@ -7695,6 +7829,76 @@ mod close_upload_tests {
         COPYING.take().expect("the check of what the take got")();
         assert!(!owned_sends_waiting());
         assert!(take(&mut number).is_empty());
+        drop(copy);
+        drop(bytes);
+    }
+
+    /// Two closes of one buffer on the real path with a take between
+    /// their cuts: while the first reads, a take ends the generation and
+    /// the title writes the buffer and closes it again on another thread.
+    /// The second close is not cut until the first has read; the take gets
+    /// the first alone and the next take the second, whole.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an isolated process and a D3D12 device with enhanced barriers"]
+    fn a_second_close_of_a_buffer_waits_for_the_first_ones_read_across_a_take() {
+        device();
+        let mut bytes = vec![0x11u8; 20_003];
+        let at = bytes.as_ptr() as u64;
+        let (title, len) = (bytes.as_mut_ptr() as usize, bytes.len());
+        let (_taken, copy) = Taken::new(&bytes);
+        let (took, taken) = std::sync::mpsc::channel();
+        let (closed, second) = std::sync::mpsc::channel();
+        let reached = std::rc::Rc::new(Cell::new(false));
+        let seen = reached.clone();
+        COPYING.set(Some(Box::new(move || {
+            seen.set(true);
+            // A take ends the generation the first close cut in.
+            std::thread::spawn(move || {
+                let mut number = 100;
+                let sends = take(&mut number);
+                let bytes: Vec<Vec<u8>> = sends.iter().map(uploaded).collect();
+                took.send((sends, bytes)).unwrap();
+            });
+            let began = std::time::Instant::now();
+            while OWNED_SENDS.lock().unwrap().generation == 0 && began.elapsed() < Duration::from_secs(10) {
+                std::thread::yield_now();
+            }
+            assert!(OWNED_SENDS.lock().unwrap().sends.is_empty(), "the take has the first close's upload");
+            // The title writes the buffer and closes it again elsewhere.
+            let (about, about_to) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                // SAFETY: the test's own buffer, alive until the test ends.
+                unsafe { std::slice::from_raw_parts_mut(title as *mut u8, len) }.fill(0x22);
+                about.send(()).unwrap();
+                CLOSING.set(Some(Box::new(|| {
+                    assert!(OWNED_SENDS.try_lock().is_ok(), "the copy's own lock is taken with the uploads' lock held");
+                })));
+                closed.send(taken_written(at)).unwrap();
+            });
+            about_to.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(
+                OWNED_SENDS.lock().unwrap().sends.is_empty() && !owned_sends_waiting(),
+                "the second close cut while the first was still reading"
+            );
+            assert!(taken.try_recv().is_err(), "the take returned while the first close was still reading");
+            COPYING.set(Some(Box::new(move || {
+                let (sends, bytes) = taken.recv_timeout(Duration::from_secs(10)).expect("the take ends once the first close has read");
+                assert_eq!(sends.len(), 1, "the take that ended the generation got the first close alone");
+                assert_eq!(bytes[0].len(), len);
+            })));
+        })));
+        assert_eq!(taken_written(at), Some(true));
+        assert!(reached.get(), "the close did not copy with the lock let go");
+        COPYING.take().expect("the check of what the take got")();
+        // The first close has returned: the second cuts now, and reads.
+        assert_eq!(second.recv_timeout(Duration::from_secs(10)).expect("the second close ends"), Some(true));
+        let mut number = 200;
+        let sends = take(&mut number);
+        assert_eq!(sends.len(), 1);
+        assert_eq!(uploaded(&sends[0]), vec![0x22; len], "the second close's upload holds the later bytes, whole");
+        assert!(!owned_sends_waiting());
         drop(copy);
         drop(bytes);
     }
