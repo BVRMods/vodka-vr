@@ -2016,6 +2016,28 @@ pub(crate) fn read_records_handles_uninit(handles: &[u64], out: &mut [MaybeUnini
     read_records_batch(handles, out, |&handle| handle, read_words_4u64, MaybeUninit::new);
 }
 
+/// Validate each record in place, without a scratch array or a second
+/// traversal. On x86 the per-record acquire fence is a compiler barrier.
+/// Use the same aligned payload loads and retry/park protocol as a scalar
+/// read. In particular, a second occurrence of a handle takes a fresh read.
+#[inline]
+fn read_records_single_pass<T, O>(
+    entries: &[T],
+    out: &mut [O],
+    handle_of: impl Fn(&T) -> u64,
+    mut read: impl FnMut(u64) -> [u64; 4],
+    pack: impl Fn([u64; 4]) -> O,
+) {
+    for (entry, slot) in entries.iter().zip(out) {
+        let handle = handle_of(entry);
+        *slot = if handle == 0 || handle > u64::MAX - 31 {
+            pack([0; 4])
+        } else {
+            pack(read_striped(handle, || read(handle)))
+        };
+    }
+}
+
 /// Share one acquire fence across up to 32 independent snapshots. As in
 /// `read_striped`, each record is coherent, not necessarily from one instant
 /// across the table. Keep the load injectable for atomic writer-race tests.
@@ -2030,14 +2052,11 @@ fn read_records_batch<T, O>(
     use std::sync::atomic::{AtomicU64, Ordering};
     const CHUNK: usize = 32;
     assert_eq!(entries.len(), out.len());
-    if entries.len() == 1 {
-        let handle = handle_of(&entries[0]);
-        out[0] = if handle == 0 || handle > u64::MAX - 31 {
-            pack([0; 4])
-        } else {
-            pack(read_striped(handle, || read(handle)))
-        };
-        return;
+    static SINGLE_PASS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if entries.len() <= 1 || *SINGLE_PASS.get_or_init(|| {
+        std::env::var_os("LARP_DESCRIPTOR_SINGLE_PASS").is_some_and(|v| v == "1")
+    }) {
+        return read_records_single_pass(entries, out, handle_of, read, pack);
     }
     let mut pending: [MaybeUninit<(*const AtomicU64, u64)>; CHUNK] = [const { MaybeUninit::uninit() }; CHUNK];
     for (entries, out) in entries.chunks(CHUNK).zip(out.chunks_mut(CHUNK)) {
@@ -2773,6 +2792,51 @@ mod placed_view_tests {
         out.fill([1; 4]);
         read_records_table_batch(0, &[0, 1, 2], u32::MAX, &mut out);
         assert_eq!(out, [[0; 4]; 3]);
+    }
+
+    #[test]
+    fn single_pass_retries_torn_payload_and_rereads_repeated_handles() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let slot = [const { AtomicU64::new(1) }; 4];
+        let h = slot.as_ptr() as u64;
+        let overlap = Barrier::new(2);
+        let mut out = [MaybeUninit::uninit(); 5];
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                overlap.wait();
+                {
+                    let _guard = writing(h);
+                    for word in &slot {
+                        word.store(2, Relaxed);
+                    }
+                }
+                overlap.wait();
+            });
+            let mut reads = 0;
+            read_records_single_pass(&[0, h, u64::MAX, h, 0], &mut out, |&entry| entry, |handle| {
+                assert_eq!(handle, h);
+                reads += 1;
+                std::array::from_fn(|i| {
+                    if i == 2 && reads == 1 {
+                        overlap.wait();
+                        overlap.wait();
+                    }
+                    slot[i].load(Relaxed)
+                })
+            }, |words| {
+                if words == [2; 4] {
+                    let _guard = writing(h);
+                    for word in &slot {
+                        word.store(3, Relaxed);
+                    }
+                }
+                MaybeUninit::new(words)
+            });
+            assert!(reads >= 3);
+        });
+        // SAFETY: every output, including absent handles, is written above.
+        assert_eq!(out.map(|v| unsafe { v.assume_init() }), [[0; 4], [2; 4], [0; 4], [3; 4], [0; 4]]);
     }
 
     #[test]
