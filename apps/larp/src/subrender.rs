@@ -1134,6 +1134,61 @@ mod tests {
     }
 
     #[test]
+    fn producer_taking_a_consumers_hoist_leaves_the_rest_in_fifo_order() {
+        let source = 12;
+        let (a2, b, c) = (PART_A2_PHASE.addr(), PART_B_PHASE.addr(), PART_C_PHASE.addr());
+        // FIFO: A1, A2, B, C, X, Y.
+        let phases = [source, a2, b, c, 76, 25];
+        let wave = |order: &LightingOrder, weights: [u32; 6], limit| {
+            let mut tasks: [(usize, u32); 6] = std::array::from_fn(|j| (j + 1, weights[j]));
+            let mut out = [0; 6];
+            let hoisted = lpt_order_wave(&mut tasks, &phases, Some(order), LptMode::Dynamic, limit, &mut out);
+            (hoisted, out)
+        };
+        let order = LightingOrder::new(true, true, source, false, true, ThreeWaySync::Past46).unwrap();
+        // Six workers, four credits: A1, X, Y and C win. A2 takes C's hoist,
+        // and C goes back behind B instead of into A2's place ahead of it.
+        let (hoisted, out) = wave(&order, [5_000, 6_000, 7_500, 8_000, 9_500, 9_200], 4);
+        assert_eq!(hoisted, 4);
+        assert_eq!(out, [1, 5, 6, 2, 3, 4]);
+        // Three-way: the source is the producer and takes C's hoist the same way.
+        let three_way = LightingOrder::new(true, false, source, false, false, ThreeWaySync::Past46).unwrap();
+        assert_eq!(wave(&three_way, [5_000, 6_000, 7_500, 8_000, 400, 300], 1), (1, [1, 2, 3, 4, 5, 6]));
+
+        // Every order of these weights, every budget, with and without A2
+        // before B: no more hoists than the budget, A1 first when it has
+        // one, the producer ahead of its consumers, strict FIFO behind.
+        let weights = [5_000, 6_000, 7_500, 8_000, 9_500, 9_200];
+        for a2_first in [false, true] {
+            let order = LightingOrder::new(true, true, source, a2_first, true, ThreeWaySync::Past46).unwrap();
+            for n in 0..720usize {
+                // The `n`th permutation, by its factorial digits.
+                let mut left = weights.to_vec();
+                let mut code = n;
+                let permuted: [u32; 6] = std::array::from_fn(|j| {
+                    let radix = 6 - j;
+                    let pick = code % radix;
+                    code /= radix;
+                    left.remove(pick)
+                });
+                for limit in 0..=6 {
+                    let (hoisted, out) = wave(&order, permuted, limit);
+                    let at = |task| out.iter().position(|&t| t == task).unwrap();
+                    let case = format!("a2_first={a2_first} weights={permuted:?} limit={limit} out={out:?}");
+                    assert_eq!(hoisted, limit, "{case}");
+                    assert_eq!(at(1), 0, "{case}");
+                    assert!(at(2) < at(4), "{case}");
+                    assert!(!a2_first || at(2) < at(3), "{case}");
+                    assert!(out[hoisted..].is_sorted(), "{case}");
+                    let mut all = out;
+                    all.sort_unstable();
+                    assert_eq!(all, [1, 2, 3, 4, 5, 6], "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn lighting_worker_never_starts_c_ahead_of_a_queued_a1() {
         let source = 12;
         let c = PART_C_PHASE.addr();
@@ -3025,6 +3080,11 @@ fn lpt_schedule_wave(tasks: &[(usize, u32)], mode: LptMode, limit: usize, out: &
 /// winners share what is left, and no task leaves FIFO order without a
 /// credit. With no hoist to give, A1 keeps its place, which injection put
 /// ahead of C's.
+///
+/// A producer that takes its hoisted consumer's place leaves the consumer
+/// in its own, ahead of tasks queued before the consumer. So the entries
+/// behind the hoists are put back in FIFO order, which has every producer
+/// before its consumers: the workers without a credit get strict FIFO.
 fn lpt_order_wave(
     tasks: &mut [(usize, u32)],
     phases: &[usize],
@@ -3044,6 +3104,12 @@ fn lpt_order_wave(
     if let Some(order) = order {
         let ready = tasks.iter().zip(phases).filter(|(task, _)| task.1 != 0).map(|(&(task, _), &phase)| (task, phase));
         order.order_wave(out, ready);
+        let (hoists, rest) = out.split_at_mut(hoisted);
+        let unhoisted = tasks.iter().map(|task| task.0).filter(|task| !hoists.contains(task));
+        // A wave's tasks are distinct records, so the two run out together.
+        for (slot, task) in rest.iter_mut().zip(unhoisted) {
+            *slot = task;
+        }
     }
     hoisted
 }
