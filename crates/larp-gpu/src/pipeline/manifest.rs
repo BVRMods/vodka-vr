@@ -268,6 +268,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_INFLATE_CACHE_MB",
     "LARP_INFLATE_STATS",
     "LARP_ARENA_KEEP",
+    // How long streamed title memory stays committed between hand-outs.
+    "LARP_STREAM_KEEP_COMMIT",
     "LARP_SUBRENDER_WORKERS",
     "LARP_ASYNC_COMPUTE",
     "LARP_ASYNC_PRELUDE_SPLIT",
@@ -1455,6 +1457,24 @@ mod tests {
             let mut changed = base.clone();
             changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             assert_eq!(base.identity(), changed.identity());
+        }
+    }
+
+    #[test]
+    fn stream_keep_commit_switch_preserves_blob_and_manifest_identity() {
+        let key = "LARP_STREAM_KEEP_COMMIT";
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        assert!(RUNTIME_ONLY.contains(&key));
+        assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))));
+        for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
+            assert!(!affects_blobs(OsStr::new(&spelling)), "{spelling}");
+            for value in ["0", "1", "off"] {
+                let mut changed = base.clone();
+                changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
+                assert_eq!(base.identity(), changed.identity(), "{spelling}={value}");
+                assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+            }
         }
     }
 
