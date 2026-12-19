@@ -6943,6 +6943,39 @@ mod scratch_pool_tests {
     }
 
     #[test]
+    fn small_uploads_are_counted_by_the_allocations_they_hold() {
+        assert_eq!(upload_allocation(0), 64 << 10);
+        assert_eq!(upload_allocation(1), 64 << 10);
+        assert_eq!(upload_allocation(64 << 10), 64 << 10);
+        assert_eq!(upload_allocation((64 << 10) + 1), 128 << 10);
+        assert_eq!(upload_allocation(5 << 20), 5 << 20);
+        // A list's 2,048 uploads of 4 KiB: 8 MiB of payload in 128 MiB.
+        let mut deferred = Deferred::default();
+        for _ in 0..2048 {
+            deferred.count_upload(4 << 10);
+        }
+        assert_eq!((deferred.upload_bytes, deferred.upload_held), (8 << 20, 128 << 20));
+        // (As `hold_upload` counts the payload, for the take below.)
+        ALIVE[7].fetch_add(deferred.upload_bytes, Ordering::Relaxed);
+        let (uploads, held) = deferred.take_uploads();
+        assert!(uploads.is_empty());
+        assert_eq!(held, 128 << 20);
+        assert_eq!((deferred.upload_bytes, deferred.upload_held), (0, 0));
+        // By their payload they passed for a small batch. By what they hold
+        // the backlog has no room for them, and their caller releases them.
+        let (pending, stopped) = (leaked(AtomicU64::new(0)), leaked(AtomicBool::new(false)));
+        let queue = ReleaseQueue::start(RELEASE_PENDING_MOST, 4, pending, stopped).unwrap();
+        assert!(queue.offer(vec![()], held).is_some());
+        assert_eq!(pending.load(Ordering::Acquire), 0);
+        assert!(queue.offer(vec![()], RELEASE_PENDING_MOST).is_none());
+        // A reset that releases in place forgets the count too.
+        deferred.count_upload(4 << 10);
+        ALIVE[7].fetch_add(deferred.upload_bytes, Ordering::Relaxed);
+        deferred.clear();
+        assert_eq!((deferred.upload_bytes, deferred.upload_held), (0, 0));
+    }
+
+    #[test]
     fn a_failing_host_releases_nothing_and_holds_nobody_up() {
         let (pending, stopped) = (leaked(AtomicU64::new(0)), leaked(AtomicBool::new(false)));
         let queue = ReleaseQueue::start(100, 4, pending, stopped).unwrap();
@@ -8029,6 +8062,9 @@ struct Deferred {
     uploads: Vec<ID3D12Resource>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
+    /// The host memory `uploads` hold: each buffer's own allocation
+    /// ([`upload_allocation`]), which is what waits when they are released.
+    upload_held: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
@@ -8138,24 +8174,43 @@ impl DeferredRefreshBatch<'_> {
     }
 }
 
+/// The host memory a buffer of `size` bytes of its own takes: the host
+/// gives a committed buffer whole steps of 64 KiB (`crate::hostmem`
+/// counts it so, and `crate::heaps` places in the same steps). A list's
+/// uploads are mostly far smaller than a step, and their payload says
+/// little about what they hold: 2,048 uploads of 4 KiB are 8 MiB of
+/// payload in 128 MiB of host memory.
+fn upload_allocation(size: u64) -> u64 {
+    size.max(1).next_multiple_of(64 << 10)
+}
+
 impl Deferred {
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
         ALIVE[6].fetch_add(1, Ordering::Relaxed);
         ALIVE[7].fetch_add(size, Ordering::Relaxed);
-        self.upload_bytes += size;
+        self.count_upload(size);
         self.uploads.push(buffer);
+    }
+
+    /// An upload buffer of `size` bytes is held: its payload, and the
+    /// allocation of its own it takes.
+    fn count_upload(&mut self, size: u64) {
+        self.upload_bytes += size;
+        self.upload_held = self.upload_held.saturating_add(upload_allocation(size));
     }
 
     /// The upload buffers held go to the caller, which releases them once
     /// it has unlocked the list ([`release_later`]): the list alone holds
-    /// them, so letting one go destroys it.
+    /// them, so letting one go destroys it. With them, the host memory they
+    /// hold, each buffer's allocation counted whole: that, not their
+    /// payload, is what the release thread's backlog is bounded by.
     fn take_uploads(&mut self) -> (Vec<ID3D12Resource>, u64) {
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
-        ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
-        let bytes = std::mem::take(&mut self.upload_bytes);
-        (if self.uploads.is_empty() { Vec::new() } else { std::mem::take(&mut self.uploads) }, bytes)
+        ALIVE[7].fetch_sub(std::mem::take(&mut self.upload_bytes), Ordering::Relaxed);
+        let held = std::mem::take(&mut self.upload_held);
+        (if self.uploads.is_empty() { Vec::new() } else { std::mem::take(&mut self.uploads) }, held)
     }
 }
 
@@ -8185,6 +8240,7 @@ impl Deferred {
             gpu_writes,
             uploads,
             upload_bytes,
+            upload_held,
             kept,
             kept_ids,
             copies_held,
@@ -8213,6 +8269,7 @@ impl Deferred {
         gpu_writes.reuse();
         uploads.reuse();
         *upload_bytes = 0;
+        *upload_held = 0;
         kept.reuse();
         kept_ids.reuse();
         copies_held.reuse();
