@@ -18,6 +18,8 @@ from proof import check, digest, read, require
 LOCK = read(HERE / "tracks.lock.json")
 POLICY = HERE / "budgets.v1.json"
 PHASES = ("flight", "quarter", "half", "three_quarters")
+EDGE_TOLERANCE_NS = 250_000_000
+HEAVY_START_NS, HEAVY_END_NS = 10_000_000_000, 30_000_000_000
 FRAME_FIELDS = "elapsed_seconds qpc_ticks qpc_hz swap_chain frametime_ms pass phase"
 FLIGHT_PHASES = PHASES + tuple(f"flight_{i}" for i in range(1, 5))
 RAW = {"report": "run.json", "presents": "presents.csv", "frames": "frames.csv",
@@ -123,13 +125,15 @@ def pacing_stats(changes, incomplete):
                 p95_abs_delta_ms=p95, jumps_gt_10_ms=jumps, pairs=count, jump_percent=100 * jumps / count)
 
 
-def pacing_pass(entry, frames, origin, chain):
+def pacing_pass(entry, frames, origin, chain, *, contaminated=False):
     """Use recorder order. Filtering invalid or secondary rows first would invent pairs."""
     index = str(entry["index"])
     start, end = entry.get("capture_start_qpc_ns"), entry.get("capture_end_qpc_ns")
     full, heavy = [], []
     previous = None
-    incomplete = False
+    # A truncated pass can have a summary matching every surviving interval.
+    incomplete = contaminated or entry.get("status") != "complete"
+    start_covered = end_covered = False
     samples = 0
     for row in frames:
         if len(row) != 7:
@@ -163,7 +167,7 @@ def pacing_pass(entry, frames, origin, chain):
             incomplete = True
             continue
         samples += 1
-        inside = offset is not None and 10_000_000_000 <= offset < 30_000_000_000
+        inside = offset is not None and HEAVY_START_NS <= offset < HEAVY_END_NS
         if previous and previous[0] == key:
             _, last, prior_stamp, prior_inside = previous
             # A deleted CSV row leaves a hole even without an explicit blank separator.
@@ -179,12 +183,15 @@ def pacing_pass(entry, frames, origin, chain):
                 full.append(change)
                 if inside and prior_inside:
                     heavy.append(change)
+        if inside:
+            start_covered |= offset - HEAVY_START_NS <= EDGE_TOLERANCE_NS
+            end_covered |= HEAVY_END_NS - offset <= EDGE_TOLERANCE_NS
         previous = key, interval, stamp, inside
     expected = entry.get("summary", {}).get("samples")
     incomplete |= expected is not None and samples != expected
     result = {"flight": pacing_stats(full, incomplete)}
     if route(entry) == "city-cpu-night":
-        result["10-30s"] = pacing_stats(heavy, incomplete)
+        result["10-30s"] = pacing_stats(heavy, incomplete or not (start_covered and end_covered))
         if not heavy:
             result["10-30s"]["reason"] = "no consecutive timestamped intervals in window"
     return result
@@ -214,7 +221,8 @@ def pacing_source(path, run):
             keys.append((integer(entry["index"]), name))
         frames = run.frame_rows if run else diagnostic_frames(path)
         chain = raw.get("summary", {}).get("swap_chain")
-        return {key: pacing_pass(entry, frames, raw.get("capture_start_qpc_ns"), chain)
+        contaminated = raw.get("status") == "contaminated"
+        return {key: pacing_pass(entry, frames, raw.get("capture_start_qpc_ns"), chain, contaminated=contaminated)
                 for key, entry in zip(keys, entries)}
     except (OSError, csv.Error, KeyError, ValueError, TypeError, AttributeError, OverflowError):
         return {key: {} for key in keys}
@@ -289,8 +297,8 @@ def measure(run, entry, win):
                 phase_ticks[phase].append(tick)
         if key == chain:
             selected = within
-    require(selected and max(selected[0] / hz - start / 1e9, end / 1e9 - selected[-1] / hz) <= 0.25,
-            "uncovered pass edge")
+    require(selected and max(selected[0] / hz - start / 1e9, end / 1e9 - selected[-1] / hz)
+            <= EDGE_TOLERANCE_NS / 1e9, "uncovered pass edge")
     actual = run.frames.get(entry["index"], [])
     require(len(actual) == len(expected), "frames coverage")
     for row, (tick, key, elapsed, interval, phase) in zip(actual, sorted(expected)):

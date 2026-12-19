@@ -253,7 +253,7 @@ class OfflineTests(unittest.TestCase):
         self.assertEqual(observed, dict(obs, diagnosticOnly=True))
 
     def test_pacing_boundaries(self):
-        entry = dict(index=1, name="route")
+        entry = dict(index=1, name="route", status="complete")
         def row(ms, key="A", number="1", phase="flight"):
             return ["", "", "", key, str(ms), number, phase]
         for gap in (row(30, "B"), row(30, number="2"), row(30, phase="warmup"), row(30, phase="setup"),
@@ -272,7 +272,7 @@ class OfflineTests(unittest.TestCase):
         self.assertAlmostEqual(data["p95_abs_delta_ms"], 10.000095)
 
     def test_pacing_flight_clock_and_deleted_row(self):
-        entry = dict(index=2, name="city-cpu-night", capture_start_qpc_ns=80_000_000_000)
+        entry = dict(index=2, name="city-cpu-night", status="complete", capture_start_qpc_ns=80_000_000_000)
         def row(offset, interval):
             return [str(70 + offset / 1000), str(80000 + offset), "1000", "A", str(interval), "2", "flight"]
         frames = [row(9990, 50), row(10000, 10), row(10025, 25), row(29990, 40), row(30000, 10)]
@@ -288,6 +288,52 @@ class OfflineTests(unittest.TestCase):
         for frame in frames:
             frame[0] = ""
         self.assertEqual(collect()["10-30s"]["status"], "unavailable")
+
+    def test_pacing_truncated_and_contaminated_passes(self):
+        def recording(name, status, intervals, run_status="complete"):
+            path = self.root / name
+            path.mkdir()
+            start = 1_000_000_000
+            entry = dict(index=1, name="city-cpu-night", status=status, summary=dict(samples=len(intervals)),
+                         capture_start_qpc_ns=start, capture_end_qpc_ns=start + (sum(intervals) + 1) * 1_000_000)
+            proof.atomic(path / "run.json", dict(status=run_status, passes=[entry], summary=dict(swap_chain="A")))
+            with (path / "frames.csv").open("w", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(cmp.FRAME_FIELDS.split())
+                tick = start // 1_000_000
+                for ms in intervals:
+                    tick += ms
+                    writer.writerow(["", tick, 1000, "A", ms, 1, "flight"])
+            return path
+
+        baseline = recording("baseline", "complete", [20] * 1600)
+        # A crash at 20 s leaves a matching summary and enough alternating pairs to trigger every flag.
+        for status, run_status, repeats in (("failed", "failed", 500), ("cancelled", "cancelled", 800),
+                                            ("contaminated", "complete", 800), ("complete", "contaminated", 800)):
+            with self.subTest(status=status, run_status=run_status):
+                candidate = recording(status, status, [10, 30] * repeats, run_status)
+                result = cmp.compare(baseline, candidate)
+                checks = [c for c in result["checks"] if c["id"] == "PACING"]
+                self.assertEqual([c["observed"]["window"] for c in checks], ["flight", "10-30s"])
+                for check in checks:
+                    obs = check["observed"]
+                    self.assertEqual(obs["baseline"]["status"], "available")
+                    self.assertEqual(obs["candidate"]["status"], "incomplete")
+                    self.assertEqual(obs["candidate"]["jump_percent"], 100)
+                    self.assertEqual(check["status"], "unverified")
+                    self.assertFalse(obs["pacing_review_flags"])
+
+    def test_pacing_heavy_window_requires_both_edges(self):
+        entry = dict(index=1, name="city-cpu-night", status="complete", capture_start_qpc_ns=1_000_000_000)
+        for first, last, expected in ((10250, 29750, "available"), (10251, 29750, "incomplete"),
+                                      (10250, 29749, "incomplete")):
+            with self.subTest(first=first, last=last):
+                ticks = [first, *range(10500, 29750, 250), last]
+                frames = [["", str(t + 1000), "1000", "A", str(t - prev), "1", "flight"]
+                          for prev, t in zip([10000] + ticks, ticks)]
+                data = cmp.pacing_pass(entry, frames, None, "A")
+                self.assertEqual(data["flight"]["status"], "available")
+                self.assertEqual(data["10-30s"]["status"], expected)
 
     def test_missing_pacing_cli(self):
         a, b = self.pair("vodka-gate")
