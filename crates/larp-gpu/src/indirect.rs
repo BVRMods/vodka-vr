@@ -48,6 +48,7 @@ fn clamp_source(parts: u32) -> String {
         "static const uint SPLIT = {parts}u;\n\
          static const uint BUDGET = {BUDGET}u;\n\
          static const uint FINAL_GATHER = {FINAL_GATHER}u;\n\
+         static const uint RUN = {RUN}u;\n\
          static const uint PART = {PART}u;\n\
          static const uint PART_WORDS = {}u;\n{SOURCE}",
         PART_BYTES / 4
@@ -69,6 +70,7 @@ cbuffer Record : register(b0) {
     // the check below. Bit 4: zero-GS TOPO(19) DRAW expansion (3 -> 6
     // vertices/rect). Bit 5: zero-GS TOPO(19) DRAW_INDEXED -> packed
     // 16-byte DRAW expansion. Bit 6: FinalGather diagnostics.
+    // Bit 7: count_buf is our final run length for one repeated dispatch.
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
@@ -149,15 +151,18 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         return;
     }
     bool split = (has_count & 4u) != 0;
-    if ((has_count & 1u) != 0) {
+    bool repeat_record = (has_count & 128u) != 0;
+    if (repeat_record) {
+        eff_count = min(RUN, count_buf[count_offset / 4u]);
+    } else if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf[count_offset / 4u]);
     }
-    // Threads past the records take part in the group's charge (cost 0)
-    // and store nothing.
+    // One lane per execution, including the budget charge. Repeats read
+    // the SAME validated 12 bytes. Even a rejected lane has its own output.
     bool active = id.x < eff_count;
     uint stride_words = stride / 4u;
-    uint src_at = (args_offset / 4u) + id.x * stride_words;
-    uint dst_at = id.x * stride_words;
+    uint src_at = (args_offset / 4u) + (repeat_record ? 0u : id.x * stride_words);
+    uint dst_at = id.x * (repeat_record && split ? SPLIT * PART_WORDS : stride_words);
     uint rkind = kind;
     uint cost = 0;
     uint asked = 0;
@@ -646,6 +651,107 @@ pub(crate) fn bound_split(
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, split_flags(hash)).then_some((dst, at))
 }
 
+// A small bounded reservation in the existing 64 KiB indirect arena.
+// No additional shader permutations, command signatures or title ABI.
+const RUN: u32 = 4;
+const REPEAT_RECORD: u32 = 128;
+const _: () = assert!(RUN <= RECORDS_PER_GROUP);
+
+fn hoist_setting(value: Option<&str>) -> bool {
+    value.is_none_or(|s| s.trim() != "0")
+}
+
+pub(crate) fn hoist_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| hoist_setting(std::env::var("LARP_CLAMP_HOIST").ok().as_deref()))
+}
+
+/// Only the exact same resolved source may be read at the earlier point.
+/// A new shadow can cover the same guest address, even on the same list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RunKey {
+    refresh: (u64, u64),
+    epoch: u64,
+    shadow: u64,
+    resource: usize,
+    offset: u64,
+    flags: u32,
+}
+
+impl RunKey {
+    fn next(self, key: Self, used: u32) -> Option<u64> {
+        if self != key || used >= RUN {
+            return None;
+        }
+        let stride = if self.flags & IN_PARTS != 0 { SPLIT_BYTES } else { PART_BYTES };
+        Some(u64::from(used) * stride)
+    }
+}
+
+/// The first clamp has already been recorded, but this recording's
+/// private upload word is finalized before the list can be submitted.
+/// Replaying the closed list reads the same word and regenerates all lanes.
+pub(crate) struct ClampRun {
+    key: RunKey,
+    count: usize,
+    used: u32,
+    dst: ID3D12Resource,
+    at: u64,
+}
+
+// SAFETY: free-threaded D3D12 resource. Only the recording owner writes
+// the mapped word, after verifying the list's unique reset generation.
+unsafe impl Send for ClampRun {}
+
+/// A single dispatch with no title count. On a miss, reserve a short
+/// run only if the first consumer cannot write the next call's arguments.
+/// Return None *before* recording on failure so the caller can use the
+/// original one-record allocation.
+pub(crate) fn bound_run(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    shadow: u64,
+    split: Option<&str>,
+    can_extend: bool,
+    run: &mut Option<ClampRun>,
+) -> Option<(ID3D12Resource, u64, bool)> {
+    use windows::core::Interface;
+    let key = RunKey {
+        refresh: list.refresh_key(),
+        epoch: list.indirect_epoch(),
+        shadow,
+        resource: src.0.as_raw() as usize,
+        offset: src.1,
+        flags: split.map_or(0, split_flags),
+    };
+    if let Some(previous) = run.as_mut()
+        && let Some(delta) = previous.key.next(key, previous.used)
+    {
+        previous.used += 1;
+        // SAFETY: the reset generation still owns this aligned scratch word.
+        // This is an open, exclusively recorded list, never in flight.
+        unsafe { (previous.count as *mut u32).write(previous.used) };
+        return Some((previous.dst.clone(), previous.at + delta, false));
+    }
+    *run = None;
+    if !can_extend {
+        return None;
+    }
+    let spec = (2, PART_BYTES as u32, 1);
+    validate_layout(spec, src.1, None)?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (count, offset, _, mapped) = list.scratch_words(1)?;
+    let stride = if split.is_some() { SPLIT_BYTES } else { PART_BYTES };
+    let (dst, at) = list.indirect_slot(u64::from(RUN) * stride)?;
+    // SAFETY: a fresh, 16-byte aligned list-owned upload allocation.
+    unsafe { mapped.cast::<u32>().write(1) };
+    if !clamp_into_at(list, c, (&dst, at), budget, src, Some((&count, offset)), spec, key.flags | REPEAT_RECORD) {
+        return None;
+    }
+    *run = Some(ClampRun { key, used: 1, count: mapped as usize, dst: dst.clone(), at });
+    Some((dst, at, true))
+}
+
 /// Bits of the clamp's `has_count`.
 const IN_PARTS: u32 = 4;
 /// Bit 6 in diagnostics builds. A zero mask compiles the probe out of HLSL.
@@ -1075,6 +1181,31 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
 #[cfg(test)]
 mod guarded_tests {
     use super::*;
+
+    #[test]
+    fn clamp_hoist_off_keeps_legacy_recording() {
+        assert!(hoist_setting(None));
+        assert!(hoist_setting(Some("1")));
+        assert!(!hoist_setting(Some(" 0 ")));
+    }
+
+    #[test]
+    fn clamp_hoist_separates_budgeted_outputs_and_rejects_stale_sources() {
+        let key = RunKey { refresh: (1, 2), epoch: 3, shadow: 4, resource: 5, offset: 8, flags: IN_PARTS };
+        for i in 1..RUN {
+            assert_eq!(key.next(key, i), Some(u64::from(i) * SPLIT_BYTES));
+            let guard = RunKey { flags: 0, ..key };
+            assert_eq!(guard.next(guard, i), Some(u64::from(i) * PART_BYTES));
+        }
+        assert_eq!(key.next(key, RUN), None);
+        for changed in [
+            RunKey { refresh: (2, 2), ..key }, RunKey { refresh: (1, 3), ..key },
+            RunKey { epoch: 4, ..key }, RunKey { shadow: 6, ..key },
+            RunKey { resource: 7, ..key }, RunKey { offset: 12, ..key }, RunKey { flags: 0, ..key },
+        ] {
+            assert_eq!(key.next(changed, 1), None);
+        }
+    }
 
     #[test]
     fn guarded_is_sorted_and_unique() {

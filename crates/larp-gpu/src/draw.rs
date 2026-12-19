@@ -753,6 +753,7 @@ pub(crate) struct State {
     /// Cached zero-GS `TOPO(19)` expanded indirect argument buffer for the
     /// current `(host_list_id, host_list_indirect_epoch, kind, stride, max, arguments, count)`.
     rect_indirect_cache: Option<RectIndirectCache>,
+    clamp_run: Option<crate::indirect::ClampRun>,
     /// `(list.id(), Arc::as_ptr(fed_copy))` once this list has already held
     /// the fed heap copy, avoiding redundant `Shadow::refresh` calls on
     /// subsequent `BYTES_IN_HEAP` / fed-heap constant entries in release builds.
@@ -2814,6 +2815,7 @@ impl State {
         self.memo.clear();
         self.indirect_args_pin = None;
         self.indirect_count_pin = None;
+        self.clamp_run = None;
         self.input_vertex = None;
         self.input_index = None;
         self.input_copies.clear();
@@ -5801,6 +5803,15 @@ impl Sent {
     }
 
     #[inline]
+    fn known_zero(&self, param: u32, dword: u32) -> bool {
+        param < 64 && self.valid[1] & (1 << param) != 0
+            && self.slots[1][param as usize].kind == Some(Arg::Constants)
+            && self.const_params[1].iter().any(|(p, words)| {
+                *p == param && words.words().get(dword as usize) == Some(&0)
+            })
+    }
+
+    #[inline]
     fn forget(&mut self, compute: bool, param: u32) {
         if param < 64 {
             self.valid[usize::from(compute)] &= !(1u64 << param);
@@ -6130,6 +6141,7 @@ impl State {
             input_index,
             input_copies,
             rect_indirect_cache,
+            clamp_run,
             fed_held,
             kept_list,
             kept_ptrs,
@@ -6248,6 +6260,7 @@ impl State {
         *input_index = None;
         input_copies.clear();
         *rect_indirect_cache = None;
+        *clamp_run = None;
         *fed_held = (0, 0);
         *kept_list = 0;
         kept_ptrs.clear();
@@ -6925,6 +6938,7 @@ impl State {
     /// fixed-function replay until [`Self::flush_replay`] before a graphics draw.
     fn mark_replay_needed(&mut self, dirty_targets: bool) {
         self.rect_indirect_cache = None;
+        self.clamp_run = None;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -7360,6 +7374,9 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        // Only adjacent indirect binds can extend the preceding clamp.
+        // An indirect call takes the candidate out before binding.
+        self.clamp_run = None;
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
@@ -13939,6 +13956,17 @@ impl State {
         }
         let parts = based
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        let writes_buffers = p.stages.iter().any(|s| {
+            let t = s.translated();
+            t.stores || t.replaced
+        });
+        let guard = parts.is_none() && kind == DISPATCH && max != 0
+            && crate::indirect::guard_enabled()
+            && p.stages.first().is_some_and(|s| crate::indirect::guarded(s.shader.hash.as_str()));
+        let hoist = (parts.is_some() || guard) && crate::indirect::hoist_enabled()
+            && max == 1 && count.is_none()
+            && (parts.is_some() || stride == crate::indirect::PART_BYTES as u32);
+        let mut run = self.clamp_run.take();
         let (clamped, at, exec_kind, exec_stride) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -13990,25 +14018,25 @@ impl State {
                         None => None,
                     }
                 }
+            } else if hoist
+                && let Some((buffer, at, recorded)) = crate::indirect::bound_run(
+                    list, (&args.buffer, offset), args.id(), parts.map(|_| hash.unwrap_or_default()),
+                    !writes_buffers, &mut run,
+                )
+            {
+                ran_compute = recorded;
+                Some((Some(buffer), at, kind, stride))
             } else if parts.is_some() {
                 ran_compute = true;
                 crate::indirect::bound_split(list, (&args.buffer, offset), hash.unwrap_or_default())
                     .map(|(b, o)| (Some(b), o, kind, stride))
-            } else if kind == DISPATCH
-                && max != 0
-                && crate::indirect::guard_enabled()
-                && p.stages.first().is_some_and(|s| crate::indirect::guarded(s.shader.hash.as_str()))
-            {
+            } else if guard {
                 // Bound RT lighting records before ExecuteIndirect. Rebind the
                 // original compute root and pipeline after the clamp pass.
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 ran_compute = true;
                 crate::indirect::bound_guarded(list, (&args.buffer, offset), stride, max, count_arg)
-                    .map(|(b, o)| {
-                        static LOGGED: std::sync::Once = std::sync::Once::new();
-                        LOGGED.call_once(|| tracing::info!("RT lighting dispatch guard recorded (LARP_GUARD_RT_DISPATCH=1)"));
-                        (Some(b), o, kind, stride)
-                    })
+                    .map(|(b, o)| (Some(b), o, kind, stride))
             } else {
                 Some((None, offset, kind, stride))
             };
@@ -14016,6 +14044,10 @@ impl State {
                 setup_failed("not bounded (no clamp, or arguments not 4-byte aligned)");
                 return false;
             };
+            if guard {
+                static LOGGED: std::sync::Once = std::sync::Once::new();
+                LOGGED.call_once(|| tracing::info!("RT lighting dispatch guard recorded (LARP_GUARD_RT_DISPATCH=1)"));
+            }
             #[cfg(feature = "diagnostics")]
             note_based(exempt, parts.is_some().then_some(p));
             // Diagnostics: whether a record executed as made by its count's
@@ -14086,15 +14118,13 @@ impl State {
         // `indirect_epoch` when `writes_or_replaced` is true; compute dispatches
         // bump here. Read-only mesh draws leave `indirect_epoch` intact so
         // `PromotedStageCache`, `BundleRecordCache`, `Sent`, and CBV caches stay warm.
-        let writes_buffers = p.stages.iter().any(|s| {
-            let t = s.translated();
-            t.stores || t.replaced
-        });
         if writes_buffers {
             if kind == DISPATCH {
                 list.bump_indirect_epoch();
             }
             self.rect_indirect_cache = None;
+        } else if hoist {
+            self.clamp_run = run;
         }
         list.note_gpu_work();
         #[cfg(feature = "diagnostics")]
@@ -14128,15 +14158,23 @@ impl State {
         // host copies are kept alive by the list, and the signature is cached on `self.last_sig`.
         let signature = &self.last_sig.2.as_ref().unwrap().0;
         if let Some((param, dword)) = parts {
+            // USER_GROUP_BASE is bound as zero. This signature only
+            // dispatches and cannot change any root argument. Restoring
+            // the one modified word makes the original Sent image exact.
+            let known_zero = hoist && self.sent.known_zero(param, dword);
             unsafe {
                 for part in 0..active_parts {
-                    list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
+                    if part != 0 || !known_zero {
+                        list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
+                    }
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
                     list.list.ExecuteIndirect(signature, 1, bounded, at, None, 0);
                 }
                 list.list.SetComputeRoot32BitConstant(param, 0, dword);
             }
-            self.sent.forget(true, param);
+            if !known_zero {
+                self.sent.forget(true, param);
+            }
         } else {
             unsafe {
                 list.list.ExecuteIndirect(
@@ -15258,6 +15296,21 @@ mod tests {
         assert_eq!(split_buffer(&View::Placed(false, resource, d), Srv, 4), Some(4096));
         d[4] = 1;
         assert_eq!(split_buffer(&View::Placed(false, resource, d), Srv, 4), None);
+    }
+
+    #[test]
+    fn clamp_hoist_requires_the_exact_zero_group_base() {
+        let mut sent = Sent::default();
+        sent.begin(true, (3, 0, 0, 0));
+        assert!(!sent.known_zero(6, 1));
+        sent.valid[1] = 1 << 6;
+        sent.slots[1][6].kind = Some(Arg::Constants);
+        sent.const_words_mut(1, 6).set_words(&[8, 0]);
+        assert!(sent.known_zero(6, 1));
+        assert!(!sent.known_zero(6, 0));
+        assert!(!sent.known_zero(6, 2));
+        sent.forget(true, 6);
+        assert!(!sent.known_zero(6, 1));
     }
 
     #[test]
