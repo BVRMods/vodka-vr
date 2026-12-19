@@ -25,6 +25,9 @@ static PENDING: AtomicBool = AtomicBool::new(false);
 static RETRIM: AtomicBool = AtomicBool::new(false);
 static WARM_MAPPED: AtomicBool = AtomicBool::new(false);
 static LAST_MAPPED_MB: AtomicU64 = AtomicU64::new(0);
+// RAM ran out during a bulk build ([`pressure_now`]), and a pass is running.
+static CRITICAL: AtomicBool = AtomicBool::new(false);
+static RUNNING: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn adaptive() -> bool {
     WORKER.get().is_some()
@@ -48,6 +51,22 @@ pub(crate) fn long_wait() {
     }
 }
 
+/// Free RAM just became critical during a bulk build: look now, not after two
+/// polled samples. Called with the pipeline queue locked, so it only leaves a
+/// note and wakes the worker.
+pub(crate) fn pressure_now() {
+    if let Some(worker) = WORKER.get() {
+        CRITICAL.store(true, Ordering::Relaxed);
+        PENDING.store(true, Ordering::Release);
+        worker.unpark();
+    }
+}
+
+/// Whether a pass that can return RAM is pending or running.
+pub(crate) fn reclaiming() -> bool {
+    adaptive() && (PENDING.load(Ordering::Relaxed) || RUNNING.load(Ordering::Relaxed))
+}
+
 fn request_retrim(preloading: bool) -> bool {
     if preloading {
         return false;
@@ -59,6 +78,16 @@ fn request_retrim(preloading: bool) -> bool {
 
 fn take_retrim(look: Option<u32>) -> bool {
     look.is_none() && RETRIM.swap(false, Ordering::Relaxed)
+}
+
+/// A critical request trims earlier views again, as the driver faults them
+/// back in, unless the pass it waited for has already returned the RAM.
+fn take_critical(flag: &AtomicBool, look: Option<u32>, still_low: impl FnOnce() -> bool) -> bool {
+    look.is_none() && flag.swap(false, Ordering::Relaxed) && still_low()
+}
+
+fn ram_low() -> bool {
+    crate::pipeline::compile_budget(usize::MAX).1 == Some(crate::pipeline::MemoryLimit::Ram)
 }
 
 fn request_check(pending: &AtomicBool, preloading: bool) -> bool {
@@ -307,6 +336,12 @@ fn needs_probe(views: &[CacheView]) -> bool {
     !views.iter().any(|v| v.len >= 1 << 30)
 }
 
+/// Whether the thread trims before its first wait. Explicit intervals and
+/// reports keep their timing.
+fn trims_at_start(adaptive: bool, views: &[CacheView]) -> bool {
+    adaptive && !needs_probe(views)
+}
+
 fn trim_views(
     done: &mut Vec<CacheView>,
     fresh: &[&CacheView],
@@ -404,25 +439,48 @@ pub(crate) fn warm_at_startup() {
         skipped, elapsed_ms = started.elapsed().as_millis(),
         "driver shader cache: startup warm-map"
     );
+    let trimmed = !fresh.is_empty();
+    drop(done);
+    if trimmed {
+        crate::pipeline::memory_freed();
+    }
+}
+
+/// IDLE, so VirtualQuery / VirtualUnlock address-space walks never preempt
+/// title or D3D12 threads on 6C/12T CPUs. A bulk build has no frames to
+/// protect, and its compile workers would starve an idle pass (14 s, not 3)
+/// while they wait for the RAM it returns.
+fn set_pass_priority(bulk: bool) {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE, THREAD_PRIORITY_NORMAL,
+    };
+    let priority = if bulk { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_IDLE };
+    // SAFETY: a plain call on our own thread.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), priority);
+    }
 }
 
 fn run(schedule: Schedule, mut adaptive: bool) {
-    use windows::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE,
-    };
-    // SAFETY: sets the priority of this background maintenance worker to IDLE
-    // so VirtualQuery / VirtualUnlock address-space walks never preempt title
-    // or D3D12 threads on 6C/12T CPUs.
-    unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
-    }
+    set_pass_priority(crate::pipeline::bulk_building());
     let trim = schedule != Schedule::Report;
     let every = schedule.interval();
     let trial = adaptive && schedule == Schedule::Pressure;
     let step = Duration::from_millis(if trial { 500 } else { 1000 });
     let inspect = |look: Option<u32>, early: bool| {
+        struct Running;
+        impl Drop for Running {
+            fn drop(&mut self) {
+                RUNNING.store(false, Ordering::Relaxed);
+            }
+        }
+        RUNNING.store(true, Ordering::Relaxed);
+        let _running = Running;
+        set_pass_priority(crate::pipeline::bulk_building());
         let t0 = Instant::now();
-        let retrim = take_retrim(look);
+        // An early look answers RAM pressure. The views trimmed at the start
+        // can be what came back. (The trial has its own second round below.)
+        let retrim = take_retrim(look) | take_critical(&CRITICAL, look, ram_low) | (early && !trial);
         let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
         let views = find();
         done.retain(|view| views.contains(view));
@@ -451,6 +509,7 @@ fn run(schedule: Schedule, mut adaptive: bool) {
         if !needs_probe(&done) {
             WARM_MAPPED.store(true, Ordering::Relaxed);
         }
+        let mut trimmed = trim && (!fresh.is_empty() || retrim && earlier != 0);
         if trial && early {
             // Only revisit the same mapping under continued physical pressure.
             // take_out revalidates each piece, including the mapped file name.
@@ -465,6 +524,7 @@ fn run(schedule: Schedule, mut adaptive: bool) {
                     break;
                 }
                 retried += 1;
+                trimmed = true;
                 skipped += take_out(view);
             }
             tracing::info!(
@@ -474,6 +534,9 @@ fn run(schedule: Schedule, mut adaptive: bool) {
             );
         }
         drop(done);
+        if trimmed {
+            crate::pipeline::memory_freed();
+        }
         if trial && (early || !fresh.is_empty()) {
             crate::pipeline::resample_drawn_preloads();
         }
@@ -512,6 +575,13 @@ fn run(schedule: Schedule, mut adaptive: bool) {
     };
     let proactive = adaptive;
     let mut bursts = BurstTimer::default();
+    // The pool is being sized right now, and a mapped cache can hold most of
+    // the RAM. This takes none of the scheduled looks.
+    if trims_at_start(adaptive, &find()) {
+        tracing::info!(mapped_mb = last_mapped_mb(), "driver shader cache: already mapped, trimming at the start");
+        inspect(None, false);
+        bursts.completed(Instant::now());
+    }
     for look in 1..=LOOKS {
         let mut sleep = |dt| {
             if proactive {
@@ -531,7 +601,7 @@ fn run(schedule: Schedule, mut adaptive: bool) {
                         crate::pipeline::drawn_preload_floor(),
                     )
                 } else {
-                    crate::pipeline::compile_budget(usize::MAX).1 == Some(crate::pipeline::MemoryLimit::Ram)
+                    ram_low()
                 }
             })
         } else {
@@ -989,6 +1059,54 @@ mod tests {
         assert_eq!(run(&[Some(Commit), Some(Commit), Some(Ram)]), (false, 60));
         assert_eq!(run(&[None, Some(Ram), Some(Ram)]), (true, 3));
         assert_eq!(run(&[Some(Ram), Some(Commit), Some(Ram), Some(Ram)]), (true, 4));
+    }
+
+    #[test]
+    fn looks_at_the_start_only_when_a_large_view_is_mapped() {
+        let large = [cache_view(16 << 20), cache_view(16 << 30)];
+        assert!(trims_at_start(true, &large));
+        assert!(!trims_at_start(true, &large[..1]));
+        assert!(!trims_at_start(true, &[]));
+        // Explicit intervals, reports, other vendors and Wine.
+        assert!(!trims_at_start(false, &large));
+    }
+
+    #[test]
+    fn pass_priority_follows_the_bulk_build() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_IDLE, THREAD_PRIORITY_NORMAL,
+        };
+        std::thread::spawn(|| {
+            for (bulk, priority) in [
+                (false, THREAD_PRIORITY_IDLE),
+                (true, THREAD_PRIORITY_NORMAL),
+                (false, THREAD_PRIORITY_IDLE),
+            ] {
+                set_pass_priority(bulk);
+                // SAFETY: a plain query on our own thread.
+                assert_eq!(unsafe { GetThreadPriority(GetCurrentThread()) }, priority);
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn a_critical_request_trims_again_only_while_ram_is_still_low() {
+        let flag = AtomicBool::new(false);
+        assert!(!take_critical(&flag, None, || panic!("nothing asked")));
+        flag.store(true, Ordering::Relaxed);
+        assert!(!take_critical(&flag, Some(1), || panic!("a scheduled look leaves it pending")));
+        assert!(take_critical(&flag, None, || true));
+        assert!(!take_critical(&flag, None, || true), "one pass for each request");
+        // The pass it waited for returned the RAM.
+        flag.store(true, Ordering::Relaxed);
+        assert!(!take_critical(&flag, None, || false));
+        assert!(!flag.load(Ordering::Relaxed));
+        // Without a trimmer there is nothing to ask for or to announce.
+        pressure_now();
+        assert!(!CRITICAL.load(Ordering::Relaxed));
+        assert!(!reclaiming());
     }
 
     #[test]

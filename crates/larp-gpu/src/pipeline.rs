@@ -2834,6 +2834,7 @@ pub use evidence::{evidence_device, evidence_prepare, install_evidence};
 mod created;
 pub(crate) mod host;
 pub(crate) mod samplers;
+pub(crate) mod headroom;
 mod make;
 mod manifest;
 
@@ -2918,8 +2919,13 @@ pub(crate) fn startup_active() -> bool {
     make::startup_active()
 }
 
+/// Whether startup or loading holds the title for pipeline compiles.
+pub(crate) fn bulk_building() -> bool {
+    make::bulk_building()
+}
+
 pub(crate) use make::{
-    avail_memory_headroom, drawn_preload_floor, recovering_preloads, resample_drawn_preloads,
+    avail_memory_headroom, drawn_preload_floor, memory_freed, recovering_preloads, resample_drawn_preloads,
 };
 pub use make::with_render_phase_preloads;
 
@@ -2960,7 +2966,7 @@ impl MemoryLimit {
 
 /// Report the constraint from the same Windows sample used for admission.
 pub fn compile_budget(max: usize) -> (usize, Option<MemoryLimit>) {
-    budget_for(max, make::avail_memory_headroom())
+    budget_for(max, headroom::sample(headroom::MAX_AGE).map(|(commit, ram, _)| (commit, ram)))
 }
 
 fn budget_for(max: usize, sample: Option<(u64, u64)>) -> (usize, Option<MemoryLimit>) {
