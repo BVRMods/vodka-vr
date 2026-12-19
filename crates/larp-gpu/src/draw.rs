@@ -1618,10 +1618,19 @@ const _: () = assert!(std::mem::size_of::<FedTableSrvEntry>() == 32);
 /// 2-way set-associative cache (256 sets x 2 ways = 512 entries; each set is one
 /// 64-byte cache line) for fed-heap raw buffer SRVs, avoiding direct-mapped
 /// conflict evictions and redundant `CreateShaderResourceView` UMD calls.
+///
+/// Behind the ways, `spill` keeps every range the list gave a slot since the
+/// last clear. A way miss alone must not take another slot: each one is held
+/// until the list's submission has run, so a busy list (thousands of distinct
+/// ranges, more than the ways hold) would take a new slot at every bind of an
+/// evicted range and run the dynamic slots out (#3971). The map keeps
+/// v0.7.6's one slot per range and list.
 struct FedTableSrvCache {
     entries: Box<[[FedTableSrvEntry; 2]; 256]>,
     mru: [u8; 256],
     epoch: u16,
+    /// `(heap, at, len)` -> `(slot, bias, shadow)`, cleared with the ways.
+    spill: crate::host::FastMap<(usize, u64, u32), (u32, u32, bool)>,
 }
 
 impl Default for FedTableSrvCache {
@@ -1630,6 +1639,7 @@ impl Default for FedTableSrvCache {
             entries: Box::new([[FedTableSrvEntry::default(); 2]; 256]),
             mru: [0; 256],
             epoch: 1,
+            spill: Default::default(),
         }
     }
 }
@@ -1654,11 +1664,22 @@ impl FedTableSrvCache {
                 return Some((e.slot, e.bias));
             }
         }
-        None
+        let &(slot, bias, shadow) = self.spill.get(&key)?;
+        if in_bundle && !shadow {
+            return None;
+        }
+        self.front(key, slot, bias, shadow);
+        Some((slot, bias))
     }
 
     #[inline]
     fn insert(&mut self, key: (usize, u64, u32), slot: u32, bias: u32, shadow: bool) {
+        self.front(key, slot, bias, shadow);
+        self.spill.insert(key, (slot, bias, shadow));
+    }
+
+    #[inline]
+    fn front(&mut self, key: (usize, u64, u32), slot: u32, bias: u32, shadow: bool) {
         let (heap, at, len) = key;
         let idx = Self::index(key);
         let ways = &mut self.entries[idx];
@@ -1678,6 +1699,7 @@ impl FedTableSrvCache {
     }
 
     fn clear(&mut self) {
+        self.spill.clear();
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             self.entries.fill([FedTableSrvEntry::default(); 2]);
@@ -17607,10 +17629,16 @@ mod promoted_stage_cache_tests {
         assert_eq!(cache.get(other, false), Some((11, 4)));
         // A third colliding key evicts the LRU way (`key`), keeping `other` and `third`.
         cache.insert(third, 12, 8, true);
-        assert_eq!(cache.get(key, false), None);
+        let idx = FedTableSrvCache::index(key);
+        assert!(cache.entries[idx].iter().all(|e| (e.heap, e.at, e.len) != key));
         assert_eq!(cache.get(other, false), Some((11, 4)));
         assert_eq!(cache.get(third, true), Some((12, 8)));
+        // #3971: the evicted range keeps its slot; the ways refill from the spill.
+        assert_eq!(cache.get(key, false), Some((10, 4)));
+        assert_eq!(cache.get(key, true), Some((10, 4)));
+        assert_eq!(cache.get(other, true), None);
         cache.clear();
+        assert_eq!(cache.get(key, false), None);
         assert_eq!(cache.get(other, false), None);
         assert_eq!(cache.get(third, true), None);
         cache.epoch = 1;
@@ -17628,6 +17656,59 @@ mod promoted_stage_cache_tests {
             state.fed_table_srv_cache.insert(key, 13, 4, true);
             reset(&mut state);
             assert_eq!(state.fed_table_srv_cache.get(key, false), None);
+        }
+    }
+
+    #[test]
+    fn fed_table_srv_cache_keeps_one_slot_per_range_past_the_ways() {
+        // #3971: more distinct ranges than the 512 ways must not ask for new
+        // slots when they are bound again in the same list.
+        let mut cache = FedTableSrvCache::default();
+        let keys: Vec<_> = (0..4096u64).map(|i| (7usize, 0x10_0000 + i * 256, 64u32)).collect();
+        for (n, &key) in keys.iter().enumerate() {
+            assert_eq!(cache.get(key, true), None);
+            cache.insert(key, n as u32, 0, true);
+        }
+        for (n, &key) in keys.iter().enumerate().rev() {
+            assert_eq!(cache.get(key, true), Some((n as u32, 0)));
+        }
+        cache.clear();
+        assert!(keys.iter().all(|&key| cache.get(key, false).is_none()));
+    }
+
+    #[test]
+    fn fed_table_srv_cache_takes_a_second_slot_only_for_a_bundle_after_a_direct_bind() {
+        // The bind path of `promoted_table_view_slot`: a miss takes a slot and
+        // remembers it. A bundle copies its slots from the shadow heap, so it
+        // cannot use a slot made for a direct bind. Any bind can use a bundle's.
+        fn bind(cache: &mut FedTableSrvCache, taken: &mut u32, key: (usize, u64, u32), in_bundle: bool) -> u32 {
+            cache.get(key, in_bundle).map(|(slot, _)| slot).unwrap_or_else(|| {
+                let slot = *taken;
+                *taken += 1;
+                cache.insert(key, slot, 0, in_bundle);
+                slot
+            })
+        }
+        // Enough other ranges to push the key out of both its ways.
+        let others = || (0..4096u64).map(|i| (9usize, 0x90_0000 + i * 256, 64u32));
+        let key = (7, 0x10_0000, 64);
+        for (order, slots) in [([false, true], 2), ([true, false], 1)] {
+            for evicted in [false, true] {
+                let mut cache = FedTableSrvCache::default();
+                let mut taken = 0;
+                let first = bind(&mut cache, &mut taken, key, order[0]);
+                if evicted {
+                    others().for_each(|other| cache.insert(other, u32::MAX, 0, true));
+                }
+                let second = bind(&mut cache, &mut taken, key, order[1]);
+                assert_eq!(taken, slots, "bundle order {order:?}, evicted {evicted}");
+                assert_eq!(first == second, slots == 1);
+                // Either way the last slot answers both kinds of bind from now on.
+                for in_bundle in [false, true] {
+                    assert_eq!(bind(&mut cache, &mut taken, key, in_bundle), second);
+                }
+                assert_eq!(taken, slots);
+            }
         }
     }
 
