@@ -3316,7 +3316,12 @@ impl Batch {
                 // Only the immediate group before a real memory wait is
                 // independent of the untranslated suffix. An arbitrary gap
                 // could hide a setup sync, a readback or a preparation hazard.
-                if send.is_some() && prefix.advance(slots, placed, &mut out, true) {
+                //
+                // Not while a recording of the submission is another one's
+                // to finish ([`Placed::waits`]): sending the part takes the
+                // queue's order and keeps it, and that other submission needs
+                // the same order to have its lists taken and let go.
+                if send.is_some() && placed.waits.is_empty() && prefix.advance(slots, placed, &mut out, true) {
                     let flush = send.take().unwrap();
                     if prefix.written != 0 {
                         if carriers::on() {
@@ -4799,7 +4804,9 @@ mod scheduler_tests {
         rec.back_ptr.store(back as usize, Release);
         let front = front_of(rec.clone());
         let lists = [(&raw const *front).cast()];
-        let (mut a, mut b) = (Batch::close(&lists, false, &order()), Batch::close(&lists, false, &order()));
+        // (One turn after the other: a turn is one submission's.)
+        let mut a = Batch::close(&lists, false, &order());
+        let mut b = Batch::close(&lists, false, &order());
         rec.mark_empty_done();
         assert_eq!(Translation::finish(&mut a, None), [back]);
         drop(a);
@@ -7652,6 +7659,52 @@ mod carrier_tests {
         assert!(repeat.waits.is_empty());
         held(&queue).queue.pop_front().unwrap().run_guarded();
         assert_eq!(named(&second, &repeat), [tail.back(), late.back()]);
+    }
+
+    /// The part of a submission before a wait for a memory value is sent
+    /// ahead of the rest, and sending it takes the queue's order and keeps
+    /// it. Not while the submission waits for another one's recording: that
+    /// one needs the same order to have its lists taken and let go.
+    #[test]
+    fn the_part_before_a_wait_is_not_sent_while_another_submission_is_waited_for() {
+        let backs: Vec<_> = (0..2).map(|_| super::upload_tests::closed_list()).collect();
+        let back = |i: usize| (&raw const *backs[i]).cast::<Object>() as usize;
+        let recs: Vec<_> = (0..3).map(|_| Arc::new(Recording::new(0))).collect();
+        // The first is translated; the second is cut at a wait, the rest of
+        // it to come; the third is translated too, and another submission's.
+        for (i, list) in [(0, back(0)), (2, back(1))] {
+            recs[i].back_ptr.store(list, Release);
+            recs[i].done.store(true, Release);
+        }
+        recs[1].publish_cut();
+        recs[2].placer.store(1, Release);
+        let mut batch = Batch {
+            out: vec![NULL; 3],
+            slots: slots_of(&recs),
+            pending: vec![recs[1].clone()],
+            priority: None,
+            placed: Placed { on: true, follows: vec![false; 3], waits: vec![(2, 1)], ..Placed::apart() },
+            placer: 2,
+            lists: 3,
+            began: std::time::Instant::now(),
+            closed_us: 0,
+        };
+        let (sent, sends) = std::sync::mpsc::channel();
+        let (named, lists) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let send = |part: &[This]| sent.send(part.iter().map(|&list| list as usize).collect::<Vec<_>>()).unwrap();
+                let out = batch.finish(Some(send), false);
+                named.send(out.iter().map(|&list| list as usize).collect::<Vec<_>>()).unwrap();
+            });
+            // The part is known, and held back: the other is not through.
+            assert!(sends.recv_timeout(std::time::Duration::from_millis(150)).is_err());
+            recs[2].release_placement(1);
+            let long = std::time::Duration::from_secs(20);
+            assert_eq!(sends.recv_timeout(long).expect("sent once nothing is waited for"), [back(0)]);
+            recs[1].mark_empty_done();
+            assert_eq!(lists.recv_timeout(long).unwrap(), [back(0), back(1)]);
+        });
     }
 
     /// A list left open by a recording translated before is one submission's
