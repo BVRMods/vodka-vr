@@ -594,7 +594,7 @@ export const friendlyDescriptions: Record<string, string> = {
   ray_reconstruction: 'Uses AI to make ray-traced reflections and shadows cleaner.',
   neural_rendering: 'Experimental AI lighting boost for RTX GPUs. Heavy on FPS and VRAM.',
   neural_rendering_scale: 'Lower values boost FPS with softer AI lighting.',
-  neural_rendering_passes: 'Stacks multiple DLSS 5 passes per frame. 2× and 3× deepen the look but cost more GPU time and VRAM.',
+  neural_rendering_passes: 'Stacks multiple DLSS 5 passes per frame. 2× and 3× deepen the look but cost more GPU time and VRAM (capped at 1× on 8 GB GPUs).',
   neural_rendering_style: 'Natural preserves original exposure and colours. Standard and Cinematic add stronger contrast.',
   neural_rendering_strength: 'Blends the neural result with the original picture in linear light.',
   neural_rendering_detail: 'Controls fine surface micro-contrast without lowering resolution.',
