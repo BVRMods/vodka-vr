@@ -16820,7 +16820,13 @@ impl HostList {
     /// `LARP_DEFER_CLOSE`, which keeps lists open for the submission itself.
     /// Whether it was open.
     pub(crate) fn seal_tail(&self) -> bool {
-        if defer_close() || !self.pending_close() {
+        !defer_close() && self.close_left_open()
+    }
+
+    /// Closes the list if it was left open ([`HostList::close_tail`], or for
+    /// the submission with `LARP_DEFER_CLOSE`), now. Whether it was.
+    pub(crate) fn close_left_open(&self) -> bool {
+        if !self.pending_close() {
             return false;
         }
         self.finish_pending_close();

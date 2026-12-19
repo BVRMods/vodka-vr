@@ -126,6 +126,14 @@ use trace::RecordingTrace;
 /// of ours, which a thread may be translating into. It waits until the first
 /// is through with the whole list the recording is in, then names that list
 /// as any submission names a list taken before.
+///
+/// So that such waits never form a ring, submissions place one at a time
+/// and in the order they are finished in ([`Order`]): a submission waits only
+/// for ones placed before it, and none of those is finished behind it. And a
+/// submission is through with its recordings only when the queue has taken
+/// their lists ([`Placing`]), not when they are translated: until then a list
+/// of its that goes to the queue open (`LARP_DEFER_CLOSE`) is no other's to
+/// go on in.
 mod carriers {
     use super::*;
 
@@ -2779,7 +2787,9 @@ impl crate::queue::ThinBatch<'_> {
         prefix_flush()
     }
 
-    pub(crate) fn translate(&mut self, lists: &[This]) -> Vec<This> {
+    /// The lists of ours for a submission of `lists`, and its hold on their
+    /// recordings, to keep until the lists are taken ([`Placing`]).
+    pub(crate) fn translate(&mut self, lists: &[This]) -> (Vec<This>, Placing) {
         submitted_prefix(lists, Some(|ready: &[This]| self.send_prefix(ready)))
     }
 
@@ -2787,11 +2797,16 @@ impl crate::queue::ThinBatch<'_> {
     /// translation: afterwards the title may reset or release them. None, with
     /// nothing touched, if a list is recorded directly (its host side can only
     /// be taken now) or no thread of ours could translate what is left.
-    pub(crate) fn defer(lists: &[This]) -> Option<Box<dyn crate::queue::Translation>> {
+    ///
+    /// `order`: held by the caller until what this gives has its place in the
+    /// line of submissions finished one after the other ([`Order`]). What it
+    /// gives holds its recordings until it is dropped, which is to be after
+    /// their lists are taken ([`Placing`]).
+    pub(crate) fn defer(lists: &[This], order: &Order) -> Option<Box<dyn crate::queue::Translation>> {
         if LIVE_WORKERS.load(Acquire) == 0 || !deferrable(lists) {
             return None;
         }
-        Some(Box::new(Batch::close(lists, false)))
+        Some(Box::new(Batch::close(lists, false, order)))
     }
 }
 
@@ -2813,12 +2828,82 @@ impl crate::queue::Translation for Batch {
 /// and inherit `ABOVE_NORMAL` priority on demand, promotes still-queued recordings
 /// largest-first to the front of [`READY`], wakes idle workers, and lets the
 /// submitting thread steal & translate queued work before waiting on in-flight lists.
-pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
+pub(crate) fn submitted_held(lists: &[This]) -> (Vec<This>, Placing) {
     submitted_prefix(lists, None::<fn(&[This])>)
 }
 
-fn submitted_prefix(lists: &[This], send: Option<impl FnOnce(&[This])>) -> Vec<This> {
-    Batch::close(lists, true).finish(send, true)
+/// [`submitted_held`] with nothing to take the lists: its hold ends at once.
+#[cfg(test)]
+pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
+    submitted_held(lists).0
+}
+
+fn submitted_prefix(lists: &[This], send: Option<impl FnOnce(&[This])>) -> (Vec<This>, Placing) {
+    // Finished on this thread, at once: it is ordered with the other
+    // submissions by its placing alone.
+    let mut batch = {
+        let order = order();
+        Batch::close(lists, true, &order)
+    };
+    let out = batch.finish(send, true);
+    (out, Placing(batch))
+}
+
+/// One submission places its recordings at a time ([`Order`]).
+static PLACING: Mutex<()> = Mutex::new(());
+
+/// The turn to place a submission's recordings ([`Batch::place`]), and with
+/// it the submission's place among the others.
+///
+/// A submission may have to wait for one that placed a recording of its
+/// first ([`Placed::waits`]). Two that took a recording each of the other's
+/// would wait for each other for good, and so would one that is finished
+/// ahead of the one it waits for. So a submission takes all of its
+/// recordings in one turn (whoever is second finds them all taken, and
+/// waits only for a submission placed before it), and where submissions are
+/// finished one after the other on another thread (`crate::submitahead`'s
+/// line) the turn is kept until the submission is in that line: the line's
+/// order is the order of the turns. Where the submitting thread finishes
+/// it itself, the turn ends with the placing.
+///
+/// Nothing is held without carriers (nothing is placed).
+pub(crate) struct Order(Option<std::sync::MutexGuard<'static, ()>>);
+
+/// The next turn ([`Order`]).
+pub(crate) fn order() -> Order {
+    Order(carriers::on().then(|| held(&PLACING)))
+}
+
+impl Order {
+    /// A turn whatever the switch says, for what places by itself.
+    #[cfg(test)]
+    fn taken() -> Self {
+        Order(Some(held(&PLACING)))
+    }
+}
+
+/// A submission's hold on the recordings it placed ([`Recording::placer`]).
+/// Whoever submits keeps it until the queue has taken the recordings' lists
+/// of ours, and lets go only then: translated is not taken, and until a
+/// list is taken another submission could find it left open (it stays so
+/// for the queue with `LARP_DEFER_CLOSE`) and go on in it.
+pub(crate) struct Placing(Batch);
+
+impl Placing {
+    /// Lets go before the lists are taken, for a caller that must first
+    /// wait for the submissions ahead of it (which may name these lists
+    /// themselves, and would wait for this hold): no list of ours is left
+    /// open behind it, whatever keeps lists open for the queue.
+    pub(crate) fn release_closed(self) {
+        if self.0.placer != 0 {
+            for rec in self.0.slots.iter().flatten() {
+                let back = rec.back();
+                if !back.is_null() {
+                    super::close_left_open(back);
+                }
+            }
+        }
+    }
 }
 
 /// What [`Batch::place`] made of a submission's slots ([`carriers`]).
@@ -2925,7 +3010,8 @@ struct Batch {
 
 impl Drop for Batch {
     fn drop(&mut self) {
-        // Finished or let go of: its recordings are another's to place.
+        // Its lists were taken by the queue, or it was let go of: its
+        // recordings are another submission's to place.
         release_placed(&self.slots, &mut self.placer);
     }
 }
@@ -2949,7 +3035,9 @@ impl Batch {
     /// Closes the title's `lists`. `urgent`: the caller goes on to wait for
     /// them now, so their translation goes ahead of all other from here on.
     /// Else [`Self::finish`] says so, once the batch is the next to be sent.
-    fn close(lists: &[This], urgent: bool) -> Self {
+    ///
+    /// `order`: the submission's turn to place its recordings ([`Order`]).
+    fn close(lists: &[This], urgent: bool, order: &Order) -> Self {
         let began = std::time::Instant::now();
         let prioritize = urgent && early_priority();
         let mut priority = None;
@@ -2997,7 +3085,7 @@ impl Batch {
             let placer = PLACERS.fetch_add(1, Relaxed);
             let parts = LIVE_WORKERS.load(Acquire) as u64 + 1;
             let open = |back: This| super::tail_open(back).is_some();
-            (placer, Self::place(&slots, placer, carriers::limits(), parts, &READY, open, super::claim_tail))
+            (placer, Self::place(&slots, placer, carriers::limits(), parts, &READY, open, super::claim_tail, order))
         } else {
             (0, Placed::apart())
         };
@@ -3016,7 +3104,9 @@ impl Batch {
     /// The submission is numbered `placer`, and places only the recordings
     /// it is the first to name: one another submission placed and is not
     /// through with is left exactly as it is, its list of ours not looked at,
-    /// and waited for ([`Placed::waits`]).
+    /// and waited for ([`Placed::waits`]). It takes them all in its turn
+    /// (`order`): no other submission takes one in between.
+    #[allow(clippy::too_many_arguments)]
     fn place(
         slots: &[Option<Arc<Recording>>],
         placer: u64,
@@ -3025,7 +3115,9 @@ impl Batch {
         queue: &Mutex<ReadyQueue>,
         tail_open: impl Fn(This) -> bool,
         claim_tail: impl Fn(This) -> bool,
+        order: &Order,
     ) -> Placed {
+        debug_assert!(order.0.is_some(), "recordings are placed in a submission's turn");
         let key = |rec: &Arc<Recording>| Arc::as_ptr(rec) as usize;
         let mut placed = Placed { on: true, follows: vec![false; slots.len()], ..Placed::apart() };
         // This submission's to place, and how often it names each: one named
@@ -3165,7 +3257,7 @@ impl Batch {
     /// thread may translate queued lists itself. That needs a stack a pipeline
     /// can be made on (`crate::pipeline::worker_builder`).
     fn finish(&mut self, mut send: Option<impl FnOnce(&[This])>, steal: bool) -> Vec<This> {
-        let Batch { out, slots, pending, priority, placed, placer, lists, began, closed_us } = self;
+        let Batch { out, slots, pending, priority, placed, placer: _, lists, began, closed_us } = self;
         let (lists, began, closed_us) = (*lists, *began, *closed_us);
         let mut out = std::mem::take(out);
         let thin_t0 = if steal { began } else { std::time::Instant::now() };
@@ -3334,9 +3426,8 @@ impl Batch {
         };
         prefix.advance(slots, placed, &mut out, false);
         out.truncate(prefix.written);
-        // Each of its lists is whole and closed: its recordings are another
-        // submission's to name.
-        release_placed(slots, placer);
+        // (Its recordings stay its own until it is dropped, which whoever
+        // submits does once the queue has taken these lists: [`Placing`].)
         let total_us = (thin_t0.elapsed().as_micros() as u64).saturating_sub(send_us);
         crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
         if threshold != 0 && total_us >= threshold {
@@ -4577,7 +4668,7 @@ mod scheduler_tests {
                 jobs[2].mark_empty_done();
                 flushed.unwrap();
             });
-            let all = submitted_prefix(&lists, Some(|prefix: &[This]| {
+            let (all, _placing) = submitted_prefix(&lists, Some(|prefix: &[This]| {
                 assert_eq!(prefix, [ptr(0), ptr(1)]);
                 assert!(!records[2].done());
                 executed.extend_from_slice(prefix);
@@ -4624,7 +4715,7 @@ mod scheduler_tests {
         let lists = [lists[0], lists[1], std::ptr::null(), lists[2], lists[3], lists[0]];
         assert!(deferrable(&lists));
         // No worker runs here: a close that waited would hang.
-        let mut batch = Batch::close(&lists, false);
+        let mut batch = Batch::close(&lists, false, &order());
         assert!(records.iter().all(|r| !r.required.load(Acquire)), "urgent only once it is next in line");
         // The title resets one list and releases the others at once.
         fronts[0].thin.get_mut().unwrap().begin(0, std::ptr::null());
@@ -4668,7 +4759,7 @@ mod scheduler_tests {
         assert!(deferrable(&[front_ptr, std::ptr::null()]));
         assert!(!deferrable(&[front_ptr, direct]));
         assert!(!deferrable(&[]));
-        assert!(crate::queue::ThinBatch::defer(&[front_ptr, direct]).is_none());
+        assert!(crate::queue::ThinBatch::defer(&[front_ptr, direct], &order()).is_none());
         assert!(!locked_front(front_ptr).submitted, "left for the title's thread as it was");
         assert!(!rec.required.load(Acquire));
     }
@@ -4681,7 +4772,7 @@ mod scheduler_tests {
         held(&rec.inner).scheduled = true;
         held(&READY).queue.push_back(rec.clone());
         let front = front_of(rec.clone());
-        let mut batch = Batch::close(&[(&raw const *front).cast()], false);
+        let mut batch = Batch::close(&[(&raw const *front).cast()], false, &order());
         std::thread::scope(|scope| {
             let layer = scope.spawn(move || Translation::finish(&mut batch, None).len());
             // It sleeps, is timed out and sleeps again, several times over.
@@ -4708,7 +4799,7 @@ mod scheduler_tests {
         rec.back_ptr.store(back as usize, Release);
         let front = front_of(rec.clone());
         let lists = [(&raw const *front).cast()];
-        let (mut a, mut b) = (Batch::close(&lists, false), Batch::close(&lists, false));
+        let (mut a, mut b) = (Batch::close(&lists, false, &order()), Batch::close(&lists, false, &order()));
         rec.mark_empty_done();
         assert_eq!(Translation::finish(&mut a, None), [back]);
         drop(a);
@@ -4726,7 +4817,7 @@ mod scheduler_tests {
         }
         let fronts: Vec<_> = records.iter().map(|r| front_of(r.clone())).collect();
         let lists: Vec<This> = fronts.iter().map(|f| (&raw const **f).cast()).collect();
-        let mut batch = Batch::close(&lists, false);
+        let mut batch = Batch::close(&lists, false, &order());
         records[0].mark_empty_done();
         records[1].publish_cut();
         let mut sent = Vec::new();
@@ -6886,7 +6977,7 @@ mod carrier_tests {
     /// left open anywhere (there is no host list to leave open).
     fn place(slots: &[Option<Arc<Recording>>], placer: u64, queue: &Mutex<ReadyQueue>) -> Placed {
         let no_tail = |_: This| -> bool { panic!("no list of ours is looked at") };
-        Batch::place(slots, placer, &WIDE, 1, queue, |_| false, no_tail)
+        Batch::place(slots, placer, &WIDE, 1, queue, |_| false, no_tail, &Order::taken())
     }
 
     /// The lists a submission may name now, in its order.
@@ -7416,8 +7507,151 @@ mod carrier_tests {
             let out = lists.recv_timeout(std::time::Duration::from_secs(20)).expect("told when the first let go");
             assert_eq!(out, [recs[0].back() as usize, own.back() as usize]);
         });
-        // Through with its own as well: another may place them.
+        // Dropped with its thread's end, as when its lists are taken: only
+        // then are its own another's to place.
         assert_eq!((own.placer.load(Acquire), recs[2].placer.load(Acquire)), (0, 0));
+    }
+
+    /// Two submissions at once that name the same two recordings, each in
+    /// the other's order: one takes both and the other waits for it. Never a
+    /// recording each, which neither wait would survive.
+    #[test]
+    fn two_submissions_at_once_never_take_a_recording_each_of_the_others() {
+        // A turn is one submission's: no other places while it is held.
+        {
+            let turn = Order::taken();
+            assert!(PLACING.try_lock().is_err());
+            drop(turn);
+        }
+        for round in 0..48 {
+            let queue = Mutex::new(ReadyQueue::new());
+            let (a, b) = (held_recording(1), held_recording(1));
+            let ab = slots_of(&[a.clone(), b.clone()]);
+            let ba = slots_of(&[b.clone(), a.clone()]);
+            let start = std::sync::Barrier::new(2);
+            let (mut first, mut second) = std::thread::scope(|scope| {
+                let one = scope.spawn(|| {
+                    start.wait();
+                    place(&ab, 1, &queue)
+                });
+                let two = scope.spawn(|| {
+                    start.wait();
+                    place(&ba, 2, &queue)
+                });
+                (one.join().unwrap(), two.join().unwrap())
+            });
+            let placer = a.placer.load(Acquire);
+            assert!(placer == 1 || placer == 2, "round {round}");
+            assert_eq!(b.placer.load(Acquire), placer, "round {round}: a recording each");
+            let (mine, others, theirs) = if placer == 1 { (&mut first, &mut second, &ba) } else { (&mut second, &mut first, &ab) };
+            // The one that has them waits for nobody, so it is finished.
+            assert!(mine.waits.is_empty());
+            assert_eq!(others.waits, [(0, placer), (1, placer)], "round {round}");
+            // And with it the other's wait ends.
+            while let Some(job) = { held(&queue).queue.pop_front() } {
+                job.run_guarded();
+            }
+            let mut through = placer;
+            release_placed(&ab, &mut through);
+            others.settle(theirs);
+            assert!(others.waits.is_empty());
+            assert_eq!(named(theirs, others).len(), 2);
+        }
+    }
+
+    /// With submissions finished one after the other on another thread, a
+    /// submission keeps its turn from its placing until it is in that line.
+    /// So the next one, which may wait for it, is placed and joins the line
+    /// behind it, never placed second and queued first.
+    #[test]
+    fn a_submission_is_placed_only_once_the_one_before_it_is_in_the_line() {
+        let queue = Mutex::new(ReadyQueue::new());
+        let shared = held_recording(1);
+        let (x, y) = (slots_of(&[shared.clone()]), slots_of(&[shared.clone()]));
+        // The line of submissions, as they join it, and what happened when.
+        let line = Mutex::new(Vec::new());
+        let events = Mutex::new(Vec::new());
+        let (at_the_door, door) = std::sync::mpsc::channel();
+        let no_tail = |_: This| -> bool { panic!("no list of ours is looked at") };
+        let (placed_x, placed_y) = std::thread::scope(|scope| {
+            let turn = Order::taken();
+            let placed_x = Batch::place(&x, 1, &WIDE, 1, &queue, |_| false, no_tail, &turn);
+            held(&events).push("x placed");
+            let waiter = scope.spawn(|| {
+                at_the_door.send(()).unwrap();
+                // Not before x is in the line.
+                let turn = Order::taken();
+                let placed_y = Batch::place(&y, 2, &WIDE, 1, &queue, |_| false, no_tail, &turn);
+                held(&events).push("y placed");
+                held(&line).push(2);
+                drop(turn);
+                placed_y
+            });
+            door.recv().unwrap();
+            // The other is at the door, and gets every chance to go first.
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            assert_eq!(*held(&events), ["x placed"]);
+            held(&line).push(1);
+            held(&events).push("x in the line");
+            drop(turn);
+            (placed_x, waiter.join().unwrap())
+        });
+        assert_eq!(*held(&events), ["x placed", "x in the line", "y placed"]);
+        // The one that is waited for stands ahead of the one that waits.
+        assert_eq!(*held(&line), [1, 2]);
+        assert!(placed_x.waits.is_empty());
+        assert_eq!(placed_y.waits, [(0, 1)]);
+    }
+
+    /// A submission is through with a recording when the queue has taken its
+    /// list, not when the list is translated. In between, a list that goes
+    /// to the queue open (`LARP_DEFER_CLOSE` keeps it so) is still its own:
+    /// another submission neither looks at it nor goes on in it.
+    #[test]
+    fn a_list_that_goes_to_the_queue_open_is_its_submissions_until_it_is_taken() {
+        let queue = Mutex::new(ReadyQueue::new());
+        // Translated before its submission came, its list left open.
+        let tail = held_recording(1);
+        assert!(tail.claim() && tail.run(false).is_none() && tail.done());
+        let first = slots_of(&[tail.clone()]);
+        let never = |_: This| -> bool { panic!("the list is its submission's until the queue has taken it") };
+        let placed = Batch::place(&first, 1, &WIDE, 1, &queue, |back| back == tail.back(), never, &Order::taken());
+        // Nothing follows in it. It would be closed here; kept open for the
+        // queue it goes out as it is (nothing closes it in this test either).
+        assert_eq!(placed.seal.len(), 1);
+        let mut batch = Batch {
+            out: vec![NULL],
+            slots: first.clone(),
+            pending: Vec::new(),
+            priority: None,
+            placed,
+            placer: 1,
+            lists: 1,
+            began: std::time::Instant::now(),
+            closed_us: 0,
+        };
+        assert_eq!(batch.finish(None::<fn(&[This])>, false), [tail.back()]);
+        // Named, not taken yet: the recording is still this submission's.
+        let hold = Placing(batch);
+        assert_eq!(tail.placer.load(Acquire), 1);
+        // Another submission names it, with a recording that could go on in
+        // a list left open: it is told nothing of the list, and waits.
+        let late = held_recording(1);
+        let second = slots_of(&[tail.clone(), late.clone()]);
+        let mut repeat = Batch::place(&second, 2, &WIDE, 1, &queue, never, never, &Order::taken());
+        assert_eq!(repeat.waits, [(0, 1)]);
+        assert_eq!(repeat.follows, [false, false]);
+        assert!(held(&late.inner).carrier.is_none(), "it opens a list of its own");
+        repeat.settle(&second);
+        assert_eq!(repeat.waits, [(0, 1)]);
+        assert!(named(&second, &repeat).is_empty());
+        // The queue takes the first's list, and only then does it let go.
+        drop(hold);
+        assert_eq!(tail.placer.load(Acquire), 0);
+        repeat.settle(&second);
+        assert!(repeat.waits.is_empty());
+        held(&queue).queue.pop_front().unwrap().run_guarded();
+        assert_eq!(named(&second, &repeat), [tail.back(), late.back()]);
     }
 
     /// A list left open by a recording translated before is one submission's
@@ -7443,7 +7677,7 @@ mod carrier_tests {
         };
         let follower = held_recording(1);
         let first = slots_of(&[tail.clone(), follower.clone()]);
-        let placed = Batch::place(&first, 1, &WIDE, 1, &queue, tail_open, claim_tail);
+        let placed = Batch::place(&first, 1, &WIDE, 1, &queue, tail_open, claim_tail, &Order::taken());
         assert_eq!(placed.follows, [false, true]);
         assert_eq!((looked.get(), claimed.get()), (1, 1));
         assert!(placed.seal.is_empty());
@@ -7453,7 +7687,7 @@ mod carrier_tests {
         // The tail's list again, with a recording that could go on in it.
         let late = held_recording(1);
         let second = slots_of(&[tail.clone(), late.clone()]);
-        let mut repeat = Batch::place(&second, 2, &WIDE, 1, &queue, tail_open, claim_tail);
+        let mut repeat = Batch::place(&second, 2, &WIDE, 1, &queue, tail_open, claim_tail, &Order::taken());
         assert_eq!((looked.get(), claimed.get()), (1, 1), "the list is the first submission's");
         assert_eq!(repeat.waits, [(0, 1)]);
         assert_eq!(repeat.follows, [false, false], "it opens a list of its own");
@@ -7477,7 +7711,7 @@ mod carrier_tests {
         held(&third_tail.inner).group_last = Arc::downgrade(&pending);
         let third = slots_of(&[third_tail.clone()]);
         let never = |_: This| -> bool { panic!("a list a thread may be at is not looked at") };
-        let mut waiting = Batch::place(&third, 3, &WIDE, 1, &queue, never, never);
+        let mut waiting = Batch::place(&third, 3, &WIDE, 1, &queue, never, never, &Order::taken());
         assert_eq!(waiting.waits, [(0, NOBODY)]);
         assert!(named(&third, &waiting).is_empty());
         pending.done.store(true, Release);
@@ -7554,7 +7788,7 @@ mod carrier_tests {
             lists.push(list);
         }
         let fronts: Vec<This> = lists.iter().map(|list| (&raw const **list).cast()).collect();
-        let mut batch = Batch::close(&fronts, false);
+        let mut batch = Batch::close(&fronts, false, &order());
         // Nothing is placed, owned or waited for, and no memory is taken.
         assert!(!batch.placed.on && batch.placer == 0 && batch.placed.free_words == 0);
         let placed = &batch.placed;

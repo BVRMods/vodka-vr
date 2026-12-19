@@ -318,7 +318,12 @@ pub(crate) trait Translation: Send {
 /// (`crate::list::detach_parts`): the waits of a part, then its host
 /// lists. [`release_held`] runs the queue's line as far as the values are
 /// there, now and whenever a submission has run.
-fn submit_cut(this: This, lists: &[This], sent: usize) {
+///
+/// `placed`: the submission's hold on the recordings of `lists`
+/// (`crate::list::thin_submitted`), let go of once their host lists are
+/// taken from them and no earlier: a list that is still the title list's
+/// may be one left open, which another submission would go on in.
+fn submit_cut(this: This, lists: &[This], sent: usize, placed: impl Sized) {
     let Some(host) = crate::host::host() else {
         return;
     };
@@ -326,11 +331,15 @@ fn submit_cut(this: This, lists: &[This], sent: usize) {
     if crate::submitahead::on() {
         let began = std::time::Instant::now();
         let ahead = Ahead::take(this, lists);
+        // Taken. Let go before joining the line: it may be full behind a
+        // submission that waits for exactly this.
+        drop(placed);
         crate::dlssfg::submitted(lists);
         crate::submitahead::push_lists(ahead, began);
         return;
     }
     submit_now(this, host, lists, sent);
+    drop(placed);
 }
 
 /// [`submit_cut`] on the thread that sends: the title's, or the layer thread
@@ -481,15 +490,28 @@ impl Drop for Untaken {
 /// Gives a submission to the layer thread while its lists are translated. If
 /// one of them cannot wait for that ([`ThinBatch::defer`]), false: the title's
 /// thread goes on with the submission, and may take its lists now.
+///
+/// The submission's recordings are placed when it is taken off the title's
+/// lists, and it may wait for a submission that placed one of them before
+/// it. The layer thread finishes submissions in the order of its line, so a
+/// submission must be in the line in the order it was placed in: placed
+/// first and queued second, it would stand behind the one that waits for
+/// it. Its turn (`crate::list::thin_order`) is kept from before the one
+/// until after the other. (What is given to the line keeps the recordings
+/// until [`Ahead::run`] has taken their host lists.)
 fn deferred(this: This, lists: &[This]) -> bool {
     let began = std::time::Instant::now();
-    let Some(translation) = ThinBatch::defer(lists) else {
+    let order = crate::list::thin_order();
+    let Some(translation) = ThinBatch::defer(lists, &order) else {
+        // Nothing was placed. (Not across the wait: the line is what moves.)
+        drop(order);
         Untaken::wait_for_earlier();
         return false;
     };
     larp_tracy::title_thread_name("title: submits");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
     crate::submitahead::push_lists(Ahead::translating(this, lists.len(), translation), began);
+    drop(order);
     true
 }
 
@@ -532,7 +554,10 @@ impl Ahead {
                     if ThinBatch::prefix_enabled() { Some(&mut prefix) } else { None };
                 let lists = translation.finish(send);
                 submit_now(this, host, &lists, call.sent);
-                // `translation` kept the lists of ours until they were taken.
+                // `translation` kept the lists of ours until they were taken,
+                // and their recordings its own: no other submission placed
+                // them or went on in a list of theirs before this point.
+                drop(translation);
                 return;
             }
         };
@@ -989,8 +1014,11 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // Lists whose calls are written down: the lists of ours made from them.
         let made;
         let mut batch = None;
+        // The submission's hold on the recordings of its lists, kept until
+        // their host lists are taken from them below.
+        let mut placed = None;
         let lists = if crate::list::thin_on() {
-            made = if !this.is_null() && lists.len() > 1 && pipeline_enabled() {
+            let (translated, held) = if !this.is_null() && lists.len() > 1 && pipeline_enabled() {
                 let mut call = ThinBatch { host, queue: queue(this), order: None, sent: 0 };
                 let translated = call.translate(lists);
                 batch = Some(call);
@@ -998,6 +1026,8 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             } else {
                 crate::list::thin_submitted(lists)
             };
+            made = translated;
+            placed = Some(held);
             &made[..]
         } else {
             lists
@@ -1013,8 +1043,14 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         if !this.is_null() {
             let (sent, order) = batch.map_or((0, None), |call| (call.sent, call.order));
             let _order = order.or_else(|| guest_order(this));
-            submit_cut(this, lists, sent);
+            submit_cut(this, lists, sent, placed);
             return;
+        }
+        // The submissions ahead in the line come first, and one of them may
+        // name these lists and wait for this hold: it ends before the wait,
+        // with none of the lists left open for another to go on in.
+        if let Some(placed) = placed {
+            placed.release_closed();
         }
         crate::submitahead::drain(crate::submitahead::Drain::Other);
         let kept = hold(this, || {

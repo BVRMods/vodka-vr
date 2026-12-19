@@ -1317,6 +1317,14 @@ fn seal_tail(this: This) -> bool {
     host.is_some_and(|host| host.seal_tail())
 }
 
+/// Closes the host list of the list of ours `this` if it was left open,
+/// whatever keeps lists open for the queue ([`seal_tail`] does not with
+/// `LARP_DEFER_CLOSE`). Whether it was.
+fn close_left_open(this: This) -> bool {
+    let host = locked_recording(this).host.clone();
+    host.is_some_and(|host| host.close_left_open())
+}
+
 /// A resource barrier as titles pass it: type, flags, then a resource and
 /// either a subresource and two states (transition) or a second resource
 /// (aliasing). The same layout as the host's.
@@ -3503,9 +3511,18 @@ pub(crate) fn thin_frame(now: std::time::Instant) {
 }
 
 /// The lists to run for a submission of the title's `lists`: with calls
-/// written down, the lists of ours they were translated into (waited for).
-pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
-    thin::submitted(lists)
+/// written down, the lists of ours they were translated into (waited for),
+/// and the submission's hold on their recordings, to be kept until those
+/// lists are taken from them ([`detach`], [`detach_parts`]).
+pub(crate) fn thin_submitted(lists: &[This]) -> (Vec<This>, thin::Placing) {
+    thin::submitted_held(lists)
+}
+
+/// A submission's turn among the others, taken before its lists are given
+/// to `crate::queue::ThinBatch::defer` and kept until it is in the line of
+/// submissions that are finished one after the other (`thin::Order`).
+pub(crate) fn thin_order() -> thin::Order {
+    thin::order()
 }
 
 /// Before the title rewrites a global block's table (the caller lets one
