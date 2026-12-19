@@ -15310,6 +15310,15 @@ impl State {
         let hoist = (parts.is_some() || guard) && crate::indirect::hoist_enabled()
             && max == 1 && count.is_none()
             && (parts.is_some() || stride == crate::indirect::PART_BYTES as u32);
+        // Ahead of the refresh, any rectangle expansion and the fetch. It
+        // advances `indirect_epoch`, so nothing cached of these arguments or
+        // the shaders' inputs from before it is reused.
+        if needs_window_mask_wait(
+            p.stages.iter().map(|s| (s.shader.stage, s.shader.hash.as_str())),
+            window_fence_enabled,
+        ) {
+            crate::barriers::wait(list, crate::barriers::Wait::WindowMask);
+        }
         let mut run = self.clamp_run.take();
         let (clamped, at, exec_kind, exec_stride) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
@@ -15547,6 +15556,37 @@ impl State {
         }
         true
     }
+}
+
+/// `PS_DistantWindowEmissivesDeferred`: its indirect draws read arguments
+/// and instances the distant window culling dispatch wrote (#3340).
+const WINDOW_MASK_PIXEL: &str = "a09dcf112c9345a7";
+
+/// Whether an indirect draw by `stages` (stage, title hash) needs
+/// [`crate::barriers::Wait::WindowMask`] ahead of it. The switch is asked
+/// only for the one program: every other execution compares and goes on.
+/// From #4360 by @BUZZARDGTA, the barrier's design by @Obuk0.
+#[inline]
+fn needs_window_mask_wait<'a>(
+    mut stages: impl Iterator<Item = (&'a str, &'a str)>,
+    enabled: impl FnOnce() -> bool,
+) -> bool {
+    stages.any(|(stage, hash)| stage == "pixel" && hash == WINDOW_MASK_PIXEL) && enabled()
+}
+
+fn window_fence_setting(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+/// `LARP_WINDOW_FENCE=0` leaves the distant windows to the title's barriers.
+#[cold]
+fn window_fence_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = window_fence_setting(std::env::var("LARP_WINDOW_FENCE").ok().as_deref());
+        tracing::info!(on, "distant windows: barrier before their indirect draws (LARP_WINDOW_FENCE)");
+        on
+    })
 }
 
 /// Only pipelines with a group-base constant can recover the excess X
@@ -16939,6 +16979,38 @@ mod tests {
             (b.words, b.at, b.entries, b.records, b.owing, effects)
         };
         assert_eq!(run(true), run(false));
+    }
+
+    #[test]
+    fn window_fence_defaults_on_and_zero_disables_it() {
+        for on in [None, Some(""), Some("1"), Some("unknown")] {
+            assert!(window_fence_setting(on), "{on:?}");
+        }
+        for off in ["0", " 0 \n"] {
+            assert!(!window_fence_setting(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn window_mask_wait_is_only_for_the_distant_window_pixel_shader() {
+        for geometry in ["vertex", "mesh"] {
+            let target = [(geometry, "1111111111111111"), ("pixel", "a09dcf112c9345a7")];
+            assert!(needs_window_mask_wait(target.into_iter(), || true));
+            assert!(!needs_window_mask_wait(target.into_iter(), || false));
+        }
+        // Nothing else gets a barrier, or as much as asks the switch.
+        let others: [&[(&str, &str)]; 6] = [
+            &[],
+            &[("compute", "2dc364df5d3278b8")],
+            &[("compute", "a09dcf112c9345a7")],
+            &[("mesh", "a09dcf112c9345a7"), ("pixel", "0000000000000000")],
+            &[("vertex", "1111111111111111"), ("pixel", "a09dcf112c9345a6")],
+            &[("vertex", "a09dcf112c9345a7")],
+        ];
+        for stages in others {
+            let wait = needs_window_mask_wait(stages.iter().copied(), || panic!("switch asked for {stages:?}"));
+            assert!(!wait, "{stages:?}");
+        }
     }
 
     #[test]
