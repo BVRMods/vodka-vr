@@ -60,6 +60,8 @@ const RECORD: usize = 32;
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
+    "LARP_CACHE_GC",
+    "LARP_CACHE_GC_GRACE_DAYS",
     // The view-age switch (`texevents`): whether a streamed texture's view
     // is made ahead and its slot held, or the young ones only counted. It
     // is read at record time and reaches no pipeline's description, so an
@@ -618,7 +620,17 @@ pub(super) fn waiting() -> bool {
 /// entries written, `None` without a manifest or a change. A failed write
 /// is tried again at the next save.
 pub(crate) fn flush() -> Option<io::Result<usize>> {
-    flush_loaded(active()?)
+    let loaded = active()?;
+    let drained = crate::cache_gc::ready();
+    let result = flush_loaded(loaded);
+    if drained && !matches!(result, Some(Err(_))) && !state(loaded).dirty {
+        // A no-op checkpoint can be a fully warm start. GC independently
+        // requires this exact snapshot to exist and verify on disk.
+        crate::cache_gc::schedule(&loaded.path, decode, write_whole, || {
+            active().is_some() && super::blobs::gc_idle()
+        }, super::blobs::gc_removed);
+    }
+    result
 }
 
 fn flush_loaded(loaded: &Loaded) -> Option<io::Result<usize>> {
@@ -968,6 +980,118 @@ mod tests {
         bytes
     }
 
+    mod cache_gc {
+        use super::*;
+
+        #[test]
+        fn profile_b_preserves_profile_a_compute_blobs_past_grace() -> io::Result<()> {
+            use std::fs;
+            let dir = fixture("gc-profiles")?;
+            let root = dir.join("pipelines/blobs");
+            let a = manifest_path(&root, &[1; IDENTITY]);
+            let b = manifest_path(&root, &[2; IDENTITY]);
+            let hash = |kind| super::super::super::blobs::name(kind, b"root", &[b"program"], "state");
+            let compute = hash("compute");
+            let graphics = hash("graphics");
+            let path = |key: &str| root.join(&key[..2]).join(&key[2..]);
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86400);
+            for key in [&compute, &graphics] {
+                let file = path(key);
+                fs::create_dir_all(file.parent().unwrap())?;
+                let mut payload = b"VICBLOB1".to_vec();
+                payload.extend(1u64.to_le_bytes());
+                payload.extend([0; 17]);
+                fs::write(&file, payload)?;
+                File::options().write(true).open(&file)?.set_modified(old)?;
+            }
+            fs::write(&a, encode(&[1; IDENTITY], vec![(name(1), hex16(&graphics).unwrap())]))?;
+            let run = |path: &Path| crate::cache_gc::test_collect(path, decode, write_whole, || true);
+            assert_eq!(run(&a), Ok((0, 0)));
+            fs::write(&b, encode(&[2; IDENTITY], vec![(name(1), name(2))]))?;
+            assert_eq!(run(&b), Ok((0, 0)));
+            assert!(path(&compute).exists() && path(&graphics).exists());
+            // Even after manifest retention drops A, only the known graphics
+            // name is eligible. No process-local compute set is involved.
+            fs::remove_file(a)?;
+            assert_eq!(run(&b), Ok((1, 0)));
+            assert!(path(&compute).exists() && !path(&graphics).exists());
+            fs::remove_dir_all(dir)
+        }
+
+        #[test]
+        fn only_a_complete_live_union_authorizes_deletion() -> io::Result<()> {
+            use std::fs;
+            let dir = fixture("gc")?;
+            let root = dir.join("pipelines/blobs");
+            let bucket = root.join("01");
+            fs::create_dir_all(&bucket)?;
+            let current = manifest_path(&root, &[1; IDENTITY]);
+            let other = manifest_path(&root, &[2; IDENTITY]);
+            let blob = |n: u8| bucket.join(format!("{n:02x}").repeat(15));
+            let key = |n| { let mut key = [n; 16]; key[0] = 1; key };
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86400);
+            let make_old = |path: &Path, bytes: &[u8]| -> io::Result<()> {
+                fs::write(path, bytes)?;
+                File::options().write(true).open(path)?.set_modified(old)
+            };
+            let mut payload = b"VICBLOB1".to_vec();
+            payload.extend(1u64.to_le_bytes());
+            payload.extend([0; 17]);
+            for i in 1..=4 {
+                make_old(&blob(i), &payload)?;
+            }
+            fs::write(blob(5), &payload)?;
+            make_old(&blob(6).with_extension("tmp"), &payload)?;
+            make_old(&blob(7), b"unrelated")?;
+            make_old(&blob(8).with_extension("bin"), &payload)?;
+            let shaders = dir.join("shaders/ab");
+            fs::create_dir_all(&shaders)?;
+            let shader = |n: u8| shaders.join(format!("{n:02x}").repeat(31));
+            make_old(&shader(1), b"VSH4")?;
+            make_old(&shader(2), b"VSH5")?;
+            make_old(&shader(3), b"VSH6")?;
+            fs::write(shader(4), b"VSH4")?;
+            let run = |idle| crate::cache_gc::test_collect(&current, decode, write_whole, idle);
+            let idle = || true;
+            assert_eq!(run(idle), Err("missing current manifest"));
+            fs::write(&other, encode(&[2; IDENTITY], vec![(name(1), key(2))]))?;
+            assert_eq!(run(idle), Err("missing current manifest"));
+            fs::write(&current, encode(&[1; IDENTITY], vec![]))?;
+            assert_eq!(run(idle), Err("empty current manifest"));
+            fs::write(&current, encode(&[1; IDENTITY], vec![(name(1), key(1))]))?;
+            let valid = fs::read(&other)?;
+            let mut corrupt = valid.clone();
+            corrupt[HEADER] ^= 1;
+            fs::write(&other, corrupt)?;
+            assert_eq!(run(idle), Err("invalid retained manifest"));
+            fs::write(&other, valid)?;
+            assert_eq!(run(|| false), Err("pipeline work resumed"));
+            // A previously validated profile is the only source of proof
+            // that blobs 3, 5 and 8 ever belonged to graphics pipelines.
+            let old_profile = manifest_path(&root, &[3; IDENTITY]);
+            fs::write(&old_profile, encode(&[3; IDENTITY], vec![
+                (name(1), key(3)), (name(2), key(5)), (name(3), key(8)),
+            ]))?;
+            assert_eq!(run(idle), Ok((0, 1)));
+            fs::remove_file(old_profile)?;
+            let history = root.join("gc-graphics-v1.bin");
+            let saved = fs::read(&history)?;
+            let mut damaged = saved.clone();
+            damaged[8] ^= 1;
+            fs::write(&history, damaged)?;
+            assert_eq!(run(idle), Err("damaged graphics history"));
+            assert!(blob(3).exists());
+            fs::write(&history, saved)?;
+            assert_eq!(run(idle), Ok((2, 0)));
+            assert!(blob(1).exists() && blob(2).exists() && blob(4).exists());
+            assert!(!blob(3).exists() && !blob(8).with_extension("bin").exists());
+            assert!(blob(5).exists() && blob(6).with_extension("tmp").exists() && blob(7).exists());
+            assert!(!shader(1).exists() && shader(2).exists() && shader(3).exists() && shader(4).exists());
+            assert!(current.exists() && other.exists());
+            fs::remove_dir_all(dir)
+        }
+    }
+
     #[test]
     fn checkpoint_sorts_by_the_full_key_and_preserves_key_name_pairs() {
         let identity = [7; IDENTITY];
@@ -1177,6 +1301,7 @@ mod tests {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for key in [
+            "LARP_CACHE_GC", "LARP_CACHE_GC_GRACE_DAYS",
             "LARP_INSTANCE_LIST_GUARD", "LARP_RECORD_POOL", "LARP_NR_DIRECT_LEGACY",
             "LARP_LIGHTING_SPLIT", "LARP_P11_SPLIT", "LARP_FRAME_CATCH_UP", "LARP_PSO_FIRST_BIND_LOCK",
             "LARP_PSO_ACTIVITY",
