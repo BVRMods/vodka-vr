@@ -306,10 +306,12 @@ fn carrier_breaker(op: u64, args: &[u64], waited: impl FnOnce(u64, usize) -> boo
     }
 }
 
-/// [`carrier_breaker`]'s `waited`, as `super::write_value` asks it at translation.
+/// [`carrier_breaker`]'s `waited`, as `super::write_value` asks it at
+/// translation. Asked only where recordings are placed: without carriers a
+/// value write takes no lock at the title's call, as before.
 #[cold]
 fn write_waited(address: u64, bytes: usize) -> bool {
-    address != 0 && crate::host::late() && super::waited(address, bytes)
+    address != 0 && carriers::on() && crate::host::late() && super::waited(address, bytes)
 }
 
 /// `LARP_DEFER_LISTS=auto` ([`adapt`]).
