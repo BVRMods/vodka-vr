@@ -144,6 +144,10 @@ impl FrameReport {
         gpu_frame_us: 0,
         reserved: [0; 120],
     };
+
+    fn has_gpu_times(&self) -> bool {
+        self.gpu_start != 0 && self.gpu_end > self.gpu_start && self.gpu_active_us != 0
+    }
 }
 
 /// `NV_LATENCY_RESULT_PARAMS_V1`: the newest finished frame is the last
@@ -558,9 +562,10 @@ enum Unread {
     Stale(u64),
     /// The newest report is still this frame's, as at the reading before.
     Frozen(u64),
-    /// Reports out of order, twice for one frame, or of a frame that was not
-    /// presented yet.
+    /// Our reports out of order or twice for one frame.
     Disordered,
+    /// Other markers left too few of our frames or no reliable GPU times.
+    Foreign,
     /// A report without the card's times.
     Untimed,
 }
@@ -584,31 +589,68 @@ const STALE: u64 = 32;
 /// `since` is the last frame number from before the mode was given, and
 /// `presented` the last frame presented.
 fn gpu_busy(reports: &[FrameReport; REPORTS], since: u64, presented: u64) -> Result<Reading, Unread> {
-    let newest = &reports[REPORTS - WINDOW..];
-    if newest.iter().any(|r| r.frame <= since) {
-        return Err(Unread::Few);
+    // Overlays can mark the same device with their own frame numbers (RTSS
+    // puts its name in the upper 32 bits). No finished frame of ours can be
+    // ahead of the last present. Keep driver order, including duplicates.
+    let mut own = smallvec::SmallVec::<[&FrameReport; REPORTS]>::new();
+    let mut foreign = 0;
+    let mut sample = 0;
+    for r in reports {
+        if r.frame > presented {
+            foreign += 1;
+            sample = r.frame;
+        } else if r.frame > since {
+            own.push(r);
+        }
     }
-    // Numbers may be left out (a frame that was never presented), not more.
-    if newest.windows(2).any(|pair| pair[0].frame >= pair[1].frame) || newest.iter().any(|r| r.frame > presented) {
+    let mixed = foreign != 0;
+    if mixed {
+        static LOG: std::sync::Once = std::sync::Once::new();
+        LOG.call_once(|| {
+            tracing::info!(
+                foreign,
+                sample = %format_args!("{sample:#018x}"),
+                own = own.len(),
+                timed_own = own.iter().filter(|r| r.has_gpu_times()).count(),
+                "Reflex: foreign latency markers in the driver's reports"
+            );
+        });
+    }
+
+    if own.len() < WINDOW {
+        return Err(if mixed { Unread::Foreign } else { Unread::Few });
+    }
+    let mut from = own.len() - WINDOW;
+    let newest = &own[from..];
+    if newest.windows(2).any(|pair| pair[0].frame >= pair[1].frame) {
         return Err(Unread::Disordered);
     }
-    let untimed =
-        |r: &FrameReport| r.gpu_start == 0 || r.gpu_end <= r.gpu_start || r.gpu_active_us == 0 || r.gpu_frame_us == 0;
-    if newest.iter().any(untimed) {
-        return Err(Unread::Untimed);
+    let timed = |r: &FrameReport| r.has_gpu_times() && (mixed || r.gpu_frame_us != 0);
+    if newest.iter().any(|r| !timed(r)) || (mixed && newest.windows(2).any(|pair| pair[0].gpu_end >= pair[1].gpu_end)) {
+        return Err(if mixed { Unread::Foreign } else { Unread::Untimed });
     }
-    let mut from = REPORTS - WINDOW;
-    while from > REPORTS - SHARE_FRAMES {
-        let older = &reports[from - 1];
-        if older.frame <= since || older.frame >= reports[from].frame || untimed(older) {
+
+    // With other markers, gpu_frame_us can start at the overlay's end.
+    // Take one extra end as the start of our first complete interval.
+    let limit = SHARE_FRAMES + usize::from(mixed);
+    while from > 0 && own.len() - from < limit {
+        let older = own[from - 1];
+        if older.frame >= own[from].frame || !timed(older) || (mixed && older.gpu_end >= own[from].gpu_end) {
             break;
         }
         from -= 1;
     }
-    let counted = &reports[from..];
-    let sum = |of: fn(&FrameReport) -> u32| counted.iter().map(|r| u64::from(of(r))).sum::<u64>();
-    let busy = sum(|r| r.gpu_active_us) * 100 / sum(|r| r.gpu_frame_us);
-    Reading { busy: busy.min(100), newest: newest[WINDOW - 1].frame, behind: 0 }.at(presented)
+    let last = newest[WINDOW - 1];
+    let counted = &own[from + usize::from(mixed)..];
+    let span = if mixed {
+        // Sum of consecutive end deltas, checked for strict increase above.
+        last.gpu_end - own[from].gpu_end
+    } else {
+        counted.iter().map(|r| u64::from(r.gpu_frame_us)).sum()
+    };
+    let active: u64 = counted.iter().map(|r| u64::from(r.gpu_active_us)).sum();
+    let busy = active * 100 / span;
+    Reading { busy: busy.min(100), newest: last.frame, behind: 0 }.at(presented)
 }
 
 /// Why the sleep stays, or comes back.
@@ -1760,6 +1802,32 @@ mod tests {
         assert_eq!(gpu_busy(&mixed, 0, 200).map(|r| r.busy), Ok(20));
     }
 
+    fn rtss(counter: usize) -> FrameReport {
+        FrameReport { frame: 0x5254_5353_0000_0000 | counter as u64, ..FrameReport::ZERO }
+    }
+
+    fn interleaved(newest: u64, active: u32) -> [FrameReport; REPORTS] {
+        let own = reports(newest, active);
+        let mut mixed = [FrameReport::ZERO; REPORTS];
+        for (i, pair) in mixed.chunks_exact_mut(2).rev().enumerate() {
+            pair[0] = rtss(REPORTS / 2 - i);
+            pair[1] = own[REPORTS - 1 - i];
+            pair[1].gpu_frame_us = 1;
+        }
+        mixed
+    }
+
+    #[test]
+    fn interleaved_markers_measure_only_our_gpu_intervals() {
+        let mut mixed = interleaved(200, 5_000);
+        assert_eq!(gpu_busy(&mixed, 0, 203), Ok(Reading { busy: 20, newest: 200, behind: 3 }));
+        // With just four reports the oldest end anchors the other three.
+        mixed[REPORTS - 7].gpu_active_us = 25_000;
+        mixed[REPORTS - 1].gpu_active_us = 20_000;
+        mixed[REPORTS - 1].gpu_frame_us = 0;
+        assert_eq!(gpu_busy(&mixed, 196, 200).map(|r| r.busy), Ok(40));
+    }
+
     #[test]
     fn the_share_goes_back_only_as_far_as_good_reports_do() {
         // The newest four full, the others at a fifth.
@@ -1773,7 +1841,7 @@ mod tests {
         assert_eq!(busy(&jitter, 196), Ok(100));
         assert_eq!(busy(&jitter, 192), Ok(60));
         // Nor anything from a bad report back.
-        let spoils: [fn(&mut FrameReport); 3] = [|r| r.gpu_start = 0, |r| r.gpu_frame_us = 0, |r| r.frame = 500];
+        let spoils: [fn(&mut FrameReport); 3] = [|r| r.gpu_start = 0, |r| r.gpu_frame_us = 0, |r| r.frame = 197];
         for spoil in spoils {
             let mut bad = jitter;
             spoil(&mut bad[REPORTS - WINDOW - 1]);
@@ -1827,7 +1895,7 @@ mod tests {
     }
 
     #[test]
-    fn reports_out_of_order_twice_or_of_the_future_give_no_busy_share() {
+    fn only_our_reports_must_be_in_order() {
         let good = reports(200, 5_000);
         let window = |frames: [u64; WINDOW], presented| {
             let mut reports = good;
@@ -1841,10 +1909,44 @@ mod tests {
         for frames in [[200, 199, 198, 197], [197, 199, 198, 200], [197, 198, 198, 200], [200; 4], [201, 198, 199, 200]] {
             assert_eq!(window(frames, 201), Err(Unread::Disordered), "{frames:?}");
         }
-        // Reports of frames not presented yet, the newest or all of them.
-        assert_eq!(window([197, 198, 199, 200], 199), Err(Unread::Disordered));
-        assert_eq!(window([197, 198, 199, u64::MAX], 200), Err(Unread::Disordered));
-        assert_eq!(gpu_busy(&good, 0, 100), Err(Unread::Disordered));
+        // No particular overlay signature is needed. Only the latest
+        // presented number can bound a finished report of ours.
+        assert_eq!(window([197, 198, 199, 200], 199).unwrap().newest, 199);
+        assert_eq!(window([197, 198, 199, u64::MAX], 200).unwrap().newest, 199);
+        assert_eq!(gpu_busy(&good, 0, 100), Err(Unread::Foreign));
+        assert_eq!(window([199, rtss(1).frame, 198, 200], 200), Err(Unread::Disordered));
+        assert_eq!(window([198, rtss(1).frame, 198, 200], 200), Err(Unread::Disordered));
+    }
+
+    #[test]
+    fn foreign_tail_leaves_the_newest_game_report_and_its_age_intact() {
+        let mut mixed = reports(200, 5_000);
+        for (i, r) in mixed[REPORTS - WINDOW..].iter_mut().enumerate() {
+            *r = rtss(i + 1);
+        }
+        assert_eq!(gpu_busy(&mixed, 0, 200), Ok(Reading { busy: 20, newest: 196, behind: 4 }));
+        assert_eq!(gpu_busy(&mixed, 0, 197 + STALE), Err(Unread::Stale(STALE + 1)));
+        assert_eq!(gpu_busy(&mixed, 193, 200), Err(Unread::Foreign));
+        assert_eq!(gpu_busy(&std::array::from_fn(rtss), 0, 200), Err(Unread::Foreign));
+    }
+
+    #[test]
+    fn foreign_markers_cannot_hide_missing_or_reversed_game_times() {
+        let mut mixed = reports(200, 5_000);
+        mixed[REPORTS - 1] = rtss(1);
+        let spoils: [fn(&mut FrameReport); 3] = [|r| r.gpu_active_us = 0, |r| r.gpu_end = 0, |r| r.gpu_start = 0];
+        for spoil in spoils {
+            for at in REPORTS - 1 - WINDOW..REPORTS - 1 {
+                let mut bad = mixed;
+                spoil(&mut bad[at]);
+                assert_eq!(gpu_busy(&bad, 0, 200), Err(Unread::Foreign));
+            }
+        }
+        for back in [0, 1] {
+            let mut bad = mixed;
+            bad[REPORTS - 3].gpu_end = bad[REPORTS - 2].gpu_end + back;
+            assert_eq!(gpu_busy(&bad, 0, 200), Err(Unread::Foreign));
+        }
     }
 
     thread_local! {
@@ -1898,6 +2000,27 @@ mod tests {
     }
 
     const FIRST: Stamp = Stamp { generation: 1, since: 0, presented: 0 };
+
+    #[test]
+    fn with_an_overlay_auto_pauses_sleep_only_while_game_times_are_usable() {
+        unsafe extern "C" fn latency(_: *mut c_void, results: *mut LatencyResults) -> i32 {
+            let (newest, active) = TELLS.get();
+            // SAFETY: the caller's structure.
+            unsafe { (*results).reports = interleaved(newest, active) };
+            0
+        }
+        let api = Api { latency: Some(latency), ..told() };
+        let mut watch = Watch::new();
+        let mut frame = |presented, active| {
+            TELLS.set((presented - 1, active));
+            watch.frame(&api, FREE, false, || Stamp { presented, ..FIRST })
+        };
+        let last = 200 + u64::from(CALM_FRAMES);
+        assert!((201..last).all(|n| frame(n, 5_000).is_none()));
+        assert_eq!(frame(last, 5_000), Some(Change::Begins));
+        assert_eq!(frame(last + 1, 0), Some(Change::Ends(Keeps::Unread)));
+        assert_eq!(watch.reading, Err(Unread::Foreign));
+    }
 
     #[test]
     fn a_mode_given_again_between_two_presents_starts_the_watch_anew() {
