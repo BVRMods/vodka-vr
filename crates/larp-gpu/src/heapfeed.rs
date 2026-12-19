@@ -110,6 +110,11 @@ pub(crate) fn cut(number: u64) {
     // P2: a second epoch bump serialized against object-direct closes (under
     // `OWNED_SENDS`), so the waits below cannot miss one in flight.
     let obj_epoch = if obj { Some(crate::shadow::cut_objdirect_epoch()) } else { None };
+    // The shards' writers take no lock of the feed: they see the number
+    // above, or are waited for here.
+    if let Some(lanes) = direct::cut_lanes() {
+        direct::wait_lanes(lanes);
+    }
     direct::wait_written(epoch);
     if let Some(obj_epoch) = obj_epoch {
         direct::wait_written(obj_epoch);
@@ -1336,8 +1341,8 @@ impl Feed {
     /// `LARP_HEAP_DIRECT`: title bytes `[from, to)` of the heap to be written
     /// in place into the card buffer, where [`direct::may`] allows it. The
     /// decision and the stripes' marks are made in this section of the
-    /// feed's lock, so in order with the copies queued around it (never the
-    /// shard path: announcements travel the feed's lock while in use); the bytes
+    /// feed's lock, so in order with the copies queued around it (only with
+    /// the shards' writes in place off, [`written_in_place`]); the bytes
     /// themselves are written by the caller once the lock is let go
     /// (`later`, counted in [`direct::writing`] so a cut waits for them).
     /// With the check they are written here, through the model. False: not
@@ -1874,6 +1879,48 @@ impl Shard {
         self.counts[2 * event as usize + 1] += len as u64;
         true
     }
+
+    /// Title bytes `[from, from + len)` of the heap numbered and queued from
+    /// upload memory (`made` first, as in [`Feed::queue`]). The caller takes
+    /// the bytes there ([`Pending::take`]) with this shard's lock let go.
+    /// `Err`: upload memory is wanted, and nothing was queued.
+    #[inline]
+    fn stage(
+        &mut self,
+        index: usize,
+        start: usize,
+        from: usize,
+        byte_len: usize,
+        event: Event,
+        made: &mut Option<Made>,
+    ) -> Result<Pending, Want> {
+        let Piece { buffer, offset, data, arena } = self.staging.cut_from(byte_len as u64, made)?;
+        let writer = &SHARD_WRITING[index].0[GENERATION.load(Ordering::Relaxed) & 1];
+        writer.fetch_add(1, Ordering::AcqRel);
+        let (at, len) = ((from - start) as u64, byte_len as u64);
+        let room = if arena.is_some() { len.next_multiple_of(16) } else { len };
+        let seq = next_seq();
+        let merged = merge_if_next(&mut self.queued, seq, |q| q.seq, |prev| {
+            if matches!(&prev.source, Upload::Direct { buffer: b, .. } if *b == buffer)
+                && let Some(merged) =
+                    can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
+            {
+                prev.room = prev.len + room;
+                prev.len = merged;
+                prev.pieces += 1;
+                true
+            } else {
+                false
+            }
+        });
+        if !merged {
+            let source = Upload::Direct { buffer, data: data as usize };
+            self.queued.push(Queued { seq, source, offset, arena, at, len, pieces: 1, room });
+        }
+        self.counts[2 * event as usize] += 1;
+        self.counts[2 * event as usize + 1] += len;
+        Ok(Pending { src: from, dst: data, len: byte_len, writer })
+    }
 }
 
 type Shards = [Mutex<Shard>; SHARDS_MADE];
@@ -1930,8 +1977,9 @@ fn cards_own_mine<R>(f: impl FnOnce(Option<&[(usize, usize)]>) -> R) -> R {
 /// already loaded from `RANGE` by [`written`], `stop != 0`):
 /// false when the shards are off (the caller goes the feed's way).
 fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event: Event) -> bool {
-    // Direct marks are ordered under the feed lock. Check after range publication.
-    if direct::in_use() || !outside_lock() {
+    // Set before the range was published, and for good.
+    let in_place = direct::in_use();
+    if !outside_lock() || (in_place && !direct::sharded()) {
         return false;
     }
     let shards = shards();
@@ -1965,6 +2013,10 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
     };
     let (index, shard) = my_shard(shards);
     let limit = if coalesce_on() { scratch_limit(heap_scatter_enabled()) } else { 0 };
+    if in_place {
+        written_in_place(shard, index, start, pieces, event, limit);
+        return true;
+    }
     let mut held = shard.lock().unwrap_or_else(|e| e.into_inner());
     // Draw records and other unsplit small writes need neither an upload
     // allocation nor the pending writer array and retry loop.
@@ -1974,6 +2026,56 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
         stage_pieces(held, index, start, pieces, event, limit);
     }
     true
+}
+
+/// `LARP_HEAP_DIRECT`: the announced `pieces`, stripe by stripe, into the
+/// card buffer in place, or through this thread's shard where the stripe may
+/// not be written now ([`direct`]). A stripe's lock is never held while
+/// upload memory is made, nor while a large copy's bytes are taken: those may
+/// be newer than its number says, never older.
+fn written_in_place(
+    shard: &Mutex<Shard>,
+    index: usize,
+    start: usize,
+    pieces: &[(usize, usize)],
+    event: Event,
+    limit: usize,
+) {
+    let mut made: Option<Made> = None;
+    for &(a, b) in pieces {
+        let (mut at, end) = (a - start, b - start);
+        while at < end {
+            let to = direct::stripe_end(at).min(end);
+            let (src, len) = (start + at, to - at);
+            let queued = direct::place(index, (at, to), |dst| take(src, dst, len), |stripe| {
+                let mut s = shard.lock().unwrap_or_else(|e| e.into_inner());
+                let staged = if len <= limit && s.snapshot(index, start, src, len, event) {
+                    None
+                } else {
+                    Some(s.stage(index, start, src, len, event, &mut made)?)
+                };
+                // Moved only with every shard held: the take that gets this copy.
+                stripe.queued(GENERATION.load(Ordering::Relaxed));
+                publish_queued();
+                Ok::<_, Want>(staged)
+            });
+            match queued {
+                None | Some(Ok(None)) => {}
+                Some(Ok(Some(staged))) => staged.take(),
+                Some(Err(want)) => {
+                    drop(made.take());
+                    let Some(m) = want.make() else {
+                        no_upload_memory();
+                        return;
+                    };
+                    made = Some(m);
+                    // Decided anew: the stripe may be free by now.
+                    continue;
+                }
+            }
+            at = to;
+        }
+    }
 }
 
 #[inline]
@@ -1994,7 +2096,6 @@ fn stage_pieces(
     limit: usize,
 ) {
     let mut first = Some(first);
-    let writing = &SHARD_WRITING[index].0;
     let mut made: Option<Made> = None;
     let mut pending: [Option<Pending>; 4] = [const { None }; 4];
     let mut i = 0;
@@ -2010,36 +2111,11 @@ fn stage_pieces(
                     i += 1;
                     continue;
                 }
-                match s.staging.cut_from(byte_len as u64, &mut made) {
-                    Ok(Piece { buffer, offset, data, arena }) => {
-                        let generation = GENERATION.load(Ordering::Relaxed) & 1;
-                        writing[generation].fetch_add(1, Ordering::AcqRel);
-                        let (at, len) = ((a - start) as u64, byte_len as u64);
-                        let room = if arena.is_some() { len.next_multiple_of(16) } else { len };
-                        let seq = next_seq();
-                        let merged = merge_if_next(&mut s.queued, seq, |q| q.seq, |prev| {
-                            if matches!(&prev.source, Upload::Direct { buffer: b, .. } if *b == buffer)
-                                && let Some(merged) = can_coalesce_span(
-                                    prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len,
-                                )
-                            {
-                                prev.room = prev.len + room;
-                                prev.len = merged;
-                                prev.pieces += 1;
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                        if !merged {
-                            let source = Upload::Direct { buffer, data: data as usize };
-                            s.queued.push(Queued { seq, source, offset, arena, at, len, pieces: 1, room });
-                        }
-                        pending[n] = Some(Pending { src: a, dst: data, len: byte_len, writer: &writing[generation] });
+                match s.stage(index, start, a, byte_len, event, &mut made) {
+                    Ok(p) => {
+                        pending[n] = Some(p);
                         n += 1;
                         i += 1;
-                        s.counts[2 * event as usize] += 1;
-                        s.counts[2 * event as usize + 1] += byte_len as u64;
                     }
                     Err(w) => {
                         want = Some(w);
@@ -2071,7 +2147,8 @@ fn stage_pieces(
 /// `number` with all shards held briefly and released immediately; large writes
 /// are merged into `feed_queued` in [`SEQ`] order, while small writes are moved
 /// into `sc` to be coalesced completely outside the shard locks.
-/// Returns `(generation, small_min_at, small_max_end)`.
+/// Returns `(generation, small_min_at, small_max_end)`, the generation being
+/// the one every copy taken was queued in.
 fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer) -> (usize, u64, u64) {
     let shards = shards();
     if sc.scratch_pool.len() < shards.len() {
@@ -2175,14 +2252,15 @@ fn outside_lock() -> bool {
     })
 }
 
-/// The queue's generation: moved on by each submission that takes the queue.
+/// The queue's generation: moved on by each submission that takes the queue,
+/// with every shard (and the feed) held.
 static GENERATION: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Writers still taking bytes, by the parity of their generation.
 static WRITING: [std::sync::atomic::AtomicUsize; 2] =
     [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
 
 fn next_generation() -> usize {
-    GENERATION.fetch_add(1, Ordering::Relaxed) & 1
+    GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Only submissions past the spin and yield phases register here.
@@ -2224,12 +2302,18 @@ impl WriterWaiters {
 /// With the locks released: waits until every writer of `generation` has
 /// finished copying its bytes into upload memory.
 fn writers_done(generation: usize) {
+    let generation = generation & 1;
     let active_shards = &SHARD_WRITING[..SHARDS_MADE.min(MAX_SHARDS)];
+    wait_for_writers(std::iter::once(&WRITING[generation]).chain(active_shards.iter().map(|w| &w.0[generation])));
+}
+
+/// Waits until each of `writers`, which nobody enters any more but to leave
+/// at once, has reached zero.
+fn wait_for_writers<'a>(writers: impl Iterator<Item = &'a AtomicUsize> + Clone) {
     let mut spins = 0u32;
-    let busy = || {
-        WRITING[generation].load(Ordering::Acquire) != 0
-            || active_shards.iter().any(|w| w.0[generation].load(Ordering::Acquire) != 0)
-    };
+    // In one order with the writers' entry and their look at the epoch
+    // (`direct::Lane::enter`). A plain load on x86-64.
+    let busy = || writers.clone().any(|w| w.load(Ordering::SeqCst) != 0);
     let mut since = None;
     while busy() {
         spins += 1;
@@ -2241,10 +2325,7 @@ fn writers_done(generation: usize) {
         } else {
             // Block so a lower-priority writer can finish (#266). Recheck
             // all active shards once the selected counter drains.
-            if let Some(writing) = std::iter::once(&WRITING[generation])
-                .chain(active_shards.iter().map(|w| &w.0[generation]))
-                .find(|w| w.load(Ordering::Acquire) != 0)
-            {
+            if let Some(writing) = writers.clone().find(|w| w.load(Ordering::Acquire) != 0) {
                 WRITER_WAITERS.wait(writing);
             }
         }
@@ -2372,13 +2453,10 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
         // has no copy in flight (submission 0) and a real first-use mark.
         if let Some(mapped) = shadow.fed_mapping() {
             feed.direct = mapped as usize;
-            direct::start(end - start);
-            if filled {
-                direct::sent(std::iter::once((0, len)), 0);
-                direct::wrote(0, end - start);
-            }
+            direct::start(end - start, mapped as usize, filled);
             tracing::info!(
                 mapped_fill = filled,
+                sharded = outside_lock() && direct::sharded(),
                 "the fed graphics heap in card memory the CPU maps (LARP_HEAP_DIRECT)"
             );
         }
@@ -2545,7 +2623,6 @@ pub fn written(address: usize, len: usize, event: Event) {
         return;
     }
     let end = address.saturating_add(len);
-    // `LARP_HEAP_DIRECT`: the feed's lock orders every mark (never the shard path).
     let sharded = |start, stop| written_sharded(address, end, start, stop, event);
     let Some(held) = route(&RANGE, address, end, sharded, feed) else {
         return;
@@ -2557,7 +2634,8 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut made: Option<Made> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
-    // `LARP_HEAP_DIRECT`: ranges taken for writing in place, written once the lock is let go.
+    // `LARP_HEAP_DIRECT` without the shards: ranges taken for writing in
+    // place, written once the lock is let go.
     let mut in_place = InPlace::new();
     loop {
         let mut feed = first.take().unwrap_or_else(feed);
@@ -3782,7 +3860,14 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     std::mem::swap(&mut queued, &mut guard.queued);
     take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
     let (generation, small_min, small_max) = take_all(number, &mut queued, &mut sc);
-    direct::sent(queued.iter().map(|q| (q.at, q.len)), number);
+    // Before the small writes are coalesced: a stripe is free once their
+    // submission is done, and what they bridge lies in their own stripes.
+    direct::sent(
+        queued.iter().map(|q| (q.at, q.len)).chain(sc.writes.iter().map(|w| (w.at, u64::from(w.len)))),
+        number,
+        generation,
+    );
+    direct::landed();
     let heap_info = (!queued.is_empty() || !sc.writes.is_empty()).then(|| {
         let heap = guard.heap.as_ref().expect("queued copies have a fed heap");
         (heap.start, heap.shadow.buffer.clone())
@@ -3818,7 +3903,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         } = &mut *sc;
         let mut uploads = SubmitUploads { staging, made: &mut made, chunks: &mut chunks };
         let cards_own_slice: &[(usize, usize)] = cards_own.as_deref().map_or(&[], Vec::as_slice);
-        let max_gap = if cards_own_slice.is_empty() { 0 } else { coalesce_gap() };
+        let max_gap = if cards_own_slice.is_empty() { 0 } else { direct::bridge(coalesce_gap()) };
         partition_overlapping_small_writes(
             queued.iter().map(|q| (q.at, q.at.saturating_add(q.len), q.seq)),
             writes,
@@ -5563,6 +5648,80 @@ mod tests {
         });
         assert_eq!(checked, WRITERS * EACH);
         drop(uploads);
+    }
+
+    /// The shards' writes in place over the shards and upload memory the feed
+    /// itself uses, announcements of many stripes among them. The card buffer
+    /// is the test's, and the copies are read out of the upload mappings.
+    #[test]
+    #[ignore = "requires a D3D12 host for upload memory, and the process to itself"]
+    fn large_announcements_reach_the_card_in_place_and_through_their_shards() {
+        const HEAP: usize = 40 * 64 * 1024 + 4096;
+        const THREADS: usize = 4;
+        let words = || (0..HEAP / 8).map(|_| AtomicU64::new(0)).collect::<Vec<_>>();
+        let (title, card) = (words(), words());
+        let (start, map) = (title.as_ptr() as usize, card.as_ptr() as usize);
+        direct::start(HEAP, map, true);
+        let mut sc = SUBMIT_COALESCE.lock().unwrap();
+        let (mut copied, mut small) = (0, 0);
+        // Nothing finishes here: the first round goes in place, the next ones
+        // are queued behind submissions in flight.
+        for number in 1..=40u64 {
+            let before = card.iter().map(|w| w.load(Ordering::Relaxed)).sum::<u64>();
+            std::thread::scope(|s| {
+                for t in 0..THREADS {
+                    let title = &title;
+                    s.spawn(move || {
+                        let (index, shard) = my_shard(shards());
+                        for i in 0..24 {
+                            let from = (t * 7919 + i * 104_729 + number as usize * 15_485_863) % (HEAP / 8 - 1);
+                            let most = [1, 64, 512, 513, 9_000, 70_000][i % 6];
+                            let to = (from + most).min(HEAP / 8);
+                            for word in &title[from..to] {
+                                word.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let pieces = [(start + from * 8, start + to * 8)];
+                            written_in_place(shard, index, start, &pieces, Event::WriteBack, SMALL_MAX);
+                        }
+                    });
+                }
+            });
+            let mut queued = Vec::new();
+            let (generation, ..) = take_all(number, &mut queued, &mut sc);
+            writers_done(generation);
+            if number == 1 {
+                assert!(queued.is_empty() && sc.writes.is_empty());
+                assert_ne!(card.iter().map(|w| w.load(Ordering::Relaxed)).sum::<u64>(), before);
+            }
+            copied += queued.len();
+            small += sc.writes.len();
+            direct::sent(
+                queued.iter().map(|q| (q.at, q.len)).chain(sc.writes.iter().map(|w| (w.at, u64::from(w.len)))),
+                number,
+                generation,
+            );
+            // (number, offset, bytes), in the order of their numbers.
+            let mut copies: Vec<(u64, usize, &[u8])> =
+                sc.writes.iter().map(|w| (w.seq, w.at as usize, shard_bytes(&sc.scratch_pool, w))).collect();
+            for q in &queued {
+                let Upload::Direct { data, .. } = q.source else { panic!("not coalesced here") };
+                // SAFETY: a mapped upload cut, its bytes all written.
+                copies.push((q.seq, q.at as usize, unsafe { std::slice::from_raw_parts(data as *const u8, q.len as usize) }));
+            }
+            copies.sort_unstable_by_key(|c| c.0);
+            for (_, at, bytes) in copies {
+                for (word, bytes) in card[at / 8..].iter().zip(bytes.chunks_exact(8)) {
+                    word.store(u64::from_ne_bytes(bytes.try_into().unwrap()), Ordering::Relaxed);
+                }
+            }
+            for (w, (card, title)) in card.iter().zip(&title).enumerate() {
+                assert_eq!(card.load(Ordering::Relaxed), title.load(Ordering::Relaxed), "word {w} of submission {number}");
+            }
+            direct::cut_locked(number);
+            direct::wait_lanes(direct::cut_lanes().unwrap());
+            direct::executed(number);
+        }
+        assert!(copied > 100 && small > 100, "{copied} staged, {small} snapshots");
     }
 
     #[test]

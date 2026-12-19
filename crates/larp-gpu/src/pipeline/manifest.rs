@@ -267,6 +267,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ASYNC_PRELUDE_SPLIT",
     "LARP_CARD_CLOCK",
     "LARP_HEAP_DIRECT",
+    "LARP_HEAP_DIRECT_SHARDED",
     "LARP_HEAP_SCATTER",
     "LARP_HEAP_GAP",
     // Which queue runs the same upload copies.
@@ -1132,7 +1133,7 @@ mod tests {
             "LARP_STRIPED_SWEEP", "LARP_UPLOAD_TAILS",
             "LARP_DISABLE_ECOQOS", "LARP_PROMOTED_STAGE_CACHE",
             "LARP_HEAP_PASS_DEFER_WAIT", "LARP_ENTRY_BUSY_DIRECT", "LARP_HEAP_SCATTER", "LARP_HEAP_GAP",
-            "LARP_PRELUDE_UPLOADS",
+            "LARP_PRELUDE_UPLOADS", "LARP_HEAP_DIRECT", "LARP_HEAP_DIRECT_SHARDED",
             "LARP_ASYNC_PRELUDE_SPLIT", "LARP_CARD_CLOCK",
             "LARP_DSTORAGE_STORE_ZLIB", "LARP_DSTORAGE_ZLIB_CAP_MB", "LARP_INFLATE", "LARP_DSTORAGE_CACHE_CHECK",
             "LARP_STAGED_MEMO", "LARP_TRANSIENT_TABLE_CACHE", "LARP_BUNDLE_RECORD_CACHE", "LARP_DSP_SIMD", "LARP_COALESCE_MIXED_BARRIERS",
@@ -1262,6 +1263,20 @@ mod tests {
                 assert_eq!(base.identity(), changed.identity());
                 assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
             }
+        }
+    }
+
+    #[test]
+    fn heap_direct_sharded_switch_preserves_blob_and_manifest_identity() {
+        let key = "LARP_HEAP_DIRECT_SHARDED";
+        assert!(RUNTIME_ONLY.contains(&key));
+        assert!(!affects_blobs(OsStr::new(key)));
+        assert!(affects_blobs(OsStr::new("LARP_HEAP_DIRECT_SHARDED_EXTRA")));
+        let base = parts();
+        for value in ["0", "1", "off"] {
+            let mut changed = base.clone();
+            changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            assert_eq!(base.identity(), changed.identity());
         }
     }
 
