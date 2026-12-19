@@ -946,7 +946,9 @@ fn affects_blobs(key: &OsStr) -> bool {
 /// Those of `vars` that [`affects_blobs`], sorted by name and value.
 fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut env: Vec<_> = vars
-        .filter(|(key, _)| affects_blobs(key))
+        .filter(|(key, value)| {
+            affects_blobs(key) && (!key.eq_ignore_ascii_case(OsStr::new("LARP_INLINE_COMPUTE_BIND")) || value == "1")
+        })
         .map(|(key, value)| (key.as_encoded_bytes().to_vec(), value.as_encoded_bytes().to_vec()))
         .collect();
     env.sort();
@@ -1298,6 +1300,15 @@ mod tests {
         ] {
             assert!(!affects_blobs(OsStr::new(name)), "{name}");
         }
+    }
+
+    #[test]
+    fn inline_compute_only_changes_warm_identity_when_enabled() {
+        let env = |v: &str| blob_env([(OsString::from("LARP_INLINE_COMPUTE_BIND"), OsString::from(v))].into_iter());
+        assert!(env("0").is_empty());
+        assert!(env("off").is_empty());
+        assert_ne!(env("1"), env("0"));
+        assert!(!RUNTIME_ONLY.contains(&"LARP_INLINE_COMPUTE_BIND"));
     }
 
     #[test]

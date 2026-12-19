@@ -30,6 +30,7 @@ use crate::pipeline::host::{HostPipeline, QuadVariant, RectMode, ViewGroup, View
 use crate::shadow::UploadUnavailable;
 use crate::tablefill::Described;
 
+mod inline_bind;
 mod water;
 
 /// A missing copy may have a defined fallback. A refused upload must
@@ -4832,6 +4833,7 @@ static WORLD: WorldDraws = WorldDraws::new();
 
 /// Whether the latest present followed at least 500 host draws.
 pub(crate) fn presented(drawn: u64) -> bool {
+    inline_bind::presented();
     if matches!(transient_mode(), TransientMode::Probe) {
         static FRAMES: AtomicU64 = AtomicU64::new(0);
         if FRAMES.fetch_add(1, Ordering::Relaxed) % 120 == 119 {
@@ -7736,7 +7738,7 @@ impl State {
         for s in &p.stages {
             any_lists |= s.plan.lists;
             any_promoted_srvs |= !s.promoted_srvs.is_empty();
-            any_promoted_views |= !s.promoted_table_srvs.is_empty()
+            any_promoted_views |= s.plan.inline.is_some() || !s.promoted_table_srvs.is_empty()
                 || s.promoted_bundle.is_some()
                 || !s.promoted_table_uavs.is_empty()
                 || s.promoted_uav_bundle.is_some();
@@ -7897,7 +7899,7 @@ impl State {
                 && promoted_total_args > 0
                 && promoted_total_args <= PROMOTED_STAGE_MAX_ARGS
                 && (!has_promoted_views || list_ctx.is_some());
-            let stage_cache_eligible = eligible_but_for_uavs && promoted_read_only;
+            let stage_cache_eligible = eligible_but_for_uavs && promoted_read_only && plan.inline.is_none();
             if counting
                 && compute
                 && eligible_but_for_uavs
@@ -8281,6 +8283,7 @@ impl State {
                         continue;
                     }
                     if let RootType::Other(kind) = u.root {
+                        if plan.inline.is_some() && crate::pipeline::inline_cs::tagged(u.root) { continue }
                         values[u.index as usize] =
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
                         continue;
@@ -8294,6 +8297,13 @@ impl State {
                         Some(&(_, offset)) => offset,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
+                }
+                if let Some(inline) = &plan.inline {
+                    if !compute || !self.inline_compute(list, list_ctx, inline, values, &mut inputs, counting) {
+                        self.scratch.made = made;
+                        return false;
+                    }
+                    self.sent.sync_epochs(compute, epochs(), p.static_data_params, p.rtas_params);
                 }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe { self.sent.constants(list, compute, param, values) };

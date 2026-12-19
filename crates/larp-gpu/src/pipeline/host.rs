@@ -654,6 +654,8 @@ pub(crate) fn table_srv_range_flags(
 /// What a bind of a stage reads of its program alone, laid out once when
 /// the host pipeline is made (`crate::draw`'s `bind` and `table_lists`).
 pub(crate) struct Plan {
+    /// Immutable for the selected translation, including any lean retry.
+    pub(crate) inline: Option<Box<InlinePlan>>,
     /// Derived from the finished stage, shared by pipelines using this
     /// translation. Root parameter numbers vary, title table slots do not.
     promoted_slots: OnceLock<Option<smallvec::SmallVec<[u8; 4]>>>,
@@ -706,6 +708,67 @@ pub(crate) struct TablePlan {
     pub(crate) constant_reads: Vec<(u32, u32, u32)>,
 }
 
+pub(crate) struct InlinePlan {
+    pub(crate) views: Box<[InlineView]>,
+    pub(crate) reads: Box<[ViewUse]>,
+    pub(crate) tables: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InlineView {
+    pub(crate) slot: u8,
+    pub(crate) entry: u32,
+    pub(crate) index: u8,
+    pub(crate) shape: u8,
+    pub(crate) kind: larp_shader::ResourceType,
+    pub(crate) fed: bool,
+}
+
+impl InlinePlan {
+    pub(super) fn decode(s: &larp_shader::emit::HostShader) -> Option<Self> {
+        use super::inline_cs::{BASE, FED, UAV, tagged, valid_shape};
+        use larp_shader::{HwStage, ResourceType, RootType};
+        if s.stage != HwStage::Cs || !s.packed_shifts || !s.user_data.iter().any(|u| tagged(u.root))
+            || s.user_data.iter().any(|u| u.index >= 64) || s.root_dwords() > 64
+            || s.root_srvs.contains(&larp_shader::emit::SLOT_TABLES)
+            || !s.promoted_table_srvs.is_empty() || !s.promoted_table_uavs.is_empty()
+            || !s.root_indexed_views.is_empty() || !s.half_views.is_empty()
+        {
+            return None;
+        }
+        let mut views = Vec::<InlineView>::new();
+        let mut indices = 0u64;
+        let mut tables = 0;
+        for u in &s.user_data {
+            if indices & (1 << u.index) != 0 { return None }
+            indices |= 1 << u.index;
+            if !tagged(u.root) { continue }
+            let RootType::Other(tag) = u.root else { return None };
+            let (class, shape) = (tag & !255, tag as u8);
+            if !valid_shape(class, shape) || !u.dword.is_multiple_of(8) || views.len() >= VIEW_INPUTS
+                || views.iter().any(|v| v.slot == u.slot && v.entry == u.dword / 8)
+            {
+                return None;
+            }
+            tables += u8::from(!views.iter().any(|v| v.slot == u.slot));
+            views.push(InlineView {
+                slot: u.slot, entry: u.dword / 8, index: u.index as u8, shape,
+                kind: match class {
+                    BASE | FED => ResourceType::Srv,
+                    UAV => ResourceType::Uav,
+                    _ => return None,
+                },
+                fed: class == FED,
+            });
+        }
+        // Ordinals are allocated in the planner's SRV then UAV order.
+        views.sort_unstable_by_key(|v| (v.kind == ResourceType::Uav, v.index));
+        let reads = views.iter().take_while(|v| v.kind == ResourceType::Srv)
+            .enumerate().map(|(i, v)| ViewUse { slot: v.slot, entry: v.entry, input: i as u8 }).collect();
+        Some(Self { views: views.into_boxed_slice(), reads, tables })
+    }
+}
+
 impl Plan {
     pub(super) fn of(t: &Translated) -> Plan {
         use larp_shader::RootType;
@@ -733,6 +796,13 @@ impl Plan {
             .collect();
         slots.sort_unstable();
         slots.dedup();
+        let inline = if host.stage == larp_shader::HwStage::Cs && super::inline_cs::opted_in() {
+            InlinePlan::decode(host).map(Box::new)
+        } else {
+            None
+        };
+        // Keep the original tables for pass recording and diagnostics.
+        // Only the selected shader's SLOT_TABLES root enables list building.
         let tables = slots
             .into_iter()
             .map(|slot| {
@@ -784,6 +854,7 @@ impl Plan {
             })
             .collect();
         Plan {
+            inline,
             promoted_slots: OnceLock::new(),
             lists: host.root_srvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
@@ -1267,10 +1338,28 @@ impl LeanStages {
     }
 }
 
+// The pinned builder knows about the original promotion vectors. When the
+// last of those moved into b0, let its normal invalid-layout handling consume
+// exactly one retry. Scope this to the calling worker and restore on unwind.
+thread_local! {
+    static INLINE_RETRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn with_inline_retry<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            INLINE_RETRY.set(self.0);
+        }
+    }
+    let _restore = Restore(INLINE_RETRY.replace(true));
+    f()
+}
+
 /// Retry only an invalid layout that still has promotions to remove.
 /// A lean build cannot take this path again.
 fn retry_lean(can_reduce: bool, error: &windows::core::Error) -> bool {
-    can_reduce && error.code() == windows::Win32::Foundation::E_INVALIDARG
+    error.code() == windows::Win32::Foundation::E_INVALIDARG && (can_reduce || INLINE_RETRY.replace(false))
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -1297,7 +1386,11 @@ impl HostPipeline {
             });
         }
         let lean = if guarded { LeanStages::All } else { LeanStages::None };
-        let built = BuiltPipeline::build(shaders, g, quad, false, lean)?;
+        let build = || BuiltPipeline::build(shaders, g, quad, false, lean);
+        let inline_only = !guarded && matches!(shaders, [cs] if cs.stage == "compute"
+            && super::inline_cs::enabled()
+            && cs.translated().is_some_and(|t| !t.host.has_promotions() && t.plan().inline.is_some()));
+        let built = if inline_only { with_inline_retry(build) } else { build() }?;
         // Derive bind-only metadata after all root-budget and fallback retries.
         for stage in &built.stages {
             stage.plan.promoted_slots.get_or_init(|| {
@@ -2838,6 +2931,53 @@ mod tests {
         masks.table(3, uav, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE);
         masks.table(4, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE);
         assert_eq!((masks.data, masks.rtas), (0b01100, 0));
+    }
+
+    #[test]
+    fn inline_compute_retry_only_consumes_one_invalid_layout() {
+        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+        with_inline_retry(|| {
+            assert!(!retry_lean(false, &E_OUTOFMEMORY.into()));
+            assert!(retry_lean(false, &E_INVALIDARG.into()));
+            assert!(!retry_lean(false, &E_INVALIDARG.into()));
+        });
+        with_inline_retry(|| {});
+        assert!(!retry_lean(false, &E_INVALIDARG.into()));
+    }
+
+    #[test]
+    fn inline_compute_decodes_in_order_and_rejects_malformed_or_over_budget_plans() {
+        use super::super::inline_cs::{BASE, FED, UAV};
+        use larp_shader::{HwStage, RootType};
+        use larp_shader::emit::{UserData, SLOT_SHIFTS, SLOT_TABLES};
+        let mut host = binding_stage(false).translated().host.clone();
+        host.stage = HwStage::Cs;
+        host.packed_shifts = true;
+        let word = |index, slot, dword, tag| UserData { index, slot, dword, root: RootType::Other(tag) };
+        let valid = vec![word(4, 3, 0, UAV + 11), word(0, 1, 8, FED + 11), word(2, 1, 0, BASE + 2)];
+        host.user_data = valid.clone();
+        let plan = InlinePlan::decode(&host).unwrap();
+        assert_eq!(plan.tables, 2);
+        assert_eq!(plan.reads.len(), 2);
+        assert_eq!(plan.views.iter().map(|v| v.index).collect::<Vec<_>>(), [0, 2, 4]);
+        assert!(plan.views[0].fed && !plan.views[2].fed);
+        for invalid in [
+            word(9, 1, 0, BASE + 2), word(2, 3, 8, UAV + 11), word(64, 4, 0, BASE + 2),
+            word(9, 3, 4, UAV + 2), word(9, 3, 8, FED + 2), word(9, 3, 8, BASE + 16),
+        ] {
+            host.user_data.push(invalid);
+            assert!(InlinePlan::decode(&host).is_none());
+            host.user_data.pop();
+        }
+        host.user_data[0].index = 60;
+        assert_eq!(host.user_data_dwords(), 64);
+        assert!(InlinePlan::decode(&host).is_some());
+        host.root_srvs.push(SLOT_SHIFTS);
+        assert_eq!(host.root_dwords(), 66);
+        assert!(InlinePlan::decode(&host).is_none());
+        host.user_data = valid;
+        host.root_srvs.push(SLOT_TABLES);
+        assert!(InlinePlan::decode(&host).is_none());
     }
 
     #[test]
