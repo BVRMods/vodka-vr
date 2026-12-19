@@ -172,6 +172,12 @@ pub(crate) struct HostPolicy {
     pub radeon_descriptor_holds: bool,
     pub cbv_stride_word: bool,
     pub tiles_after_copies: bool,
+    /// Whether the copy queue's work runs beside the graphics queue's. Not
+    /// on native NVIDIA: both API queues were measured on one hardware
+    /// queue, so a copy list runs behind the graphics work already queued
+    /// and the submission behind it waits for it. Elsewhere it is taken to,
+    /// until measured (`LARP_COPY_QUEUE_PARALLEL=0` or `1` overrides).
+    pub copy_queue_parallel: bool,
     pub tiled_alias_allowed: bool,
     pub whole_buffers: bool,
     pub limit_pager_budget: bool,
@@ -242,6 +248,7 @@ impl HostPolicy {
             radeon_descriptor_holds: amd,
             cbv_stride_word: amd,
             tiles_after_copies: new_tiles_after_copies(amd, setting("LARP_TILES_AFTER_COPIES").as_deref()),
+            copy_queue_parallel: copy_queue_parallel(native_nvidia, setting("LARP_COPY_QUEUE_PARALLEL").as_deref()),
             tiled_alias_allowed,
             whole_buffers: setting("LARP_WINE_NO_SPARSE").map_or(nvidia_wine, |v| v.trim() != "0"),
             limit_pager_budget: nvidia_wine,
@@ -305,6 +312,7 @@ impl HostPolicy {
             (self.radeon_descriptor_holds, "descriptor-holds"),
             (self.cbv_stride_word, "cbv-stride"),
             (self.tiles_after_copies, "tiles-after-copies"),
+            (!self.copy_queue_parallel, "one-hardware-queue"),
             (self.tiled_alias_allowed, "tiled-alias-allowed"),
             (self.whole_buffers, "whole-buffers"),
             (self.limit_pager_budget, "pager-cap"),
@@ -476,6 +484,16 @@ fn new_tiles_after_copies(amd: bool, setting: Option<&str>) -> bool {
     }
 }
 
+/// [`HostPolicy::copy_queue_parallel`]: measured false on native NVIDIA
+/// alone, so every other adapter keeps the copy queue as it was.
+fn copy_queue_parallel(native_nvidia: bool, setting: Option<&str>) -> bool {
+    match setting.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => !native_nvidia,
+    }
+}
+
 // vkd3d can accept a larger heap even though replacement shaders still
 // require the portable layout (PR #204).
 fn probe_large_heap(wine: bool, amd: bool, uncapped: Option<&str>) -> bool {
@@ -586,6 +604,18 @@ mod tests {
         for setting in [None, Some(""), Some("unknown")] {
             assert!(new_tiles_after_copies(true, setting));
             assert!(!new_tiles_after_copies(false, setting));
+        }
+    }
+
+    #[test]
+    fn the_copy_queue_runs_beside_graphics_everywhere_but_native_nvidia() {
+        for setting in [None, Some(""), Some("unknown"), Some("on")] {
+            assert!(!copy_queue_parallel(true, setting));
+            assert!(copy_queue_parallel(false, setting));
+        }
+        for native_nvidia in [false, true] {
+            assert!(!copy_queue_parallel(native_nvidia, Some(" 0 ")));
+            assert!(copy_queue_parallel(native_nvidia, Some(" 1 ")));
         }
     }
 
@@ -853,6 +883,8 @@ mod tests {
                 assert_eq!(p.tiled_alias_allowed, !wine && !amd);
                 assert_eq!(p.static_sampler_order_nvidia, nv && !wine);
                 assert_eq!(p.adaptive_driver_cache, nv && !wine);
+                // AMD, Wine and unknown adapters keep the copy queue.
+                assert_eq!(p.copy_queue_parallel, !(nv && !wine));
                 assert!(!p.shadow_od);
                 for flag in [
                     p.bvh_fences,
