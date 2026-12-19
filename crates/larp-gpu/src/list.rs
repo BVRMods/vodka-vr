@@ -1210,6 +1210,107 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     S_OK
 }
 
+impl Recorded {
+    /// Whether the recording is one host list no submission has taken, with
+    /// no wait for a memory value before or in it, no part ended at a
+    /// bottom-of-pipe write and no wait for earlier work: what another title
+    /// recording may follow in (a carrier, `crate::host::carriers_on`). A
+    /// list cut into parts, held at a wait or run again by a repeat is the
+    /// queue's to order, list by list.
+    fn whole(&self) -> bool {
+        !self.taken && self.earlier.is_empty() && self.gate.is_empty() && self.syncs == 0
+    }
+}
+
+/// [`reset`] of the list of ours `this` for a title recording that follows
+/// another one in the same open host list (a carrier): the host list is not
+/// reset and keeps what it holds, the title's state is as after its reset
+/// (`crate::draw::State::begin_segment`). The upload blocks of the
+/// recordings before stay with the list: its commands name them.
+///
+/// Only [`thin`] calls it, for a recording it placed behind another
+/// ([`claim_tail`], [`carrier_goes_on`]).
+fn reset_segment(this: This, pipeline: This) {
+    let _zone = larp_tracy::zone!("list: reset");
+    // SAFETY: the one translator of the carrier, between two recordings.
+    let list = unsafe { recording(this) };
+    debug_assert!(list.whole() && !list.pristine);
+    list.closed = false;
+    with_back_state(list, |host, state| {
+        host.begin_segment();
+        crate::cardzones::own(host, crate::cardzones::START);
+        state.begin_segment(pipeline);
+    });
+}
+
+/// [`close`] of the list of ours `this` where another title recording
+/// follows in the same host list: the host list stays open
+/// (`crate::host::HostList::end_segment`). What is owed before its close (the
+/// heap's pass, the objects kept) is settled when it does close.
+fn close_segment(this: This) {
+    let _zone = larp_tracy::zone!("list: close");
+    // SAFETY: the one translator of the carrier, at a recording's end.
+    let list = unsafe { recording(this) };
+    if let Some(host) = list.host.as_ref() {
+        host.end_segment();
+    }
+}
+
+/// [`close`] of the list of ours `this` for a recording translated before
+/// its submission came: its host list may stay open for the recordings that
+/// follow it there (`crate::host::HostList::close_tail`).
+fn close_tail(this: This) {
+    let _zone = larp_tracy::zone!("list: close");
+    // SAFETY: the one translator of the recording, at its end.
+    let list = unsafe { recording(this) };
+    if let Some(host) = list.host.as_ref() {
+        list.state.settle_before_close(host);
+        host.close_tail(list.whole());
+        list.closed = true;
+    }
+}
+
+/// Whether the list of ours `this`, translated to its end, was left open
+/// for the recordings after it ([`close_tail`]) and may take one: then
+/// whether it is a compute list.
+fn tail_open(this: This) -> Option<bool> {
+    let list = locked_recording(this);
+    let host = list.host.as_ref()?;
+    (list.closed && list.whole() && host.tail_open()).then_some(list.compute)
+}
+
+/// Takes the open end of the list of ours `this` ([`tail_open`]) for the
+/// recording that follows it in its submission. False, with nothing done,
+/// if it cannot be had any more.
+fn claim_tail(this: This) -> bool {
+    let mut list = locked_recording(this);
+    let claimed = list.closed && list.whole() && list.host.as_ref().is_some_and(|host| host.claim_tail());
+    if claimed {
+        list.closed = false;
+    }
+    claimed
+}
+
+/// Whether the recording just ended in the list of ours `this`
+/// ([`close_segment`]) left it as a carrier is: one open host list, with no
+/// part cut off and no wait. A wait or a write another queue waits for that
+/// was not seen when the recordings were placed parts them here.
+fn carrier_goes_on(this: This) -> bool {
+    // With no host device there is no host list to have ended: only the
+    // tests' lists of ours, which go on as far as the recording lets them.
+    const HOSTLESS: bool = cfg!(test);
+    // SAFETY: the one translator of the carrier, between two recordings.
+    let list = unsafe { recording(this) };
+    list.whole() && list.host.as_ref().map_or(HOSTLESS, |host| host.carries_on())
+}
+
+/// Closes the host list of the list of ours `this` if it was left open
+/// ([`close_tail`]) and nothing followed in it. Whether it was.
+fn seal_tail(this: This) -> bool {
+    let host = locked_recording(this).host.clone();
+    host.is_some_and(|host| host.seal_tail())
+}
+
 /// A resource barrier as titles pass it: type, flags, then a resource and
 /// either a subresource and two states (transition) or a second resource
 /// (aliasing). The same layout as the host's.
@@ -3425,6 +3526,13 @@ pub(crate) fn table_writing(i: u32) {
     thin::table_writing(i);
 }
 
+/// Since the last asking, with lists written down: what was placed in host
+/// lists shared by several title recordings (`crate::host::carriers_on`), as
+/// `thin`'s counts (none without them).
+pub(crate) fn carrier_counts() -> [u64; 5] {
+    thin::carrier_counts()
+}
+
 /// The list a submission names in place of title list `this` (with calls
 /// written down, the list of ours they are translated into; for what is
 /// keyed by the list until its submission, `crate::dlssfg`).
@@ -3643,6 +3751,67 @@ mod lease_tests {
 
     fn detached(host: Arc<HostLease>) -> Detached {
         Detached { host, _uploads: Vec::new(), _state: None }
+    }
+
+    /// What another title recording may follow in (a carrier): one host
+    /// list, not taken by a submission, with no wait, no part ended at a
+    /// write and no setup sync. Each of those is the queue's to order, list
+    /// by list.
+    #[test]
+    fn only_a_whole_untaken_recording_takes_another_behind_it() {
+        let mut list = Recorded::default();
+        assert!(list.whole());
+        // A wait for earlier work: a repeat of the list runs it again.
+        list.syncs = 1;
+        assert!(!list.whole());
+        list.syncs = 0;
+        // Taken by a submission: an earlier `ExecuteCommandLists` has it.
+        list.taken = true;
+        assert!(!list.whole());
+        list.taken = false;
+        // Cut at a wait for a memory value, or ended at a bottom-of-pipe
+        // write a queue waits for: a host list before this one.
+        list.earlier.push(Part { waits: Vec::new(), host: stub() });
+        assert!(!list.whole());
+        list.earlier.clear();
+        // A wait the queue stands at before it.
+        list.gate.push(ValueWait { address: 0x1000, comparison: 3, reference: 1, mask: None });
+        assert!(!list.whole());
+        list.gate.clear();
+        assert!(list.whole());
+    }
+
+    /// A segment's reset leaves the list of ours what it holds for the
+    /// recordings before it; a reset proper lets it go. With no host device:
+    /// there is no open end to take, and nothing to close.
+    #[test]
+    fn a_segment_reset_keeps_what_the_recordings_before_it_left() {
+        let mut back = boxed(0, std::ptr::null(), Made::Back);
+        let this: This = (&raw const *back).cast();
+        let allocator = std::ptr::dangling();
+        assert_eq!(reset(this, allocator, std::ptr::null()), S_OK);
+        {
+            let list = back.recorded.get_mut().unwrap();
+            assert!(!list.pristine && !list.closed);
+            list.uploads.push(vec![1, 2, 3]);
+        }
+        close_segment(this);
+        assert!(carrier_goes_on(this));
+        reset_segment(this, std::ptr::null());
+        {
+            let list = back.recorded.get_mut().unwrap();
+            assert_eq!(list.uploads.len(), 1, "its commands still name the block");
+            assert!(!list.closed && !list.taken && list.whole());
+            // The recording waits for earlier work: no other follows it.
+            list.syncs = 1;
+        }
+        assert!(!carrier_goes_on(this));
+        assert_eq!(close(this), S_OK);
+        // Hostless: nothing was left open, nothing is there to take or close.
+        assert!(tail_open(this).is_none() && !claim_tail(this) && !seal_tail(this));
+        assert_eq!(reset(this, allocator, std::ptr::null()), S_OK);
+        let list = back.recorded.get_mut().unwrap();
+        assert!(list.uploads.is_empty() && list.syncs == 0);
     }
 
     #[test]

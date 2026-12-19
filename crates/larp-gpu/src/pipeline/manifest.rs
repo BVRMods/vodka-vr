@@ -178,6 +178,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_BIND_SPARE_TRIM", "LARP_IDLE_INDIRECT_CAP_MB",
     "LARP_ASYNC_CLOSE", "LARP_CBV_SCRATCH_REUSE", "LARP_SECONDARY_MIP_BIAS",
     "LARP_SHADOW_SLABS", "LARP_COPY_SLAB", "LARP_DEFER_LISTS", "LARP_ALLOCATOR_RESETS",
+    // How many host lists take the same title recordings, in the same order.
+    "LARP_CARRIERS", "LARP_CARRIER_SMALL_WORDS", "LARP_CARRIER_MAX_WORDS", "LARP_CARRIER_MAX_SEGMENTS",
+    "LARP_CARRIER_RUN_WORDS",
     "LARP_KEEP_DRAWN_PIPELINES",
     "LARP_KEEP_WORLD_LOAD",
     "LARP_KEPT_MIPS_MB",
@@ -1264,6 +1267,36 @@ mod tests {
                 changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
                 assert_eq!(base.identity(), changed.identity());
                 assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+            }
+        }
+    }
+
+    /// Title recordings that share host lists record the same commands with the
+    /// same shaders and pipelines: the switch and its sizes leave every blob's
+    /// name and the manifest's identity alone, so turning it on or off is no
+    /// cold start.
+    #[test]
+    fn carrier_switches_preserve_blob_and_manifest_identity() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for (key, values) in [
+            ("LARP_CARRIERS", ["0", "1", "off", "on"]),
+            ("LARP_CARRIER_SMALL_WORDS", ["0", "256", "384", "512"]),
+            ("LARP_CARRIER_MAX_WORDS", ["384", "4096", "8192", "65536"]),
+            ("LARP_CARRIER_MAX_SEGMENTS", ["1", "8", "32", "64"]),
+            ("LARP_CARRIER_RUN_WORDS", ["1", "768", "1536", "4096"]),
+        ] {
+            assert!(RUNTIME_ONLY.contains(&key), "{key}");
+            // (Only the names listed: another that begins the same is not excused.)
+            assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))), "{key}");
+            for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
+                assert!(!affects_blobs(OsStr::new(&spelling)), "{spelling}");
+                for value in values {
+                    let mut changed = base.clone();
+                    changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
+                    assert_eq!(base.identity(), changed.identity(), "{spelling}={value}");
+                    assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+                }
             }
         }
     }

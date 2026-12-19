@@ -615,6 +615,12 @@ pub(crate) struct State {
     /// A foreign pass (`after_foreign`, `twin_out` plane pass) may have left
     /// non-null targets bound on the host list; cleared by `flush_replay`.
     dirty_targets: bool,
+    /// What the host list may still have from a title recording made in it
+    /// before this one ([`State::begin_segment`]), as [`INHERITED_VIEWPORTS`]
+    /// and the bits after it: a title list begins with none of it set, so
+    /// what this recording has not set by its first draw is put back to that
+    /// ([`State::flush_replay`]).
+    inherited: u8,
     /// What the title set that goes straight onto the host list, kept for
     /// the host list that continues this one after a cut ([`State::replay`]):
     /// the render target and depth handles, viewports, scissors, blend
@@ -899,6 +905,31 @@ impl std::ops::Deref for IndirectShadow {
             Self::Owned(s) => s,
         }
     }
+}
+
+/// [`State::inherited`]: fixed-function state a title recording set on the
+/// host list that the recording after it in the same list has not set.
+const INHERITED_VIEWPORTS: u8 = 1;
+const INHERITED_SCISSORS: u8 = 1 << 1;
+const INHERITED_BLEND: u8 = 1 << 2;
+const INHERITED_STENCIL: u8 = 1 << 3;
+const INHERITED_DEPTH_BOUNDS: u8 = 1 << 4;
+
+/// What a title recording that set these may have left on its host list.
+/// (It may have set one and drawn nothing: then the list never got it, and
+/// putting the default there again changes nothing.)
+fn inherited_from(viewports: bool, scissors: bool, blend: bool, stencil: bool, depth_bounds: bool) -> u8 {
+    u8::from(viewports) * INHERITED_VIEWPORTS
+        | u8::from(scissors) * INHERITED_SCISSORS
+        | u8::from(blend) * INHERITED_BLEND
+        | u8::from(stencil) * INHERITED_STENCIL
+        | u8::from(depth_bounds) * INHERITED_DEPTH_BOUNDS
+}
+
+/// Of `inherited`, what the recording being replayed did not set itself: the
+/// replay gave the host list the title's own for the rest.
+fn stale_defaults(inherited: u8, viewports: bool, scissors: bool, blend: bool, stencil: bool, depth_bounds: bool) -> u8 {
+    inherited & !inherited_from(viewports, scissors, blend, stencil, depth_bounds)
 }
 
 /// Free-threaded D3D12 `IUnknown` hold buffered on `State` until list close/cut.
@@ -6291,6 +6322,7 @@ impl State {
             host_topology,
             pending_replay,
             dirty_targets,
+            inherited,
             target_handles,
             depth_handle,
             targets_set,
@@ -6400,6 +6432,7 @@ impl State {
         *host_topology = None;
         *pending_replay = true;
         *dirty_targets = false;
+        *inherited = 0;
         target_handles.reuse();
         *depth_handle = 0;
         *targets_set = false;
@@ -6498,6 +6531,192 @@ impl State {
         heap_use_notes.clear();
         *indirect_args_pin = None;
         *indirect_count_pin = None;
+    }
+
+    /// A title recording begins in a host list that holds another one before
+    /// it and stays open (a carrier, `crate::host::carriers_on`): what
+    /// [`State::reset`] is to a host list of its own, with no native call.
+    ///
+    /// What the title set goes, as at its reset: a title list begins with no
+    /// heaps, root arguments, input buffers, targets, viewports or scissors
+    /// and with the blend factor, stencil reference and depth bounds at
+    /// their defaults. What the host list was given stays, because the list
+    /// still has it: its heaps, root signatures, pipeline and root arguments
+    /// (so a bind sends only what differs, as between two draws of one
+    /// list), its input buffers and its topology. So does everything kept
+    /// for the list's commands until it has run: its dynamic slots and what
+    /// they show, the views made at them ([`State::byte_views`],
+    /// [`State::list_views`], the tables placed in its scratch memory and
+    /// the fed heap's views), the objects held for it, its upload blocks and
+    /// its place in the order of lists. All of those are told apart by the
+    /// host list's number (`HostList::id`), which a carrier keeps.
+    ///
+    /// The fixed-function state is replayed before the recording's first
+    /// draw ([`State::flush_replay`]), where what it did not set is put back
+    /// to a new list's ([`State::inherited`]).
+    pub(crate) fn begin_segment(&mut self, pipeline: This) {
+        use crate::host::Reuse;
+        let State {
+            pipeline: title_pipeline,
+            heaps,
+            graphics,
+            compute,
+            vertex,
+            index,
+            targets,
+            depth,
+            targets_key,
+            depth_state,
+            targets_noted,
+            topology,
+            topology_set,
+            // The host list's: kept until the title sets another.
+            host_topology: _,
+            pending_replay,
+            dirty_targets,
+            inherited,
+            target_handles,
+            depth_handle,
+            targets_set,
+            target_views,
+            depth_view,
+            viewports,
+            scissors,
+            blend,
+            stencil,
+            depth_bounds,
+            quad_mask,
+            quad_classed,
+            quad_hidden,
+            quad_bits,
+            #[cfg(feature = "diagnostics")]
+            quad_unused,
+            #[cfg(feature = "diagnostics")]
+            views,
+            // What the host list has.
+            host_pipeline: _,
+            host_roots: _,
+            sent: _,
+            host_heaps: _,
+            heap_tables: _,
+            // Held for the list's commands until it has run.
+            dynamic: _,
+            held: _,
+            held_raw_bufs: _,
+            raw_list: _,
+            live: _,
+            seen: _,
+            staged_memo: _,
+            transient_tables: _,
+            root_uav_slots: _,
+            table_slots,
+            persistent_fast: _,
+            persistent: _,
+            built_pool: _,
+            counted: _,
+            lent: _,
+            singles: _,
+            list_views: _,
+            byte_views: _,
+            own_cache_list: _,
+            own_table_cache: _,
+            last_list_view: _,
+            place_slab: _,
+            last_staged_heap: _,
+            last_sig: _,
+            tables_gone: _,
+            upload_blocks: _,
+            part: _,
+            scratch: _,
+            memo: _,
+            // What the host list's input buffers were recorded from.
+            input_vertex: _,
+            input_index: _,
+            input_copies: _,
+            rect_indirect_cache: _,
+            clamp_run,
+            fed_held: _,
+            kept_list: _,
+            kept_ptrs: _,
+            noted_pipelines: _,
+            kept_unk: _,
+            cbv_cache_key: _,
+            cbv_epoch: _,
+            cbv_gpu_cache: _,
+            const_raw_srv: _,
+            table_const_raw_srv: _,
+            srv_cache_key: _,
+            srv_gpu_cache: _,
+            fed_srv_pad_cache: _,
+            srv_pad_gpu_key: _,
+            srv_pad_gpu_cache: _,
+            fed_pad_gpu_cache: _,
+            fed_table_srv_cache: _,
+            table_srv_cache_key: _,
+            table_srv_slot_cache: _,
+            placeholder_slots: _,
+            placeholder_epoch: _,
+            null_shape_slots: _,
+            bundle_cache: _,
+            bundle_slots: _,
+            bundle_records: _,
+            promoted_stage_cache: _,
+            // Owed until the host list closes, whichever recording asked.
+            heap_pass_owed: _,
+            heap_pass_heap: _,
+            heap_use_notes: _,
+            flags: _,
+            indirect_args_pin: _,
+            indirect_count_pin: _,
+        } = self;
+        // What the recording before may have left on the host list.
+        *inherited |= inherited_from(
+            !viewports.is_empty(),
+            !scissors.is_empty() || *quad_hidden,
+            blend.is_some(),
+            stencil.is_some(),
+            depth_bounds.is_some(),
+        );
+        *dirty_targets |= *targets_set;
+        *title_pipeline = pipeline as usize;
+        *heaps = [0; 2];
+        graphics.reuse();
+        compute.reuse();
+        *vertex = [VertexView::default(); 32];
+        *index = IndexView::default();
+        targets.reuse();
+        *depth = 0;
+        *targets_key = 0;
+        *depth_state = 0;
+        *targets_noted = None;
+        *topology = 0;
+        *topology_set = false;
+        *pending_replay = true;
+        target_handles.reuse();
+        *depth_handle = 0;
+        *targets_set = false;
+        target_views.reuse();
+        *depth_view = None;
+        viewports.reuse();
+        scissors.reuse();
+        *blend = None;
+        *stencil = None;
+        *depth_bounds = None;
+        *quad_mask = None;
+        *quad_classed = None;
+        // The replay sets the title's scissor rectangles, or none.
+        *quad_hidden = false;
+        *quad_bits = 0;
+        #[cfg(feature = "diagnostics")]
+        {
+            *quad_unused = false;
+        }
+        #[cfg(feature = "diagnostics")]
+        views.reuse();
+        // The tables the title bound: a new list has none bound.
+        table_slots.iter_mut().flatten().for_each(SlotTable::forget);
+        // Only adjacent indirect executions of one recording share a clamp.
+        *clamp_run = None;
     }
 
     /// Flushes buffered COM holds into `list`'s deferred holds under one lock
@@ -7216,6 +7435,43 @@ impl State {
         }
         if let Some([min, max]) = self.depth_bounds {
             crate::draw::depth_bounds(list, min, max);
+        }
+        // In a carrier: what an earlier recording left on the host list and
+        // this one did not set is as in a list just reset.
+        let stale = stale_defaults(
+            std::mem::take(&mut self.inherited),
+            !self.viewports.is_empty(),
+            !self.scissors.is_empty(),
+            self.blend.is_some(),
+            self.stencil.is_some(),
+            self.depth_bounds.is_some(),
+        );
+        if stale != 0 {
+            self.restore_defaults(list, stale);
+        }
+    }
+
+    /// Puts the fixed-function state named by `stale` ([`stale_defaults`])
+    /// back to what a host list has after its reset: no viewport and no
+    /// scissor rectangle (one of no area: nothing is drawn through it), the
+    /// blend factor all ones, the stencil reference zero, the depth bounds
+    /// the whole range.
+    #[cold]
+    fn restore_defaults(&mut self, list: &HostList, stale: u8) {
+        if stale & INHERITED_VIEWPORTS != 0 {
+            crate::draw::viewports(list, &[D3D12_VIEWPORT::default()]);
+        }
+        if stale & INHERITED_SCISSORS != 0 {
+            crate::draw::scissors(list, &[RECT::default()]);
+        }
+        if stale & INHERITED_BLEND != 0 {
+            crate::draw::blend_factor(list, Some(&[1.0; 4]));
+        }
+        if stale & INHERITED_STENCIL != 0 {
+            crate::draw::stencil_ref(list, 0);
+        }
+        if stale & INHERITED_DEPTH_BOUNDS != 0 {
+            crate::draw::depth_bounds(list, 0.0, 1.0);
         }
     }
 
@@ -17717,6 +17973,139 @@ mod tests {
         assert!(!s.dirty_targets);
         assert!(!s.topology_set);
         assert_eq!(s.topology, 0);
+    }
+
+    /// A second title recording in the same open host list (a carrier): the
+    /// host list still has its heaps, root signatures, pipeline and root
+    /// arguments, and what was made for it is still held and found, while
+    /// the title's state is as after its reset.
+    #[test]
+    fn segment_boundary_keeps_what_the_host_list_has_and_resets_what_the_title_set() {
+        let mut s = State::default();
+        s.clear();
+        // What the first recording set, and what its binds gave the list.
+        s.pipeline = 0x10;
+        s.heaps = [0x33, 0x44];
+        s.graphics = vec![Root::Table(0x9000), Root::Constants(smallvec::smallvec![1, 2])];
+        s.compute = vec![Root::View(0x7000, 64)];
+        s.vertex[0] = VertexView { address: 0x5000, size: 64, stride: 16 };
+        s.topology = 4;
+        s.topology_set = true;
+        s.host_topology = Some(4);
+        s.pending_replay = false;
+        s.quad_mask = Some(0x55);
+        s.targets = vec![0x800];
+        s.depth = 0x900;
+        s.targets_key = 7;
+        s.targets_set = true;
+        s.target_handles = vec![0x1234];
+        s.host_pipeline = 0x1234;
+        s.host_roots = [0x11, 0x22];
+        s.host_heaps = [0x33, 0x44];
+        s.heap_tables = [(5, 6), (7, 8)];
+        assert!(s.sent.update(false, 3, Arg::Table, 0xabc));
+        s.dynamic.push((0x33, 100, 8));
+        s.byte_views.insert((0x33, [1, 2, 3, 4], 0), 101);
+        s.list_views.insert((0x33, 0xbeef), 102);
+        s.own_cache_list = 5;
+        s.own_table_cache.insert((0xbeef, 0, 1), (0xbeef, 64, 8));
+        s.fed_srv_pad_cache.insert((0x1004, 4, 16), 0x2100);
+        s.kept_list = 5;
+        s.kept_ptrs.insert(0x1234);
+        s.noted_pipelines.insert(0x1234);
+        s.upload_blocks.push(UploadBlock { start: 0x6000, len: 256, copy: None });
+        s.part = 2;
+        s.heap_pass_owed = 9;
+        s.table_slots[0].resize_with(2, SlotTable::default);
+        s.table_slots[0][1].table = 0x9000;
+        s.table_slots[0][1].used = true;
+
+        s.begin_segment(0x20 as This);
+
+        // The title's: as after a reset, with the pipeline its reset names.
+        assert_eq!((s.pipeline, s.heaps), (0x20, [0; 2]));
+        assert!(s.graphics.is_empty() && s.compute.is_empty());
+        assert_eq!(s.vertex[0].address, 0);
+        assert!(!s.topology_set && s.topology == 0);
+        assert!(s.quad_mask.is_none() && s.quad_classed.is_none());
+        assert!(!s.targets_set && s.target_handles.is_empty() && s.targets.is_empty());
+        assert_eq!((s.depth, s.targets_key, s.targets_noted), (0, 0, None));
+        assert!(s.viewports.is_empty() && s.scissors.is_empty());
+        assert_eq!((s.blend, s.stencil, s.depth_bounds), (None, None, None));
+        assert_eq!((s.table_slots[0][1].table, s.table_slots[0][1].used), (0, false));
+        // Replayed before its first draw; the targets the list may still
+        // have are taken off it if the title sets none.
+        assert!(s.pending_replay && s.dirty_targets);
+        // The host list's: untouched, so a bind sends only what differs.
+        assert_eq!((s.host_pipeline, s.host_roots, s.host_heaps), (0x1234, [0x11, 0x22], [0x33, 0x44]));
+        assert_eq!((s.host_topology, s.heap_tables), (Some(4), [(5, 6), (7, 8)]));
+        assert!(!s.sent.update(false, 3, Arg::Table, 0xabc), "the same root argument is not sent again");
+        assert!(s.sent.update(false, 3, Arg::Table, 0xdef), "another is");
+        // Held for the list's commands, and found again by the recording.
+        assert_eq!(s.dynamic, [(0x33, 100, 8)], "not given back while the list may run");
+        assert_eq!(s.byte_views[&(0x33, [1, 2, 3, 4], 0)], 101);
+        assert_eq!(s.list_views[&(0x33, 0xbeef)], 102);
+        assert_eq!((s.own_cache_list, s.own_table_cache[&(0xbeef, 0, 1)]), (5, (0xbeef, 64, 8)));
+        assert_eq!(s.fed_srv_pad_cache[&(0x1004, 4, 16)], 0x2100);
+        assert!(s.kept_list == 5 && s.kept_ptrs.contains(&0x1234) && s.noted_pipelines.contains(&0x1234));
+        assert!(s.in_upload_block(0x6010));
+        assert_eq!((s.part, s.heap_pass_owed), (2, 9), "the heap's pass is owed until the list closes");
+        // Nothing of it is in the way of a reset proper.
+        s.dynamic.clear();
+        s.clear();
+        assert_eq!((s.host_pipeline, s.inherited), (0, 0));
+        assert!(s.byte_views.is_empty() && s.upload_blocks.is_empty() && !s.dirty_targets);
+    }
+
+    /// What a recording set on the host list and the one after it did not:
+    /// put back to a new list's before that one's first draw, once.
+    #[test]
+    fn segment_defaults_are_restored_only_for_what_the_title_left_unset() {
+        const ALL: u8 =
+            INHERITED_VIEWPORTS | INHERITED_SCISSORS | INHERITED_BLEND | INHERITED_STENCIL | INHERITED_DEPTH_BOUNDS;
+        assert_eq!(inherited_from(false, false, false, false, false), 0);
+        assert_eq!(inherited_from(true, true, true, true, true), ALL);
+        // The recording set all of them again: the replay gave the list its own.
+        assert_eq!(stale_defaults(ALL, true, true, true, true, true), 0);
+        // It set none: all go back.
+        assert_eq!(stale_defaults(ALL, false, false, false, false, false), ALL);
+        // Only what was inherited, and only what it left.
+        assert_eq!(stale_defaults(INHERITED_STENCIL | INHERITED_BLEND, false, false, true, false, false), INHERITED_STENCIL);
+        assert_eq!(stale_defaults(0, false, false, false, false, false), 0);
+
+        let mut s = State::default();
+        s.clear();
+        // The first recording of a list inherits nothing.
+        assert_eq!(s.inherited, 0);
+        s.stencil = Some(5);
+        s.blend = Some([0.5; 4]);
+        s.viewports.push(D3D12_VIEWPORT::default());
+        // A draw with one pixel of the quad hidden left an empty scissor
+        // rectangle on the list in place of the title's (none).
+        s.quad_hidden = true;
+        s.pending_replay = false;
+        s.begin_segment(std::ptr::null());
+        assert_eq!(s.inherited, INHERITED_VIEWPORTS | INHERITED_SCISSORS | INHERITED_BLEND | INHERITED_STENCIL);
+        assert!(!s.quad_hidden);
+        // A recording that draws nothing takes none of it off: the one
+        // after it still finds it, with what that one set added.
+        s.depth_bounds = Some([0.0, 0.5]);
+        s.begin_segment(std::ptr::null());
+        assert_eq!(s.inherited, ALL);
+        // The third sets its own stencil reference and viewports: its replay
+        // sends those, and the rest go back to a new list's.
+        s.stencil = Some(1);
+        s.viewports.push(D3D12_VIEWPORT::default());
+        let stale = stale_defaults(
+            std::mem::take(&mut s.inherited),
+            !s.viewports.is_empty(),
+            !s.scissors.is_empty(),
+            s.blend.is_some(),
+            s.stencil.is_some(),
+            s.depth_bounds.is_some(),
+        );
+        assert_eq!(stale, INHERITED_SCISSORS | INHERITED_BLEND | INHERITED_DEPTH_BOUNDS);
+        assert_eq!(s.inherited, 0, "once");
     }
 
     #[test]

@@ -35,6 +35,12 @@
 //! which belong to no thread: one that is parked or ends keeps none of them
 //! from being reset.
 //!
+//! A host list that takes several title recordings (`crate::host::carriers_on`)
+//! is such a carrier with a holder of its own: `crate::host::HostList` keeps
+//! the list and sends it in the host's flights, so it takes only the lease
+//! ([`open_carried`]) and holds it as [`Recorded`] would, until its flight has
+//! landed.
+//!
 //! A carrier's list belongs to its queue's [`Landing`] from before it is sent
 //! until that queue's fence says the card is done with it. Where nothing ever
 //! says so (the sending failed halfway, the device is gone, the landing is
@@ -674,6 +680,63 @@ mod tests {
         }
     }
 
+    /// A host list as a carrier: opened once, two title recordings made in it
+    /// by two threads with no reset or close between them, closed by a third.
+    /// Its allocator is the carriers', kept from every reset until the lease
+    /// goes, which is after the card has run the list.
+    #[test]
+    fn carried_list_takes_segments_from_threads_in_turn_with_one_reset_and_close() {
+        use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+        let b = bench!();
+        let b = &b;
+        let gate = b.gate();
+        let list = b.list();
+        let pooled = b.claim(3);
+        let allocator = Arc::downgrade(&pooled);
+        let lease = std::thread::scope(|s| s.spawn(|| open_carried_on(pooled, &list).unwrap()).join().unwrap());
+        // While it is open no other carrier of the frame records from its
+        // allocator, whichever thread asks.
+        let other = std::thread::scope(|s| s.spawn(|| b.claim(3)).join().unwrap());
+        assert!(!std::ptr::eq(Arc::as_ptr(&other), allocator.as_ptr()));
+        drop(Lease { pooled: other, recording: AtomicBool::new(true) });
+        // Two segments: the second sets nothing the first set again, and
+        // records on with the state the list has.
+        for reference in [1, 2] {
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    // SAFETY: an open list with one writer at a time.
+                    unsafe {
+                        if reference == 1 {
+                            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                            list.OMSetBlendFactor(Some(&[0.5; 4]));
+                        }
+                        list.OMSetStencilRef(reference);
+                    }
+                });
+            });
+        }
+        // SAFETY: the open list, no writer left.
+        std::thread::scope(|s| s.spawn(|| unsafe { list.Close() }.unwrap()).join().unwrap());
+        assert!(allocator.upgrade().unwrap().recording.load(Relaxed), "open: no other list records from it");
+        lease.closed();
+        // Closed: the frame's next carrier may follow on the same allocator.
+        assert!(!allocator.upgrade().unwrap().recording.load(Relaxed));
+        use windows::core::Interface;
+        b.execute(&[Some(list.cast().unwrap())], 1).unwrap();
+        // The frame is over: the other allocator is reset, this one is not.
+        b.end(3);
+        b.assert_leased(&allocator);
+        assert_eq!(b.kept(), 1);
+        gate.open();
+        b.wait(1);
+        // The holder says when its flight has landed, not the fence.
+        b.assert_leased(&allocator);
+        std::thread::scope(|s| s.spawn(move || drop(lease)).join().unwrap());
+        assert_eq!(b.kept(), 2);
+        // SAFETY: plain query.
+        assert!(unsafe { b.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
     /// The leases of the lists there are already: opened on one thread's
     /// allocators, closed on a second, let go on a third after the first ended.
     #[test]
@@ -858,9 +921,9 @@ fn take_from(
     Ok(pooled)
 }
 
-// Nothing opens a carrier yet: merging title lists into one host list needs
-// the host list split first. Until then only the tests do, on a device of
-// their own.
+// The host's lists take the carriers' allocators through [`open_carried`] and
+// keep their own flights. A carrier that owns its list from its opening to
+// its landing is opened by the tests alone so far, on a device of their own.
 #[allow(dead_code)]
 pub(crate) mod carrier {
     use std::mem::ManuallyDrop;
@@ -1114,6 +1177,24 @@ fn carriers_claim(
     claim(&pooled, frame);
     carriers().by_kind[kind].push(pooled.clone());
     Ok(pooled)
+}
+
+/// Opens the closed list `list`, of `kind`, as a carrier's: on one of the
+/// frame's allocators for carriers, which belong to no thread, so the list may
+/// be recorded into by one thread after another and stay open past the
+/// thread that opened it. The lease it holds until its recording is done
+/// with, as [`open`]'s: whoever has the list keeps it until the card has run
+/// what was recorded, and lets one thread at a time record.
+pub(crate) fn open_carried(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<Lease> {
+    let pooled = carriers_claim(&HOME, crate::queue::presented(), kind, || make_allocator(kind))?;
+    open_carried_on(pooled, list)
+}
+
+/// [`open_carried`] on `pooled`, claimed for this list.
+fn open_carried_on(pooled: Arc<Pooled>, list: &ID3D12GraphicsCommandList) -> windows::core::Result<Lease> {
+    // SAFETY: a closed list of ours, onto an allocator of its type that was
+    // claimed for it: no other list is recording on it.
+    record_on(pooled, |allocator| unsafe { list.Reset(allocator, None) }).map(|(lease, ())| lease)
 }
 
 /// Opens the closed list `list`, of `kind`, for recording on one of this

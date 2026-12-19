@@ -4377,6 +4377,14 @@ pub(crate) struct HostList {
     /// A logically closed title recording whose worker left the native list
     /// open. Only the submitter can append commands after that handoff.
     close_state: Mutex<closing::State>,
+    /// The title recordings made in the list since it was opened: one, or
+    /// with [`carriers_on`] those that share it ([`HostList::begin_segment`]).
+    segments: std::sync::atomic::AtomicU32,
+    /// A title recording is being made in the list. D3D12 asks for one
+    /// writer of a list at a time, and the threads that translate a
+    /// carrier's recordings take turns: a second one at once is a fault of
+    /// ours, said before the driver's memory shows it.
+    writing: std::sync::atomic::AtomicBool,
     /// Bitmask of optional mutex-protected fields touched since the last clear
     /// (`DIRTY_*`), so `clear()` and submission scans skip untouched mutexes.
     dirty: std::sync::atomic::AtomicU16,
@@ -4477,6 +4485,111 @@ fn defer_close_requested(value: Option<&str>) -> bool {
     value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
 }
 
+/// Whether the title recordings of one submission may share host lists
+/// (`LARP_CARRIERS=1`; off by default until it is measured and looked at).
+///
+/// The title resets a list for every task of a phase, well over a hundred a
+/// frame, and each was a host list of its own: a native `Reset` and `Close`,
+/// then every heap, root signature, pipeline and root argument set again and
+/// every per-list cache of views filled again. A *carrier* is one open host
+/// list that takes several title recordings one after the other, each a
+/// *segment* of it. Between two segments nothing is recorded: the title's
+/// state is as after its reset, the host list's is what it was
+/// (`crate::draw::State::begin_segment`), so what the title sets again is
+/// found there and not sent.
+///
+/// What keeps that the same on the card:
+/// - Only recordings of one `ExecuteCommandLists` call share a list, next to
+///   each other and in the call's order (`crate::list`'s thin lists place
+///   them when the call arrives): what D3D12 promotes and lets decay is
+///   per call, and the call's order is the order of the commands.
+/// - A recording with a wait for a memory value, a bottom-of-pipe write a
+///   queue may wait for or a wait for earlier work (a setup sync) stays in a
+///   list of its own, as does one the call names twice: their host lists end
+///   fence groups or are run again.
+/// - A list takes a bounded number of recordings and words, so the command
+///   memory one allocator grows to stays what a large title list asks for.
+///
+/// Off where each title list is looked at by itself: a diagnostics build
+/// (captures, pass records, per-list timing), `LARP_GPU_TIMING` (each list
+/// runs alone) and `LARP_D3D12_DRED` (its markers name a list's commands).
+/// `LARP_CARRIERS=0`, or unset, is one host list per title recording.
+pub(crate) fn carriers_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = carriers_requested(std::env::var("LARP_CARRIERS").ok().as_deref());
+        let refused = carriers_refused(late(), dred_on(), cfg!(feature = "diagnostics"));
+        let on = asked && refused.is_none();
+        if asked {
+            tracing::info!(
+                on,
+                refused = refused.unwrap_or("no"),
+                "carriers: the title recordings of a submission share host lists (LARP_CARRIERS=1)"
+            );
+        }
+        on
+    })
+}
+
+fn carriers_requested(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+}
+
+/// Why title recordings do not share host lists here, asked for or not.
+fn carriers_refused(late: bool, dred: bool, diagnostics: bool) -> Option<&'static str> {
+    if diagnostics {
+        Some("a diagnostics build looks at each title list by itself")
+    } else if !late {
+        Some("LARP_GPU_TIMING runs each title list alone")
+    } else if dred {
+        Some("LARP_D3D12_DRED names the commands of each title list")
+    } else {
+        None
+    }
+}
+
+/// What went to the card in how many host lists ([`carriers_on`]).
+mod carried {
+    use super::*;
+
+    /// Since the last line: host lists of the title's sent, the title
+    /// recordings in them, and the most in one.
+    static SENT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    /// A host list with `segments` title recordings goes to the card.
+    pub(super) fn sent(segments: u32) {
+        let segments = u64::from(segments.max(1));
+        SENT[0].fetch_add(1, Ordering::Relaxed);
+        SENT[1].fetch_add(segments, Ordering::Relaxed);
+        SENT[2].fetch_max(segments, Ordering::Relaxed);
+    }
+
+    /// Title recordings a host list, on average.
+    pub(super) fn ratio(lists: u64, segments: u64) -> f64 {
+        segments as f64 / lists.max(1) as f64
+    }
+
+    /// The frame line's: said with carriers on, and with the card's times
+    /// (`LARP_CARD_TIMES`) also without, where it reads one a list.
+    pub(super) fn line(frames: f64) {
+        let [lists, segments, most] = SENT.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
+        let placed = crate::list::carrier_counts();
+        if lists == 0 || !(carriers_on() || crate::cardzones::times()) {
+            return;
+        }
+        let [held, joined, tails, parted, unused] = placed.map(|n| n as f64 / frames);
+        tracing::info!(
+            "carriers a frame: {:.1} title recordings sent in {:.1} host lists ({:.2} a list, the most {most}); \
+             {held:.1} small ones held for their submission, {joined:.1} joined a list begun before them \
+             ({tails:.1} of them one left open by an earlier recording), {parted:.1} parted from it at a wait or \
+             a write, {unused:.1} lists left open closed with nothing after them (LARP_CARRIERS)",
+            segments as f64 / frames,
+            lists as f64 / frames,
+            ratio(lists, segments),
+        );
+    }
+}
+
 // A parked list stays appendable until the submitter has recorded its last
 // maintenance command. Only the native Close crosses threads. The lease and
 // pending count stay with the list until the submitter observes completion.
@@ -4514,6 +4627,19 @@ mod closing {
         #[cfg(debug_assertions)]
         pub(super) fn assert_recording(&self) {
             debug_assert!(matches!(self, Self::Open | Self::Parked));
+        }
+
+        /// A list left open is taken for the title recording after it
+        /// ([`HostList::claim_tail`]): it records again, and is no longer
+        /// one of those left open (`retired`). False, with nothing done, for
+        /// any other: one closed, being closed or never left.
+        pub(super) fn claim(&mut self, retired: impl FnOnce()) -> bool {
+            if !matches!(self, Self::Parked) {
+                return false;
+            }
+            retired();
+            *self = Self::Open;
+            true
         }
 
         // The caller holds the list's state lock across the join and accounting.
@@ -4722,6 +4848,53 @@ mod closing {
                 assert!(matches!(state, State::Closed));
                 assert_eq!((closes.get(), retired), (1, usize::from(defer && eligible)));
             }
+        }
+
+        /// A carrier's open end: left open by the recording translated
+        /// before its submission, taken once by the recording after it, and
+        /// then closed once by that one. Nothing else can take it, and one
+        /// nothing took is closed once by whoever places the submission.
+        #[test]
+        fn open_tail_is_claimed_once_and_only_while_left_open() {
+            use std::cell::Cell;
+            let (closes, parked) = (Cell::new(0), Cell::new(0i32));
+            let close = || closes.set(closes.get() + 1);
+            let left_open = |want: bool| {
+                State::<()>::recorded(|| {}, || {
+                    parked.set(parked.get() + i32::from(want));
+                    want
+                }, close)
+            };
+            let retire = || parked.set(parked.get() - 1);
+            // Left open, then taken: recording again, no native close, and
+            // not counted among the lists left open any more.
+            let mut tail = left_open(true);
+            assert!(matches!(tail, State::Parked));
+            assert!(tail.claim(retire));
+            assert!(matches!(tail, State::Open));
+            assert_eq!((closes.get(), parked.get()), (0, 0));
+            // Once: a second recording finds it recording, not left open.
+            assert!(!tail.claim(|| unreachable!()));
+            // The recording after it ends the list for good.
+            tail = left_open(false);
+            assert!(matches!(tail, State::Closed));
+            assert_eq!(closes.get(), 1);
+            assert!(!tail.claim(|| unreachable!()));
+            tail.finish(|| unreachable!(), |_| unreachable!(), || unreachable!());
+            // Left open and never taken: closed once where the submission is
+            // placed, and counted out once.
+            let mut unused = left_open(true);
+            for _ in 0..2 {
+                unused.finish(close, |_| unreachable!(), retire);
+            }
+            assert!(matches!(unused, State::Closed));
+            assert_eq!((closes.get(), parked.get()), (2, 0));
+            assert!(!unused.claim(|| unreachable!()));
+            // One not eligible (no commands of its own, a write a queue waits
+            // for at its end, the cap reached) was closed by its recording.
+            let mut closed = left_open(false);
+            assert!(!closed.claim(|| unreachable!()));
+            assert_eq!((closes.get(), parked.get()), (3, 0));
         }
 
         #[test]
@@ -11817,6 +11990,8 @@ impl Host {
                 has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
                 pending_barriers: Mutex::default(),
                 close_state: Mutex::new(if open { closing::State::Open } else { closing::State::Closed }),
+                segments: std::sync::atomic::AtomicU32::new(u32::from(open)),
+                writing: std::sync::atomic::AtomicBool::new(open),
                 dirty: std::sync::atomic::AtomicU16::new(0),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
@@ -15594,6 +15769,7 @@ impl Host {
                 // leave are the textures' from here.
                 list.layouts_submitted();
                 lists.push(Some((*list.list).clone()));
+                carried::sent(list.segments());
             }
             if send_title_list && can_append_prelude(unique && fold_barriers, write_mark, separate) && list.pending_close() {
                 title_tail = Some(*list);
@@ -16506,6 +16682,117 @@ impl HostList {
         *self.close_state() = state;
     }
 
+    /// [`HostList::close_title`] of a title recording that was translated
+    /// before its submission came ([`carriers_on`]): what a close records is
+    /// recorded, and with `whole` (nothing of the recording went into
+    /// another host list, and it holds no wait) the list is left open, for
+    /// the recordings that follow it in its submission to go on in
+    /// ([`HostList::claim_tail`]). Whoever places the submission closes it
+    /// if none does ([`HostList::seal_tail`]).
+    pub(crate) fn close_tail(&self, whole: bool) {
+        let state = closing::State::recorded(
+            || self.prepare_close(),
+            || whole && self.try_park_tail() || self.try_park(),
+            || self.close_native(),
+        );
+        *self.close_state() = state;
+    }
+
+    /// As [`HostList::try_park`], for a carrier's open end: within the same
+    /// number of lists left open.
+    fn try_park_tail(&self) -> bool {
+        carriers_on()
+            && self.can_carry()
+            && PENDING_CLOSES
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < MOST_PENDING_CLOSES).then_some(n + 1))
+                .is_ok()
+    }
+
+    /// Whether another title recording may follow in this list: it has
+    /// commands of its own (one with none is not sent, and one with barriers
+    /// alone gives them to the submission's prelude), it ends no fence group
+    /// ([`HostList::end_at_write`]) and no submission has taken it.
+    fn can_carry(&self) -> bool {
+        self.gpu_work.load(Ordering::Relaxed) >= GPU_COMMANDS
+            && self.repeat.load(Ordering::Relaxed) == 0
+            && !self.released()
+            && !self.ends_at_write()
+    }
+
+    /// Whether the list was left open for the recordings after it
+    /// ([`HostList::close_tail`]) and can still take one.
+    pub(crate) fn tail_open(&self) -> bool {
+        self.can_carry() && self.pending_close()
+    }
+
+    /// Takes the list left open ([`HostList::close_tail`]) for the title
+    /// recording that follows it in its submission: it is open as it was,
+    /// with no native call. False, and nothing done, if it is not open any
+    /// more or may not be followed.
+    pub(crate) fn claim_tail(&self) -> bool {
+        // (Not under the state's lock: it asks the list's steps.)
+        if !self.can_carry() {
+            return false;
+        }
+        self.close_state().claim(|| {
+            PENDING_CLOSES.fetch_sub(1, Ordering::Relaxed);
+        })
+    }
+
+    /// A title recording begins in the open list behind another one
+    /// ([`carriers_on`]): no native `Reset`, and nothing the list holds for
+    /// its commands goes: its number ([`HostList::id`]), its steps, its
+    /// scratch memory and its barriers still to come are the carrier's, as
+    /// the native state is.
+    pub(crate) fn begin_segment(&self) {
+        if self.writing.swap(true, Ordering::Acquire) {
+            fail(format_args!("two title recordings were being made in one host command list at once"));
+        }
+        #[cfg(debug_assertions)]
+        debug_assert!(matches!(*self.close_state(), closing::State::Open));
+        self.segments.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The title recording in the list is at its end and another follows in
+    /// the same list ([`carriers_on`]): what the title's close records is
+    /// recorded here, in its place (the barriers still to come, the title's
+    /// queries, the budget's notes, the fills held for the close, the
+    /// layer's textures back at rest), and the list stays open: no native
+    /// `Close`.
+    pub(crate) fn end_segment(&self) {
+        self.prepare_close();
+        // The next recording's first clamp zeroes the budget again, as in a
+        // list of its own: each title list has the whole of it.
+        self.deferred().budget_zeroed = false;
+    }
+
+    /// Whether a title recording may go on behind the one that just ended
+    /// ([`HostList::end_segment`]): the list is still open and ends no fence
+    /// group.
+    pub(crate) fn carries_on(&self) -> bool {
+        matches!(*self.close_state(), closing::State::Open)
+            && self.repeat.load(Ordering::Relaxed) == 0
+            && !self.released()
+            && !self.ends_at_write()
+    }
+
+    /// Closes a list left open ([`HostList::close_tail`]) that no recording
+    /// followed in, before its submission takes it. Not with
+    /// `LARP_DEFER_CLOSE`, which keeps lists open for the submission itself.
+    /// Whether it was open.
+    pub(crate) fn seal_tail(&self) -> bool {
+        if defer_close() || !self.pending_close() {
+            return false;
+        }
+        self.finish_pending_close();
+        true
+    }
+
+    /// The title recordings made in the list since it was opened.
+    pub(crate) fn segments(&self) -> u32 {
+        self.segments.load(Ordering::Relaxed)
+    }
+
     fn try_park(&self) -> bool {
         let can_park = defer_close() && self.gpu_work.load(Ordering::Relaxed) >= GPU_COMMANDS && late() && !dred_on();
         #[cfg(feature = "diagnostics")]
@@ -16574,6 +16861,7 @@ impl HostList {
         self.deferred().at_close.run(true);
         // After everything else the list records.
         self.own_back();
+        self.writing.store(false, Ordering::Release);
     }
 
     fn close_native(&self) {
@@ -16645,6 +16933,8 @@ impl HostList {
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
             fail_hr(e.code(), format_args!("a host command list did not reset ({e})"));
         }
+        self.segments.store(1, Ordering::Relaxed);
+        self.writing.store(true, Ordering::Release);
     }
 
     /// Once the list's last submission finished, with the list closed: what
@@ -16676,7 +16966,16 @@ impl HostList {
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         leases[side] = None;
         let kind = if self.compute { crate::allocators::COMPUTE } else { crate::allocators::DIRECT };
-        let lease = crate::submitzones::host(|| crate::allocators::open(kind, list))?;
+        // A carrier is recorded by one thread after another and may stay
+        // open past its first: its allocator is one of the carriers', which
+        // belong to no thread.
+        let lease = crate::submitzones::host(|| {
+            if side == LEASE_LIST && carriers_on() {
+                crate::allocators::open_carried(kind, list)
+            } else {
+                crate::allocators::open(kind, list)
+            }
+        })?;
         leases[side] = Some(lease);
         drop(leases);
         if side == LEASE_LIST {
@@ -16708,6 +17007,8 @@ impl HostList {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
+        self.segments.store(0, Ordering::Relaxed);
+        self.writing.store(false, Ordering::Relaxed);
         let dirty = self.dirty.swap(0, Ordering::Relaxed);
         if dirty & DIRTY_SYNCED_TWIN != 0 {
             self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -19982,6 +20283,7 @@ impl Meter {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
         });
         closing::line(frames);
+        carried::line(frames);
         let prep = PREPARING.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
         let back = COPY_BACK.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
         if thresh != 0 {
@@ -24496,6 +24798,71 @@ mod removal_report_tests {
         assert!(matches!(*list.close_state(), closing::State::Open));
         list.close();
         list.release();
+    }
+
+    /// `LARP_CARRIERS` is off unless asked for, and off however it is asked
+    /// wherever each title list is looked at by itself.
+    #[test]
+    fn carriers_are_opt_in_and_refused_where_lists_are_looked_at_singly() {
+        for (value, asked) in [
+            (None, false), (Some("0"), false), (Some("off"), false), (Some(""), false), (Some("2"), false),
+            (Some("1"), true), (Some(" ON "), true), (Some("true"), true), (Some("yes"), true),
+        ] {
+            assert_eq!(carriers_requested(value), asked, "{value:?}");
+        }
+        // (late, LARP_D3D12_DRED markers, a diagnostics build)
+        assert_eq!(carriers_refused(true, false, false), None);
+        for (late, dred, diagnostics) in [
+            (false, false, false), (true, true, false), (true, false, true), (false, true, true),
+        ] {
+            assert!(carriers_refused(late, dred, diagnostics).is_some(), "{late} {dred} {diagnostics}");
+        }
+        // A diagnostics build covers its captures and pass records, which
+        // exist nowhere else; this build is one or it is not.
+        assert_eq!(
+            carriers_refused(true, false, cfg!(feature = "diagnostics")).is_some(),
+            cfg!(feature = "diagnostics")
+        );
+        // Not asked for here: one host list per title recording.
+        if std::env::var_os("LARP_CARRIERS").is_none() {
+            assert!(!carriers_on());
+        }
+    }
+
+    #[test]
+    fn carrier_ratio_is_title_recordings_per_host_list() {
+        assert_eq!(carried::ratio(177, 177), 1.0);
+        assert_eq!(carried::ratio(48, 177), 177.0 / 48.0);
+        assert_eq!(carried::ratio(0, 0), 0.0);
+    }
+
+    /// A host list as a carrier: a second title recording goes on in it with
+    /// no native reset, keeps its number and what it holds, and gets the
+    /// whole indirect budget again.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an isolated D3D12 device"]
+    fn a_segment_goes_on_in_an_open_list_and_keeps_what_the_list_holds() {
+        let list = host().unwrap().new_list().unwrap();
+        let id = list.id();
+        list.note_gpu_work();
+        list.bump_indirect_epoch();
+        let epoch = list.indirect_epoch();
+        list.deferred().budget_zeroed = true;
+        // Not left open by a title close: nothing to take.
+        assert!(!list.tail_open() && !list.claim_tail());
+        // The recording ends and another follows: still open.
+        list.end_segment();
+        assert!(matches!(*list.close_state(), closing::State::Open));
+        assert!(list.carries_on() && !list.deferred().budget_zeroed);
+        list.begin_segment();
+        assert_eq!((list.id(), list.indirect_epoch(), list.segments()), (id, epoch, 2));
+        assert!(list.has_gpu_work());
+        // The last recording closes it, as a title close does.
+        list.close_title();
+        assert!(!list.carries_on() && !list.claim_tail());
+        list.release();
+        assert_eq!(list.segments(), 0);
     }
 
     #[test]
