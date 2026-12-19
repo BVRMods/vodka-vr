@@ -535,6 +535,45 @@ pub(crate) enum N {
     RootViewsSame,
     RootConstants,
     RootConstantsSame,
+    /// Binds of draws and of dispatches, the dispatches of them with the
+    /// pipeline of the dispatch before on their host list, and the stages of
+    /// each that read their tables through lists. These and the counts below
+    /// are taken only with the card's time (`crate::draw`'s
+    /// `State::count_bind`).
+    BindsGraphics,
+    BindsCompute,
+    ComputeRepeat,
+    ListStagesGraphics,
+    ListStagesCompute,
+    /// Of the lists built of transient tables ([`N::BuiltTransient`]), those
+    /// for a dispatch, the entries of all, and those of the dispatches'.
+    TransientBuiltCompute,
+    TransientEntries,
+    TransientEntriesCompute,
+    /// Those entries by who reads them: the stage the list was built for,
+    /// only another stage of its pipeline, or neither.
+    DemandStage,
+    DemandPipeline,
+    Unread,
+    /// The unread ones by how the build found their words: carried from the
+    /// list before, else the place of constants, a single slot of the list's
+    /// own, a staged view's slot or the null slot, the place of their bytes.
+    UnreadCarried,
+    UnreadConstants,
+    UnreadSingles,
+    UnreadStaged,
+    UnreadBytes,
+    /// The unread ones again, of tables a stage of the pipeline also reaches
+    /// at a place its code computes: it may read any of them.
+    UnreadComputed,
+    /// Compute stages whose promoted arguments were found in the cache of
+    /// them or not, of the latter those it has for the same tables from
+    /// before an epoch moved, and stages it does not take for their promoted
+    /// unordered access views alone.
+    StagesFoundCompute,
+    StagesMissedCompute,
+    StagesEpochMissed,
+    StagesIneligibleUav,
     /// Draws and dispatches dropped for a table nothing described.
     Dropped,
     /// Fills whose layout has +10 or +12 set.
@@ -622,7 +661,7 @@ fn text(v: &[f64; COUNTS]) -> String {
          chunk; {:.1} draws or dispatches dropped for a table nothing described; {:.1} fills whose layout has +10 or +12 \
          set; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
          from it, {:.0} of those lists in its place (no word changed); root arguments at a bind, sent and not sent as \
-         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}",
+         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}{}",
         at(N::Fills),
         at(N::BuiltTransient),
         at(N::BuiltPersistent),
@@ -649,7 +688,44 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::RootViewsSame),
         at(N::RootConstants),
         at(N::RootConstantsSame),
+        bind_text(v),
         carry_check_text(v),
+    )
+}
+
+/// The counts of binds and of who reads what a transient table's list holds,
+/// for [`text`].
+fn bind_text(v: &[f64; COUNTS]) -> String {
+    let at = |n: N| v[n as usize];
+    format!(
+        "; binds: {:.0} of draws with {:.0} stages that read tables through lists, {:.0} of dispatches with {:.0} such \
+         stages, {:.0} of them with the pipeline of the dispatch before on their list; lists built of transient tables: \
+         {:.0} for dispatches, {:.0} entries in all and {:.0} in those for dispatches; of all these entries {:.0} read by \
+         the stage the list was built for, {:.0} only by another stage of its pipeline, {:.0} by neither; of the unread ones \
+         {:.0} carried, {:.0} constants, {:.0} at single slots, {:.0} staged or null, {:.0} named by their bytes' place, and \
+         {:.0} in tables a stage also reaches at a computed place; promoted arguments of compute stages: {:.0} found, \
+         {:.0} missed ({:.0} of them for an epoch that moved alone), {:.0} not kept for their unordered access views alone",
+        at(N::BindsGraphics),
+        at(N::ListStagesGraphics),
+        at(N::BindsCompute),
+        at(N::ListStagesCompute),
+        at(N::ComputeRepeat),
+        at(N::TransientBuiltCompute),
+        at(N::TransientEntries),
+        at(N::TransientEntriesCompute),
+        at(N::DemandStage),
+        at(N::DemandPipeline),
+        at(N::Unread),
+        at(N::UnreadCarried),
+        at(N::UnreadConstants),
+        at(N::UnreadSingles),
+        at(N::UnreadStaged),
+        at(N::UnreadBytes),
+        at(N::UnreadComputed),
+        at(N::StagesFoundCompute),
+        at(N::StagesMissedCompute),
+        at(N::StagesEpochMissed),
+        at(N::StagesIneligibleUav),
     )
 }
 
@@ -682,4 +758,19 @@ pub(crate) fn report(frames: f64) {
         "descriptor tables from the title's fills (LARP_CARD_TIMES), per frame over {frames:.0} frames: {}",
         text(&since(&SEEN, frames))
     );
+}
+
+#[cfg(test)]
+mod count_tests {
+    use super::*;
+
+    #[test]
+    fn the_report_says_every_count_once() {
+        // No value is part of another, nor of a word of the text.
+        let v: [f64; COUNTS] = std::array::from_fn(|i| (7_000_000 + i) as f64);
+        let said = text(&v);
+        for value in v {
+            assert_eq!(said.matches(&format!("{value:.0}")).count(), 1, "count {}", value - 7e6);
+        }
+    }
 }

@@ -698,6 +698,9 @@ pub(crate) struct State {
     persistent: crate::host::FastMap<u32, Box<Built>>,
     /// Recycled persistent tables, bounded by count and retained bytes.
     built_pool: BuiltPool,
+    /// What a run that takes the card's time counts of its binds
+    /// ([`State::count_bind`]). Other runs do not touch it.
+    counted: CountedBinds,
     /// What stands in a list's place while [`State::stand`] has it: a list
     /// is taken out and put back by its pointer, at every bind of a table.
     lent: Option<Box<Built>>,
@@ -2317,6 +2320,27 @@ impl PromotedStageCache {
         None
     }
 
+    /// After a [`Self::lookup`] that found nothing: whether it has the stage's
+    /// arguments for these very tables, from before an epoch moved.
+    fn missed_for_epoch(
+        &self,
+        stage_ptr: usize,
+        pso_raw: usize,
+        compute: bool,
+        roots: &[Root],
+        table_slots: &[SlotTable],
+    ) -> bool {
+        self.sets.as_ref().is_some_and(|sets| {
+            sets[promoted_stage_set(stage_ptr)].ways.iter().any(|entry| {
+                entry.generation != 0
+                    && entry.stage_ptr == stage_ptr
+                    && entry.pso_raw == pso_raw
+                    && entry.compute == compute
+                    && entry.matches_tables(roots, table_slots, self.transient_fill_gen)
+            })
+        })
+    }
+
     #[inline]
     fn entry(&self, set_idx: usize, way_idx: usize) -> &PromotedStageEntry {
         &self.sets.as_ref().expect("lookup hit guarantees sets")[set_idx].ways[way_idx]
@@ -3021,6 +3045,109 @@ impl Reads<'_> {
             slot_bits.get(idx).is_some_and(|w| w & bit != 0)
                 && (self.bits.get(idx).is_some_and(|w| w & bit != 0) || self.picks.contains(&k))
         })
+    }
+}
+
+/// What the counts of a run that takes the card's time know of the binds
+/// ([`State::count_bind`]).
+#[derive(Default)]
+struct CountedBinds {
+    /// The bind being made is a dispatch's.
+    compute: bool,
+    /// The host list and the pipeline of the last dispatch bound.
+    last_compute: (u64, usize),
+    /// What the bound pipeline's stages read of each table.
+    tables: Vec<PipelineReads>,
+}
+
+impl CountedBinds {
+    /// A bind on host list `list`: whether it is a dispatch's with the
+    /// pipeline of the dispatch before there, whatever was drawn between.
+    fn bound(&mut self, list: u64, pso: usize, compute: bool) -> bool {
+        self.compute = compute;
+        compute && std::mem::replace(&mut self.last_compute, (list, pso)) == (list, pso)
+    }
+
+    fn table(&mut self, slot: u8) -> &mut PipelineReads {
+        let i = self.tables.iter().position(|t| t.slot == slot).unwrap_or_else(|| {
+            self.tables.push(PipelineReads { slot, ..Default::default() });
+            self.tables.len() - 1
+        });
+        &mut self.tables[i]
+    }
+}
+
+/// The entries all stages of a pipeline read of the table at a root
+/// parameter, as [`Reads`] has them for one stage.
+#[derive(Default)]
+struct PipelineReads {
+    slot: u8,
+    bits: smallvec::SmallVec<[u64; 4]>,
+    /// A stage also reaches the table at a place its code computes. (Not said
+    /// of a replacement, whose tables are all marked so: `TablePlan::every_slot`.)
+    computed: bool,
+}
+
+impl PipelineReads {
+    fn add(&mut self, word: usize, bits: u64) {
+        if self.bits.len() <= word {
+            self.bits.resize(word + 1, 0);
+        }
+        self.bits[word] |= bits;
+    }
+
+    fn has(&self, k: u32) -> bool {
+        self.bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0)
+    }
+}
+
+/// Who reads the entries of a list just built, and how the build found the
+/// words of those nobody reads (`crate::tablefill::N::DemandStage` and on).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Demand {
+    stage: u64,
+    pipeline: u64,
+    unread: u64,
+    carried: u64,
+    constants: u64,
+    singles: u64,
+    staged: u64,
+    bytes: u64,
+    computed: u64,
+}
+
+impl Demand {
+    /// Of `built`, built for a stage that reads `reads` of it, from the list
+    /// before if `from_before`. `pipeline`: what all stages read.
+    fn of(built: &Built, from_before: bool, reads: Reads<'_>, pipeline: Option<&PipelineReads>) -> Self {
+        let mut d = Self::default();
+        let mut next_bytes = 0;
+        for &e in &built.entries {
+            let k = e & crate::tablefill::INDEX;
+            // (`bytes` is in the entries' order.)
+            let bytes = built.bytes.get(next_bytes) == Some(&k);
+            next_bytes += usize::from(bytes);
+            if reads.has(k) {
+                d.stage += 1;
+                continue;
+            }
+            if pipeline.is_some_and(|p| p.has(k)) {
+                d.pipeline += 1;
+                continue;
+            }
+            d.unread += 1;
+            d.computed += u64::from(pipeline.is_some_and(|p| p.computed));
+            let found = built.found.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+            let how = match Own::of(e) {
+                _ if from_before && !found => &mut d.carried,
+                _ if bytes => &mut d.bytes,
+                Own::Place => &mut d.constants,
+                Own::View | Own::Refused => &mut d.singles,
+                Own::None | Own::Deferred => &mut d.staged,
+            };
+            *how += 1;
+        }
+        d
     }
 }
 
@@ -5961,6 +6088,7 @@ impl State {
             persistent_fast,
             persistent,
             built_pool,
+            counted,
             lent,
             singles,
             list_views,
@@ -6075,6 +6203,7 @@ impl State {
             built_pool.recycle(built);
         }
         persistent.reuse();
+        counted.last_compute = (0, 0);
         if let Some(built) = lent.as_mut() {
             built.reuse();
         }
@@ -7219,6 +7348,11 @@ impl State {
         list.flush_pending_barriers();
         let list_id = list.id();
         self.begin_raw_list(list_id);
+        // Every count of the bind below is behind this.
+        let counting = crate::cardzones::times();
+        if counting {
+            self.count_bind(list_id, p, compute);
+        }
         let epochs = || (list_id, list.indirect_epoch(), list.texture_writes(), list.rt_write_epoch());
         let sent_epochs = epochs();
         self.sent.visited = 0;
@@ -7425,6 +7559,10 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
+                if counting {
+                    use crate::tablefill::{N, add};
+                    add(if compute { N::ListStagesCompute } else { N::ListStagesGraphics }, 1);
+                }
                 self.table_lists(list, t, plan, compute, list_ctx, &mut made)
             } else {
                 #[cfg(feature = "diagnostics")]
@@ -7474,11 +7612,14 @@ impl State {
                 + stage.promoted_table_srvs.len()
                 + usize::from(stage.promoted_bundle.is_some())
                 + stage.promoted_cbvs.len();
-            let stage_cache_eligible = promoted_cache_on
-                && promoted_read_only
+            let eligible_but_for_uavs = promoted_cache_on
                 && promoted_total_args > 0
                 && promoted_total_args <= PROMOTED_STAGE_MAX_ARGS
                 && (!has_promoted_views || list_ctx.is_some());
+            let stage_cache_eligible = eligible_but_for_uavs && promoted_read_only;
+            if counting && compute && eligible_but_for_uavs && !promoted_read_only {
+                crate::tablefill::add(crate::tablefill::N::StagesIneligibleUav, 1);
+            }
             let stage_ptr = std::ptr::from_ref(stage) as usize;
             let mut promoted_srv_shifts = 0u32;
             let mut cached_promoted_slot: Option<(usize, usize)> = None;
@@ -7518,6 +7659,18 @@ impl State {
                     )
                 {
                     pending_cache = Some(PendingStage::new(epoch, tables, table_count));
+                }
+                if counting && compute {
+                    use crate::tablefill::{N, add};
+                    if cached_promoted_slot.is_some() {
+                        add(N::StagesFoundCompute, 1);
+                    } else {
+                        add(N::StagesMissedCompute, 1);
+                        let epoch = self.promoted_stage_cache.missed_for_epoch(
+                            stage_ptr, pso_raw, compute, roots, table_slots,
+                        );
+                        add(N::StagesEpochMissed, u64::from(epoch));
+                    }
                 }
             }
             if cached_promoted_slot.is_none() {
@@ -11371,6 +11524,70 @@ impl State {
         handle
     }
 
+    /// The entry of its table a view picked by a root constant is at.
+    #[inline]
+    fn picked(&self, compute: bool, index: &larp_shader::resource::RootIndexedView) -> u32 {
+        let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
+        // The shader adds i32 byte offsets and shifts by 5.
+        index.byte_offset.wrapping_add(constant << index.shift) / 32
+    }
+
+    /// Counts a bind of `p`, and keeps what its stages read of their tables
+    /// for [`State::count_transient`]. Only in a run that takes the card's
+    /// time (`crate::cardzones::times`), as that.
+    #[cold]
+    #[inline(never)]
+    fn count_bind(&mut self, list: u64, p: &HostPipeline, compute: bool) {
+        use crate::tablefill::{N, add};
+        add(if compute { N::BindsCompute } else { N::BindsGraphics }, 1);
+        let mut counted = std::mem::take(&mut self.counted);
+        add(N::ComputeRepeat, u64::from(counted.bound(list, p.pso.as_raw() as usize, compute)));
+        counted.tables.clear();
+        for stage in p.stages.iter().filter(|s| s.plan.lists) {
+            for plan in &stage.plan.tables {
+                let reads = counted.table(plan.slot);
+                reads.computed |= plan.every_slot && !stage.translated().replaced;
+                for (word, &bits) in plan.named_bits.iter().enumerate() {
+                    reads.add(word, bits);
+                }
+                let picks = plan.indexed.iter().map(|index| self.picked(compute, index));
+                for k in picks.chain(plan.halves.iter().copied()).filter(|&k| k < LIST_MOST) {
+                    reads.add(k as usize / 64, 1 << (k % 64));
+                }
+            }
+        }
+        self.counted = counted;
+    }
+
+    /// Counts a list just built of the transient table at root parameter
+    /// `slot`, by who reads its entries ([`Demand`]).
+    #[cold]
+    #[inline(never)]
+    fn count_transient(&self, slot: u8, built: &Built, from_before: bool, reads: Reads<'_>) {
+        use crate::tablefill::{N, add};
+        let entries = built.entries.len() as u64;
+        add(N::TransientEntries, entries);
+        if self.counted.compute {
+            add(N::TransientBuiltCompute, 1);
+            add(N::TransientEntriesCompute, entries);
+        }
+        let pipeline = self.counted.tables.iter().find(|t| t.slot == slot);
+        let d = Demand::of(built, from_before, reads, pipeline);
+        for (n, by) in [
+            (N::DemandStage, d.stage),
+            (N::DemandPipeline, d.pipeline),
+            (N::Unread, d.unread),
+            (N::UnreadCarried, d.carried),
+            (N::UnreadConstants, d.constants),
+            (N::UnreadSingles, d.singles),
+            (N::UnreadStaged, d.staged),
+            (N::UnreadBytes, d.bytes),
+            (N::UnreadComputed, d.computed),
+        ] {
+            add(n, by);
+        }
+    }
+
     #[inline]
     fn with_table_scratch<T>(&mut self, bind: impl FnOnce(&mut Self, &mut TableScratch) -> T) -> T {
         let mut scratch = self.scratch.tables.take().unwrap_or_default();
@@ -11477,11 +11694,7 @@ impl State {
                 &table_plan.halves
             } else {
                 selected.clear();
-                selected.extend(table_plan.indexed.iter().map(|index| {
-                    let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
-                    // The shader adds i32 byte offsets and shifts by 5.
-                    index.byte_offset.wrapping_add(constant << index.shift) / 32
-                }));
+                selected.extend(table_plan.indexed.iter().map(|index| self.picked(compute, index)));
                 selected.extend_from_slice(&table_plan.halves);
                 selected.sort_unstable();
                 selected.dedup();
@@ -11556,7 +11769,7 @@ impl State {
                 stood = self.try_stand(&mut built, |state, built| {
                     state.stand(
                         list, host, heap, heap_key, staged_here, (table, first, described), now, reads,
-                        built, snapshot, &table_plan.half_dwords,
+                        built, snapshot, &table_plan.half_dwords, slot,
                     )
                 });
                 rebuilt.insert(built)
@@ -11852,6 +12065,7 @@ impl State {
         built: &mut Built,
         snapshot: &mut TableSnapshot,
         halves: &[u32],
+        slot: u8,
     ) -> Option<()> {
         use crate::tablefill::{self, N};
         let in_heap = view_records_in(heap, table);
@@ -12065,6 +12279,9 @@ impl State {
             tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
             tablefill::add(N::Entries, built.entries.len() as u64);
             tablefill::add(N::Bytes, built.bytes.len() as u64);
+            if crate::cardzones::times() && matches!(described, Described::Transient(_)) {
+                self.count_transient(slot, built, from_before, reads);
+            }
             if !from_before {
                 return Some(());
             }
@@ -15881,6 +16098,86 @@ mod tests {
             // With no pixel enabled there is nothing to hide.
             assert_eq!(skip_masked_draw(class, || QuadVariant::Unavailable, || false), pixels == 0);
         }
+    }
+
+    #[test]
+    fn a_built_lists_entries_are_counted_once_by_who_reads_them() {
+        let own = |k: u32, own: Own| k | (own as u32) << OWN_SHIFT;
+        let mut built = Built {
+            entries: vec![
+                own(0, Own::None), own(1, Own::View), own(2, Own::Place), own(3, Own::Place),
+                own(4, Own::View), own(5, Own::Refused), own(6, Own::None), own(7, Own::Deferred),
+                own(64, Own::Place), own(65, Own::None),
+            ],
+            bytes: vec![3, 64],
+            ..Default::default()
+        };
+        let named: Vec<_> = (0..2).map(|_| Some(ResourceType::Srv)).collect();
+        // The stage names 0 and 1, and picks 65. Another stage reads 1 and 4.
+        let reads = Reads { named: &named, bits: &[0b11], picks: &[65], slot_bits: None };
+        let mut counted = CountedBinds::default();
+        counted.table(9).add(0, u64::MAX);
+        counted.table(3).add(0, 0b11);
+        counted.table(3).add(1, 1 << 1);
+        counted.table(3).add(0, 0b1_0010);
+        assert_eq!(counted.tables.len(), 2);
+        let union = |counted: &CountedBinds| Demand::of(&built, false, reads, counted.tables.iter().find(|t| t.slot == 3));
+        let fresh = Demand {
+            stage: 3, pipeline: 1, unread: 6, constants: 1, singles: 1, staged: 2, bytes: 2, ..Default::default()
+        };
+        assert_eq!(union(&counted), fresh);
+        counted.table(3).computed = true;
+        let computed = union(&counted);
+        assert_eq!(computed, Demand { computed: 6, ..fresh });
+
+        // From the list before, only what the build found anew (3 and 6) has
+        // a way it was found.
+        built.found = vec![1 << 3 | 1 << 6, 0];
+        let carried = Demand::of(&built, true, reads, None);
+        assert_eq!(carried, Demand { stage: 3, unread: 7, carried: 5, staged: 1, bytes: 1, ..Default::default() });
+        built.found.clear();
+        assert_eq!(Demand::of(&built, true, reads, None).carried, 7);
+        for d in [carried, computed] {
+            assert_eq!(d.stage + d.pipeline + d.unread, built.entries.len() as u64);
+            assert_eq!(d.carried + d.constants + d.singles + d.staged + d.bytes, d.unread);
+        }
+    }
+
+    #[test]
+    fn a_repeated_dispatch_is_one_with_the_pipeline_of_the_dispatch_before_on_its_list() {
+        let mut counted = CountedBinds::default();
+        let mut bind = |list, pso, compute| counted.bound(list, pso, compute);
+        assert!(!bind(1, 10, true));
+        assert!(bind(1, 10, true));
+        assert!(!bind(1, 10, false), "a draw");
+        assert!(bind(1, 10, true), "draws between do not count");
+        assert!(!bind(1, 11, true));
+        assert!(!bind(2, 11, true), "another list");
+        assert!(bind(2, 11, true));
+    }
+
+    #[test]
+    fn a_stage_missed_for_an_epoch_has_its_arguments_for_the_same_tables() {
+        let mut cache = PromotedStageCache::default();
+        let missed = |cache: &PromotedStageCache, stage, pso, compute, roots: &[Root], slots: &[SlotTable]| {
+            cache.missed_for_epoch(stage, pso, compute, roots, slots)
+        };
+        let slots = [SlotTable { table: 0x1000, described: Described::Transient(8), ..Default::default() }];
+        let roots = [Root::Table(0x1000)];
+        assert!(!missed(&cache, 5, 6, true, &roots, &slots), "nothing kept");
+        let epoch = cache.begin_stage(PromotedStageEpoch { list_id: 1, ..Default::default() });
+        let (tables, n) = snapshot_promoted_slots(&[0], &roots, &slots, cache.transient_fill_gen).unwrap();
+        let pending = PendingStage::new(epoch, tables, n);
+        assert!(cache.finish(&pending, 0, 5, 6, true, epoch.texture_writes, epoch.stage_moved));
+        assert!(cache.lookup(5, 6, true, &roots, &slots).is_some());
+        cache.begin_stage(PromotedStageEpoch { list_id: 1, refresh_epoch: 1, ..Default::default() });
+        assert!(cache.lookup(5, 6, true, &roots, &slots).is_none());
+        assert!(missed(&cache, 5, 6, true, &roots, &slots));
+        assert!(!missed(&cache, 5, 7, true, &roots, &slots), "another pipeline");
+        assert!(!missed(&cache, 5, 6, false, &roots, &slots), "a draw's");
+        // A fill since: the tables are others too, so not the epoch alone.
+        cache.transient_fill_gen += 1;
+        assert!(!missed(&cache, 5, 6, true, &roots, &slots));
     }
 
     #[test]
