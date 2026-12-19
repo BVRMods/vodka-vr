@@ -308,11 +308,56 @@ const SRV_SITES: usize = 6;
 const SRV_REPEATS: usize = SRV_SITES;
 /// A view not made: the slot that shows it was found ([`HostViewKey`]).
 const SRV_REUSED: usize = SRV_SITES + 1;
+/// A view made of what a slot showed in the frame before ([`srv_seen`]).
+const SRV_REPEATS_PREV: usize = SRV_SITES + 2;
 
 /// Since the last frame line, with the card's time by what ran
 /// (`LARP_CARD_TIMES`): the views made by [`SrvSite`], then
-/// [`SRV_REPEATS`] and [`SRV_REUSED`].
-static SRV_COUNTS: [AtomicU64; SRV_SITES + 2] = [const { AtomicU64::new(0) }; SRV_SITES + 2];
+/// [`SRV_REPEATS`], [`SRV_REUSED`] and [`SRV_REPEATS_PREV`].
+static SRV_COUNTS: [AtomicU64; SRV_SITES + 3] = [const { AtomicU64::new(0) }; SRV_SITES + 3];
+
+/// What the views made lately showed, for [`SRV_REPEATS_PREV`]: by
+/// [`HostViewKey`], the frame a view of it was last made in and whether one
+/// was made in the frame before that. In parts, so the recording threads
+/// seldom meet. Only with the card's time asked for.
+type SrvSeen = std::sync::Mutex<crate::host::FastMap<HostViewKey, (u64, bool)>>;
+static SRV_SEEN: std::sync::LazyLock<[SrvSeen; 16]> = std::sync::LazyLock::new(Default::default);
+
+/// A part of [`SRV_SEEN`] forgets what was not shown in this frame or the
+/// one before once it holds this many keys.
+const SRV_SEEN_MOST: usize = 4096;
+
+/// A view of `key` was made in frame `frame`: whether one was made in the
+/// frame before too, by `seen`'s account, which is brought up to date. A
+/// second view of it in one frame says the same as the first.
+fn seen_before(seen: &mut crate::host::FastMap<HostViewKey, (u64, bool)>, key: HostViewKey, frame: u64) -> bool {
+    if seen.len() >= SRV_SEEN_MOST {
+        seen.retain(|_, at| at.0 + 1 >= frame);
+    }
+    let at = seen.entry(key).or_insert((frame, false));
+    if at.0 != frame {
+        *at = (frame, at.0 + 1 == frame);
+    }
+    at.1
+}
+
+/// With the card's time asked for: a view of `key` was made now. Counted
+/// ([`SRV_REPEATS_PREV`]) if a slot showed the same in the frame before:
+/// a view a slot kept across frames would not have had to make. (By the
+/// addresses in the key: one freed and given out again in between counts
+/// too, so the number is an upper bound.)
+#[cold]
+#[inline(never)]
+fn srv_seen(key: HostViewKey) {
+    let part = match key {
+        HostViewKey::Raw { resource, offset, .. } => (resource >> 6).wrapping_add((offset >> 8) as usize),
+        HostViewKey::View { resource, .. } => resource >> 6,
+    };
+    let mut seen = SRV_SEEN[part & 15].lock().unwrap_or_else(|e| e.into_inner());
+    if seen_before(&mut seen, key, crate::frame::current()) {
+        SRV_COUNTS[SRV_REPEATS_PREV].fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// Counts one of [`SRV_COUNTS`]. Nothing but the test of the switch where
 /// the card's time is not asked for.
@@ -327,13 +372,16 @@ fn count_srv(index: usize) {
 /// the lists' own slots per frame, by where ([`SrvSite`]); how many of them
 /// showed what a slot of the same host list showed already; and how many
 /// were not made because that slot was found ([`HostViewKey`]). With
-/// `LARP_VIEW_CACHE_HOST_KEY=0` the repeats are what the cache would save,
-/// counted for raw views alone (a typed view's key costs a lookup).
+/// `LARP_VIEW_CACHE_HOST_KEY=0` the repeats are what the cache would save.
+/// Last, how many showed what a slot showed in the frame before: what
+/// slots kept across frames could save beyond that. The repeats are of
+/// views with a key: raw views and views of texture objects, not buffer
+/// views made as the title describes them or views of memory it placed.
 pub(crate) fn srv_line(frames: f64) {
     if !crate::cardzones::times() {
         return;
     }
-    let c: [u64; SRV_SITES + 2] = std::array::from_fn(|i| SRV_COUNTS[i].swap(0, Ordering::Relaxed));
+    let c: [u64; SRV_SITES + 3] = std::array::from_fn(|i| SRV_COUNTS[i].swap(0, Ordering::Relaxed));
     if c.iter().all(|&v| v == 0) {
         return;
     }
@@ -342,7 +390,8 @@ pub(crate) fn srv_line(frames: f64) {
     tracing::info!(
         "shader views made at the lists' own slots per frame (LARP_CARD_TIMES): srv_creates by site: raw constants \
          {:.1}, promoted table buffers {:.1}, fed-heap raw views {:.1}, held typed views {:.1}, null and placeholder \
-         {:.1}, scratch chunks {:.1}; srv_repeat_in_list={:.1} srv_reused_in_list={:.1} (host-keyed cache {})",
+         {:.1}, scratch chunks {:.1}; srv_repeat_in_list={:.1} srv_reused_in_list={:.1} srv_repeat_prev_frame={:.1} \
+         (host-keyed cache {})",
         site(SrvSite::Constants),
         site(SrvSite::TableBuffer),
         site(SrvSite::FedHeap),
@@ -351,6 +400,7 @@ pub(crate) fn srv_line(frames: f64) {
         site(SrvSite::Scratch),
         n(SRV_REPEATS),
         n(SRV_REUSED),
+        n(SRV_REPEATS_PREV),
         if host_view_cache_enabled() { "on" } else { "off" },
     );
 }
@@ -10907,6 +10957,9 @@ impl State {
         direct_lease.map_or_else(|| buffer.as_raw() as usize, |lease| Arc::as_ptr(lease) as usize)
     }
 
+    /// Returns whether the view was made: the runtime can refuse one, and
+    /// the slot then shows what it showed before
+    /// (`crate::descriptor::host::HostHeap::raw_at_fast`).
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn write_raw_srv(
@@ -10919,16 +10972,17 @@ impl State {
         offset: u64,
         len: u64,
         write_shadow: bool,
-    ) {
+    ) -> bool {
         // Deduplicate by the allocation we keep alive until this list
         // retires, including across list cuts.
         let id = Self::hold_id(buffer, direct_lease);
         self.held_raw_bufs.hold(id, || {
             self.held.push(HeldResource(KeptResource::new(buffer.clone(), direct_lease.cloned())));
         });
-        host.raw_at_fast(slot, buffer, offset, len, write_shadow, false);
+        let made = host.raw_at_fast(slot, buffer, offset, len, write_shadow, false);
         crate::tablefill::add(crate::tablefill::N::SrvCreates, 1);
         count_srv(site as usize);
+        made
     }
 
     /// The slot of the host list's own that shows `key`, if one was made
@@ -10944,15 +10998,41 @@ impl State {
     }
 
     /// `slot` of the host list's own now shows `key`, and the list holds
-    /// what the key names. With the cache off only repeats are counted, and
-    /// only where they are printed.
+    /// what the key names: only ever said of a view that was made. With
+    /// the cache off only repeats are counted, and only where they are
+    /// printed.
     #[inline]
     fn made_view(&mut self, key: HostViewKey, slot: u32) {
+        let timed = crate::cardzones::times();
         if self.flags.host_view_cache {
             self.host_views.insert(key, slot);
-        } else if crate::cardzones::times() && self.host_views.insert(key, slot).is_some() {
+        } else if timed && self.host_views.insert(key, slot).is_some() {
             count_srv(SRV_REPEATS);
         }
+        if timed {
+            srv_seen(key);
+        }
+    }
+
+    /// The slot of the host list's own that shows `key` and whether it was
+    /// made now: the one found by the key, else what `make` gives (a slot,
+    /// and whether the view was made at it). A slot whose view the runtime
+    /// refused is handed on as before and never kept under the key: it
+    /// shows something else, and the next entry has to try again.
+    #[inline]
+    fn host_view_slot(
+        &mut self,
+        key: HostViewKey,
+        make: impl FnOnce(&mut Self) -> Option<(u32, bool)>,
+    ) -> Option<(u32, bool)> {
+        if let Some(slot) = self.reused_view(&key) {
+            return Some((slot, false));
+        }
+        let (slot, made) = make(self)?;
+        if made {
+            self.made_view(key, slot);
+        }
+        Some((slot, true))
     }
 
     /// A slot of the list's own, in the view heap `heap_key`, that shows
@@ -10975,24 +11055,22 @@ impl State {
     ) -> Option<(u32, bool)> {
         let resource = Self::hold_id(buffer, direct_lease);
         let key = HostViewKey::Raw { heap: heap_key, resource, offset, len, write_shadow };
-        if let Some(slot) = self.reused_view(&key) {
-            return Some((slot, false));
-        }
-        let slot = self.single(heap_key, host)?;
-        self.write_raw_srv(site, host, slot, buffer, direct_lease, offset, len, write_shadow);
-        self.made_view(key, slot);
-        Some((slot, true))
+        self.host_view_slot(key, |state| {
+            let slot = state.single(heap_key, host)?;
+            Some((slot, state.write_raw_srv(site, host, slot, buffer, direct_lease, offset, len, write_shadow)))
+        })
     }
 
     /// The host texture a shader view of the title's shows, with the key of
     /// that view ([`HostViewKey::View`]): known before the view is made for a
     /// texture object's alone. A buffer's view and a view of memory the
     /// title placed are resolved where they are made
-    /// (`crate::descriptor::host`), so they are made every time. Not asked
-    /// with the cache off: the lookup is one more than before.
+    /// (`crate::descriptor::host`), so they are made every time. With the
+    /// cache off it is asked only for the count of repeats, where the
+    /// card's time is asked for: the lookup is one more than before.
     #[inline]
     fn typed_view_key(&self, heap_key: usize, view: &View) -> Option<(HostViewKey, ID3D12Resource)> {
-        if !self.flags.host_view_cache {
+        if !(self.flags.host_view_cache || crate::cardzones::times()) {
             return None;
         }
         let View::Shader(resource, desc) = view else { return None };
@@ -11012,7 +11090,10 @@ impl State {
         if let Some((key, texture)) = key
             && kind == HeldViewKind::Made
         {
-            self.held.push(HeldResource(KeptResource::plain(texture)));
+            // (Counted alone, nothing is found by the key: nothing to hold.)
+            if self.flags.host_view_cache {
+                self.held.push(HeldResource(KeptResource::plain(texture)));
+            }
             self.made_view(key, slot);
         }
     }
@@ -11057,9 +11138,10 @@ impl State {
         }
         self.table_raw_slot((heap_key, buffer.as_raw() as usize, offset, len, in_bundle), |state| {
             let slot = state.single(heap_key, host)?;
-            state.write_raw_srv(SrvSite::Constants, host, slot, buffer, direct_lease, offset, len, in_bundle);
-            let resource = Self::hold_id(buffer, direct_lease);
-            state.made_view(HostViewKey::Raw { heap: heap_key, resource, offset, len, write_shadow: in_bundle }, slot);
+            if state.write_raw_srv(SrvSite::Constants, host, slot, buffer, direct_lease, offset, len, in_bundle) {
+                let resource = Self::hold_id(buffer, direct_lease);
+                state.made_view(HostViewKey::Raw { heap: heap_key, resource, offset, len, write_shadow: in_bundle }, slot);
+            }
             Some(slot)
         })
     }
@@ -13663,7 +13745,11 @@ impl State {
                 // SAFETY: a live buffer.
                 let width = unsafe { buffer.GetDesc() }.Width;
                 // (`list_views` finds it by its chunk: one view a chunk.)
-                self.write_raw_srv(SrvSite::Scratch, host, view, buffer, None, 0, width, false);
+                if self.write_raw_srv(SrvSite::Scratch, host, view, buffer, None, 0, width, false) {
+                    let resource = Self::hold_id(buffer, None);
+                    let shown = HostViewKey::Raw { heap: heap_key, resource, offset: 0, len: width, write_shadow: false };
+                    self.made_view(shown, view);
+                }
                 self.list_views.insert((heap_key, chunk), view);
                 self.last_list_view = (heap_key, chunk, view);
                 Some(())
@@ -17087,6 +17173,72 @@ mod tests {
                 (slot, true)
             }
         }
+    }
+
+    /// The runtime can refuse a raw view (`crate::byteviews::srv`), and its
+    /// slot then shows what it showed before. Found again by the key of the
+    /// view that was asked for, it would show the wrong bytes to every
+    /// later entry of the host list.
+    #[test]
+    fn a_view_the_runtime_refused_is_never_found_by_its_key() {
+        let mut state = State::default();
+        state.flags.host_view_cache = true;
+        state.singles = SingleSlots { heap: 7, remaining: 9..32 };
+        let key = HostViewKey::Raw { heap: 7, resource: 0x1004, offset: 256, len: 256, write_shadow: true };
+        let refused = |s: &mut State| Some((s.singles.take(7)?, false));
+        let made = |s: &mut State| Some((s.singles.take(7)?, true));
+        // The slot is handed on, as it was before the cache, and not kept.
+        assert_eq!(state.host_view_slot(key, refused), Some((9, true)));
+        assert!(state.host_views.is_empty());
+        assert_eq!(state.reused_view(&key), None);
+        // Every later entry tries again at a slot of its own, until one is made.
+        assert_eq!(state.host_view_slot(key, refused), Some((10, true)));
+        assert!(state.host_views.is_empty());
+        assert_eq!(state.host_view_slot(key, made), Some((11, true)));
+        assert_eq!(state.host_view_slot(key, |_| panic!("the slot that shows it is there")), Some((11, false)));
+        assert_eq!(state.host_views.len(), 1);
+        // No slot free: nothing to find later either.
+        let other = HostViewKey::Raw { heap: 7, resource: 0x1004, offset: 512, len: 256, write_shadow: true };
+        assert_eq!(state.host_view_slot(other, |_| None), None);
+        assert_eq!(state.reused_view(&other), None);
+        // With the cache off a refused view is not counted as shown either.
+        state.flags.host_view_cache = false;
+        state.host_views.clear();
+        assert_eq!(state.host_view_slot(key, refused), Some((12, true)));
+        assert!(state.host_views.is_empty());
+    }
+
+    #[test]
+    fn a_view_repeats_the_frame_before_only_if_one_of_it_was_made_then() {
+        let mut seen = crate::host::FastMap::default();
+        let key = |offset| HostViewKey::Raw { heap: 7, resource: 0x1004, offset, len: 64, write_shadow: false };
+        let typed = HostViewKey::View { heap: 7, resource: 0x1004, desc: None };
+        // (frame, key, whether a slot showed it in the frame before)
+        for (frame, key, expected) in [
+            (10, key(0), false),
+            (10, key(0), false),
+            (10, typed, false),
+            (11, key(0), true),
+            // The second view of it in a frame says the same as the first.
+            (11, key(0), true),
+            (11, key(16), false),
+            (12, key(16), true),
+            (12, typed, false),
+            // Not made in frame 12: frame 13 does not repeat it.
+            (13, key(0), false),
+            (13, key(0), false),
+            (14, key(0), true),
+            (14, typed, false),
+        ] {
+            assert_eq!(seen_before(&mut seen, key, frame), expected, "frame {frame} {key:?}");
+        }
+        // What was not shown lately is forgotten once there is much of it.
+        for offset in 0..SRV_SEEN_MOST as u64 {
+            seen_before(&mut seen, key(1 << 20 | offset << 4), 20);
+        }
+        assert!(seen.len() >= SRV_SEEN_MOST);
+        assert!(!seen_before(&mut seen, key(0), 22));
+        assert_eq!(seen.len(), 1);
     }
 
     #[test]

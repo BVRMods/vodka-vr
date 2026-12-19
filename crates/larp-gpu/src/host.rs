@@ -748,15 +748,29 @@ fn fed_heap_plain(heap: Option<D3D12_HEAP_TYPE>) -> bool {
 /// readback objects' list does ([`Host::readback_up_send`]), and the lists
 /// behind promote them again for what they read.
 ///
-/// And one list holds no buffer as a copy's source and as a copy's
-/// destination: a drain that writes a buffer the open list reads, or reads
-/// one it writes, starts the next list (`reads`, `writes`). A slab is many
-/// copies' destination ([`prelude_takes`]), and a list cannot hold it in
-/// both copy states. The sources of today's drains are upload memory, the
-/// zero source and the pieces' upload buffers, none of them a destination,
-/// so this is a guard: a source stays in the state its first copy promoted
-/// it to until the call ends, and a producer that copies out of a buffer it
-/// also uploads into has to move that buffer back itself.
+/// And no buffer is a copy's source and a copy's destination at once,
+/// anywhere in the call. A slab is many copies' destination
+/// ([`prelude_takes`]) and could be one's source, and a buffer has one
+/// state at a time:
+/// - A copy's source is promoted to the copy-source state and stays there
+///   to the end of the call, whichever list of it runs next: starting
+///   another list returns nothing. So the prelude keeps the buffers its
+///   lists have read since they were last sent (`promoted`), and a drain
+///   that writes one of them first moves it back to the common state
+///   (`release`), from where its copy promotes it as a destination.
+/// - A destination is moved back by its drain, so a later drain may read
+///   it with nothing more.
+/// - A drain that reads a buffer it also writes is recorded one upload at
+///   a time, in the order they were made, each a drain under the two rules
+///   above. (A single copy within one buffer cannot be recorded at all:
+///   [`copy_within`], which no caller hands over.)
+/// - One list still holds no buffer at both ends: such a drain starts the
+///   next list (`reads`, `writes`), which keeps each list's states plain
+///   to read in a capture.
+///
+/// The sources of today's drains are upload memory, the zero source and
+/// the pieces' upload buffers, none of them ever a destination: these
+/// rules are there for the producer that changes that.
 ///
 /// Lists are of one [`PreludeList`] each: the pieces' copies get lists of
 /// their own, named for the card's time by what ran.
@@ -771,6 +785,10 @@ struct UploadPrelude<L = Small> {
     /// The buffers the open list's copies read, and those they write.
     reads: CopyEnds,
     writes: CopyEnds,
+    /// The buffers a copy of any list since the last call ([`UploadPrelude::sent`])
+    /// read and none has moved back: in the copy-source state until that
+    /// call ends.
+    promoted: CopyEnds,
     counts: [u64; 2 * COPY_CLASSES],
 }
 
@@ -822,6 +840,12 @@ fn ends_meet(a: &[usize], b: &[usize]) -> bool {
     false
 }
 
+/// Whether one of `n` uploads copies within one buffer: no state of the
+/// buffer serves both ends, on any queue.
+fn copy_within(n: usize, upload: impl Fn(usize) -> copy_stream::Upload) -> bool {
+    (0..n).map(upload).any(|c| c.len != 0 && c.from == c.to)
+}
+
 /// `more` joins `ends` ([`CopyEnds`]).
 fn ends_add(ends: &mut CopyEnds, more: &[usize]) {
     if more.iter().all(|id| ends.binary_search(id).is_ok()) {
@@ -841,6 +865,7 @@ impl<L> Default for UploadPrelude<L> {
             written: copy_stream::Written::default(),
             reads: CopyEnds::new(),
             writes: CopyEnds::new(),
+            promoted: CopyEnds::new(),
             counts: [0; 2 * COPY_CLASSES],
         }
     }
@@ -856,23 +881,65 @@ impl<L> UploadPrelude<L> {
     /// records a copy (upload, destination offset, source offset, length)
     /// and says the class to count it under, if any. `finish` ends the
     /// drain: it gets one upload per destination that was written.
+    /// `release` comes before the drain's copies, for the destinations an
+    /// earlier copy of this call read (one upload each): they are moved
+    /// from the copy-source state to the common one.
+    ///
+    /// A drain that reads a buffer it writes goes in one upload at a time
+    /// (the type's rules), so the closures may be called once per upload.
+    #[allow(clippy::too_many_arguments)]
     fn record_with(
         &mut self,
         kind: PreludeList,
         n: usize,
         upload: impl Fn(usize) -> copy_stream::Upload,
-        open: impl FnOnce() -> L,
+        mut open: impl FnMut() -> L,
+        mut release: impl FnMut(&mut L, &[usize]),
         mut emit: impl FnMut(&mut L, usize, u64, u64, u64) -> Option<CopyClass>,
-        finish: impl FnOnce(&mut L, &[usize]),
+        mut finish: impl FnMut(&mut L, &[usize]),
     ) {
-        let plan = copy_stream::prepare(n, &upload);
+        let (reads, writes) = copy_ends(n, &upload);
+        if !ends_meet(&reads, &writes) {
+            self.record_drain(kind, n, &upload, (reads, writes), &mut open, &mut release, &mut emit, &mut finish);
+            return;
+        }
+        debug_assert!(!copy_within(n, &upload), "a copy within one buffer was handed to the prelude");
+        for i in 0..n {
+            let one = |_: usize| upload(i);
+            self.record_drain(
+                kind,
+                1,
+                &one,
+                copy_ends(1, one),
+                &mut open,
+                &mut |list: &mut L, _: &[usize]| release(list, &[i]),
+                &mut |list: &mut L, _: usize, at: u64, offset: u64, len: u64| emit(list, i, at, offset, len),
+                &mut |list: &mut L, _: &[usize]| finish(list, &[i]),
+            );
+        }
+    }
+
+    /// [`UploadPrelude::record_with`] for a drain that reads no buffer it
+    /// writes (`ends`: what it reads, what it writes).
+    #[allow(clippy::too_many_arguments)]
+    fn record_drain(
+        &mut self,
+        kind: PreludeList,
+        n: usize,
+        upload: &impl Fn(usize) -> copy_stream::Upload,
+        (reads, writes): (CopyEnds, CopyEnds),
+        open: &mut impl FnMut() -> L,
+        release: &mut impl FnMut(&mut L, &[usize]),
+        emit: &mut impl FnMut(&mut L, usize, u64, u64, u64) -> Option<CopyClass>,
+        finish: &mut impl FnMut(&mut L, &[usize]),
+    ) {
+        let plan = copy_stream::prepare(n, upload);
         if plan.is_empty() {
             return;
         }
-        let (reads, writes) = copy_ends(n, &upload);
         if self.open.is_some()
             && (self.kind != kind
-                || self.written.meets(n, &upload)
+                || self.written.meets(n, upload)
                 || ends_meet(&self.reads, &writes)
                 || ends_meet(&self.writes, &reads))
         {
@@ -881,11 +948,26 @@ impl<L> UploadPrelude<L> {
         self.kind = kind;
         ends_add(&mut self.reads, &reads);
         ends_add(&mut self.writes, &writes);
+        // The destinations an earlier copy of this call left in the
+        // copy-source state, by one upload each.
+        let mut returned: smallvec::SmallVec<[usize; 4]> = smallvec::SmallVec::new();
+        if ends_meet(&self.promoted, &writes) {
+            for &to in writes.iter().filter(|to| self.promoted.binary_search(to).is_ok()) {
+                returned.extend((0..n).find(|&i| {
+                    let c = upload(i);
+                    c.len != 0 && c.to == to
+                }));
+            }
+            self.promoted.retain(|buffer| writes.binary_search(buffer).is_err());
+        }
         let list = self.open.get_or_insert_with(open);
         // (destination, upload): a drain names few destinations, in runs.
         let mut written: smallvec::SmallVec<[(usize, usize); 8]> = smallvec::SmallVec::new();
         crate::submitzones::host(|| {
-            plan.emit(&upload, |index, at, offset, len| {
+            if !returned.is_empty() {
+                release(list, &returned);
+            }
+            plan.emit(upload, |index, at, offset, len| {
                 if let Some(class) = emit(list, index, at, offset, len) {
                     self.counts[2 * class as usize] += 1;
                     self.counts[2 * class as usize + 1] += len;
@@ -900,7 +982,8 @@ impl<L> UploadPrelude<L> {
             let uploads: smallvec::SmallVec<[usize; 8]> = written.iter().map(|w| w.1).collect();
             finish(list, &uploads);
         });
-        self.written.add(n, &upload);
+        self.written.add(n, upload);
+        ends_add(&mut self.promoted, &reads);
     }
 
     fn end_list(&mut self) {
@@ -911,10 +994,19 @@ impl<L> UploadPrelude<L> {
     }
 
     /// The lists in the order they run, and what they hold per
-    /// [`CopyClass`] (copies, bytes). Holds nothing afterwards.
+    /// [`CopyClass`] (copies, bytes). Holds nothing afterwards. (What they
+    /// read stays promoted until they are sent: [`UploadPrelude::sent`].)
     fn take(&mut self) -> (Vec<L>, [u64; 2 * COPY_CLASSES]) {
         self.end_list();
         (std::mem::take(&mut self.ended), std::mem::take(&mut self.counts))
+    }
+
+    /// The lists taken went to the queue in a call that has ended for what
+    /// is recorded from here on: every buffer they promoted is back in the
+    /// common state when the next call begins.
+    fn sent(&mut self) {
+        debug_assert!(!self.holds());
+        self.promoted.clear();
     }
 }
 
@@ -1173,8 +1265,8 @@ mod prelude_upload_tests {
     use super::{
         BULK_COPY_BYTES, CopyClass, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT,
         D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, EARLY_COPY_BYTES, PreludeList,
-        PreludeUploads, UploadMark, UploadPrelude, UploadRoute, copy_stream, prelude_takes, prelude_uploads_setting,
-        upload_route, uploads_first,
+        PreludeUploads, UploadMark, UploadPrelude, UploadRoute, copy_stream, copy_within, prelude_takes,
+        prelude_uploads_setting, upload_route, uploads_first,
     };
     use std::cell::Cell;
 
@@ -1433,6 +1525,9 @@ mod prelude_upload_tests {
     /// end of a drain's writes to a destination (destination, `DONE`, 0, 0).
     type List = Vec<(usize, usize, u64, u64)>;
     const DONE: usize = usize::MAX;
+    /// A destination moved back from the copy-source state ahead of a
+    /// drain's copies: (destination, `RETURNED`, 0, 0).
+    const RETURNED: usize = usize::MAX - 1;
 
     fn drain(
         prelude: &mut UploadPrelude<List>,
@@ -1448,6 +1543,7 @@ mod prelude_upload_tests {
                 opens.set(opens.get() + 1);
                 Vec::new()
             },
+            |list, returned| list.extend(returned.iter().map(|&i| (spans[i].0, RETURNED, 0, 0))),
             |list, i, at, _, len| {
                 list.push((spans[i].0, i, at, len));
                 class
@@ -1525,6 +1621,7 @@ mod prelude_upload_tests {
             copies.len(),
             |i| copy_stream::Upload { to: copies[i].1, from: copies[i].0, at: copies[i].2, offset: 0, len: copies[i].3, class: 0 },
             Vec::new,
+            |list, returned| list.extend(returned.iter().map(|&i| (copies[i].1, RETURNED, 0, 0))),
             |list, i, at, _, len| {
                 list.push((copies[i].1, i, at, len));
                 Some(CopyClass::Object)
@@ -1580,10 +1677,118 @@ mod prelude_upload_tests {
         // Each list returns every destination it wrote, and what a list
         // read or wrote does not count against the next.
         assert_eq!(lists[0].iter().filter(|entry| entry.1 == DONE).count(), 3);
-        assert_eq!(lists[2], [(SLAB, 0, 128, 16), (SLAB, DONE, 0, 0), (12, 1, 0, 8), (12, DONE, 0, 0)]);
+        // The next list alone does not return what the one before read: the
+        // slab is moved back from the copy-source state ahead of the copy
+        // into it, and so is the upload memory the last drain writes.
+        assert_eq!(
+            lists[2],
+            [(SLAB, RETURNED, 0, 0), (SLAB, 0, 128, 16), (SLAB, DONE, 0, 0), (12, 1, 0, 8), (12, DONE, 0, 0)]
+        );
+        assert_eq!(lists[3], [(UPLOAD, RETURNED, 0, 0), (UPLOAD, 0, 0, 8), (UPLOAD, DONE, 0, 0)]);
+        // Nothing was read before it was written in the first two lists.
+        assert!(lists[..2].iter().flatten().all(|entry| entry.1 != RETURNED));
         drain_from(&mut prelude, PreludeList::Uploads, &[(SLAB, 20, 0, 8)]);
         drain_from(&mut prelude, PreludeList::Uploads, &[(UPLOAD, 21, 0, 8)]);
         assert_eq!(prelude.take().0.len(), 1);
+    }
+
+    #[test]
+    fn a_source_is_moved_back_before_a_copy_into_it_anywhere_in_the_call() {
+        const A: usize = 1;
+        const B: usize = 2;
+        const C: usize = 3;
+        const UPLOAD: usize = 100;
+        let mut prelude = UploadPrelude::default();
+        // B is read in the first list of the call, written in its third.
+        drain_from(&mut prelude, PreludeList::Uploads, &[(B, C, 0, 8)]);
+        drain_from(&mut prelude, PreludeList::Pieces, &[(UPLOAD, 50, 0, 8)]);
+        drain_from(&mut prelude, PreludeList::Uploads, &[(UPLOAD, B, 0, 8), (UPLOAD, A, 0, 8)]);
+        // Once returned and written it is in the common state again: a
+        // second drain into it returns nothing, in this list or the next.
+        drain_from(&mut prelude, PreludeList::Uploads, &[(UPLOAD, B, 16, 8)]);
+        drain_from(&mut prelude, PreludeList::Uploads, &[(UPLOAD, B, 0, 4)]);
+        let (lists, _) = prelude.take();
+        assert_eq!(lists, [
+            vec![(C, 0, 0, 8), (C, DONE, 0, 0)],
+            vec![(50, 0, 0, 8), (50, DONE, 0, 0)],
+            vec![
+                (B, RETURNED, 0, 0), (A, 1, 0, 8), (B, 0, 0, 8), (A, DONE, 0, 0), (B, DONE, 0, 0),
+                (B, 0, 16, 8), (B, DONE, 0, 0),
+            ],
+            vec![(B, 0, 0, 4), (B, DONE, 0, 0)],
+        ]);
+        // Read again after it was written, then written again: back again.
+        drain_from(&mut prelude, PreludeList::Uploads, &[(B, C, 8, 8)]);
+        drain_from(&mut prelude, PreludeList::Uploads, &[(UPLOAD, B, 32, 8)]);
+        // Taken is not sent: the lists taken above are of the same call, so
+        // what they read still counts. A was only ever written.
+        drain_from(&mut prelude, PreludeList::Uploads, &[(C, A, 8, 8)]);
+        let (lists, _) = prelude.take();
+        assert_eq!(lists, [
+            vec![(C, 0, 8, 8), (C, DONE, 0, 0)],
+            vec![(B, RETURNED, 0, 0), (B, 0, 32, 8), (B, DONE, 0, 0), (A, 0, 8, 8), (A, DONE, 0, 0)],
+        ]);
+        // C was read by the last list and the call has not been made.
+        drain_from(&mut prelude, PreludeList::Uploads, &[(UPLOAD, C, 16, 8)]);
+        assert_eq!(prelude.take().0, [vec![(C, RETURNED, 0, 0), (C, 0, 16, 8), (C, DONE, 0, 0)]]);
+        // The call ended: every buffer it promoted is common again.
+        drain_from(&mut prelude, PreludeList::Uploads, &[(B, 60, 0, 8)]);
+        let _ = prelude.take();
+        prelude.sent();
+        drain_from(&mut prelude, PreludeList::Uploads, &[(UPLOAD, B, 0, 8)]);
+        assert_eq!(prelude.take().0, [vec![(B, 0, 0, 8), (B, DONE, 0, 0)]]);
+    }
+
+    #[test]
+    fn a_drain_that_reads_what_it_writes_goes_in_one_upload_at_a_time() {
+        const A: usize = 1;
+        const B: usize = 2;
+        const C: usize = 3;
+        const UPLOAD: usize = 100;
+        let mut prelude = UploadPrelude::default();
+        // B is written by the first upload and read by the second; A is
+        // read by the first and written by the third.
+        let copies = [(A, B, 0, 8), (B, C, 0, 8), (UPLOAD, A, 0, 8), (UPLOAD, 60, 0, 0)];
+        drain_from(&mut prelude, PreludeList::Uploads, &copies);
+        let (lists, counts) = prelude.take();
+        assert_eq!(lists, [
+            vec![(B, 0, 0, 8), (B, DONE, 0, 0)],
+            // B's drain moved it back: reading it needs nothing more. A is
+            // in the copy-source state from the first upload.
+            vec![(C, 1, 0, 8), (C, DONE, 0, 0), (A, RETURNED, 0, 0), (A, 2, 0, 8), (A, DONE, 0, 0)],
+        ]);
+        assert_eq!(counts[2 * CopyClass::Object as usize..][..2], [3, 24]);
+        // In no list, and at no point of the call, is a buffer at both ends:
+        // replay the states the lists leave each buffer in.
+        let mut source = std::collections::BTreeSet::new();
+        let mut by_upload = [None; 3];
+        for (list, entry) in lists.iter().enumerate().flat_map(|(i, list)| list.iter().map(move |e| (i, e))) {
+            match entry.1 {
+                RETURNED => assert!(source.remove(&entry.0), "{entry:?} was not a source"),
+                DONE => {}
+                upload => {
+                    let (from, to, ..) = copies[upload];
+                    assert!(!source.contains(&to), "list {list} writes {to} while it is a copy's source");
+                    assert_ne!(from, to);
+                    source.insert(from);
+                    by_upload[upload] = Some(list);
+                }
+            }
+        }
+        // And in the order the uploads were made.
+        assert!(by_upload.is_sorted());
+        // The same uploads the other way round: B is read first.
+        let mut prelude = UploadPrelude::default();
+        drain_from(&mut prelude, PreludeList::Uploads, &[(B, C, 0, 8), (A, B, 0, 8)]);
+        assert_eq!(prelude.take().0, [
+            vec![(C, 0, 0, 8), (C, DONE, 0, 0)],
+            vec![(B, RETURNED, 0, 0), (B, 1, 0, 8), (B, DONE, 0, 0)],
+        ]);
+        // One copy within a buffer is the case no order of lists serves.
+        let within = |from, to, len| copy_within(1, |_| copy_stream::Upload { to, from, at: 0, offset: 64, len, class: 0 });
+        assert!(within(A, A, 8));
+        assert!(!within(A, A, 0));
+        assert!(!within(A, B, 8));
     }
 
     #[test]
@@ -12084,6 +12289,7 @@ impl PreludeSends {
         if std::mem::take(&mut self.uploads_listed) {
             debug_assert_ne!(graphics_mark, 0);
             PRELUDE_UPLOADS.sent(graphics_mark);
+            self.uploads.sent();
         }
         crate::mips::sent(&self.mips_sent);
         self.mips_sent.clear();
@@ -13005,6 +13211,7 @@ impl Host {
         heap: bool,
     ) {
         let _zone = larp_tracy::zone!("prelude uploads");
+        debug_assert!(!copy_within(copies.len(), |i| copies[i].upload()));
         self.sends_made.store(true, Ordering::Relaxed);
         prelude.uploads_for = number;
         prelude.uploads.record_with(
@@ -13012,6 +13219,16 @@ impl Host {
             copies.len(),
             |i| copies[i].upload(),
             || self.prelude_upload_list(kind),
+            |(_, list), returned| {
+                let common = |&i: &usize| {
+                    transition(copies[i].to.borrow(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)
+                };
+                let barriers: smallvec::SmallVec<[D3D12_RESOURCE_BARRIER; 4]> = returned.iter().map(common).collect();
+                // SAFETY: live buffers, each promoted to the copy-source
+                // state by a copy of an earlier list of this call or of
+                // this one, and no further.
+                unsafe { list.ResourceBarrier(&barriers) };
+            },
             |(_, list), i, at, offset, len| {
                 let copy = &copies[i];
                 // SAFETY: the caller keeps both buffers until this submission
@@ -13054,6 +13271,14 @@ impl Host {
                 class: CopyClass::Object as usize,
             },
             || self.prelude_upload_list(PreludeList::Uploads),
+            |(_, list), returned| {
+                let common = |&i: &usize| {
+                    transition(&zeros[i].0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)
+                };
+                let barriers: smallvec::SmallVec<[D3D12_RESOURCE_BARRIER; 4]> = returned.iter().map(common).collect();
+                // SAFETY: as in `prelude_uploads`.
+                unsafe { list.ResourceBarrier(&barriers) };
+            },
             |(_, list), i, at, offset, len| {
                 // SAFETY: the source is permanent. The caller retires every
                 // destination to this submission's end.
