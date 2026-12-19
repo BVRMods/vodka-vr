@@ -1061,16 +1061,17 @@ mod tests {
     }
 
     #[test]
-    fn late_producer_requires_consecutive_exposed_frames_and_resets_on_tier_changes() {
-        let first = ProducerHistory::default().advance(100, 4, 500);
-        let once = first.advance(101, 4, 200);
-        let twice = once.advance(102, 4, 201);
+    fn late_producer_tracks_render_calls_without_gpu_frame_progress() {
+        let first = ProducerHistory::default().advance(next_render_run(), 4, 500);
+        let once = first.advance(next_render_run(), 4, 200);
+        let twice = once.advance(next_render_run(), 4, 201);
         assert_eq!([first.streak, once.streak, twice.streak], [0, 1, 2]);
-        assert_eq!(twice.advance(103, 4, 199).streak, 0);
-        assert_eq!(twice.advance(103, 3, 900).streak, 0);
-        assert_eq!(twice.advance(104, 4, 900).streak, 0);
-        assert_eq!(twice.advance(102, 4, 900).streak, 0);
-        assert_eq!(twice.advance(103, 4, 900).streak, 2);
+        let next = next_render_run();
+        assert_eq!(twice.advance(next, 4, 199).streak, 0);
+        assert_eq!(twice.advance(next, 3, 900).streak, 0);
+        assert_eq!(twice.advance(next, 4, 900).streak, 2);
+        assert_eq!(twice.advance(twice.run, 4, 900).streak, 0);
+        assert_eq!(twice.advance(next_render_run(), 4, 900).streak, 0, "one unsplit render call");
         for targeted in [false, true] {
             let mut g = LightProgress::new(1, true, targeted);
             g.measure_producer = true;
@@ -1092,7 +1093,8 @@ mod tests {
         let phases = [21, 12, 22, order.producer, PART_B_PHASE.addr(), PART_C_PHASE.addr()];
         let wave = |streak, weight, limit| {
             let mut tasks = [(1, 3000), (2, 500), (3, 3140), (4, weight), (5, 2000), (6, 1700)];
-            ProducerHistory { frame: 42, tier: 4, streak }.rank(order.producer, &phases, &mut tasks);
+            let biased = ProducerHistory { run: 42, tier: 4, streak }.rank(order.producer, &phases, &mut tasks);
+            assert_eq!(biased, streak == 2);
             let mut out = [0; 6];
             let count = lpt_order_wave(&mut tasks, &phases, Some(&order), LptMode::Dynamic, limit, &mut out);
             assert!(count <= limit);
@@ -1106,7 +1108,7 @@ mod tests {
         assert_eq!(wave(2, 3000, 0), [1, 2, 3, 4, 5, 6]);
         for weight in [0, LPT_HEAVY_US - 1] {
             let mut tasks = [(1, weight)];
-            ProducerHistory { frame: 42, tier: 4, streak: 2 }.rank(order.producer, &[order.producer], &mut tasks);
+            assert!(!ProducerHistory { run: 42, tier: 4, streak: 2 }.rank(order.producer, &[order.producer], &mut tasks));
             assert_eq!(tasks[0].1, weight);
         }
     }
@@ -2309,6 +2311,7 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
     let base = LPT_BASE.load(Ordering::Acquire);
+    let run = next_render_run();
     let (split, split_3way, split_4way) = if base != 0 && lighting_split_installed() {
         inject_lighting_split(list, base)
     } else {
@@ -2326,6 +2329,7 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     SPLIT_3WAY_ACTIVE_THIS_FRAME.store(split_3way, Ordering::Release);
     SPLIT_4WAY_ACTIVE_THIS_FRAME.store(split_4way, Ordering::Release);
     P11_SPLIT_ACTIVE_THIS_FRAME.store(p11_split, Ordering::Release);
+    let before = LATE_PRODUCER_BIASES.get();
     let result = original(list, b, c, d);
     // Wake any worker whose start was still deferred before the frame's
     // flags go. Split roles do not depend on these flags (a part is known by
@@ -2339,6 +2343,12 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     SPLIT_3WAY_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
     SPLIT_4WAY_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
     P11_SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
+    // Report weight adjustments outside the title queue lock. A bias need
+    // not change the final order (for example, A1 may hold the only credit).
+    let biases = LATE_PRODUCER_BIASES.get();
+    if biases != before && (before == 0 || biases % 120 == 0) {
+        tracing::info!(run, late_producer_biases = biases, "subrender: applied late producer weight bias");
+    }
     result
 }
 
@@ -2952,43 +2962,55 @@ static LPT_EMA_US: [AtomicU32; 512] = [const { AtomicU32::new(0) }; 512];
 
 // B can only be waiting on the exact split A (or A2 in four-way mode).
 // Measure until the producer publishes, excluding B's subsequent ready
-// time. Require two consecutive late frames before breaking a close tie.
+// time. Require two consecutive late render calls before breaking a close tie.
 const LATE_TIE_US: u32 = 200;
 
 #[derive(Clone, Copy, Default)]
 struct ProducerHistory {
-    frame: u64,
+    run: u64,
     tier: u8,
     streak: u8,
 }
 
 impl ProducerHistory {
-    fn advance(self, frame: u64, tier: u8, previous_delay_us: u64) -> Self {
-        let consecutive = self.frame.checked_add(1) == Some(frame) && self.tier == tier && matches!(tier, 3 | 4);
+    fn advance(self, run: u64, tier: u8, previous_delay_us: u64) -> Self {
+        let consecutive = self.run.checked_add(1) == Some(run) && self.tier == tier && matches!(tier, 3 | 4);
         let streak = if consecutive && previous_delay_us >= u64::from(LATE_TIE_US) {
             (self.streak + 1).min(2)
         } else {
             0
         };
-        Self { frame, tier, streak }
+        Self { run, tier, streak }
     }
 
-    fn rank(self, producer: usize, phases: &[usize], tasks: &mut [(usize, u32)]) {
+    fn rank(self, producer: usize, phases: &[usize], tasks: &mut [(usize, u32)]) -> bool {
         if self.streak == 2
             && let Some(j) = phases.iter().position(|&p| p == producer)
             && tasks[j].1 >= LPT_HEAVY_US
         {
             tasks[j].1 = tasks[j].1.saturating_add(LATE_TIE_US);
+            return true;
         }
+        false
     }
 }
 
 thread_local! {
     // Render alone resets the split and orders the wave. Never update the
     // worker EMA, readiness or the fast-pop bound with a scheduling bias.
+    static RENDER_RUNS: Cell<u64> = const { Cell::new(0) };
+    static LATE_PRODUCER_BIASES: Cell<u64> = const { Cell::new(0) };
     static PRODUCER_HISTORY: Cell<ProducerHistory> = const {
-        Cell::new(ProducerHistory { frame: 0, tier: 0, streak: 0 })
+        Cell::new(ProducerHistory { run: 0, tier: 0, streak: 0 })
     };
+}
+
+// GPU frame publication can repeat or skip between calls to run_phases.
+// Count every Render invocation, including ones that cannot inject a split.
+fn next_render_run() -> u64 {
+    let run = RENDER_RUNS.get().wrapping_add(1);
+    RENDER_RUNS.set(run);
+    run
 }
 
 static LPT_WAVE_POPS: AtomicU32 = AtomicU32::new(0);
@@ -3775,8 +3797,10 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                     }
                 }
 
-                if use_ema && let Some(order) = order.as_ref() {
-                    PRODUCER_HISTORY.get().rank(order.producer, &phases[..count], &mut tasks[..count]);
+                if use_ema && let Some(order) = order.as_ref()
+                    && PRODUCER_HISTORY.get().rank(order.producer, &phases[..count], &mut tasks[..count])
+                {
+                    LATE_PRODUCER_BIASES.set(LATE_PRODUCER_BIASES.get().wrapping_add(1));
                 }
                 let mut out: [usize; 128] = [0; 128];
                 let initial =
@@ -4473,9 +4497,8 @@ fn light_sync_reset_with(wait_for_a1: bool, targeted: bool) -> u64 {
     let epoch = g.epoch.wrapping_add(1);
     let wakes = if g.targeted { g.waiting.map(|wait| wait.is_some()) } else { [true, false] };
     if measure {
-        let frame = larp_gpu::frame::current();
         let tier = LIGHT_TIER.load(Ordering::Relaxed);
-        PRODUCER_HISTORY.set(PRODUCER_HISTORY.get().advance(frame, tier, g.producer_delay_us));
+        PRODUCER_HISTORY.set(PRODUCER_HISTORY.get().advance(RENDER_RUNS.get(), tier, g.producer_delay_us));
     }
     *g = LightProgress::new(epoch, wait_for_a1, targeted);
     g.measure_producer = measure;
@@ -5613,11 +5636,10 @@ larp_p11_at_6d:
     resume_p11_6d = sym P11_6D_RESUME,
 );
 
-/// Parses `LARP_SUBRENDER_BOOST_PRIORITY`, the priority critical-path phases
-/// (lighting parts, RT `phase=78`) run at. Defaults to `above` (+1) so
-/// critical recording stays ahead of background work while staying strictly
-/// below Opus/DSP audio workers (`HIGHEST`, +2) and XMA/mixer (`TIME_CRITICAL`,
-/// +15), and without preempting `Host::submit` / `thin` on <=16T CPUs.
+/// Parses `LARP_SUBRENDER_BOOST_PRIORITY`. The default `above` (+1) stays
+/// below Opus/DSP (+2) and XMA/mixer (+15). Only +1 can extend from a
+/// critical task through the worker's remaining wave (`LARP_SUBRENDER_WAVE_BOOST`).
+/// Higher priorities always end with the task that requested them.
 /// Set `0`/`off` to disable, or `highest` (+2) / `critical` (+15) on request.
 fn parse_boost_priority(val: Option<&str>) -> Option<i32> {
     match val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
@@ -5784,11 +5806,12 @@ fn split_part_bits(kind: ExecKind) -> (u32, u32) {
     (light, p11)
 }
 
-/// Replaces `0x43c430f: call 0x43c4370` in the subrender worker loop so the
-/// critical-path lighting phase (`Part A1/A2/B`) and RT BVH phase (`phase=78`)
-/// run at the boost priority (`THREAD_PRIORITY_ABOVE_NORMAL` by default), track
-/// split roles / profiling cleanly, release each split part's in-flight bit
-/// after its last signal, and feed the live dynamic EMA LPT table.
+/// Replaces `0x43c430f: call 0x43c4370` in the subrender worker loop.
+/// Critical lighting and RT BVH tasks can raise priority. With the verified
+/// wave hook armed, the worker keeps +1 until it signals wave completion.
+/// Otherwise this wrapper restores priority after releasing the task credit.
+/// It also tracks split roles, releases each part after its last signal and
+/// feeds the live dynamic EMA LPT table.
 extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> u64 {
     let base = LPT_BASE.load(Ordering::Relaxed);
     let mut kind = ExecKind::default();
