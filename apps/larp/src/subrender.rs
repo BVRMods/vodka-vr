@@ -9,6 +9,8 @@
 //! `cuddlyblanket/larp-frontier` (GPL-3.0-or-later).
 //! Lighting viewport isolation and Phase 11 cleanup adapt @uttogg's #3051.
 //! Phase 11 scene colour tracking adapts @iPixzl's #3186.
+//! Part C's wait for Part A1 in the four-way split adapts #3666 and
+//! `larp-more-better` #245 (@iPixzl, @ZakME).
 //!
 //! The title records its parallel render phases on five threads, a count
 //! compiled into it: its per-thread data are static arrays of five (by the
@@ -569,7 +571,7 @@ mod tests {
         let three = two | LIGHT_PART_C;
         for (role, mask) in [(1, two), (1, three), (4, three | LIGHT_PART_A2)] {
             assert!(claim_split_set(&in_flight, mask));
-            let epoch = light_sync_reset();
+            let epoch = light_sync_reset(false);
             TLS_LIGHT_EPOCH.set(epoch);
             TLS_LIGHT_ROLE.set(role);
             record_mirror_weights(role, 9, &[role; MIRROR_BYTES]);
@@ -858,7 +860,7 @@ mod tests {
         let source = 12;
         let c = PART_C_PHASE.addr();
         for (four_way, producer) in [(false, source), (true, PART_A2_PHASE.addr())] {
-            let order = LightingOrder::new(true, four_way, source, false, ThreeWaySync::Past46).unwrap();
+            let order = LightingOrder::new(true, four_way, source, false, false, ThreeWaySync::Past46).unwrap();
             let ready = [(11, source), (22, PART_A2_PHASE.addr()), (33, c)];
             let mut out = [33, 11, 22];
             order.order_wave(&mut out, ready.into_iter());
@@ -872,22 +874,22 @@ mod tests {
         let c = PART_C_PHASE.addr();
         for (four_way, producer) in [(false, source), (true, PART_A2_PHASE.addr())] {
             for sync in [ThreeWaySync::Past46, ThreeWaySync::Past47, ThreeWaySync::Full] {
-                let order = LightingOrder::new(true, four_way, source, false, sync).unwrap();
+                let order = LightingOrder::new(true, four_way, source, false, false, sync).unwrap();
                 assert_eq!(order.producer, producer);
-                assert_eq!(order.worker_pick(Some(producer), c, 1, None), 0);
-                assert_eq!(order.worker_pick(Some(c), 0, 0, Some(2)), 2);
-                assert_eq!(order.worker_pick(Some(99), c, 1, Some(2)), 2);
-                assert_eq!(order.worker_pick(Some(99), c, 1, None), 1);
+                assert_eq!(order.worker_pick(Some(producer), c, 1, None, None), 0);
+                assert_eq!(order.worker_pick(Some(c), 0, 0, Some(2), None), 2);
+                assert_eq!(order.worker_pick(Some(99), c, 1, Some(2), None), 2);
+                assert_eq!(order.worker_pick(Some(99), c, 1, None, None), 1);
             }
-            assert!(LightingOrder::new(true, four_way, source, false, ThreeWaySync::None).is_none());
+            assert!(LightingOrder::new(true, four_way, source, false, false, ThreeWaySync::None).is_none());
         }
-        assert!(LightingOrder::new(true, false, 0, true, ThreeWaySync::Past46).is_none());
-        assert!(LightingOrder::new(false, false, source, true, ThreeWaySync::Past46).is_none());
+        assert!(LightingOrder::new(true, false, 0, true, false, ThreeWaySync::Past46).is_none());
+        assert!(LightingOrder::new(false, false, source, true, false, ThreeWaySync::Past46).is_none());
     }
 
     #[test]
     fn a2_first_respects_both_consumers_without_changing_other_tasks() {
-        let order = LightingOrder::new(true, true, 12, true, ThreeWaySync::Past46).unwrap();
+        let order = LightingOrder::new(true, true, 12, true, false, ThreeWaySync::Past46).unwrap();
         let a2 = PART_A2_PHASE.addr();
         let b = PART_B_PHASE.addr();
         let c = PART_C_PHASE.addr();
@@ -897,10 +899,156 @@ mod tests {
             assert_eq!(out[..2], [11, 99]);
             assert!(matches!(out[2..], [22, 33] | [33, 22]));
         }
-        assert_eq!(order.worker_pick(Some(a2), b, 1, None), 0);
-        assert_eq!(order.worker_pick(Some(99), b, 1, Some(2)), 2);
-        let off = LightingOrder::new(true, true, 12, false, ThreeWaySync::Past46).unwrap();
-        assert_eq!(off.worker_pick(Some(99), b, 1, Some(2)), 1);
+        assert_eq!(order.worker_pick(Some(a2), b, 1, None, None), 0);
+        assert_eq!(order.worker_pick(Some(99), b, 1, Some(2), None), 2);
+        let off = LightingOrder::new(true, true, 12, false, false, ThreeWaySync::Past46).unwrap();
+        assert_eq!(off.worker_pick(Some(99), b, 1, Some(2), None), 1);
+    }
+
+    #[test]
+    fn lighting_wave_starts_a1_first_and_keeps_a2_ahead_of_c() {
+        let source = 12;
+        let (a2, b, c) = (PART_A2_PHASE.addr(), PART_B_PHASE.addr(), PART_C_PHASE.addr());
+        let order = LightingOrder::new(true, true, source, false, true, ThreeWaySync::Past46).unwrap();
+        assert_eq!(order.a1, Some(source));
+        // The weights put C and B ahead: A2 changes places with C, then A1
+        // moves to the front past everything else, which keeps its order.
+        let ready = [(11, source), (22, a2), (33, b), (44, c)];
+        let mut out = [44, 99, 33, 22, 11, 77];
+        order.order_wave(&mut out, ready.into_iter());
+        assert_eq!(out, [11, 22, 99, 33, 44, 77]);
+        order.order_wave(&mut out, ready.into_iter());
+        assert_eq!(out, [11, 22, 99, 33, 44, 77]);
+        // An A1 that is not ready in this wave is left where it is.
+        let mut out = [44, 22, 11];
+        order.order_wave(&mut out, [(22, a2), (44, c)].into_iter());
+        assert_eq!(out, [22, 44, 11]);
+        // No A1 without the switch, nor below four-way (the source is the producer).
+        assert_eq!(LightingOrder::new(true, true, source, false, false, ThreeWaySync::Past46).unwrap().a1, None);
+        assert_eq!(LightingOrder::new(true, false, source, false, true, ThreeWaySync::Past46).unwrap().a1, None);
+    }
+
+    #[test]
+    fn lighting_worker_never_starts_c_ahead_of_a_queued_a1() {
+        let source = 12;
+        let c = PART_C_PHASE.addr();
+        let order = LightingOrder::new(true, true, source, false, true, ThreeWaySync::Past46).unwrap();
+        // C is the weight pick or the head, A2 has gone, A1 is queued at 3.
+        assert_eq!(order.worker_pick(Some(99), c, 1, None, Some(3)), 3);
+        assert_eq!(order.worker_pick(Some(c), 0, 0, None, Some(3)), 3);
+        // A1 at the head stays the pop even when C outweighs it.
+        assert_eq!(order.worker_pick(Some(source), c, 2, None, None), 0);
+        // A queued producer still goes first, and other picks are left alone.
+        assert_eq!(order.worker_pick(Some(99), c, 1, Some(2), Some(3)), 2);
+        assert_eq!(order.worker_pick(Some(99), 77, 1, None, Some(3)), 1);
+        assert_eq!(order.worker_pick(Some(99), 0, 0, None, Some(3)), 0);
+    }
+
+    #[test]
+    fn lighting_order_stays_active_while_a1_is_queued() {
+        let source = 12;
+        let four_way = |a2_in_flight, source, a1_sync| {
+            LightingOrder::while_queued(true, true, a2_in_flight, source, false, a1_sync, ThreeWaySync::Past46)
+        };
+        assert_eq!(four_way(true, source, true).unwrap().a1, Some(source));
+        // A2 has exited and A1 is still queued: the order stays.
+        assert_eq!(four_way(false, source, true).unwrap().a1, Some(source));
+        // A worker took A1: back to the fast-pop bound.
+        assert!(four_way(false, 0, true).is_none());
+        // Without the switch, as before: active only while A2 is in flight.
+        assert!(four_way(false, source, false).is_none());
+        assert_eq!(four_way(true, source, false).unwrap().a1, None);
+        // Three-way is unchanged: the source is the producer until taken.
+        let three_way = |source| {
+            LightingOrder::while_queued(true, false, false, source, false, true, ThreeWaySync::Past46)
+        };
+        assert_eq!(three_way(source).unwrap().a1, None);
+        assert!(three_way(0).is_none());
+        assert!(LightingOrder::while_queued(false, false, true, source, false, true, ThreeWaySync::Past46).is_none());
+    }
+
+    #[test]
+    fn part_c_is_held_until_a1_and_the_sync_point_in_either_order() {
+        let _guard = LIGHT_SPLIT_TEST.lock().unwrap();
+        let pause = std::time::Duration::from_millis(20);
+        let orders: [[fn(); 2]; 2] = [
+            [light_signal_part_a1_done, light_signal_past_46],
+            [light_signal_past_46, light_signal_part_a1_done],
+        ];
+        for [first, second] in orders {
+            let epoch = light_sync_reset(true);
+            let released = std::sync::Arc::new(AtomicBool::new(false));
+            let seen = released.clone();
+            let c = std::thread::spawn(move || {
+                TLS_LIGHT_EPOCH.set(epoch);
+                let in_time = light_wait_part_c_for(ThreeWaySync::Past46, std::time::Duration::from_secs(60));
+                seen.store(true, Ordering::Release);
+                in_time
+            });
+            std::thread::sleep(pause);
+            assert!(!released.load(Ordering::Acquire));
+            first();
+            std::thread::sleep(pause);
+            assert!(!released.load(Ordering::Acquire), "one signal alone released Part C");
+            second();
+            assert!(c.join().unwrap());
+            assert!(released.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn two_and_three_way_sets_never_wait_for_a1() {
+        let _guard = LIGHT_SPLIT_TEST.lock().unwrap();
+        TLS_LIGHT_EPOCH.set(light_sync_reset(false));
+        assert!(PART_A1_DONE_FAST.load(Ordering::Acquire));
+        // With no time at all for A1, any wait for it would time out.
+        let cases: [(ThreeWaySync, &[fn()]); 3] = [
+            (ThreeWaySync::Past46, &[light_signal_past_46]),
+            (ThreeWaySync::Past47, &[light_signal_past_47]),
+            (ThreeWaySync::Full, &[light_signal_part_a_done, light_signal_part_b_done]),
+        ];
+        for (mode, signals) in cases {
+            TLS_LIGHT_EPOCH.set(light_sync_reset(false));
+            for signal in signals {
+                signal();
+            }
+            assert!(light_wait_part_c_for(mode, std::time::Duration::ZERO), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a1_exit_signal_is_idempotent_and_reset_rearms_it() {
+        let _guard = LIGHT_SPLIT_TEST.lock().unwrap();
+        let a1_done = || (PART_A1_DONE_FAST.load(Ordering::Acquire), LIGHT_SYNC.0.lock().unwrap().5);
+        let epoch = light_sync_reset(true);
+        assert_eq!(a1_done(), (false, false));
+        light_signal_part_a1_done();
+        light_signal_part_a1_done();
+        assert_eq!(a1_done(), (true, true));
+        // It is A1's alone: no other waiter's condition changed.
+        let g = *LIGHT_SYNC.0.lock().unwrap();
+        assert_eq!((g.0, g.1, g.2, g.3, g.4), (epoch, false, false, false, false));
+        assert_eq!(light_sync_reset(true), epoch.wrapping_add(1));
+        assert_eq!(a1_done(), (false, false));
+        light_sync_reset(false);
+        assert_eq!(a1_done(), (true, true));
+    }
+
+    #[test]
+    fn a1_wait_ends_at_its_cap_when_a1_never_signals() {
+        let _guard = LIGHT_SPLIT_TEST.lock().unwrap();
+        TLS_LIGHT_EPOCH.set(light_sync_reset(true));
+        light_signal_past_46();
+        let timeouts = A1_WAIT_TIMEOUTS.load(Ordering::Relaxed);
+        let cap = std::time::Duration::from_millis(30);
+        let began = std::time::Instant::now();
+        assert!(!light_wait_part_c_for(ThreeWaySync::Past46, cap));
+        assert!(began.elapsed() >= cap);
+        assert_eq!(A1_WAIT_TIMEOUTS.load(Ordering::Relaxed), timeouts + 1);
+        // A late A1 exit still settles the set.
+        light_signal_part_a1_done();
+        assert!(light_wait_part_c_for(ThreeWaySync::Past46, std::time::Duration::ZERO));
+        assert_eq!(A1_WAIT_TIMEOUTS.load(Ordering::Relaxed), timeouts + 1);
     }
 
     #[test]
@@ -1116,6 +1264,8 @@ mod tests {
         assert_eq!(list.ring(), [ring[0], ring[1], PART_B_PHASE.addr(), ring[2], ring[3], ring[4]]);
         assert_eq!(LIGHT_SRC_PHASE.load(Ordering::Acquire), at(&first));
         assert_eq!(LIGHT_IN_FLIGHT.load(Ordering::Acquire), LIGHT_PART_A | LIGHT_PART_B);
+        // Below four-way there is no Part A1 to wait for.
+        assert!(PART_A1_DONE_FAST.load(Ordering::Acquire));
         assert_eq!(phase_seed_kind(at(&first)), PhaseSeedKind::LightA);
         assert_eq!(phase_seed_kind(at(&dup)), PhaseSeedKind::Normal);
 
@@ -2232,31 +2382,59 @@ fn a2_first_enabled() -> bool {
 /// In four-way frames A2 owns the same signal and optionally precedes B too.
 struct LightingOrder {
     producer: usize,
+    /// The exact Part A1 instance (four-way) until a worker takes it, when
+    /// Part C waits for its exit: it is started before C.
+    a1: Option<usize>,
     before_b: bool,
     before_c: bool,
 }
 
 impl LightingOrder {
     fn current(split_3way: bool, split_4way: bool) -> Option<Self> {
-        // A2's address is static. Once it has exited it cannot be in the
-        // queue, so subsequent waves can use the normal fast-pop bound.
-        if !split_3way || (split_4way && LIGHT_IN_FLIGHT.load(Ordering::Acquire) & LIGHT_PART_A2 == 0) {
-            return None;
-        }
-        Self::new(
+        Self::while_queued(
             split_3way,
             split_4way,
+            LIGHT_IN_FLIGHT.load(Ordering::Acquire) & LIGHT_PART_A2 != 0,
             LIGHT_SRC_PHASE.load(Ordering::Acquire),
             a2_first_enabled(),
+            lighting_a1_sync_enabled(),
             lighting_3way_sync(),
         )
     }
 
-    fn new(split_3way: bool, split_4way: bool, source: usize, a2_first: bool, sync: ThreeWaySync) -> Option<Self> {
+    /// The order for as long as a part it places can still be queued.
+    fn while_queued(
+        split_3way: bool,
+        split_4way: bool,
+        a2_in_flight: bool,
+        source: usize,
+        a2_first: bool,
+        a1_sync: bool,
+        sync: ThreeWaySync,
+    ) -> Option<Self> {
+        // A2's address is static. Once it has exited it cannot be in the
+        // queue, so subsequent waves can use the normal fast-pop bound,
+        // unless A1 (the source, until a worker takes it) still waits there.
+        let a1_queued = a1_sync && source != 0;
+        if !split_3way || (split_4way && !a2_in_flight && !a1_queued) {
+            return None;
+        }
+        Self::new(split_3way, split_4way, source, a2_first, a1_sync, sync)
+    }
+
+    fn new(
+        split_3way: bool,
+        split_4way: bool,
+        source: usize,
+        a2_first: bool,
+        a1_sync: bool,
+        sync: ThreeWaySync,
+    ) -> Option<Self> {
         let producer = if split_4way { PART_A2_PHASE.addr() } else { source };
+        let a1 = (split_4way && a1_sync && source != 0).then_some(source);
         let before_b = split_4way && a2_first;
         let before_c = split_3way && sync != ThreeWaySync::None;
-        (producer != 0 && (before_b || before_c)).then_some(Self { producer, before_b, before_c })
+        (producer != 0 && (before_b || before_c)).then_some(Self { producer, a1, before_b, before_c })
     }
 
     fn is_consumer(&self, phase: usize) -> bool {
@@ -2264,9 +2442,11 @@ impl LightingOrder {
     }
 
     fn order_wave(&self, out: &mut [usize], ready: impl Iterator<Item = (usize, usize)>) {
-        let (mut producer, mut b, mut c) = (None, None, None);
+        let (mut a1, mut producer, mut b, mut c) = (None, None, None, None);
         for (task, phase) in ready {
-            if phase == self.producer {
+            if self.a1 == Some(phase) {
+                a1 = Some(task);
+            } else if phase == self.producer {
                 producer = Some(task);
             } else if self.before_b && phase == PART_B_PHASE.addr() {
                 b = Some(task);
@@ -2279,11 +2459,37 @@ impl LightingOrder {
                 order_lighting_producer(out, producer, consumer);
             }
         }
+        // C waits for A1's exit, so A1 is the wave's first pop. A rotation
+        // leaves every other task in the order chosen above (A2 before C).
+        if let Some(a1) = a1
+            && let Some(at) = out.iter().position(|&task| task == a1)
+        {
+            out[..=at].rotate_right(1);
+        }
     }
 
     // Called only with a hoist credit. A consumer's weight can justify a
     // hoist, but its ready producer gets that slot, even if it weighs less.
-    fn worker_pick(&self, ready_head: Option<usize>, best_phase: usize, pick: usize, producer_j: Option<usize>) -> usize {
+    // Nor is C started ahead of an A1 still queued, at the head or at `a1_j`.
+    fn worker_pick(
+        &self,
+        ready_head: Option<usize>,
+        best_phase: usize,
+        pick: usize,
+        producer_j: Option<usize>,
+        a1_j: Option<usize>,
+    ) -> usize {
+        let pick = self.producer_pick(ready_head, best_phase, pick, producer_j);
+        let c = PART_C_PHASE.addr();
+        let picks_c = if pick == 0 { ready_head == Some(c) } else { best_phase == c && Some(pick) != producer_j };
+        let a1_at = if self.a1.is_some() && ready_head == self.a1 { Some(0) } else { a1_j };
+        match a1_at {
+            Some(j) if picks_c => j,
+            _ => pick,
+        }
+    }
+
+    fn producer_pick(&self, ready_head: Option<usize>, best_phase: usize, pick: usize, producer_j: Option<usize>) -> usize {
         if let Some(j) = producer_j
             && ready_head.is_some_and(|phase| self.is_consumer(phase))
         {
@@ -2954,6 +3160,7 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
         let mut bound = 0u32;
         let mut segment_end = (slot0 + count) & 127;
         let mut producer_j = None;
+        let mut a1_j = None;
         let mut best_phase = 0;
         for j in 1..count {
             let ptr = ring.add((read_idx + 1 + j) & 127).read();
@@ -2967,6 +3174,9 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
             if hoistable {
                 if order.as_ref().is_some_and(|order| phase == order.producer) {
                     producer_j = Some(j);
+                }
+                if order.as_ref().is_some_and(|order| order.a1 == Some(phase)) {
+                    a1_j = Some(j);
                 }
                 if w > best_w {
                     best_phase = phase;
@@ -2988,7 +3198,7 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
             best_j = 0;
         }
         if let Some(order) = order {
-            best_j = order.worker_pick(head_ready.then_some(head_phase), best_phase, best_j, producer_j);
+            best_j = order.worker_pick(head_ready.then_some(head_phase), best_phase, best_j, producer_j, a1_j);
         }
         if best_j > 0 {
             let best_ptr = ring.add((read_idx + 1 + best_j) & 127).read();
@@ -3053,6 +3263,13 @@ fn lighting_split_4way_enabled() -> bool {
                 Some("0" | "false" | "off" | "no")
             )
     })
+}
+
+/// `LARP_LIGHTING_A1_SYNC` (on unless `0`): in the four-way split Part C
+/// starts after Part A1 has left the title.
+fn lighting_a1_sync_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| default_on(std::env::var("LARP_LIGHTING_A1_SYNC").ok().as_deref()))
 }
 
 fn rt_phase_boost_enabled() -> bool {
@@ -3125,6 +3342,8 @@ fn lighting_prof_enabled() -> bool {
 //     for `PAST_46` before `49b` (`0x15b6207`), signals `PART_B_DONE` at
 //     `0x15b63b4`, and jumps to Epilog (or finishes `0x4e..0x53` in 2-way mode).
 //   - Part C (`0x15b63ab..0x53`): runs `LockRT(1)` + `0x4e..0x53` + Epilog.
+//     In four-way mode it first waits for Part A1's exit (`PART_A1_DONE`,
+//     `LARP_LIGHTING_A1_SYNC`), which unlocked the render targets.
 
 #[repr(C, align(64))]
 struct RagePhase {
@@ -3265,9 +3484,16 @@ static PAST_46_FAST: AtomicBool = AtomicBool::new(true);
 static PAST_47_FAST: AtomicBool = AtomicBool::new(true);
 static PART_A_DONE_FAST: AtomicBool = AtomicBool::new(true);
 static PART_B_DONE_FAST: AtomicBool = AtomicBool::new(true);
-// (epoch, past_46, past_47, part_a_done, part_b_done)
-static LIGHT_SYNC: (Mutex<(u64, bool, bool, bool, bool)>, Condvar) =
-    (Mutex::new((0, true, true, true, true)), Condvar::new());
+/// Part A1 (four-way) has left the title, epilog included. Stays true in a
+/// set that has no A1 or does not wait for it (`LARP_LIGHTING_A1_SYNC=0`).
+static PART_A1_DONE_FAST: AtomicBool = AtomicBool::new(true);
+// (epoch, past_46, past_47, part_a_done, part_b_done, part_a1_done)
+static LIGHT_SYNC: (Mutex<(u64, bool, bool, bool, bool, bool)>, Condvar) =
+    (Mutex::new((0, true, true, true, true, true)), Condvar::new());
+/// The longest Part C waits for Part A1 alone. A1 signals when it leaves
+/// `lpt_exec_task`, so the cap only ends a wait whose A1 never ran there.
+const A1_WAIT_CAP: std::time::Duration = std::time::Duration::from_millis(100);
+static A1_WAIT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
 static ORIG_FREE_PHASE: AtomicUsize = AtomicUsize::new(0);
 static TITLE_TLS_INDEX: AtomicUsize = AtomicUsize::new(0);
@@ -3340,19 +3566,23 @@ unsafe fn read_tls_base() -> usize {
     }
 }
 
-fn light_sync_reset() -> u64 {
+/// Starts a split set's sync state. `wait_for_a1`: the set has a Part A1
+/// that Part C must not overtake (four-way with `LARP_LIGHTING_A1_SYNC`).
+fn light_sync_reset(wait_for_a1: bool) -> u64 {
     let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
     g.0 = g.0.wrapping_add(1);
     g.1 = false;
     g.2 = false;
     g.3 = false;
     g.4 = false;
+    g.5 = !wait_for_a1;
     let epoch = g.0;
     SPLIT_EPOCH.store(epoch, Ordering::Release);
     PAST_46_FAST.store(false, Ordering::Release);
     PAST_47_FAST.store(false, Ordering::Release);
     PART_A_DONE_FAST.store(false, Ordering::Release);
     PART_B_DONE_FAST.store(false, Ordering::Release);
+    PART_A1_DONE_FAST.store(!wait_for_a1, Ordering::Release);
     // A waiter of an older epoch (none once the set has drained) must see it.
     drop(g);
     LIGHT_SYNC.1.notify_all();
@@ -3432,33 +3662,82 @@ fn light_wait_past_46() {
     }
 }
 
+/// Part A1 (four-way) left `lpt_exec_task`: its depth copy, `UnlockRT` and
+/// epilog are done, so Part C may take the render target lock.
+fn light_signal_part_a1_done() {
+    if PART_A1_DONE_FAST.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+    g.5 = true;
+    drop(g);
+    LIGHT_SYNC.1.notify_all();
+}
+
 fn light_wait_part_c() {
-    let mode = lighting_3way_sync();
-    let ready_fast = || match mode {
-        ThreeWaySync::None | ThreeWaySync::Past46 => PAST_46_FAST.load(Ordering::Acquire),
-        ThreeWaySync::Past47 => PAST_47_FAST.load(Ordering::Acquire),
-        ThreeWaySync::Full => PART_A_DONE_FAST.load(Ordering::Acquire) && PART_B_DONE_FAST.load(Ordering::Acquire),
-    };
-    if !ready_fast() {
-        let start = light_prof_now_us();
-        let my_epoch = TLS_LIGHT_EPOCH.with(Cell::get);
-        let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-        while g.0 == my_epoch
-            && !match mode {
-                ThreeWaySync::None | ThreeWaySync::Past46 => g.1,
-                ThreeWaySync::Past47 => g.2,
-                ThreeWaySync::Full => g.3 && g.4,
+    light_wait_part_c_for(lighting_3way_sync(), A1_WAIT_CAP);
+}
+
+/// Holds Part C until the configured sync point of A / A2 and, in a set that
+/// waits for it, until Part A1 has left the title. Part A1 unlocks the
+/// render targets (`0x15b511b`) that Part C locks again right after this
+/// wait (`0x15b63b4`), and both go through the title's shared lock state.
+/// The wait for A1 alone ends after `a1_cap`, so a set whose A1 never
+/// signals costs one late frame and no hang. Returns false on that timeout.
+fn light_wait_part_c_for(mode: ThreeWaySync, a1_cap: std::time::Duration) -> bool {
+    let ready_fast = || {
+        PART_A1_DONE_FAST.load(Ordering::Acquire)
+            && match mode {
+                ThreeWaySync::None | ThreeWaySync::Past46 => PAST_46_FAST.load(Ordering::Acquire),
+                ThreeWaySync::Past47 => PAST_47_FAST.load(Ordering::Acquire),
+                ThreeWaySync::Full => PART_A_DONE_FAST.load(Ordering::Acquire) && PART_B_DONE_FAST.load(Ordering::Acquire),
             }
-        {
+    };
+    if ready_fast() {
+        return true;
+    }
+    let start = light_prof_now_us();
+    let my_epoch = TLS_LIGHT_EPOCH.with(Cell::get);
+    let mut a1_deadline = None;
+    let mut timed_out = false;
+    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+    while g.0 == my_epoch {
+        let synced = match mode {
+            ThreeWaySync::None | ThreeWaySync::Past46 => g.1,
+            ThreeWaySync::Past47 => g.2,
+            ThreeWaySync::Full => g.3 && g.4,
+        };
+        if !synced {
             g = LIGHT_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
-        }
-        drop(g);
-        let elapsed = light_prof_now_us().saturating_sub(start);
-        TLS_C_BLOCKED_US.with(|wait| wait.set(wait.get().saturating_add(elapsed)));
-        if lighting_prof_enabled() {
-            LIGHT_PROF_C_WAIT_US.fetch_add(elapsed, Ordering::Relaxed);
+        } else if g.5 {
+            break;
+        } else {
+            // Only A1 is outstanding. The cap runs from here.
+            let now = std::time::Instant::now();
+            let deadline = *a1_deadline.get_or_insert(now + a1_cap);
+            if now >= deadline {
+                timed_out = true;
+                break;
+            }
+            g = LIGHT_SYNC.1.wait_timeout(g, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
+    drop(g);
+    if timed_out {
+        let n = A1_WAIT_TIMEOUTS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 || (n >= 64 && n.is_power_of_two()) {
+            tracing::warn!(
+                "lighting split: Part C went on after {} ms without Part A1's exit (timeouts={n})",
+                a1_cap.as_millis(),
+            );
+        }
+    }
+    let elapsed = light_prof_now_us().saturating_sub(start);
+    TLS_C_BLOCKED_US.with(|wait| wait.set(wait.get().saturating_add(elapsed)));
+    if lighting_prof_enabled() {
+        LIGHT_PROF_C_WAIT_US.fetch_add(elapsed, Ordering::Relaxed);
+    }
+    !timed_out
 }
 
 fn light_wait_at_4e(role: u8) {
@@ -3624,7 +3903,7 @@ fn inject_lighting_split(list: usize, base: usize) -> (bool, bool, bool) {
         let src_arg = ((src_phase + 0x18) as *const u32).read();
 
         LIGHT_TIER.store(if want_4way { 4 } else if want_3way { 3 } else { 2 }, Ordering::Relaxed);
-        light_sync_reset();
+        light_sync_reset(want_4way && lighting_a1_sync_enabled());
         // Only this exact instance becomes Part A (`lpt_exec_task`).
         LIGHT_SRC_PHASE.store(src_phase, Ordering::Release);
 
@@ -4658,6 +4937,10 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
         } else if light_kind == 2 {
             light_signal_part_b_done();
         }
+        if light_kind == 1 && is_4way {
+            // Only here: A1 is past its epilog by whatever path it left.
+            light_signal_part_a1_done();
+        }
         TLS_LIGHT_ROLE.with(|c| c.set(0));
         TLS_LIGHT_TIER.with(|c| c.set(0));
         if light_part != 0 {
@@ -4885,8 +5168,9 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
                         }
                     }
                     tracing::info!(
-                        "lighting split: installed (3-way={three_way_ok} 4-way={four_way_ok} sync={:?}: A1=0x3e..0x15b511b, A2=0x15b5120..0x48, B=0x49..0x4b, C=0x15b63ab..0x53)",
+                        "lighting split: installed (3-way={three_way_ok} 4-way={four_way_ok} sync={:?} a1_sync={}: A1=0x3e..0x15b511b, A2=0x15b5120..0x48, B=0x49..0x4b, C=0x15b63ab..0x53)",
                         lighting_3way_sync(),
+                        four_way_ok && lighting_a1_sync_enabled(),
                     );
                 }
                 Err(e) => tracing::warn!("lighting split: not placed, falling back to unsplit: {e}"),
