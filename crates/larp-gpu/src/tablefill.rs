@@ -579,6 +579,10 @@ pub(crate) enum N {
     StagesMissedCompute,
     StagesEpochMissed,
     StagesIneligibleUav,
+    ClampPsoResets,
+    IndirectSameEpoch,
+    ForcedSameRootEmits,
+    SrvCreates,
     /// Draws and dispatches dropped for a table nothing described.
     Dropped,
     /// Fills whose layout has +10 or +12 set.
@@ -666,7 +670,7 @@ fn text(v: &[f64; COUNTS]) -> String {
          chunk; {:.1} draws or dispatches dropped for a table nothing described; {:.1} fills whose layout has +10 or +12 \
          set; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
          from it, {:.0} of those lists in its place (no word changed); root arguments at a bind, sent and not sent as \
-         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}{}",
+         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}{}{}",
         at(N::Fills),
         at(N::BuiltTransient),
         at(N::BuiltPersistent),
@@ -694,6 +698,7 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::RootConstants),
         at(N::RootConstantsSame),
         bind_text(v),
+        driver_text(v),
         carry_check_text(v),
     )
 }
@@ -738,6 +743,17 @@ fn bind_text(v: &[f64; COUNTS]) -> String {
     )
 }
 
+fn driver_text(v: &[f64; COUNTS]) -> String {
+    let counts = &v[N::ClampPsoResets as usize..=N::SrvCreates as usize];
+    if counts.iter().all(|&n| n == 0.0) {
+        return String::new();
+    }
+    format!(
+        "; clamp_pso_resets={:.1} indirect_same_epoch={:.1} forced_same_root_emits={:.1} srv_creates={:.1}",
+        counts[0], counts[1], counts[2], counts[3]
+    )
+}
+
 /// The check's counts, for [`text`].
 fn carry_check_text(_v: &[f64; COUNTS]) -> String {
     #[cfg(feature = "diagnostics")]
@@ -772,6 +788,14 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod count_tests {
     use super::*;
+
+    #[test]
+    fn driver_counts_are_omitted_when_idle() {
+        let mut v = [0.0; COUNTS];
+        assert!(driver_text(&v).is_empty());
+        v[N::ForcedSameRootEmits as usize] = 0.5;
+        assert!(driver_text(&v).contains("forced_same_root_emits=0.5"));
+    }
 
     #[test]
     fn the_report_says_every_count_once() {

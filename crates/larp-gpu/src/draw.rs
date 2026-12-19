@@ -3065,6 +3065,8 @@ struct CountedBinds {
     /// The host list and the pipeline of the last dispatch whose bind was
     /// made whole: one given up on is never recorded.
     last_compute: (u64, usize),
+    // Before the previous successful indirect bind, so its own writes count.
+    last_indirect: Option<(u64, u64)>,
     /// What the bound pipeline's stages read of each table.
     tables: Vec<PipelineReads>,
 }
@@ -5768,8 +5770,11 @@ impl Sent {
         let forced = self.dirty[bp] & bit != 0;
         self.dirty[bp] &= !bit;
         let slot = &mut self.slots[bp][param as usize];
-        if was_valid && !forced && slot.kind == Some(kind) && slot.value == value {
-            return false;
+        if was_valid && slot.kind == Some(kind) && slot.value == value {
+            if !forced {
+                return false;
+            }
+            crate::tablefill::add(crate::tablefill::N::ForcedSameRootEmits, 1);
         }
         self.valid[bp] |= bit;
         slot.kind = Some(kind);
@@ -6221,6 +6226,7 @@ impl State {
         }
         persistent.reuse();
         counted.last_compute = (0, 0);
+        counted.last_indirect = None;
         if let Some(built) = lent.as_mut() {
             built.reuse();
         }
@@ -7373,6 +7379,9 @@ impl State {
         let epochs = || (list_id, list.indirect_epoch(), list.texture_writes(), list.rt_write_epoch());
         let sent_epochs = epochs();
         self.sent.visited = 0;
+        if cfg!(feature = "diagnostics") || counting {
+            self.counted.last_indirect = None;
+        }
         if compute || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
         } else {
@@ -11171,6 +11180,7 @@ impl State {
                         avail + u64::from(bias),
                         in_bundle,
                     );
+                    crate::tablefill::add(crate::tablefill::N::SrvCreates, 1);
                     self.fed_table_srv_cache.insert(fed_key, slot, bias, in_bundle);
                     inc_promoted_table_srv(1);
                     return Some((slot, bias));
@@ -13118,6 +13128,9 @@ impl State {
             return Some(host.title_null());
         };
         let index = self.held_view(heap_key, host, &view).ok()??;
+        if matches!(view, View::Placed(false, ..) | View::Shader(..)) {
+            crate::tablefill::add(crate::tablefill::N::SrvCreates, 1);
+        }
         readable(list, kind, &view, None).ok()?;
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
         self.byte_views.insert(key, index);
@@ -14017,6 +14030,7 @@ impl State {
             let checked = false;
             // (A clamp, rect expansion, or check bound its own compute pipeline and root.)
             if ran_compute || checked {
+                crate::tablefill::add(crate::tablefill::N::ClampPsoResets, 1);
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
             }
@@ -14036,6 +14050,8 @@ impl State {
             };
             self.last_sig = (sig_kind, sig_stride, Some(CachedSig(sig)));
         }
+        let timed = cfg!(feature = "diagnostics") || crate::cardzones::times();
+        let sample = timed.then(|| ((list.id(), list.indirect_epoch()), self.counted.last_indirect));
         let ran = match exec_kind {
             DRAW | INDEXED | MESH => self.prepare_with(
                 list,
@@ -14055,6 +14071,12 @@ impl State {
             }
             why("prepare failed");
             return false;
+        }
+        if let Some((current, previous)) = sample {
+            if previous == Some(current) {
+                crate::tablefill::add(crate::tablefill::N::IndirectSameEpoch, 1);
+            }
+            self.counted.last_indirect = Some(current);
         }
         if exec_kind == DISPATCH {
             self.observe_rr_dispatch(p);
