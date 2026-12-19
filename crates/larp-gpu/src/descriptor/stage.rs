@@ -3566,7 +3566,7 @@ pub(crate) fn line(frames: f64) {
 }
 
 #[cfg(test)]
-pub(crate) use tests::run_isolated;
+pub(crate) use tests::{framed_test_record, indexed_test_record, run_isolated};
 
 #[cfg(test)]
 pub(super) mod tests {
@@ -3607,6 +3607,23 @@ pub(super) mod tests {
         changed(addr, addr + 1);
         assert_eq!((seq(), buffer_seq()), (start + 3, buffers + 1));
         assert!(met_since(start + 2, (addr, addr + 1)));
+    }
+
+    #[test]
+    fn streaming_moves_only_overlapping_staged_answers() {
+        if run_isolated("descriptor::stage::tests::streaming_moves_only_overlapping_staged_answers") {
+            return;
+        }
+        let record = Record { i: 11, generation: 5, carried: [0; 5] };
+        put_entry(&TABLE, &RANGED, record.i, 0, 5 << 32 | 42, Some((0x20000, 0x20040)));
+        let before = (seq(), moved(), published());
+        placed_texture_changed(0x20040);
+        assert_eq!((seq(), moved(), published()), (before.0 + 1, before.1, before.2));
+        assert_eq!(quick(&record).unwrap().index, 42);
+        placed_texture_changed(0x20020);
+        assert!(quick(&record).is_none());
+        assert!(moved() > before.1);
+        assert!(met_while_made((0x20000, 0x20040), before.0, 0));
     }
 
     #[test]
@@ -4460,6 +4477,32 @@ pub(super) mod tests {
         }
         e.view.store(view_ptr, Release);
         e.key.store(key_val, Release);
+    }
+
+    pub(crate) fn indexed_test_record(index: u32) -> [u64; 4] {
+        let mut words = [0u64; 4];
+        put_entry(&TABLE, &RANGED, 11, 0, 5 << 32 | u64::from(index), Some((0x30000, 0x30040)));
+        super::super::write_words_in_table(words.as_mut_ptr() as u64, 11, 5, Some([0; 5]));
+        words
+    }
+
+    /// Model the slot transfer without a D3D device. Dropping the returned
+    /// set retires the slot behind the test's Live list through the real
+    /// FrameSet::drop path. No owner can answer for it after that.
+    pub(crate) fn framed_test_record(range: (u64, u64)) -> (Arc<FrameSet>, [u64; 4]) {
+        assert!(heap().is_none());
+        let set = FrameSet::new();
+        let [i, generation] = super::super::placed_words(1, range.0);
+        let record = Record { i, generation, carried: [0; 5] };
+        let carried = Carried { index: 11, slot: 1, serial: set.serial, position: 0 };
+        {
+            let mut inner = set.inner.lock().unwrap();
+            inner.slots.push(carried.slot);
+            inner.ranges.push((range.0, range.1, carried.slot));
+        }
+        let mut words = [0u64; 4];
+        super::super::write_words_in_table(words.as_mut_ptr() as u64, i, generation, Some(carried_words(&record, &carried)));
+        (set, words)
     }
 
     // Production table, range index, staging heap and list order are process globals.
