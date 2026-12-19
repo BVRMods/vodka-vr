@@ -2870,14 +2870,15 @@ impl Store {
     }
 }
 
-/// Adapted from larp-more-better v0.7.0 via recompdev/tequila f4227ff
-/// (GPL-3.0-or-later). Keep legacy credit on 16 GB cards, which can
-/// report slightly under 16 GiB, and when physical memory is unknown.
-fn credits_holes(dedicated: u64, setting: Option<&str>) -> bool {
+/// Keep legacy hole credit on by default on all cards; disabling it on 8 GB
+/// cards drained the kept-mip cache and regressed nine1nine-night (-4% FPS,
+/// 3x more hitches). `LARP_KEPT_HOLES_CREDIT=0` opts into stricter trimming
+/// adapted from larp-more-better v0.7.0 via recompdev/tequila f4227ff
+/// (GPL-3.0-or-later).
+fn credits_holes(_dedicated: u64, setting: Option<&str>) -> bool {
     match setting.map(str::trim) {
-        Some("1") => true,
         Some("0") => false,
-        _ => dedicated == 0 || dedicated >= 15 << 30,
+        _ => true,
     }
 }
 
@@ -5235,11 +5236,9 @@ mod kept_limit_tests {
     #[test]
     fn kept_holes_credit_follows_physical_vram_and_explicit_overrides() {
         let threshold = 15 << 30;
-        for (size, credit) in [(0, true), (8 << 30, false), (12 << 30, false),
-            (threshold - 1, false), (threshold, true), (16 << 30, true)]
-        {
-            assert_eq!(credits_holes(size, None), credit);
-            assert_eq!(credits_holes(size, Some("auto")), credit);
+        for size in [0, 8 << 30, 12 << 30, threshold - 1, threshold, 16 << 30] {
+            assert!(credits_holes(size, None));
+            assert!(credits_holes(size, Some("auto")));
             assert!(credits_holes(size, Some(" 1 ")));
             assert!(!credits_holes(size, Some("0")));
         }
