@@ -245,10 +245,17 @@ fn plan(base: &HostShader, x: Choice) -> Option<(HostShader, Vec<Move>)> {
 pub(super) fn legacy_pass() -> blake3::Hash {
     let source = include_str!("../pipeline.rs");
     let crlf = source.contains("\r\n");
-    let s = source.replace("\r\n", "\n")
-        .replace("super::inline_v2::legacy_pass()",r#"blake3::hash(include_bytes!("pipeline.rs"))"#)
-        .replace("pub(crate) mod inline_v2;\n\n","")
-        .replace("inline_cs::specialize(container, hash, host)\n            .or_else(|| inline_v2::specialize(container, hash, host))","inline_cs::specialize(container, hash, host)");
+    let s = source
+        .replace("\r\n", "\n")
+        .replace(
+            "super::inline_v2::legacy_pass()",
+            r#"blake3::hash(include_bytes!("pipeline.rs"))"#,
+        )
+        .replace("pub(crate) mod inline_v2;\n\n", "")
+        .replace(
+            "\n            .or_else(|| inline_v2::specialize(container, hash, host))",
+            "",
+        );
     blake3::hash(if crlf { s.replace('\n', "\r\n") } else { s }.as_bytes())
 }
 
@@ -657,8 +664,11 @@ mod tests {
         use std::collections::BTreeMap;
         let bytes = std::fs::read(std::env::var_os("LARP_INLINE_TEST_CONTAINERS").unwrap()).unwrap();
         crate::shader_replace::open().unwrap();
-        emit::set_host_nvidia(true);
-        emit::set_host_max_wave(32);
+        let wave64 = std::env::var_os("LARP_INLINE_TEST_WAVE64").is_some_and(|v| v == "1");
+        emit::set_host_nvidia(!wave64);
+        emit::set_host_amd(wave64);
+        emit::set_host_max_wave(if wave64 { 64 } else { 32 });
+        assert_eq!(&bytes[..8], b"VICPSHD1");
         let limit = std::env::var("LARP_INLINE_TEST_LIMIT")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -694,6 +704,8 @@ mod tests {
                 continue;
             };
             let mut c = Census::default();
+            let options = choices(&s, &mut c);
+            let x = options[0];
             let result = (|| {
                 exclude(
                     bytes,
@@ -702,7 +714,15 @@ mod tests {
                     &s,
                     &mut c,
                 )?;
-                let x = choices(&s, &mut c)[0];
+                if stage != HwStage::Cs {
+                    let container = Container::parse(bytes).unwrap();
+                    let programs =
+                        larp_shader::native_programs(container.part(FourCC::DXIL).unwrap().data).unwrap();
+                    let t = super::super::native_half(s.clone(), programs);
+                    if t.stores || t.stores_by_address || t.stores_images {
+                        return Err(Reason::Special);
+                    }
+                }
                 if x.count() == 0 {
                     return Err(if c.0 & (1 << Reason::NoTarget as u32) != 0 {
                         Reason::NoTarget
@@ -716,6 +736,34 @@ mod tests {
                 }
                 let out = derive(bytes, &s, x, &[0; 32], None)?;
                 assert_eq!(out.root_srvs, s.root_srvs);
+                assert_eq!(out.root_dwords(), x.cost);
+                let original = Container::parse(&s.dxil).unwrap();
+                let derived = Container::parse(&out.dxil).unwrap();
+                for signature in [FourCC::ISG1, FourCC::OSG1, FourCC::PSG1] {
+                    assert_eq!(
+                        original.part(signature).map(|p| p.data),
+                        derived.part(signature).map(|p| p.data)
+                    );
+                }
+                let (abi, moves) = plan(&s, x).unwrap();
+                let key = cache_key(bytes, &s, &abi, &moves, &[0; 32]);
+                let mut body = crate::shader_cache::abi_digest(&out).to_vec();
+                body.extend(&out.dxil);
+                body.extend(blake3::keyed_hash(key.as_bytes(), &body).as_bytes());
+                assert_eq!(decode(&key, &abi, &body).as_deref(), Some(out.dxil.as_slice()));
+                let other = cache_key(bytes, &s, &abi, &moves, &[1; 32]);
+                assert!(decode(&other, &abi, &body).is_none());
+                body[32] ^= 1;
+                assert!(decode(&key, &abi, &body).is_none());
+                if stage == HwStage::Cs && compute() && !inline_cs::enabled() {
+                    assert_eq!(
+                        super::super::shader_for_preparation(bytes, hash, Ok(s.clone())).unwrap(),
+                        out
+                    );
+                    let mut live = s.clone();
+                    assert!(!super::super::replace(bytes, hash, "compute", &mut live, false).unwrap());
+                    assert_eq!(live, out);
+                }
                 mixed += usize::from(s.root_srvs.contains(&emit::SLOT_TABLES));
                 for v in host::InlinePlan::decode(&out).unwrap().views.iter() {
                     *shapes
@@ -732,14 +780,14 @@ mod tests {
             *counts.entry((i, r)).or_insert(0usize) += 1;
             if std::env::var_os("LARP_INLINE_TEST_VERBOSE").is_some() {
                 println!(
-                    "{stage:?} {hash} {r:?} bits={:x} old={} lists={}",
+                    "{stage:?} {hash} {r:?} bits={:x} old={} lists={} proposal={x:?}",
                     c.0,
                     s.root_dwords(),
                     s.root_srvs.contains(&emit::SLOT_TABLES)
                 )
             }
         }
-        println!("CS PS MS VS {seen:?} validated={n} mixed={mixed} {counts:?} {shapes:?}");
+        println!("wave64={wave64} CS PS MS VS {seen:?} validated={n} mixed={mixed} {counts:?} {shapes:?}");
         assert!(n > 0);
         assert!(!counts.keys().any(|(_, r)| *r == Reason::Validation));
     }
