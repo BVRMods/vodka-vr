@@ -505,10 +505,6 @@ pub(crate) fn passed_over() -> bool {
 /// A compute pipeline always needs its host object and never uses the manifest.
 fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
     if kind == "compute" {
-        // Compute pipelines never appear in a warm manifest.
-        if let Some(key) = parse_hex(name) {
-            crate::cache_gc::protect_compute(key);
-        }
         return false;
     }
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));

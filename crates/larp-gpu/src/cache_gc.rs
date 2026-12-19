@@ -8,7 +8,7 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex, Once};
+use std::sync::{LazyLock, Once};
 use std::time::{Duration, SystemTime};
 
 use windows_sys::Win32::Foundation::GENERIC_READ;
@@ -22,7 +22,11 @@ type Key = [u8; 16];
 type Decode = fn(&[u8], &[u8; 32]) -> Option<HashMap<Key, Key>>;
 
 fn grace(enabled: Option<&str>, days: Option<&str>) -> Option<Duration> {
-    if enabled.map(str::trim) == Some("0") {
+    if enabled.is_some_and(|v| {
+        ["0", "off", "false", "no"]
+            .iter()
+            .any(|w| v.trim().eq_ignore_ascii_case(w))
+    }) {
         return None;
     }
     let days = days.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(7);
@@ -37,16 +41,8 @@ static GRACE: LazyLock<Option<Duration>> = LazyLock::new(|| {
 });
 static DRAINED: AtomicBool = AtomicBool::new(false);
 static START: Once = Once::new();
-static COMPUTE: LazyLock<Mutex<HashSet<Key>>> = LazyLock::new(Default::default);
-
-pub(crate) fn protect_compute(key: Key) {
-    if GRACE.is_some() {
-        COMPUTE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key);
-    }
-}
+type Publish = fn(&Path, &[u8]) -> std::io::Result<()>;
+type GcResult<T> = Result<T, &'static str>;
 
 pub(crate) fn startup_drained() -> bool {
     DRAINED.store(true, Ordering::Release);
@@ -57,31 +53,53 @@ pub(crate) fn ready() -> bool {
     DRAINED.load(Ordering::Acquire) && GRACE.is_some() && !START.is_completed()
 }
 
-pub(crate) fn schedule(current: &Path, decode: Decode, idle: fn() -> bool, removed: fn(&Key)) {
+pub(crate) fn schedule(
+    current: &Path,
+    decode: Decode,
+    publish: Publish,
+    idle: fn() -> bool,
+    removed: fn(&Key),
+) {
     let Some(grace) = *GRACE else { return };
     START.call_once(|| {
         let path = current.to_owned();
-        let _ = std::thread::Builder::new().name("cache gc".into()).spawn(move || {
+        let worker = std::thread::Builder::new().name("cache gc".into()).spawn(move || {
             use windows::Win32::System::Threading::{
                 GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE,
+                THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
             };
-            // SAFETY: change only this background thread's priority.
-            if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE) }.is_err() {
+            // SAFETY: only this maintenance thread changes its CPU and I/O priority.
+            let thread = unsafe { GetCurrentThread() };
+            if unsafe { SetThreadPriority(thread, THREAD_PRIORITY_IDLE) }.is_err()
+                || unsafe { SetThreadPriority(thread, THREAD_MODE_BACKGROUND_BEGIN) }.is_err()
+            {
+                tracing::info!("cache gc: skipped, background priority unavailable");
                 return;
             }
+            let mut stats = Stats::default();
             // A save can jump ahead of queued blob writes. Let them drain.
-            for _ in 0..60 {
+            let result = if (0..60).any(|_| {
                 std::thread::sleep(Duration::from_millis(500));
-                if idle() {
-                    let stats = collect(&path, grace, decode, idle, removed);
-                    tracing::info!(
-                        "cache gc: reclaimed {} MB across {} stale pipeline blobs and {} stale shaders",
-                        stats.bytes / 1_000_000, stats.blobs, stats.shaders
-                    );
-                    return;
-                }
+                idle()
+            }) {
+                collect(&path, grace, decode, publish, idle, removed, &mut stats)
+            } else {
+                Err("pipeline queue or cache writes did not settle")
+            };
+            // SAFETY: balance BACKGROUND_BEGIN on this same thread.
+            unsafe { let _ = SetThreadPriority(thread, THREAD_MODE_BACKGROUND_END); }
+            if let Err(reason) = result {
+                tracing::info!("cache gc: stopped, {reason} ({} blobs and {} shaders reclaimed)", stats.blobs, stats.shaders);
+            } else {
+                tracing::info!(
+                    "cache gc: reclaimed {} MB across {} stale pipeline blobs and {} stale shaders",
+                    stats.bytes / 1_000_000, stats.blobs, stats.shaders
+                );
             }
         });
+        if let Err(error) = worker {
+            tracing::info!(%error, "cache gc: could not start worker");
+        }
     });
 }
 
@@ -92,31 +110,89 @@ fn ordinary(meta: &fs::Metadata) -> bool {
 // Refuse a partial union. Even one unreadable or invalid retained profile
 // may be the sole owner of a blob. An empty current manifest isn't proof
 // that the title's graphics pipelines were successfully described.
-fn live_set(current: &Path, decode: Decode, idle: fn() -> bool) -> Option<HashSet<Key>> {
+fn live_set(current: &Path, decode: Decode, idle: fn() -> bool) -> GcResult<HashSet<Key>> {
     let mut live = HashSet::new();
     let mut found = false;
-    for file in fs::read_dir(current.parent()?).ok()? {
-        let file = file.ok()?;
+    let root = current.parent().ok_or("missing blob directory")?;
+    for file in fs::read_dir(root).map_err(|_| "unreadable manifest directory")? {
+        let file = file.map_err(|_| "unreadable directory entry")?;
         let name = file.file_name();
         let Some(hex) = name
-            .to_str()?
+            .to_str()
+            .ok_or("unrecognized filename")?
             .strip_prefix("warm-manifest-v2-")
             .and_then(|n| n.strip_suffix(".bin"))
         else {
             continue;
         };
-        let identity = blake3::Hash::from_hex(hex).ok()?;
-        let meta = file.metadata().ok()?;
-        if !idle() || !meta.is_file() || !ordinary(&meta) || meta.len() > 64 << 20 {
-            return None;
+        let identity = blake3::Hash::from_hex(hex).map_err(|_| "invalid manifest identity")?;
+        let meta = file
+            .metadata()
+            .map_err(|_| "unreadable manifest metadata")?;
+        if !idle() {
+            return Err("pipeline work resumed");
         }
-        let entries = decode(&fs::read(file.path()).ok()?, identity.as_bytes())?;
+        if !meta.is_file() || !ordinary(&meta) || meta.len() > 64 << 20 {
+            return Err("unexpected manifest type or size");
+        }
+        let bytes = fs::read(file.path()).map_err(|_| "unreadable retained manifest")?;
+        let entries = decode(&bytes, identity.as_bytes()).ok_or("invalid retained manifest")?;
         if file.path() == current {
-            found = !entries.is_empty();
+            if entries.is_empty() {
+                return Err("empty current manifest");
+            }
+            found = true;
         }
         live.extend(entries.into_values());
     }
-    found.then_some(live)
+    if !found {
+        return Err("missing current manifest");
+    }
+    Ok(live)
+}
+
+// Negative evidence alone cannot distinguish an orphan from another build's
+// compute PSO. Only names previously decoded from a verified graphics/mesh
+// manifest qualify. The blob hash includes the pipeline kind. Unknown names
+// (including pre-upgrade orphans) stay untouched, even on the first run.
+// This index is expendable. Losing it only postpones collection.
+const HISTORY_TAG: &[u8; 8] = b"VICGFX01";
+const MAX_HISTORY: usize = 2_000_000;
+
+fn graphics_history(path: &Path) -> GcResult<HashSet<Key>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(_) => return Err("unreadable graphics history"),
+    };
+    if !ordinary(&meta) || !meta.is_file() || meta.len() > (MAX_HISTORY * 16 + 40) as u64 {
+        return Err("unexpected graphics history type or size");
+    }
+    let bytes = fs::read(path).map_err(|_| "unreadable graphics history")?;
+    let (body, digest) = bytes
+        .split_last_chunk::<32>()
+        .ok_or("truncated graphics history")?;
+    let (keys, tail) = body
+        .strip_prefix(HISTORY_TAG)
+        .ok_or("unknown graphics history format")?
+        .as_chunks::<16>();
+    if !tail.is_empty() || blake3::hash(body).as_bytes() != digest {
+        return Err("damaged graphics history");
+    }
+    Ok(keys.iter().copied().collect())
+}
+
+fn save_history(path: &Path, known: &HashSet<Key>, publish: Publish) -> GcResult<()> {
+    if known.len() > MAX_HISTORY {
+        return Err("graphics history too large");
+    }
+    let mut bytes = Vec::with_capacity(40 + 16 * known.len());
+    bytes.extend_from_slice(HISTORY_TAG);
+    for key in known {
+        bytes.extend_from_slice(key);
+    }
+    bytes.extend_from_slice(blake3::hash(&bytes).as_bytes());
+    publish(path, &bytes).map_err(|_| "unable to publish graphics history")
 }
 
 #[derive(Default)]
@@ -206,16 +282,15 @@ fn collect(
     current: &Path,
     grace: Duration,
     decode: Decode,
+    publish: Publish,
     idle: fn() -> bool,
     removed: fn(&Key),
-) -> Stats {
-    let mut stats = Stats::default();
-    let Some(root) = current.parent() else {
-        return stats;
-    };
-    let Some(cutoff) = SystemTime::now().checked_sub(grace) else {
-        return stats;
-    };
+    stats: &mut Stats,
+) -> GcResult<()> {
+    let root = current.parent().ok_or("missing blob directory")?;
+    let cutoff = SystemTime::now()
+        .checked_sub(grace)
+        .ok_or("grace period out of range")?;
     let stamp = || {
         fs::symlink_metadata(root)
             .ok()
@@ -223,104 +298,133 @@ fn collect(
             .modified()
             .ok()
     };
-    let Some(before) = stamp() else { return stats };
-    let Some(live) = live_set(current, decode, idle) else {
-        return stats;
-    };
-    // Manifest files are published by sibling rename. Stop on a changed
-    // directory or renewed compilation instead of using a stale snapshot.
-    let safe = || idle() && stamp() == Some(before);
-    let mut scanned = 0;
-    let mut probes = 0;
-    for shader in [false, true] {
-        let shaders;
-        let dir = if shader {
-            let Some(parent) = root.parent().filter(|p| p.ends_with("pipelines")) else {
-                continue;
-            };
-            shaders = parent.with_file_name("shaders");
-            shaders.as_path()
+    let before = stamp().ok_or("unreadable or linked blob directory")?;
+    let live = live_set(current, decode, idle)?;
+    let history = root.join("gc-graphics-v1.bin");
+    let known = graphics_history(&history)?;
+    // A sibling rename publishes a manifest. Refuse a stale snapshot.
+    let check = || {
+        if !idle() {
+            Err("pipeline work resumed")
+        } else if stamp() != Some(before) {
+            Err("manifest directory changed")
         } else {
-            root
-        };
-        if !fs::symlink_metadata(dir).is_ok_and(|m| ordinary(&m) && m.is_dir()) {
-            continue;
+            Ok(())
         }
-        let Ok(buckets) = fs::read_dir(dir) else {
-            continue;
-        };
-        for bucket in buckets.flatten() {
-            let prefix = bucket.file_name();
-            let Some(prefix) = prefix.to_str().filter(|s| hex(s, 2)) else {
-                continue;
-            };
-            if !safe() {
-                return stats;
-            }
-            if !bucket.metadata().is_ok_and(|m| m.is_dir() && ordinary(&m)) {
-                continue;
-            }
-            let Ok(files) = fs::read_dir(bucket.path()) else {
-                continue;
-            };
-            for file in files.flatten() {
-                scanned += 1;
-                if scanned % 128 == 0 || probes == 8 {
-                    std::thread::sleep(Duration::from_millis(20));
-                    probes = 0;
-                    if !safe() {
-                        return stats;
-                    }
-                }
-                let name = file.file_name();
-                let Some(name) = name.to_str() else { continue };
-                let key = if shader {
-                    if !hex(name, 62) {
-                        continue;
-                    }
-                    None
-                } else {
-                    let Some(key) = blob_key(prefix, name) else {
-                        continue;
-                    };
-                    if live.contains(&key)
-                        || COMPUTE
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .contains(&key)
-                    {
-                        continue;
-                    }
-                    Some(key)
-                };
-                if !file.metadata().is_ok_and(|m| {
-                    ordinary(&m) && m.is_file() && m.modified().is_ok_and(|t| t < cutoff)
-                }) {
-                    continue;
-                }
-                if !idle() {
-                    return stats;
-                }
-                probes += 1;
-                if let Some(bytes) = delete_stale(&file.path(), cutoff, shader, safe) {
+    };
+    check()?;
+    let mut next = live.clone();
+    if !known.is_subset(&live) {
+        scan(
+            root,
+            cutoff,
+            &check,
+            |prefix, name| {
+                let key = blob_key(prefix, name)?;
+                (known.contains(&key) && !live.contains(&key)).then_some(key)
+            },
+            |key, reclaimed| {
+                if let Some(bytes) = reclaimed {
+                    removed(&key);
                     stats.bytes += bytes;
-                    if let Some(key) = key {
-                        removed(&key);
-                        stats.blobs += 1;
-                    } else {
+                    stats.blobs += 1;
+                } else {
+                    // Keep the proof for young or locked blobs until a later run.
+                    next.insert(key);
+                }
+            },
+            false,
+        )?;
+    }
+    check()?;
+    if next != known {
+        save_history(&history, &next, publish)?;
+    }
+    // Shader eligibility is independent of graphics history and manifests.
+    if let Some(parent) = root.parent().filter(|p| p.ends_with("pipelines")) {
+        let shaders = parent.with_file_name("shaders");
+        if fs::symlink_metadata(&shaders).is_ok_and(|m| ordinary(&m) && m.is_dir()) {
+            scan(
+                &shaders,
+                cutoff,
+                &|| idle().then_some(()).ok_or("pipeline work resumed"),
+                |_, name| hex(name, 62).then_some(()),
+                |_, reclaimed| {
+                    if let Some(bytes) = reclaimed {
+                        stats.bytes += bytes;
                         stats.shaders += 1;
                     }
-                }
-            }
+                },
+                true,
+            )?;
         }
     }
-    stats
+    Ok(())
+}
+
+fn scan<T>(
+    dir: &Path,
+    cutoff: SystemTime,
+    check: &impl Fn() -> GcResult<()>,
+    candidate: impl Fn(&str, &str) -> Option<T>,
+    mut finish: impl FnMut(T, Option<u64>),
+    shader: bool,
+) -> GcResult<()> {
+    let mut scanned = 0;
+    let mut probes = 0;
+    for bucket in fs::read_dir(dir).map_err(|_| "unreadable cache directory")? {
+        let bucket = bucket.map_err(|_| "unreadable bucket entry")?;
+        let prefix = bucket.file_name();
+        let Some(prefix) = prefix.to_str().filter(|s| hex(s, 2)) else {
+            continue;
+        };
+        check()?;
+        if !bucket.metadata().is_ok_and(|m| m.is_dir() && ordinary(&m)) {
+            continue;
+        }
+        for file in fs::read_dir(bucket.path()).map_err(|_| "unreadable cache bucket")? {
+            let file = file.map_err(|_| "unreadable cache entry")?;
+            scanned += 1;
+            if scanned % 128 == 0 || probes == 8 {
+                std::thread::sleep(Duration::from_millis(20));
+                probes = 0;
+                check()?;
+            }
+            let Some(key) = file.file_name().to_str().and_then(|n| candidate(prefix, n)) else {
+                continue;
+            };
+            let mut reclaimed = None;
+            if file.metadata().is_ok_and(|m| {
+                ordinary(&m) && m.is_file() && m.modified().is_ok_and(|t| t < cutoff)
+            }) {
+                check()?;
+                probes += 1;
+                reclaimed = delete_stale(&file.path(), cutoff, shader, || check().is_ok());
+            }
+            finish(key, reclaimed);
+        }
+    }
+    check()
 }
 
 #[cfg(test)]
-pub(crate) fn test_collect(current: &Path, decode: Decode, idle: fn() -> bool) -> (usize, usize) {
-    let stats = collect(current, grace(None, None).unwrap(), decode, idle, |_| {});
-    (stats.blobs, stats.shaders)
+pub(crate) fn test_collect(
+    current: &Path,
+    decode: Decode,
+    publish: Publish,
+    idle: fn() -> bool,
+) -> GcResult<(usize, usize)> {
+    let mut stats = Stats::default();
+    collect(
+        current,
+        grace(None, None).unwrap(),
+        decode,
+        publish,
+        idle,
+        |_| {},
+        &mut stats,
+    )?;
+    Ok((stats.blobs, stats.shaders))
 }
 
 #[cfg(test)]
@@ -329,7 +433,9 @@ mod tests {
 
     #[test]
     fn opt_out_and_grace_days() {
-        assert_eq!(grace(Some("0"), Some("0")), None);
+        for disabled in ["0", " OFF ", "false", "No"] {
+            assert_eq!(grace(Some(disabled), Some("0")), None);
+        }
         assert_eq!(grace(None, Some("0")), Some(Duration::ZERO));
         assert_eq!(grace(None, None), Some(Duration::from_secs(7 * 86400)));
         assert_eq!(grace(None, Some("bad")), grace(None, None));

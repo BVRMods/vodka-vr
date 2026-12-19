@@ -30,7 +30,7 @@
 //! by default). Only the writer rotates segments, evicting the least recently
 //! used closed pairs. Recency starts in generation order on each launch.
 //! Both leave `LARP_KEEP_MIN_FREE_MB` free on the cache volume (default 10%
-//! of capacity, clamped to 12-32 GiB, minimum override 2 GiB).
+//! of capacity, clamped to 12-16 GiB, minimum override 2 GiB).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -314,7 +314,7 @@ fn retention_floor(raw: Option<&str>, volume: u64) -> u64 {
     raw.and_then(|s| s.trim().parse::<u64>().ok())
         .and_then(|mb| mb.checked_mul(1 << 20))
         .filter(|&bytes| bytes >= 2 << 30)
-        .unwrap_or_else(|| (volume / 10).clamp(12 << 30, 32 << 30))
+        .unwrap_or_else(|| (volume / 10).clamp(12 << 30, 16 << 30))
 }
 
 fn disk_budget(free: u64, floor: u64) -> u64 {
@@ -533,12 +533,18 @@ fn sparse_control(data: &std::fs::File, range: Option<&FILE_ZERO_DATA_INFORMATIO
     Ok(())
 }
 
+type SparseControl = fn(&std::fs::File, Option<&FILE_ZERO_DATA_INFORMATION>) -> std::io::Result<()>;
+
 fn restore(
     pair: &mut Pair,
     maps: &mut [IndexMap; INDEX_SHARDS],
     mut segment: Option<(&Arc<SegmentReader>, &mut SegmentKeys)>,
+    sparse: SparseControl,
 ) -> std::io::Result<()> {
     let (data, index) = (&pair.data, &pair.index);
+    // Only the immediate rescan following a successful trim already knows
+    // the first gap was deallocated. Freshly opened pairs start at zero.
+    let reclaimed_prefix = std::mem::take(&mut pair.holes);
     let data_len = data.metadata()?.len();
     let index_len = index.metadata()?.len();
     let whole = (index_len - HEADER) as usize / INDEX_RECORD;
@@ -554,7 +560,7 @@ fn restore(
     let mut sparse_failed = false;
     let mut remaining = whole;
     let mut at = HEADER;
-    'chunks: while remaining > 0 {
+    while remaining > 0 {
         let take = remaining.min(INDEX_CHUNK_RECORDS);
         let bytes = take * INDEX_RECORD;
         read_all_at(index, &mut chunk[..bytes], at)?;
@@ -587,33 +593,26 @@ fn restore(
             }
             let end = loc.offset + loc.record_len();
             let legacy = segment.is_none() && key.plain_zlib();
-            // A first-record gap persists a retired prefix across restarts
-            // and cap increases. Repeating the sparse operation is safe.
-            if segment.is_none() && data_end == HEADER && loc.offset > HEADER {
-                sparse_control(data, None)?;
-                holes.push(FILE_ZERO_DATA_INFORMATION {
-                    FileOffset: HEADER as i64,
-                    BeyondFinalZero: loc.offset as i64,
-                });
-            }
-            if legacy && !sparse_failed {
-                // Only an unsupported filesystem warrants losing the suffix.
-                // Transient failures leave all offsets intact for a later run.
-                if holes.is_empty() && let Err(error) = sparse_control(data, None) {
-                    if matches!(error.raw_os_error().map(|e| e as u32), Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)) {
-                        tracing::warn!(%error, "dstorage store: sparse files unsupported, trimming legacy suffix");
-                        break 'chunks;
-                    }
-                    tracing::warn!(%error, "dstorage store: cannot mark legacy data sparse");
+            // The first valid record may follow a sparse prefix retired
+            // on a different volume. Charge the entire gap if we cannot
+            // reclaim it here. It must never prevent later hits or writes.
+            let gap = segment.is_none() && data_end == HEADER && loc.offset > HEADER;
+            if gap && loc.offset - HEADER == reclaimed_prefix && !legacy {
+                pair.holes = reclaimed_prefix;
+            } else if (gap || legacy) && !sparse_failed {
+                let start = if gap { HEADER } else { loc.offset };
+                let stop = if legacy { end } else { loc.offset };
+                if holes.is_empty() && let Err(error) = sparse(data, None) {
+                    tracing::warn!(%error, "dstorage store: sparse reclamation unavailable, counting all data");
                     sparse_failed = true;
                 } else if let Some(last) = holes.last_mut()
-                    && last.BeyondFinalZero == loc.offset as i64
+                    && last.BeyondFinalZero == start as i64
                 {
-                    last.BeyondFinalZero = end as i64;
+                    last.BeyondFinalZero = stop as i64;
                 } else {
                     holes.push(FILE_ZERO_DATA_INFORMATION {
-                        FileOffset: loc.offset as i64,
-                        BeyondFinalZero: end as i64,
+                        FileOffset: start as i64,
+                        BeyondFinalZero: stop as i64,
                     });
                 }
             }
@@ -645,8 +644,8 @@ fn restore(
     // The index remains intact. Repeating a completed or interrupted
     // migration zeroes exactly the same ranges and never moves BCPack.
     for range in holes {
-        if let Err(error) = sparse_control(data, Some(&range)) {
-            tracing::warn!(%error, "dstorage store: cannot reclaim legacy data");
+        if let Err(error) = sparse(data, Some(&range)) {
+            tracing::warn!(%error, "dstorage store: cannot reclaim unused data");
             break;
         }
         pair.holes += (range.BeyondFinalZero - range.FileOffset) as u64;
@@ -659,7 +658,12 @@ fn restore(
 // With the writer handles held and no readers published, keep the newest
 // complete suffix. Only index bytes move, never gigabytes of decoded data.
 // Use recovered lengths, not the size of a torn or sparse file on disk.
-fn trim_base(pair: &mut Pair, maps: &mut [IndexMap; INDEX_SHARDS], cap: u64) -> std::io::Result<()> {
+fn trim_base(
+    pair: &mut Pair,
+    maps: &mut [IndexMap; INDEX_SHARDS],
+    cap: u64,
+    sparse: SparseControl,
+) -> std::io::Result<()> {
     let cap = cap.max(HEADER);
     if pair.charged() <= cap {
         return Ok(());
@@ -668,8 +672,23 @@ fn trim_base(pair: &mut Pair, maps: &mut [IndexMap; INDEX_SHARDS], cap: u64) -> 
     // A superseded copy of a key need not survive the trim.
     let first = maps.iter().flat_map(|map| map.values())
         .map(|loc| loc.offset).filter(|&offset| offset >= cutoff).min();
+    pair.holes = 0;
     if let Some(first) = first {
-        match sparse_control(&pair.data, None) {
+        // Some hosts accept SET_SPARSE but reject SET_ZERO_DATA. Reclaim
+        // the actual victim range before shifting a single index record.
+        // A crash between zeroing and the shift leaves only cache misses:
+        // data record magic and CRC are always checked before serving.
+        let range = FILE_ZERO_DATA_INFORMATION {
+            FileOffset: HEADER as i64,
+            BeyondFinalZero: first as i64,
+        };
+        let reclaimed = match sparse(&pair.data, None) {
+            Ok(()) => sparse(&pair.data, Some(&range)),
+            Err(e) if matches!(e.raw_os_error().map(|e| e as u32), Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED))
+                || e.kind() == std::io::ErrorKind::Unsupported => Err(e),
+            Err(e) => return Err(e),
+        };
+        match reclaimed {
             Ok(()) => {
                 // Copy forward in whole-record chunks. Even a torn copy
                 // can only cost hits: restore validates CRCs and monotonic
@@ -691,13 +710,14 @@ fn trim_base(pair: &mut Pair, maps: &mut [IndexMap; INDEX_SHARDS], cap: u64) -> 
                     dst += (n - start) as u64;
                 }
                 pair.index.set_len(dst)?;
+                pair.holes = first - HEADER;
             }
-            Err(e) if matches!(e.raw_os_error().map(|e| e as u32), Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)) => {
+            Err(error) => {
+                tracing::warn!(%error, "dstorage store: sparse trim unavailable, retaining complete prefix");
                 // On non-sparse volumes retain the complete prefix instead.
                 // Restore removes the torn last record, if any.
                 pair.data.set_len(cap)?;
             }
-            Err(e) => return Err(e),
         }
     } else {
         pair.index.set_len(HEADER)?;
@@ -705,8 +725,7 @@ fn trim_base(pair: &mut Pair, maps: &mut [IndexMap; INDEX_SHARDS], cap: u64) -> 
     for map in &mut *maps {
         map.clear();
     }
-    pair.holes = 0;
-    restore(pair, maps, None)
+    restore(pair, maps, None, sparse)
 }
 
 fn segment_paths(dir: &Path, id: u64) -> (PathBuf, PathBuf) {
@@ -736,11 +755,20 @@ fn open_segment(dir: &Path, id: u64, header: &[u8]) -> std::io::Result<Segment> 
 // An upgrade may already be below the floor. Reclaim the deficit once
 // before READY. Later growth always uses the actual per-batch sample.
 fn startup_bcpack_limit(store: &Store, used: u64, free: u64) -> u64 {
+    // The base only appends while readers are active. Above 7/8 full,
+    // retire to 3/4 on restart so patched assets have room. Compare with
+    // the configured budget, never with a limit derived from current use.
+    let budget = store.bcpack_cap.saturating_sub(HEADER);
+    let target = if used.saturating_sub(HEADER) > budget - budget.div_ceil(8) {
+        HEADER + (budget - budget.div_ceil(4))
+    } else {
+        store.bcpack_cap
+    };
     if !store.auto_bcpack_cap || free == u64::MAX {
-        return store.bcpack_cap;
+        return target;
     }
     let deficit = store.free_floor.saturating_add(DISK_MARGIN).saturating_sub(free);
-    store.bcpack_cap.min(used.saturating_sub(deficit))
+    target.min(used.saturating_sub(deficit))
 }
 
 fn default_zlib_cap(used: u64, free: u64, floor: u64) -> u64 {
@@ -763,9 +791,9 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     // sharing mode excludes a second writer, including older versions.
     let mut base = open_pair(&store.data, &dir.join("index.bin"), &header)?;
     let mut maps = std::array::from_fn(|_| IndexMap::default());
-    restore(&mut base, &mut maps, None)?;
+    restore(&mut base, &mut maps, None, sparse_control)?;
     let cap = startup_bcpack_limit(store, base.charged(), super::super::storage::disk_free(dir));
-    trim_base(&mut base, &mut maps, cap)?;
+    trim_base(&mut base, &mut maps, cap, sparse_control)?;
     let mut files = Files {
         base,
         header,
@@ -860,6 +888,7 @@ fn restore_segment(
         &mut segment.pair,
         &mut staged,
         Some((&segment.reader, &mut segment.keys)),
+        sparse_control,
     )?;
     if segment.pair.data_end == HEADER {
         drop(segment);
@@ -2062,8 +2091,8 @@ mod tests {
         assert_eq!(default_zlib_cap(0, 100 << 30, 12 << 30), 4 << 30);
         assert_eq!(default_zlib_cap(2 << 30, 9 << 30, 12 << 30), 0);
         assert_eq!(retention_floor(None, 80 << 30), 12 << 30);
-        assert_eq!(retention_floor(None, 200 << 30), 20 << 30);
-        assert_eq!(retention_floor(None, 1024 << 30), 32 << 30);
+        assert_eq!(retention_floor(None, 150 << 30), 15 << 30);
+        assert_eq!(retention_floor(None, 1024 << 30), 16 << 30);
         assert_eq!(retention_floor(Some("4096"), 1024 << 30), 4 << 30);
 
         let dir = TempDir::new("auto-budget");
@@ -2072,8 +2101,95 @@ mod tests {
         assert_eq!(startup_bcpack_limit(&store, 14 << 30, low), 16 << 30);
         store.auto_bcpack_cap = true;
         assert_eq!(startup_bcpack_limit(&store, 14 << 30, low), 11 << 30);
-        assert_eq!(startup_bcpack_limit(&store, 40 << 30, low), 16 << 30);
+        assert_eq!(startup_bcpack_limit(&store, 40 << 30, low), (12 << 30) + HEADER / 4);
         assert_eq!(startup_bcpack_limit(&store, 14 << 30, u64::MAX), 16 << 30);
+    }
+
+    #[test]
+    fn full_bcpack_store_accepts_patched_assets_after_restart() {
+        let dir = TempDir::new("patch");
+        let file = fake_file("city.rpf");
+        let batch: Vec<_> = (0..9).map(|i| make_entry(&file, i, &[i as u8; 128])).collect();
+        let record = (RECORD_HEAD + file.path.len() + 128) as u64;
+        let new = || Store::new(&dir.0, HEADER + 8 * record);
+        {
+            let store = new();
+            let mut files = load(&store, &dir.0).unwrap();
+            append_batch(&store, &mut files, &batch[..8], &mut Vec::new(), &mut Vec::new()).unwrap();
+            assert_eq!(files.base.charged(), store.bcpack_cap);
+        }
+        {
+            let store = new();
+            let mut files = load(&store, &dir.0).unwrap();
+            assert_eq!(files.base.charged(), HEADER + 6 * record);
+            assert!(store.lookup(&batch[1].key).is_none());
+            assert!(store.lookup(&batch[2].key).is_some());
+            append_entry(&store, &mut files, &batch[8], &mut Vec::new()).unwrap();
+            assert_eq!(store.bcpack_bytes.load(Relaxed), HEADER + 7 * record);
+        }
+        // At exactly 7/8 there is no repeated eviction.
+        let store = new();
+        let files = load(&store, &dir.0).unwrap();
+        assert_eq!(files.base.charged(), HEADER + 7 * record);
+        let patched = Wanted { key: batch[8].key, file: &file };
+        assert_eq!(patched.get_from(&store).unwrap().bytes(), &[8; 128]);
+    }
+
+    fn no_sparse(_: &std::fs::File, range: Option<&FILE_ZERO_DATA_INFORMATION>) -> std::io::Result<()> {
+        assert!(range.is_none());
+        Err(std::io::Error::from_raw_os_error(ERROR_NOT_SUPPORTED as i32))
+    }
+
+    #[test]
+    fn unsupported_sparse_restores_a_first_record_gap_without_credit() {
+        let dir = TempDir::new("gap");
+        let file = fake_file("city.rpf");
+        let entries = [make_entry(&file, 1, &[1; 128]), make_entry(&file, 2, &[2; 128])];
+        let (data, mut index) = legacy_files(&entries);
+        index.drain(HEADER as usize..HEADER as usize + INDEX_RECORD);
+        let paths = (dir.0.join("data.bin"), dir.0.join("index.bin"));
+        std::fs::write(&paths.0, &data).unwrap();
+        std::fs::write(&paths.1, &index).unwrap();
+        let mut pair = open_pair(&paths.0, &paths.1, &data[..HEADER as usize]).unwrap();
+        let mut maps = Default::default();
+        restore(&mut pair, &mut maps, None, no_sparse).unwrap();
+        assert_eq!(pair.charged(), data.len() as u64);
+        let key = entries[1].key;
+        assert_eq!(maps[key.shard()][&key].offset, HEADER + (data.len() as u64 - HEADER) / 2);
+        assert_eq!(std::fs::read(paths.0).unwrap(), data);
+        assert_eq!(std::fs::read(paths.1).unwrap(), index);
+    }
+
+    #[test]
+    fn unsupported_sparse_or_zero_data_truncates_before_shifting_the_index() {
+        fn no_zero(_: &std::fs::File, range: Option<&FILE_ZERO_DATA_INFORMATION>) -> std::io::Result<()> {
+            if let Some(range) = range {
+                assert_eq!(range.FileOffset, HEADER as i64);
+                assert!(range.BeyondFinalZero > range.FileOffset);
+                return Err(std::io::Error::from_raw_os_error(ERROR_INVALID_FUNCTION as i32));
+            }
+            Ok(())
+        }
+        for control in [no_sparse as SparseControl, no_zero] {
+            let dir = TempDir::new("non-sparse");
+            let file = fake_file("city.rpf");
+            let entries: Vec<_> = (0..4).map(|i| make_entry(&file, i, &[i as u8; 128])).collect();
+            let (data, index) = legacy_files(&entries);
+            let (data_path, index_path) = (dir.0.join("data.bin"), dir.0.join("index.bin"));
+            std::fs::write(&data_path, &data).unwrap();
+            std::fs::write(&index_path, &index).unwrap();
+            let mut pair = open_pair(&data_path, &index_path, &data[..HEADER as usize]).unwrap();
+            let mut maps = Default::default();
+            restore(&mut pair, &mut maps, None, control).unwrap();
+            let (kept_data, kept_index) = legacy_files(&entries[..2]);
+            // A partial third record must be removed by the recovery pass.
+            trim_base(&mut pair, &mut maps, kept_data.len() as u64 + 10, control).unwrap();
+            assert_eq!(pair.charged(), kept_data.len() as u64);
+            assert_eq!(std::fs::read(data_path).unwrap(), kept_data);
+            assert_eq!(std::fs::read(index_path).unwrap(), kept_index);
+            assert_eq!(maps.iter().map(IndexMap::len).sum::<usize>(), 2);
+            assert!(maps[entries[0].key.shard()].contains_key(&entries[0].key));
+        }
     }
 
     #[test]
@@ -2092,18 +2208,19 @@ mod tests {
             append_batch(&store, &mut files, &batch, &mut Vec::new(), &mut Vec::new()).unwrap();
             assert_eq!(files.segments.len(), 4);
         }
-        for n in [4, 8, 2, 0] {
+        for (n, base_kept) in [(4, 3), (8, 3), (2, 1), (0, 0)] {
             let store = Store { zlib_cap: n * record, ..Store::new(&dir.0, HEADER + n * record) };
             let files = load(&store, &dir.0).unwrap();
             let kept = n.min(4);
-            assert_eq!(files.base.charged(), HEADER + kept * record);
-            assert_eq!(files.base.index_end, HEADER + kept * INDEX_RECORD as u64);
+            assert_eq!(files.base.charged(), HEADER + base_kept * record);
+            assert_eq!(files.base.index_end, HEADER + base_kept * INDEX_RECORD as u64);
             assert_eq!(files.used, kept * record);
             assert_eq!(files.segments.len() as u64, kept / 2);
             for (i, entry) in batch.iter().enumerate() {
                 let wanted = Wanted { key: entry.key, file: &file };
                 let read = wanted.get_from(&store);
-                assert_eq!(read.is_some(), i >= 16 - 2 * kept as usize);
+                let retained = if entry.key.plain_zlib() { kept } else { base_kept };
+                assert_eq!(read.is_some(), i >= 16 - 2 * retained as usize);
                 if let Some(read) = read {
                     assert_eq!(read.bytes(), &entry.bytes.data[..]);
                 }
@@ -2394,7 +2511,7 @@ mod tests {
                 assert_eq!(store.entries.load(Relaxed), 6);
             }
         }
-        let store = Store { zlib_cap: 0, ..Store::new(&dir.0, cap) };
+        let store = Store { zlib_cap: 0, ..Store::new(&dir.0, cap + record) };
         let mut files = load(&store, &dir.0).unwrap();
         append_batch(&store, &mut files, &batch, &mut Vec::new(), &mut Vec::new()).unwrap();
         assert!(files.segments.is_empty());
@@ -3197,12 +3314,13 @@ mod tests {
         // Shift by less than a chunk, with an overlapping source and
         // destination. The second chunk must retain its original offsets.
         let size = (RECORD_HEAD + file.path.len() + 64) as u64;
-        let trimmed = Store::new(&dir.0, HEADER + (count - 3) as u64 * size);
+        let trimmed = Store::new(&dir.0, HEADER + count as u64 * size);
         let files = load(&trimmed, &dir.0).unwrap();
-        assert_eq!(files.base.charged(), trimmed.bcpack_cap);
-        assert_eq!(trimmed.entries.load(Relaxed), (count - 3) as u64);
-        assert!(trimmed.lookup(&keys[2]).is_none());
-        for idx in [3, INDEX_CHUNK_RECORDS - 1, INDEX_CHUNK_RECORDS, count - 1] {
+        let kept = count * 3 / 4;
+        assert_eq!(files.base.charged(), HEADER + kept as u64 * size);
+        assert_eq!(trimmed.entries.load(Relaxed), kept as u64);
+        assert!(trimmed.lookup(&keys[count - kept - 1]).is_none());
+        for idx in [count - kept, INDEX_CHUNK_RECORDS - 1, INDEX_CHUNK_RECORDS, count - 1] {
             let wanted = Wanted { key: keys[idx], file: &file };
             assert_eq!(wanted.get_from(&trimmed).unwrap().bytes(), &[(idx & 0xff) as u8; 64]);
         }
