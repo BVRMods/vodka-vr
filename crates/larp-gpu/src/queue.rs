@@ -1518,6 +1518,10 @@ static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 mod tests {
     use super::*;
 
+    /// The longest a test waits for another thread. The calls below wait no
+    /// longer either: with no layer thread they run on the test's own.
+    const BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
     #[test]
     fn prefix_order_blocks_a_racing_signal_until_the_tail_is_queued() {
         let _test = lock(&QUEUE_TEST);
@@ -1579,7 +1583,7 @@ mod tests {
         impl Translation for Slow {
             fn finish(&mut self, _: Option<&mut dyn FnMut(&[This])>) -> Vec<This> {
                 self.begun.send(()).unwrap();
-                self.go.recv().unwrap();
+                let _ = self.go.recv_timeout(BOUND);
                 assert_eq!(crate::fence::value(self.fence as This), 0, "the fence moved before the lists were ready");
                 Vec::new()
             }
@@ -1600,11 +1604,11 @@ mod tests {
             done.send(()).unwrap();
         });
         // Both calls have returned here, with the first still at work.
-        begins.recv().unwrap();
+        begins.recv_timeout(BOUND).unwrap();
         assert_eq!(crate::fence::value(fence), 0);
         assert!(ran.try_recv().is_err());
         go.send(()).unwrap();
-        ran.recv().unwrap();
+        ran.recv_timeout(BOUND).unwrap();
         assert_eq!(crate::fence::value(fence), 5);
         // SAFETY: our live fence's IUnknown slot 2 is Release.
         let release_fence: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*fence).table().add(2)) };
@@ -1626,10 +1630,10 @@ mod tests {
         crate::submitahead::push_call(move || {
             let _untaken = untaken;
             begun.send(()).unwrap();
-            let _ = goes.recv();
+            let _ = goes.recv_timeout(BOUND);
             gave.send(lock(&first).take()).unwrap();
         });
-        begins.recv().unwrap();
+        begins.recv_timeout(BOUND).unwrap();
         let (tell, told) = mpsc::channel();
         std::thread::spawn(move || {
             // (No list: none that can be given to the layer thread.)
@@ -1639,9 +1643,8 @@ mod tests {
         let early = told.recv_timeout(std::time::Duration::from_millis(100));
         go.send(()).unwrap();
         assert!(early.is_err(), "it went on before the first had its lists: {early:?}");
-        let bound = std::time::Duration::from_secs(10);
-        assert_eq!(given.recv_timeout(bound), Ok(Some(7)));
-        assert_eq!(told.recv_timeout(bound), Ok((false, None)));
+        assert_eq!(given.recv_timeout(BOUND), Ok(Some(7)));
+        assert_eq!(told.recv_timeout(BOUND), Ok((false, None)));
         // With nothing left in the line it does not wait.
         assert!(!deferred(std::ptr::null(), &[]));
     }

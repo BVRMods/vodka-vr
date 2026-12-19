@@ -329,7 +329,8 @@ mod tests {
         }
 
         fn open(&self, frame: u64) -> Carrier {
-            Carrier::open_on(self.claim(frame), self.list()).unwrap()
+            // SAFETY: a new list, which nothing else refers to.
+            unsafe { Carrier::open_on(self.claim(frame), self.list()) }.unwrap()
         }
 
         fn landing(&self) -> Landing {
@@ -436,7 +437,8 @@ mod tests {
         // Both are used again, by any thread.
         let again = b.claim(2);
         assert!(std::ptr::eq(Arc::as_ptr(&again), allocator.as_ptr()));
-        let carrier = Carrier::open_on(again, lists.into_iter().next().unwrap()).unwrap();
+        // SAFETY: the landing gave the list back, and kept no reference.
+        let carrier = unsafe { Carrier::open_on(again, lists.into_iter().next().unwrap()) }.unwrap();
         assert!(carrier.record().is_some());
     }
 
@@ -593,13 +595,15 @@ mod tests {
     fn carrier_dropped_open_closes_its_list_and_gives_the_allocator_back() {
         let b = bench!();
         let list = b.list();
-        let carrier = Carrier::open_on(b.claim(1), list.clone()).unwrap();
+        // SAFETY: `list` is not used before this carrier is dropped.
+        let carrier = unsafe { Carrier::open_on(b.claim(1), list.clone()) }.unwrap();
         b.end(1);
         assert_eq!(b.kept(), 0);
         drop(carrier);
         assert_eq!(b.kept(), 1);
         // Only a closed list can be opened.
-        let carrier = Carrier::open_on(b.claim(2), list).unwrap();
+        // SAFETY: the last reference, the carrier before gone.
+        let carrier = unsafe { Carrier::open_on(b.claim(2), list) }.unwrap();
         drop(carrier.close().unwrap());
         b.end(2);
         assert_eq!(b.kept(), 1);
@@ -626,7 +630,8 @@ mod tests {
                                 // SAFETY: plain object creation.
                                 unsafe { b.device.CreateCommandAllocator(KINDS[DIRECT]) }
                             });
-                            let carrier = Carrier::open_on(pooled.unwrap(), b.list()).unwrap();
+                            // SAFETY: a new list, which nothing else refers to.
+                            let carrier = unsafe { Carrier::open_on(pooled.unwrap(), b.list()) }.unwrap();
                             // Some are let go of in the middle.
                             if (frame + i) % 7 != 0 {
                                 opened.send(carrier).unwrap();
@@ -916,16 +921,29 @@ pub(crate) mod carrier {
     const UNKNOWN: u64 = u64::MAX;
 
     impl Carrier {
-        /// Opens `list`, closed and of `kind`. Its earlier submission need not
-        /// have finished.
-        pub(crate) fn open(kind: usize, list: ID3D12GraphicsCommandList) -> windows::core::Result<Self> {
+        /// Opens `list`. Its earlier submission need not have finished.
+        ///
+        /// # Safety
+        ///
+        /// `list` is a closed list of the host device, of `kind`, and the
+        /// carrier has it alone: it is a COM reference, and through any other
+        /// one to the same list nothing is recorded, closed, reset or sent
+        /// until the list is given back ([`Landing::landed`]) or what holds it
+        /// (the carrier, then its [`Recorded`]) is dropped unsent.
+        pub(crate) unsafe fn open(kind: usize, list: ID3D12GraphicsCommandList) -> windows::core::Result<Self> {
             let pooled = carriers_claim(&HOME, crate::queue::presented(), kind, || make_allocator(kind))?;
-            Self::open_on(pooled, list)
+            // SAFETY: the caller's word for the list; the allocator is of the
+            // host device and of `kind`, and was claimed just now.
+            unsafe { Self::open_on(pooled, list) }
         }
 
-        pub(super) fn open_on(pooled: Arc<Pooled>, list: ID3D12GraphicsCommandList) -> windows::core::Result<Self> {
-            // SAFETY: a closed list of ours, onto an allocator of its type that
-            // was claimed for it: no other list is recording on it.
+        /// # Safety
+        ///
+        /// As [`Self::open`], for the device and the kind of `pooled`, which
+        /// was claimed for this list.
+        pub(super) unsafe fn open_on(pooled: Arc<Pooled>, list: ID3D12GraphicsCommandList) -> windows::core::Result<Self> {
+            // SAFETY: a closed list nobody else uses, onto an allocator of its
+            // type that was claimed for it: no other list is recording on it.
             let (lease, ()) = record_on(pooled, |allocator| unsafe { list.Reset(allocator, None) })?;
             Ok(Carrier { open: Some(Recorded { list, lease }), writing: AtomicBool::new(false) })
         }
