@@ -301,6 +301,57 @@ fn reflect(
     Some(())
 }
 
+fn resize_user_array(
+    types: &mut Vec<Record>,
+    indices: &mut Vec<usize>,
+    array: u64,
+    constants: &mut Block,
+    mds: &mut Block,
+    size: u64,
+) {
+    let index = indices[array as usize];
+    if constants.records.iter().any(|(code, a)| *code == 1 && a[0] == array) {
+        let original = indices.len() as u64;
+        indices.push(types.len());
+        types[0].1[0] += 1;
+        types.push(types[index].clone());
+        for (code, a) in &mut constants.records {
+            if *code == 1 && a[0] == array {
+                a[0] = original;
+            }
+        }
+        for (code, a) in &mut mds.records {
+            if *code == 2 && a[0] == array {
+                a[0] = original;
+            }
+        }
+    }
+    types[index].1[0] = size;
+}
+
+#[test]
+fn shared_view_id_state_keeps_its_array_length() {
+    let mut types = vec![(1, vec![2]), (7, vec![32]), (11, vec![12, 0])];
+    let mut indices = vec![1, 2];
+    let mut constants = Block {
+        kind: 11,
+        width: 4,
+        records: vec![(1, vec![1]), (7, vec![0; 12])],
+    };
+    let mut mds = Block {
+        kind: 15,
+        width: 3,
+        records: vec![(2, vec![1, 23]), (3, vec![1])],
+    };
+    resize_user_array(&mut types, &mut indices, 1, &mut constants, &mut mds, 16);
+    assert_eq!(types[0].1, [3]);
+    assert_eq!(types[indices[1]].1, [16, 0]);
+    assert_eq!(types[indices[2]].1, [12, 0]);
+    assert_eq!(constants.records[0].1, [2]);
+    assert_eq!(mds.records[0].1, [2, 23]);
+    assert_eq!(mds.records[1].1, [1]);
+}
+
 // Module records are in the fixed order of bitcode::Module::write. We
 // don't edit a module with unknown blocks, abbreviations or extra bodies.
 fn specialize(blocks: &mut [Block], moves: &[Move], old: u64, size: u64, zero_row: Option<u32>) -> Option<()> {
@@ -342,7 +393,9 @@ fn specialize(blocks: &mut [Block], moves: &[Move], old: u64, size: u64, zero_ro
     if types[index] != (11, vec![old, int]) {
         return None;
     }
-    // This type is private to UserData. Don't resize shared arrays.
+    // Other structures using this array would need a different layout.
+    // Metadata constants can share it too (notably dx.viewIdState). Give
+    // those uses their original type before changing the UserData layout.
     if old != size
         && types.iter().enumerate().any(|(i, (code, a))| {
             i != user + 1
@@ -356,7 +409,9 @@ fn specialize(blocks: &mut [Block], moves: &[Move], old: u64, size: u64, zero_ro
     {
         return None;
     }
-    types[index].1[0] = size;
+    if old != size {
+        resize_user_array(types, &mut indices, array, constants, mds, size);
+    }
     let mut add_type = |r| {
         let id = indices.len() as u64;
         indices.push(types.len());
@@ -447,11 +502,14 @@ fn specialize(blocks: &mut [Block], moves: &[Move], old: u64, size: u64, zero_ro
     reflect(&mut mds.records, &mut k, moves, old * 4, size * 4, wide)?;
     // Use the exact ResBind and ResourceProperties types already declared
     // for this stage. Change only the size on b0 annotations.
-    let aggregate =
-        |fields: &[u64]| (k.first..old_first + offset).find(|&i| k.fields(i).as_deref() == Some(fields));
-    let b0 = aggregate(&[0, 0, 0, 2])?;
-    let props = aggregate(&[13, old * 4])?;
-    let props_ty = k.types[(props - k.first) as usize];
+    let aggregate = |ty, fields: &[u64]| {
+        (k.first..old_first + offset)
+            .find(|&i| k.types[(i - k.first) as usize] == ty && k.fields(i).as_deref() == Some(fields))
+    };
+    let bind_ty = types[indices[funcs[binding as usize] as usize]].1[3];
+    let props_ty = types[indices[funcs[annotate as usize] as usize]].1[4];
+    let b0 = aggregate(bind_ty, &[0, 0, 0, 2])?;
+    let props = aggregate(props_ty, &[13, old * 4])?;
     let zero = k.integer(0);
     let no = k.add(bool_ty, (4, vec![0]));
     let kind = k.integer(13);
