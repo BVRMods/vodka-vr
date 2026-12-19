@@ -74,8 +74,71 @@ impl Shard {
     }
 }
 
+/// The most a worker keeps in evicted buffers for its next outputs, beside
+/// the working set: 16 of the usual 64 KiB. Larger buffers are freed. With the
+/// most workers the scheduler starts by itself (24), 24 MiB in all.
+const SPARE_BYTES: usize = MIB;
+const SPARE_COUNT: usize = 64;
+
+/// Buffers the cache evicted, for this worker's next outputs. A full cache
+/// evicts about what it takes in, so the outputs then come from memory that is
+/// already resident instead of faulting in a fresh allocation page by page.
+struct Spares {
+    idle: Vec<Vec<u8>>,
+    bytes: usize,
+    /// [`RELEASES`] when these were kept.
+    releases: u64,
+}
+
+/// Times the decoded blocks were given back under pressure. A worker drops
+/// what it kept before the last one at its next output.
+static RELEASES: AtomicU64 = AtomicU64::new(0);
+
+impl Spares {
+    const fn new() -> Self {
+        Self { idle: Vec::new(), bytes: 0, releases: 0 }
+    }
+
+    /// The smallest buffer that holds `size`, if it wastes no more than an
+    /// eighth of it: the cache is charged for whole buffers. Empty, and its
+    /// old bytes are never exposed.
+    fn take(&mut self, size: usize, releases: u64) -> Option<Vec<u8>> {
+        if self.releases != releases {
+            *self = Self { releases, ..Self::new() };
+        }
+        let (i, _) = self.idle.iter().enumerate()
+            .filter(|(_, data)| (size..=size + size / 8).contains(&data.capacity()))
+            .min_by_key(|(_, data)| data.capacity())?;
+        let data = self.idle.remove(i);
+        self.bytes -= data.capacity();
+        Some(data)
+    }
+
+    /// Keeps `data`, unless it is too large, in place of the oldest ones:
+    /// sizes no longer asked for must not hold the room.
+    fn put(&mut self, mut data: Vec<u8>) {
+        let capacity = data.capacity();
+        if !(1..=SPARE_BYTES).contains(&capacity) {
+            return;
+        }
+        while self.bytes + capacity > SPARE_BYTES || self.idle.len() == SPARE_COUNT {
+            self.bytes -= self.idle.remove(0).capacity();
+        }
+        data.clear();
+        self.bytes += capacity;
+        self.idle.push(data);
+    }
+}
+
 thread_local! {
     static RETIRED: RefCell<Vec<Arc<Vec<u8>>>> = const { RefCell::new(Vec::new()) };
+    static SPARES: RefCell<Spares> = const { RefCell::new(Spares::new()) };
+}
+
+fn take_spare(size: usize, limit: usize) -> Option<Vec<u8>> {
+    let data = SPARES.with_borrow_mut(|spares| spares.take(size, RELEASES.load(Relaxed)))?;
+    // Never spend an output the cache would refuse for its slack.
+    (data.capacity() <= limit).then_some(data)
 }
 
 // Reserve before locking. At most one full shard can be retired per insert.
@@ -166,6 +229,8 @@ static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
 /// copies own their Arcs. Drop each shard outside its lock, before the next.
 #[cold]
 pub(super) fn release_decoded() {
+    RELEASES.fetch_add(1, Relaxed);
+    SPARES.set(Spares::new());
     if let Some(shards) = CACHE.get() {
         for shard in shards {
             let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
@@ -301,8 +366,11 @@ impl Miss {
     pub(super) fn remember_stored(self, bytes: &[u8]) {
         let Some((key, limit)) = self.0 else { return };
         let size = key.size as usize;
-        let mut data = Vec::new();
-        if bytes.len() > size || data.try_reserve_exact(size).is_err() {
+        if bytes.len() > size {
+            return;
+        }
+        let mut data = take_spare(size, limit).unwrap_or_default();
+        if data.try_reserve_exact(size).is_err() {
             return;
         }
         data.extend_from_slice(bytes);
@@ -325,11 +393,15 @@ impl Miss {
             data.truncate(n);
             return Ok(Entry::Uncached(data));
         };
-        let mut data = allocate_output(request, Vec::try_reserve_exact, release_decoded)?;
+        let mut data = match take_spare(size, limit) {
+            Some(data) => data,
+            None => allocate_output(request, Vec::try_reserve_exact, release_decoded)?,
+        };
         // #820/#827: a decoder may have written part of a block when it
         // fails, with no reliable byte count. Keep the same source alive
         // through recovery and any final replay inside into_destination.
         if inflate_uninit(&compressed, &mut data, size).is_err() {
+            SPARES.with_borrow_mut(|spares| spares.put(data));
             return Ok(Entry::Replay(compressed));
         }
 
@@ -340,7 +412,11 @@ impl Miss {
         let decoded = Arc::new(data);
         RETIRED.with_borrow_mut(|retired| {
             insert_and_collect(shard(&key), key, &decoded, limit, retired);
-            retired.clear();
+            SPARES.with_borrow_mut(|spares| {
+                // A buffer still being copied or written to disk is freed by
+                // its last owner instead.
+                retired.drain(..).filter_map(Arc::into_inner).for_each(|data| spares.put(data));
+            });
         });
         decoded
     }
@@ -856,6 +932,145 @@ pub(super) mod tests {
         assert_eq!(hit.capacity(), key.size as usize);
     }
 
+    fn spare_bytes() -> (usize, usize) {
+        SPARES.with_borrow(|spares| {
+            assert_eq!(spares.bytes, spares.idle.iter().map(Vec::capacity).sum::<usize>());
+            assert!(spares.bytes <= SPARE_BYTES && spares.idle.len() <= SPARE_COUNT);
+            assert!(spares.idle.iter().all(Vec::is_empty));
+            (spares.idle.len(), spares.bytes)
+        })
+    }
+
+    #[test]
+    fn spare_buffers_fit_closely_and_stay_within_one_workers_bound() {
+        let mut spares = Spares::new();
+        let buffer = |capacity| {
+            let data = vec![0xa5; capacity];
+            assert_eq!(data.capacity(), capacity);
+            data
+        };
+        for capacity in [73728, 65536, 73729] {
+            spares.put(buffer(capacity));
+        }
+        // The closest first, then up to an eighth more, never less or more.
+        assert_eq!(spares.take(65536, 0).map(|d| (d.len(), d.capacity())), Some((0, 65536)));
+        assert_eq!(spares.take(65536, 0).map(|d| d.capacity()), Some(73728));
+        assert_eq!(spares.take(65536, 0), None);
+        assert_eq!(spares.take(73730, 0), None);
+        assert_eq!(spares.bytes, 73729);
+
+        // Too large for the bound: dropped, and what is kept stays.
+        spares.put(buffer(SPARE_BYTES + 1));
+        spares.put(Vec::new());
+        assert_eq!((spares.idle.len(), spares.bytes), (1, 73729));
+        // Memory given back elsewhere takes these along at the next output.
+        assert_eq!(spares.take(73729, 1), None);
+        assert_eq!((spares.idle.len(), spares.bytes), (0, 0));
+        // The oldest make room, by bytes and by count.
+        for capacity in [4096, SPARE_BYTES - 4096, 8192] {
+            spares.put(buffer(capacity));
+        }
+        assert_eq!((spares.idle.len(), spares.bytes), (1, 8192));
+        spares.put(buffer(SPARE_BYTES));
+        assert_eq!((spares.idle.len(), spares.bytes), (1, SPARE_BYTES));
+        spares.put(buffer(1));
+        assert_eq!((spares.idle.len(), spares.bytes), (1, 1));
+        for _ in 0..2 * SPARE_COUNT {
+            spares.put(buffer(4096));
+        }
+        assert_eq!((spares.idle.len(), spares.bytes), (SPARE_COUNT, SPARE_COUNT * 4096));
+    }
+
+    /// Decodes `source` through the cache on this worker, at the shard's limit.
+    fn decode(source: &[u8], size: usize, limit: usize) -> Arc<Vec<u8>> {
+        let (request, key) = memory_request(source, size);
+        match Miss(Some((key, limit))).serve(&request, SourceBytes::Memory(source)).unwrap() {
+            Entry::Decoded(data) => data,
+            _ => panic!("a valid stream is cached"),
+        }
+    }
+
+    #[test]
+    fn evicted_outputs_are_reused_without_changing_what_is_decoded() {
+        const CHILD: &str = "LARP_TEST_INFLATE_SPARES";
+        if !alone(CHILD) {
+            return;
+        }
+        let size = 65536;
+        // Distinct full streams, then a short one, which must not show the
+        // longer output that was in its buffer.
+        let payload = |i: usize| -> Vec<u8> {
+            (0..if i % 3 == 2 { size / 2 } else { size }).map(|at| (at * 7 + at / 251 + i) as u8).collect()
+        };
+        let mut reused = 0;
+        for i in 0..96 {
+            let expected = payload(i);
+            let mut packed = vec![0; zlib_rs::compress_bound(expected.len())];
+            let (stream, code) = zlib_rs::compress_slice(&mut packed, &expected, Default::default());
+            assert_eq!(code, zlib_rs::ReturnCode::Ok);
+            // One entry a shard: each insert into a used shard evicts one.
+            let spare = SPARES.with_borrow(|spares| spares.idle.first().map(|data| data.as_ptr()));
+            let data = decode(stream, size, size);
+            assert_eq!(*data, expected);
+            assert_eq!(data.capacity(), size);
+            if let Some(spare) = spare {
+                assert_eq!(data.as_ptr(), spare);
+                reused += 1;
+            }
+            drop(data);
+            // What this worker holds besides the cache is at most one eviction.
+            assert!(spare_bytes().0 <= 1);
+        }
+        // Only the output after a shard's first has nothing to reuse.
+        assert!(reused >= 95 - SHARDS, "{reused}");
+
+        // A failed decode returns its buffer, not its bytes.
+        let before = spare_bytes();
+        let mut bad = compressed(size);
+        *bad.last_mut().unwrap() ^= 1;
+        let (request, bad_key) = memory_request(&bad, size);
+        let entry = Miss(Some((bad_key, size))).serve(&request, SourceBytes::Memory(&bad)).unwrap();
+        assert!(matches!(entry, Entry::Replay(_)));
+        assert_eq!(spare_bytes().0, before.0.max(1));
+
+        // Stored results take the same buffers and keep only their own prefix.
+        let key = Key { size: size as u32, ..key(u64::MAX - 1) };
+        Miss(Some((key, size))).remember_stored(&[0x31; 100]);
+        assert_eq!(shard(&key).lock().unwrap().get(&key).unwrap().as_slice(), [0x31; 100]);
+
+        // Pressure leaves nothing behind on this worker.
+        release_decoded();
+        assert_eq!(spare_bytes(), (0, 0));
+    }
+
+    #[test]
+    fn a_buffer_still_being_copied_is_never_reused() {
+        const CHILD: &str = "LARP_TEST_INFLATE_SHARED";
+        if !alone(CHILD) {
+            return;
+        }
+        let size = 8192;
+        let mut held = Vec::new();
+        for i in 0..64u8 {
+            let mut packed = vec![0; zlib_rs::compress_bound(size)];
+            let (stream, _) = zlib_rs::compress_slice(&mut packed, &vec![i; size], Default::default());
+            held.push(decode(stream, size, size));
+            assert_eq!(spare_bytes(), (0, 0));
+        }
+        for (i, data) in held.iter().enumerate() {
+            assert_eq!(data.as_slice(), vec![i as u8; size]);
+        }
+    }
+
+    #[test]
+    fn a_spare_the_cache_would_refuse_is_not_spent_on_an_output() {
+        SPARES.with_borrow_mut(|spares| {
+            spares.releases = RELEASES.load(Relaxed);
+            spares.put(Vec::with_capacity(9000));
+        });
+        assert!(take_spare(8192, 8999).is_none());
+    }
+
     #[test]
     fn only_verified_bytes_become_visible_in_reserved_output() {
         let mut input = compressed(4096);
@@ -947,22 +1162,30 @@ pub(super) mod tests {
         assert_eq!((shard.used, shard.order.len(), shard.data.len()), (8, 1, 1));
     }
 
+    /// Whether this is the test's own process, where the process-wide cache is
+    /// its alone. Otherwise runs it there: clearing or filling the cache must
+    /// not race the cache hit tests.
+    fn alone(child: &str) -> bool {
+        if std::env::var_os(child).is_some() {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env(child, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
     #[test]
     fn pressure_releases_cache_ownership_but_keeps_active_copies() {
-        // Clearing the process-wide cache must not race the cache hit tests.
-        const CHILD: &str = "LARP_TEST_DSTORAGE_PRESSURE";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed;"),
-                "{stdout}{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if !alone("LARP_TEST_DSTORAGE_PRESSURE") {
             return;
         }
 
