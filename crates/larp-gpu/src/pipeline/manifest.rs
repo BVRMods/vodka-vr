@@ -106,6 +106,11 @@ const RUNTIME_ONLY: &[&str] = &[
     // Whether the title's cache write-back loop runs after its range is
     // heard (`apps/larp` `heap_events`): no byte of any buffer follows.
     "LARP_SKIP_TITLE_CLWB",
+    // Which thread holds which lock while a close's bytes are copied, and
+    // whether a close with the bytes its copy holds goes up again
+    // (`crate::shadow`): the same bytes on the card either way.
+    "LARP_UNLOCK_COPY_OFFLOCK",
+    "LARP_UNLOCK_SKIP_UNCHANGED",
     "LARP_DESCRIPTOR_SINGLE_PASS",
     "LARP_DSTORAGE_STARVATION_GUARD",
     "LARP_OPUS_AVX2_SILK",
@@ -1468,7 +1473,7 @@ mod tests {
     fn title_copy_switches_preserve_blob_and_manifest_identity() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for key in ["LARP_SKIP_TITLE_CLWB"] {
+        for key in ["LARP_SKIP_TITLE_CLWB", "LARP_UNLOCK_COPY_OFFLOCK", "LARP_UNLOCK_SKIP_UNCHANGED"] {
             assert!(RUNTIME_ONLY.contains(&key), "{key}");
             // (Only the names listed: another that begins the same is not excused.)
             assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))), "{key}");
