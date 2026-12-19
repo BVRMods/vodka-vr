@@ -3610,6 +3610,23 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn streaming_moves_only_overlapping_staged_answers() {
+        if run_isolated("descriptor::stage::tests::streaming_moves_only_overlapping_staged_answers") {
+            return;
+        }
+        let record = Record { i: 11, generation: 5, carried: [0; 5] };
+        put_entry(&TABLE, &RANGED, record.i, 0, 5 << 32 | 42, Some((0x20000, 0x20040)));
+        let before = (seq(), moved(), published());
+        placed_texture_changed(0x20040);
+        assert_eq!((seq(), moved(), published()), (before.0 + 1, before.1, before.2));
+        assert_eq!(quick(&record).unwrap().index, 42);
+        placed_texture_changed(0x20020);
+        assert!(quick(&record).is_none());
+        assert!(moved() > before.1);
+        assert!(met_while_made((0x20000, 0x20040), before.0, 0));
+    }
+
+    #[test]
     fn buffer_seq_rollback_uses_shared_history() {
         if run_isolated_with("descriptor::stage::tests::buffer_seq_rollback_uses_shared_history", |cmd| {
             cmd.env("LARP_BUFFER_SEQ_ISOLATE", "0");

@@ -1059,6 +1059,7 @@ pub(crate) struct State {
 /// Process-invariant runtime optimization flags cached directly on [`State`].
 #[derive(Clone, Copy)]
 struct DrawFlags {
+    carry_stream_isolate: bool,
     promoted_stage_cache: bool,
     bundle_record_cache: bool,
     bundle_runs: bool,
@@ -1073,10 +1074,12 @@ struct DrawFlags {
 
 impl Default for DrawFlags {
     fn default() -> Self {
+        static ISOLATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static SUBRANGES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static ARRAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         Self {
+            carry_stream_isolate: *ISOLATE.get_or_init(|| opt_flag("LARP_CARRY_STREAM_ISOLATE")),
             promoted_stage_cache: promoted_stage_cache_enabled(),
             bundle_record_cache: bundle_record_cache_enabled(),
             bundle_runs: *RUNS.get_or_init(|| opt_flag("LARP_BUNDLE_RUNS")),
@@ -3956,6 +3959,24 @@ struct StagedScope {
     moved: u64,
     seq: u64,
     published: u64,
+}
+
+impl StagedScope {
+    /// Only staged slots go in the memo. Unlike fallback views and GPU
+    /// addresses these follow the same MOVED contract as standing lists.
+    /// A concurrent invalidation can finish after this sample. Live keeps
+    /// the old slot valid and the next sample sees the revocation, including
+    /// a view met during construction. Never stamp that answer again later.
+    #[inline]
+    fn for_memo(self, isolate: bool) -> Self {
+        if isolate { Self { seq: 0, ..self } } else { self }
+    }
+
+    #[inline]
+    fn can_carry(self, built: &Built, moved: u64, isolate: bool) -> bool {
+        self.moved == moved && built.counts.moved == moved
+            && built.revision.1 == self.published && (isolate || built.revision.0 == self.seq)
+    }
 }
 
 const TRANSIENT_SETS: usize = 32;
@@ -8346,7 +8367,7 @@ impl State {
                     moved: crate::descriptor::stage::moved(),
                     seq: stage_seq,
                     published: crate::descriptor::stage::published(),
-                });
+                }.for_memo(self.flags.carry_stream_isolate));
             }
             self.prepare_cbv_cache(refresh_key, indirect_epoch, buffer_seq);
             Some((refresh_key, indirect_epoch, stage_seq))
@@ -11910,7 +11931,7 @@ impl State {
         let published = stage::published();
         let objects_emptied = self.seen.objects_emptied;
         let scope = StagedScope { heap_key, list_id, live_serial, moved, seq, published };
-        if self.staged_memo.scope != scope
+        if self.staged_memo.scope != scope.for_memo(self.flags.carry_stream_isolate)
             || self.table_srv_cache_key != (list_id, refresh_epoch, seq, objects_emptied, moved)
             || self.placeholder_epoch != published
         {
@@ -13335,7 +13356,7 @@ impl State {
             seq: crate::descriptor::stage::seq(),
             published: crate::descriptor::stage::published(),
         };
-        self.staged_memo.sync(scope);
+        self.staged_memo.sync(scope.for_memo(self.flags.carry_stream_isolate));
         let revision = (scope.seq, scope.published);
         let mut insert = None;
         let mut hit = false;
@@ -13383,13 +13404,12 @@ impl State {
             let from_before = prior
                 && layout != 0
                 && built.layout == layout
-                && built.revision == revision
-                && scope.moved == now.moved
+                && scope.can_carry(built, now.moved, self.flags.carry_stream_isolate)
                 && built.part == self.part
                 && built.list == list.id()
                 && built.live == self.live.serial()
-                && built.heap == heap_key
-                && built.counts.moved == now.moved;
+                && built.heap == heap_key;
+            let streaming_changed = built.revision.0 != scope.seq;
             let from_before = from_before
                 && count == built.count
                 && built.entries.len() == built.before.len()
@@ -13442,6 +13462,16 @@ impl State {
                 next_bytes += usize::from(was_bytes);
                 // Carried: a staged view's slot or the null slot, bytes'
                 // place, the place of constants the card reads in place.
+                // MOVED covers staged slots. Inline heap offsets stand
+                // for the run. Retry nulls and private fallback descriptors
+                // on address changes even when other entries can carry.
+                let before = before.filter(|&old| !streaming_changed || match Own::of(old) {
+                    Own::None => staged_here.is_some_and(|(base, slots)| {
+                        crate::descriptor::stage::numbered_in(base, slots, built.words[k as usize]).is_some()
+                    }),
+                    Own::Place => true,
+                    _ => false,
+                });
                 let carries = |old: u32| match Own::of(old) {
                     Own::None => true,
                     Own::Place => was_bytes || built.words[k as usize] & larp_shader::emit::CONSTANTS_IN_HEAP != 0,
@@ -17109,6 +17139,28 @@ mod tests {
         hit.copy_standing(&a);
         check(&mut hit, &mut seen);
         assert!(hit.owes(1) && !hit.ready_for(reads));
+    }
+
+    #[test]
+    fn carry_and_memo_isolate_only_unrelated_streaming() {
+        let (mut built, mut seen, scope) = transient_fixture();
+        built.revision = (scope.seq, scope.published);
+        let record = memo_record(42);
+        let streamed = StagedScope { seq: 7, ..scope };
+        for (next, isolate, expected) in [
+            (scope, false, true), (streamed, false, false), (streamed, true, true),
+            (StagedScope { moved: 9, ..streamed }, true, false),
+            (StagedScope { published: 9, ..streamed }, true, false),
+        ] {
+            let mut memo = StagedMemo { enabled: true, ..Default::default() };
+            memo.sync(scope.for_memo(isolate));
+            memo.insert(&record, 10, true, 0, 0);
+            memo.sync(next.for_memo(isolate));
+            assert_eq!(memo.repeat(&record, (10, 2), &mut seen, false, None, |_, _, _| None).is_some(), expected);
+            assert_eq!(next.can_carry(&built, next.moved, isolate), expected);
+        }
+        assert!(!streamed.can_carry(&built, scope.moved + 1, true));
+        assert_eq!(State::default().flags.carry_stream_isolate, opt_flag("LARP_CARRY_STREAM_ISOLATE"));
     }
 
     #[test]
