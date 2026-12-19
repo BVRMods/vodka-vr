@@ -515,7 +515,9 @@ if ($pcsetupMatches.Count -ne 1) {
     throw "Expected one SHADER_PACK_SHA256 constant in '$pcsetupPath'."
 }
 $pinnedShaderPack = $pcsetupMatches[0].Groups[1].Value
-$sortedShaderNames = [string[]]@($shaderFiles.Keys)
+# The launcher fingerprints upstream's pack only (RELEASE_SHADERS), so VR's own
+# `vr/` replacements are left out here too.
+$sortedShaderNames = [string[]]@($shaderFiles.Keys | Where-Object { $_ -notlike 'vr/*' })
 [Array]::Sort($sortedShaderNames, [StringComparer]::Ordinal)
 $packHasher = [Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
 $fileHasher = [Security.Cryptography.SHA256]::Create()
