@@ -32,11 +32,17 @@ pub(super) fn list(compute: bool, reused: bool) {
 #[derive(Default)]
 pub(super) struct Tokens(smallvec::SmallVec<[u32; VIEW_INPUTS]>);
 impl Tokens {
-    pub(super) fn write(&self, plan: &InlinePlan, words: &mut [u32]) {
-        debug_assert_eq!(plan.views.len(), self.0.len());
+    pub(super) fn write(&self, plan: &InlinePlan, words: &mut [u32]) -> bool {
+        if plan.views.len() != self.0.len()
+            || plan.views.last().is_none_or(|v| usize::from(v.index) >= words.len())
+        {
+            return false;
+        }
+        // V2 decode proves the destinations are an increasing, dense tail.
         for (view, &word) in plan.views.iter().zip(&self.0) {
             words[usize::from(view.index)] = word
         }
+        true
     }
 }
 
@@ -52,6 +58,7 @@ pub(super) fn presented() {
     }
     let frames = 60.0;
     if crate::pipeline::inline_v2::compute() || crate::pipeline::inline_v2::graphics() {
+        crate::pipeline::inline_v2::report();
         let rate = |a: &AtomicU64| a.swap(0, Ordering::Relaxed) as f64 / frames;
         tracing::info!(
             "inline v2 per frame: cs={:.1} graphics={:.1} cs_lists={:.1} graphics_lists={:.1} cs_builds_avoided_by_reuse={:.1} graphics_builds_avoided_by_reuse={:.1}",
@@ -303,9 +310,16 @@ mod tests {
             tables: 1,
         };
         let mut tokens = Tokens::default();
-        tokens.0.extend([42, 99]);
+        tokens.0.push(42);
         let mut words = [31, 32, 0, 0];
-        tokens.write(&plan, &mut words);
+        assert!(!tokens.write(&plan, &mut words));
+        tokens.0.push(99);
+        assert!(!tokens.write(&plan, &mut words[..3]));
+        assert_eq!(words, [31, 32, 0, 0]);
+        assert!(tokens.write(&plan, &mut words));
+        assert_eq!(words, [31, 32, 42, 99]);
+        tokens.0.push(100);
+        assert!(!tokens.write(&plan, &mut words));
         assert_eq!(words, [31, 32, 42, 99]);
     }
 

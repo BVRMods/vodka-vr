@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, PCSTR};
 
 use super::{Shader, Translated};
-use crate::host::host;
+use super::inline_v2::diagnostics as tracing;
 
 pub(crate) use super::make::{QuadVariant, quad_variant};
 
@@ -656,6 +656,8 @@ pub(crate) fn table_srv_range_flags(
 pub(crate) struct Plan {
     /// Immutable for the selected translation, including any lean retry.
     pub(crate) inline: Option<Box<InlinePlan>>,
+    /// Retain the requirement even if a malformed stage fails to decode.
+    pub(crate) needs_inline_v2: bool,
     /// Derived from the finished stage, shared by pipelines using this
     /// translation. Root parameter numbers vary, title table slots do not.
     promoted_slots: OnceLock<Option<smallvec::SmallVec<[u8; 4]>>>,
@@ -815,8 +817,8 @@ impl Plan {
             .collect();
         slots.sort_unstable();
         slots.dedup();
-        let inline = if host.stage == larp_shader::HwStage::Cs && super::inline_cs::opted_in()
-            || host.user_data.iter().any(|u| super::inline_v2::tagged(u.root)) {
+        let needs_inline_v2 = host.user_data.iter().any(|u| super::inline_v2::tagged(u.root));
+        let inline = if needs_inline_v2 || host.stage == larp_shader::HwStage::Cs && super::inline_cs::opted_in() {
             InlinePlan::decode(host).map(Box::new)
         } else {
             None
@@ -875,6 +877,7 @@ impl Plan {
             .collect();
         Plan {
             inline,
+            needs_inline_v2,
             promoted_slots: OnceLock::new(),
             lists: host.root_srvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
@@ -1390,6 +1393,10 @@ fn retry_lean(can_reduce: bool, error: &windows::core::Error) -> bool {
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<BuiltPipeline> {
+    if super::inline_v2::trying_pair() {
+        tracing::debug!(?shaders, reason, "inline v2 candidate refused");
+        return None;
+    }
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&reason) {
@@ -1453,6 +1460,7 @@ use super::{blobs, quad_mask_stage, samplers};
 mod builder {
 use super::*;
 use super::BuiltPipeline as HostPipeline;
+use super::tracing::{self, pipeline_host as host};
 
 impl HostPipeline {
     /// With `fallback`, replaced stages run their translation instead; with

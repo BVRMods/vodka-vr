@@ -7,7 +7,10 @@ use larp_shader::{
     Container, FourCC, HwStage, RootType,
     emit::{self, HostShader, UserData},
 };
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{
+    Arc, Mutex, OnceLock, Weak,
+    atomic::{AtomicU64, Ordering},
+};
 
 mod dxil;
 
@@ -55,14 +58,71 @@ enum Reason {
     Abi,
     Bitcode,
     Validation,
-    #[cfg(test)]
+    Link,
+    Pipeline,
     Selected,
     #[cfg(test)]
     Translation,
 }
+// Stage conversions and graphics pipeline selections happen at creation,
+// often before the first present. Report that window on the next sample.
+const REASONS: &[Reason] = &[
+    Reason::Replacement,
+    Reason::Rule,
+    Reason::Special,
+    Reason::HalfOrIndexed,
+    Reason::NoTarget,
+    Reason::NoUserBuffer,
+    Reason::Shape,
+    Reason::Capacity,
+    Reason::Root,
+    Reason::Abi,
+    Reason::Bitcode,
+    Reason::Validation,
+    Reason::Link,
+    Reason::Pipeline,
+    Reason::Selected,
+];
+type Counts = [AtomicU64; REASONS.len()];
+static COMPUTE: Counts = [const { AtomicU64::new(0) }; REASONS.len()];
+static GRAPHICS: Counts = [const { AtomicU64::new(0) }; REASONS.len()];
+
+fn record(counts: &Counts, reason: Reason) {
+    if crate::cardzones::times() {
+        counts[reason as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+pub(crate) fn report() {
+    for (name, counts) in [("compute stages", &COMPUTE), ("graphics pipelines", &GRAPHICS)] {
+        let mut summary = String::new();
+        for &reason in REASONS {
+            let n = counts[reason as usize].swap(0, Ordering::Relaxed);
+            if n != 0 {
+                use std::fmt::Write;
+                let _ = write!(summary, " {reason:?}={n}");
+            }
+        }
+        if !summary.is_empty() {
+            tracing::info!("inline v2 {name} since last sample:{summary}");
+        }
+    }
+}
+
 #[derive(Default)]
 struct Census(u32);
 impl Census {
+    fn refusal(&self) -> Reason {
+        [
+            Reason::NoTarget,
+            Reason::NoUserBuffer,
+            Reason::Capacity,
+            Reason::Root,
+            Reason::Shape,
+        ]
+        .into_iter()
+        .find(|r| self.0 & (1 << *r as u32) != 0)
+        .unwrap_or(Reason::Abi)
+    }
     fn mark(&mut self, r: Reason) {
         self.0 |= 1 << r as u32;
     }
@@ -119,7 +179,7 @@ fn exclude(bytes: &[u8], hash: &str, stage: &str, base: &HostShader, c: &mut Cen
 // The movable ranges are a suffix of standalone SRVs, the entire SRV
 // bundle, and/or the entire UAV range. Consequently the only insertion
 // points are immediately before the residual bundle and before UAVs.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 struct Choice {
     own: usize,
     bundle: usize,
@@ -259,7 +319,7 @@ pub(super) fn legacy_pass() -> blake3::Hash {
     blake3::hash(if crlf { s.replace('\n', "\r\n") } else { s }.as_bytes())
 }
 
-fn cache_key(bytes: &[u8], base: &HostShader, out: &HostShader, moves: &[Move], partner: &[u8; 32]) -> CacheKey {
+fn stage_identity(bytes: &[u8], base: &HostShader, dxil: &[u8]) -> [u8; 32] {
     static PASS: OnceLock<blake3::Hash> = OnceLock::new();
     let mut h = blake3::Hasher::new();
     h.update(
@@ -283,9 +343,16 @@ fn cache_key(bytes: &[u8], base: &HostShader, out: &HostShader, moves: &[Move], 
     h.update(&crate::shader_cache::translation_settings());
     h.update(&emit::rules_for(bytes));
     h.update(blake3::hash(bytes).as_bytes());
-    h.update(partner);
     h.update(&crate::shader_cache::abi_digest(base));
-    h.update(blake3::hash(&base.dxil).as_bytes());
+    h.update(blake3::hash(dxil).as_bytes());
+    *h.finalize().as_bytes()
+}
+
+fn cache_key(identity: &[u8; 32], choice: Choice, out: &HostShader, moves: &[Move]) -> CacheKey {
+    let mut h = blake3::Hasher::new();
+    h.update(identity);
+    h.update(&[choice.own as u8, choice.bundle as u8, choice.writes as u8]);
+    h.update(&choice.cost.to_le_bytes());
     h.update(&crate::shader_cache::abi_digest(out));
     for m in moves {
         h.update(&[m.reg, m.uav as u8, m.shape, m.word as u8]);
@@ -309,36 +376,70 @@ fn decode(key: &CacheKey, out: &HostShader, body: &[u8]) -> Option<Vec<u8>> {
     Some(code.to_vec())
 }
 
+// A missing optional SDK is different from a validator that rejected DXIL
+// or a present library that could not initialize.
+type Validator = emit::validator::Validator;
+fn load_validator() -> Result<Option<Validator>, Reason> {
+    load_validator_at(Validator::default_path().as_deref())
+}
+
+fn load_validator_at(path: Option<&std::path::Path>) -> Result<Option<Validator>, Reason> {
+    match Validator::load(path) {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.starts_with("cannot load ") && path.is_none_or(|p| matches!(p.try_exists(), Ok(false))) => {
+            Ok(None)
+        }
+        Err(e) => {
+            tracing::debug!(%e, "inline v2 validator initialization failed");
+            Err(Reason::Validation)
+        }
+    }
+}
+
+fn check_validation(result: Option<Result<(), String>>, strict: bool) -> Result<(), Reason> {
+    match result {
+        Some(Ok(())) => Ok(()),
+        Some(Err(e)) => {
+            #[cfg(test)]
+            eprintln!("inline v2: {e}");
+            tracing::debug!(%e, "inline v2 validation refused");
+            Err(Reason::Validation)
+        }
+        None if strict => Err(Reason::Validation),
+        None => {
+            static NOTE: std::sync::Once = std::sync::Once::new();
+            NOTE.call_once(|| tracing::info!("inline v2: external dxil.dll validation unavailable, using D3D12 pipeline creation and fallback"));
+            Ok(())
+        }
+    }
+}
+
 fn validate(bytes: &[u8]) -> Result<(), Reason> {
     thread_local! {
-        static VALIDATOR:std::cell::RefCell<Option<emit::validator::Validator>>=
-            std::cell::RefCell::new(emit::validator::Validator::load(emit::validator::Validator::default_path().as_deref()).ok());
+        static VALIDATOR: std::cell::RefCell<Result<Option<Validator>, Reason>> =
+            std::cell::RefCell::new(load_validator());
     }
     VALIDATOR.with_borrow_mut(|v| {
-        v.as_mut()
-            .ok_or(Reason::Validation)?
-            .validate(&mut bytes.to_vec())
-            .map_err(|e| {
-                #[cfg(test)]
-                eprintln!("inline v2: {e}");
-                tracing::debug!(%e,"inline v2 validation refused");
-                Reason::Validation
-            })
+        let validator = v.as_mut().map_err(|r| *r)?;
+        check_validation(validator.as_mut().map(|v| v.validate(&mut bytes.to_vec())), cfg!(test))
     })
 }
+
 fn derive(
-    bytes: &[u8],
+    identity: &[u8; 32],
     base: &HostShader,
+    dxil: &[u8],
     x: Choice,
-    partner: &[u8; 32],
     disk: Option<&Cache>,
 ) -> Result<HostShader, Reason> {
     let (mut out, moves) = plan(base, x).ok_or(Reason::Abi)?;
-    let key = cache_key(bytes, base, &out, &moves, partner);
+    let key = cache_key(identity, x, &out, &moves);
     if let Some(cache) = disk
         && let Ok(body) = std::fs::read(cache.path_for(&key))
         && let Some(code) = decode(&key, &out, &body)
     {
+        // A different session may have populated this entry without the SDK.
+        validate(&code)?;
         out.dxil = code;
         return Ok(out);
     }
@@ -350,14 +451,8 @@ fn derive(
     if base.stage != HwStage::Cs && emit::host_nvidia() && zero.is_none() {
         return Err(Reason::Abi);
     }
-    out.dxil = dxil::rewrite(
-        &base.dxil,
-        &moves,
-        base.user_data_dwords(),
-        out.user_data_dwords(),
-        zero,
-    )
-    .ok_or(Reason::Bitcode)?;
+    out.dxil = dxil::rewrite(dxil, &moves, base.user_data_dwords(), out.user_data_dwords(), zero)
+        .ok_or(Reason::Bitcode)?;
     validate(&out.dxil)?;
     if let Some(cache) = disk {
         let mut body = crate::shader_cache::abi_digest(&out).to_vec();
@@ -382,14 +477,70 @@ pub(super) fn specialize(bytes: &[u8], hash: &str, base: &HostShader) -> Option<
         return None;
     }
     let mut c = Census::default();
-    exclude(bytes, hash, "compute", base, &mut c).ok()?;
-    let x = *choices(base, &mut c).first()?;
-    derive(bytes, base, x, &[0; 32], disk()).ok()
+    let result = (|| {
+        exclude(bytes, hash, "compute", base, &mut c)?;
+        let x = choices(base, &mut c)[0];
+        if x.count() == 0 {
+            return Err(c.refusal());
+        }
+        let id = stage_identity(bytes, base, &base.dxil);
+        derive(&id, base, &base.dxil, x, disk())
+    })();
+    record(&COMPUTE, result.as_ref().err().copied().unwrap_or(Reason::Selected));
+    result.ok()
 }
 
 thread_local! {static TRYING:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 pub(super) fn trying_pair() -> bool {
     TRYING.get()
+}
+
+// The builder's device and logging adapters are outside its source-pinned
+// root/PSO layout. Never drain the shared debug queue for a speculative
+// pipeline. The normal retry retains the original warning and driver dump.
+pub(super) mod diagnostics {
+    pub(crate) use ::tracing::{debug, info, trace};
+
+    pub(crate) struct PipelineHost(&'static crate::host::Host);
+    pub(crate) fn pipeline_host() -> Option<PipelineHost> {
+        crate::host::host().map(PipelineHost)
+    }
+    impl std::ops::Deref for PipelineHost {
+        type Target = crate::host::Host;
+        fn deref(&self) -> &Self::Target {
+            self.0
+        }
+    }
+    impl PipelineHost {
+        pub(crate) fn log_messages(&self) {
+            if !super::trying_pair() {
+                self.0.log_messages();
+            }
+        }
+    }
+
+    // Demote only build failures. Unrelated warnings (e.g. unsupported
+    // depth bounds) still belong to the normal diagnostic stream.
+    macro_rules! pipeline_warning {
+        (@refusal $($args:tt)*) => {{
+            if $crate::pipeline::inline_v2::trying_pair() {
+                ::tracing::debug!($($args)*);
+            } else {
+                ::tracing::warn!($($args)*);
+            }
+        }};
+        (%$error:ident, ?$shaders:ident, $($args:tt)*) => {
+            $crate::pipeline::inline_v2::diagnostics::warn!(@refusal %$error, ?$shaders, $($args)*)
+        };
+        (error = %$error:ident, ?$shaders:ident, $($args:tt)*) => {
+            $crate::pipeline::inline_v2::diagnostics::warn!(@refusal error = %$error, ?$shaders, $($args)*)
+        };
+        ("host root signature: not serialized: {}", $text:expr) => {
+            $crate::pipeline::inline_v2::diagnostics::warn!(@refusal "host root signature: not serialized: {}", $text)
+        };
+        ($($args:tt)*) => { ::tracing::warn!($($args)*) };
+    }
+    pub(crate) use pipeline_warning as warn;
 }
 
 fn pairs(a: &[Choice], b: &[Choice]) -> Vec<[Choice; 2]> {
@@ -409,37 +560,34 @@ fn pairs(a: &[Choice], b: &[Choice]) -> Vec<[Choice; 2]> {
     r
 }
 
-// Many PSOs differ only in fixed state. Share the immutable variant while
-// any of them is live. A failed proof is remembered for that exact pair.
-fn variant(
-    shader: &Shader,
-    base: &HostShader,
-    choice: Choice,
-    pair: &[u8; 32],
-    index: usize,
-) -> Option<Arc<Shader>> {
-    use std::{
-        collections::HashMap,
-        sync::{LazyLock, Weak},
-    };
-    type Variants = HashMap<([u8; 32], usize), Option<Weak<Shader>>>;
-    static VARIANTS: LazyLock<Mutex<Variants>> = LazyLock::new(Default::default);
-    let key = (*pair, index);
-    let lock = || VARIANTS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = lock().get(&key) {
-        if let Some(live) = entry.as_ref()?.upgrade() {
-            return Some(live);
+// The native stage is immutable and linked variants never reach this cache.
+// Serialize only producers for the same stage/choice. Keep weak references
+// so releasing the last PSO also releases its container and derived DXIL.
+type Entry = Arc<Mutex<Result<Weak<Shader>, Reason>>>;
+#[derive(Default)]
+struct Variants(Mutex<std::collections::HashMap<([u8; 32], Choice), Entry>>);
+impl Variants {
+    fn get(
+        &self,
+        identity: [u8; 32],
+        choice: Choice,
+        create: impl FnOnce() -> Result<Arc<Shader>, Reason>,
+    ) -> Result<Arc<Shader>, Reason> {
+        let entry = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry((identity, choice))
+            .or_insert_with(|| Arc::new(Mutex::new(Ok(Weak::new()))))
+            .clone();
+        let mut slot = entry.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(live) = slot.as_ref().map_err(|r| *r)?.upgrade() {
+            return Ok(live);
         }
+        let stage = create();
+        *slot = stage.as_ref().map(Arc::downgrade).map_err(|r| *r);
+        stage
     }
-    let stage = derive(&shader.container, base, choice, pair, disk())
-        .ok()
-        .map(|out| owned(shader, shader.translated().expect("checked native stage"), out));
-    let mut cache = lock();
-    if let Some(live) = cache.get(&key).and_then(Option::as_ref).and_then(Weak::upgrade) {
-        return Some(live);
-    }
-    cache.insert(key, stage.as_ref().map(Arc::downgrade));
-    stage
 }
 
 fn owned(shader: &Shader, t: &Translated, mut host: HostShader) -> Arc<Shader> {
@@ -468,86 +616,138 @@ fn owned(shader: &Shader, t: &Translated, mut host: HostShader) -> Arc<Shader> {
     })
 }
 
-pub(super) fn try_pair<T>(shaders: &[Arc<Shader>], build: impl FnOnce(&[Arc<Shader>]) -> Option<T>) -> Option<T> {
-    let first = shaders.iter().find(|s| matches!(s.stage, "mesh" | "vertex"))?;
+// Keep the successful half alive while trying a smaller choice on its
+// partner. A negative proof belongs only to the exact failed choice.
+fn select(
+    stages: &[&Arc<Shader>],
+    candidates: Vec<[Choice; 2]>,
+    mut variant: impl FnMut(usize, Choice) -> Result<Arc<Shader>, Reason>,
+) -> Result<Vec<Arc<Shader>>, Reason> {
+    let mut retained: [Option<(Choice, Arc<Shader>)>; 2] = [None, None];
+    let mut failure = Reason::Root;
+    'pair: for candidate in candidates {
+        let mut selected = Vec::with_capacity(stages.len());
+        for (i, &s) in stages.iter().enumerate() {
+            let x = candidate[i];
+            if x.count() == 0 {
+                selected.push(Arc::clone(s));
+            } else if let Some((_, stage)) = retained[i].as_ref().filter(|(choice, _)| *choice == x) {
+                selected.push(Arc::clone(stage));
+            } else {
+                match variant(i, x) {
+                    Ok(stage) => {
+                        retained[i] = Some((x, Arc::clone(&stage)));
+                        selected.push(stage);
+                    }
+                    Err(reason) => {
+                        failure = reason;
+                        continue 'pair;
+                    }
+                }
+            }
+        }
+        return Ok(selected);
+    }
+    Err(failure)
+}
+
+fn graphics_stages(shaders: &[Arc<Shader>]) -> Result<Vec<Arc<Shader>>, Reason> {
+    static VARIANTS: std::sync::LazyLock<Variants> = std::sync::LazyLock::new(Default::default);
+    let first = shaders
+        .iter()
+        .find(|s| matches!(s.stage, "mesh" | "vertex"))
+        .ok_or(Reason::Special)?;
     let pixel = shaders.iter().find(|s| s.stage == "pixel");
     if shaders.len() != 1 + usize::from(pixel.is_some()) {
-        return None;
+        return Err(Reason::Special);
     }
     let stages = std::iter::once(first).chain(pixel).collect::<Vec<_>>();
-    let mut bases = Vec::new();
     let mut options = [vec![Choice::default()], vec![Choice::default()]];
-    let mut identity = blake3::Hasher::new();
-    identity.update(&crate::shader_cache::translation_settings());
+    let mut bases = Vec::new();
+    let mut refusal = Reason::NoTarget;
     for (i, s) in stages.iter().enumerate() {
-        let t = s.translated()?;
-        if t.replaced
-            || t.stores
+        let t = s.translated().ok_or(Reason::Abi)?;
+        if t.replaced {
+            return Err(Reason::Replacement);
+        }
+        if t.stores
             || t.stores_by_address
             || t.stores_images
             || crate::shader_replace::stage_name(t.host.stage) != Some(s.stage)
         {
-            return None;
+            return Err(Reason::Special);
         }
         let mut c = Census::default();
-        exclude(&s.container, &s.hash, s.stage, &t.host, &mut c).ok()?;
-        let mut base = t.host.clone();
-        base.dxil = s.dxil_bytes(false, false)?.to_vec();
-        identity.update(blake3::hash(&s.container).as_bytes());
-        identity.update(&crate::shader_cache::abi_digest(&base));
-        identity.update(blake3::hash(&base.dxil).as_bytes());
-        options[i] = choices(&base, &mut c);
-        bases.push(base);
+        exclude(&s.container, &s.hash, s.stage, &t.host, &mut c)?;
+        options[i] = choices(&t.host, &mut c);
+        if options[i].len() == 1 && c.refusal() != Reason::NoTarget {
+            refusal = c.refusal();
+        }
+        bases.push(t);
     }
-    if bases.iter().map(HostShader::root_dwords).sum::<u32>() > 64 {
-        return None;
+    if bases.iter().map(|t| t.host.root_dwords()).sum::<u32>() > 64 {
+        return Err(Reason::Root);
     }
-    let choices = pairs(&options[0], &options[1]);
-    if choices.is_empty() {
-        return None;
+    let candidates = pairs(&options[0], &options[1]);
+    if candidates.is_empty() {
+        return Err(if options.iter().any(|o| o.len() > 1) {
+            Reason::Root
+        } else {
+            refusal
+        });
     }
+    // Share the held bytecode, including across attempts with smaller budgets.
+    let dxils = stages
+        .iter()
+        .map(|s| s.dxil_bytes(false, false).ok_or(Reason::Abi))
+        .collect::<Result<Vec<_>, _>>()?;
     if first.stage == "mesh"
         && pixel.is_some()
-        && emit::link_mesh(&first.container, &bases[0].dxil, &bases[1].dxil, false)
-            .ok()?
+        && emit::link_mesh(&first.container, &dxils[0], &dxils[1], false)
+            .map_err(|_| Reason::Link)?
             .is_some()
     {
-        return None;
+        return Err(Reason::Link);
     }
-    let mut failed = [false; 2];
-    for candidate in choices {
-        if candidate.iter().enumerate().any(|(i, x)| failed[i] && x.count() > 0) {
-            continue;
+    let mut identities = [None, None];
+    select(&stages, candidates, |i, choice| {
+        let shader = stages[i];
+        let t = bases[i];
+        let id = *identities[i].get_or_insert_with(|| stage_identity(&shader.container, &t.host, &dxils[i]));
+        VARIANTS.get(id, choice, || {
+            let out = derive(&id, &t.host, &dxils[i], choice, disk())?;
+            Ok(owned(shader, t, out))
+        })
+    })
+}
+
+pub(super) fn try_pair<T>(shaders: &[Arc<Shader>], build: impl FnOnce(&[Arc<Shader>]) -> Option<T>) -> Option<T> {
+    let selected = match graphics_stages(shaders) {
+        Ok(stages) => stages,
+        Err(reason) => {
+            record(&GRAPHICS, reason);
+            return None;
         }
-        let mut selected = Vec::new();
-        let mut pair = identity.clone();
-        for x in candidate {
-            pair.update(&[x.own as u8, x.bundle as u8, x.writes as u8]);
-        }
-        for (i, &s) in stages.iter().enumerate() {
-            if candidate[i].count() == 0 {
-                selected.push(Arc::clone(s));
-                continue;
-            }
-            let Some(out) = variant(s, &bases[i], candidate[i], pair.finalize().as_bytes(), i) else {
-                failed[i] = true;
-                break;
-            };
-            selected.push(out);
-        }
-        if selected.len() == stages.len() {
-            struct Reset;
-            impl Drop for Reset {
-                fn drop(&mut self) {
-                    TRYING.set(false)
-                }
-            }
-            TRYING.set(true);
-            let _reset = Reset;
-            return build(&selected);
+    };
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TRYING.set(self.0)
         }
     }
-    None
+    let _reset = Reset(TRYING.replace(true));
+    let built = build(&selected);
+    if !blobs::passed_over() {
+        record(
+            &GRAPHICS,
+            if built.is_some() {
+                Reason::Selected
+            } else {
+                Reason::Pipeline
+            },
+        );
+    }
+    built
 }
 
 #[cfg(test)]
@@ -564,6 +764,113 @@ mod tests {
             }
         );
     }
+    #[test]
+    fn missing_validator_only_relaxes_runtime_availability() {
+        let absent = std::env::temp_dir().join("larp-inline-missing-sdk").join("dxil.dll");
+        assert!(load_validator_at(Some(&absent)).unwrap().is_none());
+        assert_eq!(check_validation(None, false), Ok(()));
+        assert_eq!(check_validation(None, true), Err(Reason::Validation));
+        for strict in [false, true] {
+            assert_eq!(
+                check_validation(Some(Err("invalid DXIL".into())), strict),
+                Err(Reason::Validation)
+            );
+            assert_eq!(check_validation(Some(Ok(())), strict), Ok(()));
+        }
+    }
+
+    #[test]
+    fn graphics_partners_share_success_and_refuse_only_one_choice() {
+        let cache = Variants::default();
+        let fixture = |stage, name: &[u8]| {
+            let mut shader = host::tests::binding_stage(false).shader;
+            let s = Arc::get_mut(&mut shader).unwrap();
+            s.stage = crate::shader_replace::stage_name(stage).unwrap();
+            s.hash = blake3::hash(name).to_hex()[..16].to_owned();
+            s.container = name.to_vec();
+            let t = s.translated.get_mut().unwrap().as_mut().unwrap();
+            t.host.stage = stage;
+            if stage == HwStage::Vs {
+                t.host.user_data.push(UserData {
+                    index: 0,
+                    slot: 1,
+                    dword: 0,
+                    root: RootType::Table,
+                });
+                t.host.promoted_table_srvs = vec![(0, 1, 1, 2), (1, 1, 2, 7)];
+            }
+            shader
+        };
+        let vertex = fixture(HwStage::Vs, b"shared");
+        let a = fixture(HwStage::Ps, b"partner a");
+        let b = fixture(HwStage::Ps, b"partner b");
+        let base = &vertex.translated().unwrap().host;
+        let identity = stage_identity(&vertex.container, base, b"native");
+        let options = choices(base, &mut Census::default());
+        let (large, small) = (options[0], options[1]);
+        assert_eq!((large.count(), small.count()), (2, 1));
+        let mut attempts = 0;
+        let mut pipeline = |partner: &Arc<Shader>| {
+            select(
+                &[&vertex, partner],
+                pairs(
+                    &options,
+                    &choices(&partner.translated().unwrap().host, &mut Census::default()),
+                ),
+                |i, x| {
+                    assert_eq!(i, 0);
+                    cache.get(identity, x, || {
+                        attempts += 1;
+                        if x == large {
+                            return Err(Reason::Bitcode);
+                        }
+                        let (out, _) = plan(base, x).unwrap();
+                        Ok(owned(&vertex, vertex.translated().unwrap(), out))
+                    })
+                },
+            )
+            .unwrap()
+        };
+        let left = pipeline(&a);
+        let right = pipeline(&b);
+        assert_ne!(left[1].hash, right[1].hash);
+        assert_eq!(
+            left[0]
+                .translated()
+                .unwrap()
+                .plan()
+                .inline
+                .as_ref()
+                .unwrap()
+                .views
+                .len(),
+            1
+        );
+        assert!(Arc::ptr_eq(&left[0], &right[0]));
+        assert!(!Arc::ptr_eq(&left[0], &vertex));
+        assert_eq!(attempts, 2);
+        assert_ne!(
+            cache_key(&identity, large, base, &[]),
+            cache_key(&identity, small, base, &[])
+        );
+        assert_ne!(identity, stage_identity(b"shared", base, b"different"));
+    }
+
+    #[test]
+    fn malformed_v2_stage_keeps_its_plan_requirement() {
+        let mut t = host::tests::binding_stage(false);
+        let mut shader = t.translated().host.clone();
+        shader.user_data.push(UserData {
+            root: RootType::Other(SRV + 5),
+            index: 64,
+            slot: 0,
+            dword: 0,
+        });
+        t.shader = owned(&t.shader, t.translated(), shader);
+        let plan = t.translated().plan();
+        assert!(plan.needs_inline_v2 && plan.inline.is_none());
+    }
+
     #[test]
     fn pair_fits_actual_shared_budget() {
         let x = |cost, bundle| Choice {
@@ -724,17 +1031,10 @@ mod tests {
                     }
                 }
                 if x.count() == 0 {
-                    return Err(if c.0 & (1 << Reason::NoTarget as u32) != 0 {
-                        Reason::NoTarget
-                    } else if s.user_data.is_empty() {
-                        Reason::NoUserBuffer
-                    } else if c.0 & (1 << Reason::Shape as u32) != 0 {
-                        Reason::Shape
-                    } else {
-                        Reason::Root
-                    });
+                    return Err(c.refusal());
                 }
-                let out = derive(bytes, &s, x, &[0; 32], None)?;
+                let identity = stage_identity(bytes, &s, &s.dxil);
+                let out = derive(&identity, &s, &s.dxil, x, None)?;
                 assert_eq!(out.root_srvs, s.root_srvs);
                 assert_eq!(out.root_dwords(), x.cost);
                 let original = Container::parse(&s.dxil).unwrap();
@@ -746,12 +1046,12 @@ mod tests {
                     );
                 }
                 let (abi, moves) = plan(&s, x).unwrap();
-                let key = cache_key(bytes, &s, &abi, &moves, &[0; 32]);
+                let key = cache_key(&identity, x, &abi, &moves);
                 let mut body = crate::shader_cache::abi_digest(&out).to_vec();
                 body.extend(&out.dxil);
                 body.extend(blake3::keyed_hash(key.as_bytes(), &body).as_bytes());
                 assert_eq!(decode(&key, &abi, &body).as_deref(), Some(out.dxil.as_slice()));
-                let other = cache_key(bytes, &s, &abi, &moves, &[1; 32]);
+                let other = cache_key(&identity, Choice::default(), &abi, &moves);
                 assert!(decode(&other, &abi, &body).is_none());
                 body[32] ^= 1;
                 assert!(decode(&key, &abi, &body).is_none());

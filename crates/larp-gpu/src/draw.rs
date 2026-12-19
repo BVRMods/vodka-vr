@@ -8155,6 +8155,10 @@ impl State {
             let uses = |group| p.view_uses.get(stage_index).map_or(&[][..], |stage| stage.group(group));
             let t = stage.translated();
             let plan = &stage.plan;
+            let v2 = plan.inline.as_deref().filter(|p| p.v2);
+            if plan.needs_inline_v2 && (v2.is_none() || stage.user_data.is_none()) {
+                return false;
+            }
             // Diagnostics, with the fed heap's check: what the stage's roots
             // and tables ask of the fed heap is this program's.
             #[cfg(feature = "diagnostics")]
@@ -8229,7 +8233,6 @@ impl State {
                 None
             };
             self.sent.sync_epochs(compute, epochs(), p.static_data_params, p.rtas_params);
-            let v2 = plan.inline.as_deref().filter(|p| p.v2);
             let mut tokens = inline_bind::Tokens::default();
             let has_promoted_views = v2.is_some() || !stage.promoted_table_srvs.is_empty()
                 || stage.promoted_bundle.is_some()
@@ -8657,9 +8660,15 @@ impl State {
                     };
                 }
                 if let Some(inline) = &plan.inline {
-                    if inline.v2 {
-                        tokens.write(inline, values);
-                    } else if !compute || !self.inline_compute(list, list_ctx, inline, values, &mut inputs, counting) {
+                    let complete = if inline.v2 {
+                        tokens.write(inline, values)
+                    } else {
+                        compute && self.inline_compute(list, list_ctx, inline, values, &mut inputs, counting)
+                    };
+                    if !complete {
+                        if let Some(v) = heap_values {
+                            self.scratch.values = v;
+                        }
                         self.scratch.made = made;
                         return false;
                     }
