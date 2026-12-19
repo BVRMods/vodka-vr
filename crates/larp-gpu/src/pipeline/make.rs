@@ -2843,15 +2843,21 @@ impl Queue {
         self.admission = Some(admission);
     }
 
+    /// Bulk work starts after none ran. What an earlier phase, or the pool's
+    /// start, found free says nothing about the memory there is now.
+    fn begin_phase(&mut self) {
+        if let Some(admission) = &mut self.admission {
+            admission.rested = true;
+            admission.healthy = None;
+        }
+    }
+
     fn end_phase(&mut self, still_bulk: bool) {
         // Gameplay jobs can keep HOLD alive indefinitely after the fence.
         // Preserve the admitted burst and its memory limits until HOLD ends.
         self.reserves_retired = true;
         if !still_bulk {
             self.bulk_limit = BulkLimit::Full;
-            if let Some(admission) = &mut self.admission {
-                admission.rest();
-            }
         }
     }
 
@@ -2881,12 +2887,15 @@ impl Queue {
     }
 
     fn pressure(&self, workers: usize, reclaiming: bool) -> Option<Pressure> {
-        // A partly admitted pool is told against its own size. Warm-start
-        // workers come on top only once all of it is admitted.
-        let partial = self.admission.as_ref().filter(|a| a.slots < a.ceiling);
-        let ceiling = partial.map_or(workers, |a| workers.min(a.ceiling));
-        let slots = self.bulk_limit.slots(partial.map_or(workers, |a| workers.min(a.slots)));
-        (slots < ceiling && self.has_jobs()).then_some(Pressure {
+        // A pool fitted below its size is healthy, not low on memory. Warn
+        // while memory throttles it, or while a trim is about to return some.
+        let active = self.bulk_limit != BulkLimit::Full
+            || (reclaiming && self.tighter == super::MemoryLimit::Ram);
+        let (admitted, ceiling) = self.admission.as_ref().map_or((workers, workers), |a| {
+            (workers.min(a.admitted()), workers.min(a.ceiling + a.warm_admitted))
+        });
+        let slots = self.bulk_limit.slots(admitted);
+        (active && slots < ceiling && self.has_jobs()).then_some(Pressure {
             resource: self.tighter,
             slots,
             ceiling,
@@ -2900,11 +2909,13 @@ impl Queue {
         if let Some((commit, phys, _)) = sample {
             self.tighter = super::MemoryLimit::tighter((commit, phys));
         }
+        let headroom = sample.map(|(commit, phys, _)| commit.min(phys));
         let before = self.bulk_limit;
-        self.bulk_limit = before.update(sample.map(|(commit, phys, _)| commit.min(phys)));
+        self.bulk_limit = before.update(headroom);
         let admission = self.admission.as_mut()?;
         let was = before.slots(admission.slots);
         let raised = admission.observe(sample, now);
+        admission.refit_warm(self.bulk_limit, headroom);
         let slots = self.bulk_limit.slots(admission.slots);
         (slots != was).then_some((slots, if slots < was { Cause::LowHeadroom } else { raised }))
     }
@@ -3130,6 +3141,9 @@ impl Work {
 fn set_worker_phase(flag: &AtomicBool, active: bool) {
     // Reclassify sleepers under the same lock as the eligibility check and wait.
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if active && !bulk_building() {
+        queue.begin_phase();
+    }
     flag.store(active, Ordering::Relaxed);
     if !active {
         queue.end_phase(bulk_building());
@@ -3560,6 +3574,15 @@ fn startup_cache_cold(uncached: u64) -> bool {
     uncached > WARM_UNCACHED_LIMIT
 }
 
+/// How many warm-start workers fit in `headroom` (physical or commit, the
+/// tighter) on top of a pool of `started`. It first keeps [`PHYS_PER_WORKER`]
+/// for each worker of the pool and [`RESUME_BYTES`] clear of the memory
+/// throttle. Only the rest is shared out, so a 16 GB PC gains few or none.
+fn warm_room(started: usize, headroom: u64) -> usize {
+    let kept = started as u64 * PHYS_PER_WORKER + RESUME_BYTES;
+    usize::try_from(headroom.saturating_sub(kept) / WARM_BYTES_PER_WORKER).unwrap_or(usize::MAX)
+}
+
 /// The pool [`workers`] started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Pool {
@@ -3570,20 +3593,15 @@ struct Pool {
 }
 
 impl Pool {
-    /// The worker count for a warm start, never under those started. The
-    /// free `headroom` (physical or commit, the tighter) first keeps
-    /// [`PHYS_PER_WORKER`] for each worker already running and
-    /// [`RESUME_BYTES`] clear of the memory throttle. Only the rest is
-    /// shared out, so a 16 GB PC gains few workers or none.
+    /// The worker count for a warm start, never under those started: as many
+    /// more as the free `headroom` has room for ([`warm_room`]).
     fn warm_target(&self, holding: bool, uncached: u64, headroom: Option<u64>) -> usize {
         let (Some(ceiling), Some(headroom)) = (self.ceiling, headroom) else { return self.started };
         // A failed spawn is no reason to start more threads.
         if !holding || self.started != self.plan.spawn || startup_cache_cold(uncached) {
             return self.started;
         }
-        let kept = self.started as u64 * PHYS_PER_WORKER + RESUME_BYTES;
-        let extra = usize::try_from(headroom.saturating_sub(kept) / WARM_BYTES_PER_WORKER).unwrap_or(usize::MAX);
-        self.started.saturating_add(extra).min(ceiling).max(self.started)
+        self.started.saturating_add(warm_room(self.started, headroom)).min(ceiling).max(self.started)
     }
 }
 
@@ -3642,6 +3660,9 @@ fn add_warm_start_workers(pool: Pool) {
     let holding = startup_active() && !QUEUE.lock().unwrap_or_else(|e| e.into_inner()).reserves_retired;
     let headroom = avail_memory_headroom().map(|(commit, phys)| commit.min(phys));
     let target = pool.warm_target(holding, uncached_creations(), headroom);
+    if let Some(admission) = &mut QUEUE.lock().unwrap_or_else(|e| e.into_inner()).admission {
+        admission.add_warm(target - pool.started);
+    }
     let mut workers = pool.started;
     while workers < target && spawn_worker(workers, pool.plan, pool.prebind, true).is_some() {
         workers += 1;
@@ -3699,15 +3720,19 @@ struct Fit {
 /// How many of the pool's threads may take bulk work: fitted to free memory
 /// at the start (#244, #239) and again as it changes. The rest are parked.
 struct Admission {
-    /// The fit at the start, which low headroom falls back to.
+    /// The fit at the start of this bulk phase, which low headroom falls
+    /// back to.
     baseline: usize,
     slots: usize,
     /// The threads started.
     ceiling: usize,
     /// The [`headroom`] generation `slots` were last fitted in.
     generation: u64,
-    /// No bulk work ran since: fit to the next sample, as at the start.
+    /// A bulk phase began: fit `baseline` to its first sample.
     rested: bool,
+    /// Warm-start workers added past `ceiling`, and how many of them may work.
+    warm: usize,
+    warm_admitted: usize,
     // First and most recent qualifying samples for the next slot.
     healthy: Option<(Instant, Instant)>,
 }
@@ -3720,21 +3745,32 @@ impl Admission {
 
     fn new(fit: Fit, ceiling: usize) -> Self {
         let slots = fit_to_free_ram(ceiling, fit.avail_phys);
-        Self { baseline: slots, slots, ceiling, generation: fit.generation, rested: false, healthy: None }
+        Self { baseline: slots, slots, ceiling, generation: fit.generation, rested: false, warm: 0, warm_admitted: 0, healthy: None }
     }
 
     /// Workers below this index may work. Warm-start workers stand past
-    /// `ceiling`, in memory left over by a whole pool ([`Pool::warm_target`]):
-    /// they are admitted with all of it or not at all.
+    /// `ceiling`, so they work only with the whole pool.
     fn admitted(&self) -> usize {
-        if self.slots >= self.ceiling { usize::MAX } else { self.slots }
+        if self.slots >= self.ceiling { self.ceiling + self.warm_admitted } else { self.slots }
     }
 
-    /// Bulk work ended. Slots earned in it say nothing about the next phase.
-    fn rest(&mut self) {
-        self.slots = self.baseline;
-        self.rested = true;
-        self.healthy = None;
+    /// `workers` warm-start workers join, in memory just found free for them.
+    fn add_warm(&mut self, workers: usize) {
+        self.warm = workers;
+        self.warm_admitted = workers;
+    }
+
+    /// Throttling takes the warm-start workers' memory back. The pool may
+    /// return at [`RESUME_BYTES`], they only with the reserve they were added
+    /// for ([`warm_room`]).
+    fn refit_warm(&mut self, limit: BulkLimit, headroom: Option<u64>) {
+        if limit != BulkLimit::Full || self.slots < self.ceiling {
+            self.warm_admitted = 0;
+        } else if self.warm_admitted < self.warm
+            && let Some(bytes) = headroom
+        {
+            self.warm_admitted = self.warm_admitted.max(warm_room(self.ceiling, bytes).min(self.warm));
+        }
     }
 
     /// Returns what an increase is due to, of `slots` or of the
@@ -3747,13 +3783,15 @@ impl Admission {
         let bytes = commit.min(phys);
         let trimmed = std::mem::replace(&mut self.generation, generation) != generation;
         let rested = std::mem::take(&mut self.rested);
-        let cause = if trimmed {
-            Cause::TrimFinished
-        } else if rested {
-            Cause::Fitted
-        } else {
-            Cause::SustainedHeadroom
-        };
+        // Whatever this phase starts with counts, also if it is less: nobody
+        // works yet, so nothing is missing from this headroom.
+        if rested {
+            self.baseline = fit_to_free_ram(self.ceiling, Some(bytes));
+            self.slots = self.baseline;
+            self.healthy = None;
+            return Cause::Fitted;
+        }
+        let cause = if trimmed { Cause::TrimFinished } else { Cause::SustainedHeadroom };
         // Drop earned additions in the pressure band. BulkLimit still cuts
         // the fitted pool to two or one immediately.
         if bytes < RESUME_BYTES {
@@ -3763,7 +3801,7 @@ impl Admission {
         }
         // A trim explains the memory at once. Only ever up: what the
         // admitted workers already use is missing from this headroom.
-        if trimmed || rested {
+        if trimmed {
             self.slots = self.slots.max(fit_to_free_ram(self.ceiling, Some(bytes)));
             self.healthy = None;
             return cause;
@@ -5306,7 +5344,7 @@ mod tests {
         assert_eq!(queue.refit(Some((COMMIT, 382 << 20, 0)), t0), Some((1, Cause::LowHeadroom)));
         assert_eq!(queue.bulk_limit, BulkLimit::Critical);
         let busy = queue.pressure(8, true).unwrap();
-        assert_eq!((busy.slots, busy.ceiling), (1, 8));
+        assert_eq!((busy.slots, busy.ceiling, busy.reclaiming), (1, 8, true));
         assert_eq!(queue.refit(Some((COMMIT, 400 << 20, 0)), t0 + Duration::from_secs(3)), None);
 
         let trimmed = t0 + Duration::from_millis(5400);
@@ -5315,6 +5353,9 @@ mod tests {
         for worker in 0..8 {
             assert_eq!(queue.pause_for_memory(worker, || free), worker == 7);
         }
+        // Seven of eight with 11 GB free is no shortage to warn about.
+        assert_eq!(queue.pressure(8, false), None);
+        assert_eq!(queue.pressure(8, true).map(|p| (p.slots, p.ceiling)), Some((7, 8)));
         // More free memory, announced or not, never passes the threads started.
         assert_eq!(queue.refit(Some((COMMIT, 30 * GIB, 2)), trimmed), Some((8, Cause::TrimFinished)));
         assert_eq!(queue.refit(Some((COMMIT, 60 * GIB, 3)), trimmed), None);
@@ -5419,14 +5460,43 @@ mod tests {
     #[test]
     fn the_next_bulk_phase_is_fitted_to_its_own_memory() {
         let start = Instant::now();
-        for (free, slots) in [(10 * GIB, 6), (4 * GIB, 3), (RESUME_BYTES - 1, 3), (40 * GIB, 8)] {
+        for (free, slots) in [(10 * GIB, 6), (4 * GIB, 2), (RESUME_BYTES - 1, 2), (40 * GIB, 8)] {
             let mut queue = Queue::new();
             queue.finish_spawning(Some(fit(3 * PHYS_PER_WORKER)), 8);
-            queue.admission.as_mut().unwrap().slots = 8;
+            queue.admission.as_mut().unwrap().slots = 5; // Two regained.
             queue.end_phase(false);
-            let change = queue.refit(Some((free, free, 0)), start);
-            assert_eq!(change, (slots != 3).then_some((slots, Cause::Fitted)));
-            assert_eq!(queue.admission.as_ref().unwrap().slots, slots);
+            queue.begin_phase();
+            // An unknown headroom is no fit. The next sample is.
+            assert_eq!(queue.refit(None, start), None);
+            let cause = if slots < 5 { Cause::LowHeadroom } else { Cause::Fitted };
+            assert_eq!(queue.refit(Some((free, free, 0)), start), Some((slots, cause)));
+            let admission = queue.admission.as_ref().unwrap();
+            assert_eq!((admission.slots, admission.baseline), (slots, slots));
+        }
+    }
+
+    #[test]
+    fn a_later_bulk_phase_does_not_inherit_the_workers_of_the_start() {
+        // A 16 GB PC: all four workers fit at the start. The title then uses
+        // the RAM and leaves 2.5 GiB, above the throttle but for one worker.
+        let start = Instant::now();
+        let plan = worker_plan(8, Some(15), None, None, None);
+        let mut queue = Queue::new();
+        queue.finish_spawning(Some(fit(8 * GIB)), plan.spawn);
+        assert_eq!(queue.admission.as_ref().unwrap().slots, 4);
+        let job = Arc::new(Pending::new(Vec::new(), None));
+        queue.push(&job, QUEUED);
+        queue.end_phase(false);
+        queue.begin_phase();
+        let free = 5 * GIB / 2;
+        for worker in 0..4 {
+            assert_eq!(queue.paused(worker, || Some((20 * GIB, free))), worker >= THROTTLED_WORKERS);
+        }
+        assert_eq!(queue.bulk_limit, BulkLimit::Full);
+        // Nor does the pool fall back to the old fit when memory moves.
+        for bytes in [RESUME_BYTES, RESUME_BYTES - 1, GIB, RESUME_BYTES] {
+            queue.refit(Some((20 * GIB, bytes, 0)), start);
+            assert!(queue.admission.as_ref().unwrap().slots <= THROTTLED_WORKERS);
         }
     }
 
@@ -5460,7 +5530,7 @@ mod tests {
         assert!(!queue.paused(2, || Some((needed, needed))));
         assert!(queue.admission.as_ref().unwrap().healthy.is_some());
         let slots = |queue: &Queue| queue.pressure(8, false).map(|p| (p.slots, p.ceiling));
-        assert_eq!(slots(&queue), Some((3, 8)));
+        assert_eq!(slots(&queue), None);
         assert!(queue.paused(2, || Some((GIB, needed))));
         assert_eq!(slots(&queue), Some((2, 8)));
         assert!(queue.paused(1, || Some((needed, GIB - 1))));
@@ -5630,6 +5700,7 @@ mod tests {
         let job = Arc::new(Pending::new(Vec::new(), None));
         let mut queue = Queue::new();
         queue.finish_spawning(Some(fit(20 * GIB)), pool.started);
+        queue.admission.as_mut().unwrap().add_warm(8);
         queue.push(&job, QUEUED);
         for worker in 0..16 {
             assert!(!queue.paused(worker, || Some((40 * GIB, 8 * GIB))), "{worker}");
@@ -5638,12 +5709,41 @@ mod tests {
         // A pool short of memory keeps them parked, and is told as itself.
         let mut queue = Queue::new();
         queue.finish_spawning(Some(fit(9 * GIB)), pool.started);
+        queue.admission.as_mut().unwrap().add_warm(8);
         queue.push(&job, REQUESTED);
         for worker in 0..16 {
             assert_eq!(queue.paused(worker, || Some((40 * GIB, 8 * GIB))), worker >= 6, "{worker}");
         }
-        let told = queue.pressure(16, false).unwrap();
+        assert_eq!(queue.pressure(16, false), None);
+        let told = queue.pressure(16, true).unwrap();
         assert_eq!((told.slots, told.ceiling), (6, 8));
+    }
+
+    #[test]
+    fn throttled_warm_start_workers_return_only_with_their_reserve() {
+        // A 16 GB PC with 11 GiB free: four workers and four more for the
+        // cached pipelines.
+        let pool = warm_pool(8, 15, None, None);
+        assert_eq!((pool.started, pool.warm_target(true, 0, Some(11 * GIB))), (4, 8));
+        for pressure in [(20 * GIB, GIB - 1), (GIB - 1, 20 * GIB), (20 * GIB, COMMIT_LOW_BYTES - 1)] {
+            let mut queue = Queue::new();
+            queue.finish_spawning(Some(fit(11 * GIB)), pool.started);
+            queue.admission.as_mut().unwrap().add_warm(4);
+            let job = Arc::new(Pending::new(Vec::new(), None));
+            queue.push(&job, QUEUED);
+            let mut working = |free: (u64, u64)| (0..8).filter(|&w| !queue.paused(w, || Some(free))).count();
+            // Working, they may use their own reserve up.
+            assert_eq!(working((20 * GIB, RESUME_BYTES)), 8);
+            assert!(working(pressure) <= THROTTLED_WORKERS);
+            // The pool is back at 3 GiB, the extra workers are not.
+            assert_eq!(working((20 * GIB, RESUME_BYTES)), 4);
+            assert_eq!(working((20 * GIB, 9 * GIB)), 4);
+            assert_eq!(working((9 * GIB, 20 * GIB)), 4);
+            // Each needs its part of the reserve again.
+            assert_eq!(working((20 * GIB, 10 * GIB)), 6);
+            assert_eq!(working((20 * GIB, 11 * GIB)), 8);
+            assert_eq!(working((20 * GIB, 20 * GIB)), 8);
+        }
     }
 
     #[test]
