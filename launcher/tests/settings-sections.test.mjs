@@ -160,16 +160,19 @@ test('search combines translated and source hints, keys, raw settings, and safel
   await setLanguage('en', null)
 })
 
-test('both DLSS 5 spellings find neural rendering and its resolution in every language', async () => {
+test('both DLSS 5 spellings find every neural rendering control in every language', async () => {
   globalThis.document = { documentElement: {} }
   const scale = { label: 'Neural Rendering resolution' }
+  const keys = regular.map(m => m[1]).filter(key => key.startsWith('neural_rendering'))
+  assert.equal(keys.length, 10)
+  assert.deepEqual(settingsSections(definitions).find(s => s.id === 'graphics').keys.slice(-10), keys)
   try {
     for (const [language] of LAUNCHER_LANGUAGES) {
       if (language === 'auto') continue
       await setLanguage(language, null)
       assert.doesNotMatch(t('Neural Rendering'), /DLSS 5/, language)
       for (const query of ['DLSS5', 'dlss5', 'DLSS 5']) {
-        for (const key of ['neural_rendering', 'neural_rendering_scale']) {
+        for (const key of keys) {
           assert.ok(matchesTerms(searchAliases(key), searchTerms(query)), [language, key, query].join(' '))
         }
       }

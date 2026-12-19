@@ -523,6 +523,26 @@ mod tests {
     }
 
     #[test]
+    fn neural_tuning_choices_round_trip_without_changing_other_preferences() {
+        let defs = definitions();
+        let controls: Vec<_> = defs.iter().filter(|d| d.key.starts_with("neural_rendering_")).collect();
+        assert_eq!(controls.len(), 9);
+        let existing = "[picture]\nframe_rate = 120\n; keep\n";
+        for def in controls {
+            assert!(!def.advanced && !def.launch_only);
+            let edit = |value: &str| Values::from([(def.key.into(), value.into())]);
+            for choice in &def.choices {
+                let saved = rewrite(existing, &edit(choice)).unwrap();
+                assert_eq!(parse(&saved)[def.key], *choice);
+                let reset = rewrite(&saved, &edit(DEFAULT)).unwrap();
+                assert!(!parse(&reset).contains_key(def.key));
+                assert!(reset.contains("frame_rate = 120") && reset.contains("; keep"));
+            }
+            assert!(rewrite(existing, &edit("invalid")).is_err());
+        }
+    }
+
+    #[test]
     fn frame_warp_and_neural_scale_round_trip_in_picture_settings() {
         let warp = "frame_warp";
         let scale = "neural_rendering_scale";

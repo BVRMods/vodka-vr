@@ -400,6 +400,11 @@ test('only a matching run narrows the range and reports pressure', () => {
     peakUsedMb: 6144, medianBudgetMb: 6900, maxPressureLevel: 1, overTargetSamples: 1, totalSamples: 100 }
   assert.match(bar(), /About 5\.4-5\.7 GB of ~6\.7 GB/)
   assert.match(bar(), /Last run: 6\.0 GB peak of 6\.7 GB \(no memory slowdowns\)/)
+  delete app.vramObserved.neuralRenderingPasses
+  assert.match(bar(), /Last run/)
+  app.values.neural_rendering_passes = '2x'
+  assert.doesNotMatch(bar(), /Last run/)
+  delete app.values.neural_rendering_passes
   app.vramObserved.overTargetSamples++
   assert.match(bar(), /memory pressure seen/)
   app.vramObserved.overTargetSamples = 0

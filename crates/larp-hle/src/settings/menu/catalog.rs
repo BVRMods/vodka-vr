@@ -235,6 +235,30 @@ options! {
         "neural_rendering_scale" => row("Neural Rendering resolution",
             "Lower values reduce GPU work and soften fine detail. Your display resolution stays the same.")
             .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_passes" => row("Neural Rendering passes",
+            "Extra passes cost GPU time and VRAM. Cards with 8 GB or low available memory run at 1x even when you choose 2x or 3x.")
+            .when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_style" => row("Neural Rendering style",
+            "Natural keeps the game's exposure and colours. Standard and cinematic add stronger contrast and shadow darkening.")
+            .when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_strength" => row("Neural Rendering strength",
+            "Blends the neural picture with the game's own picture in linear light. Lower values keep more of the original lighting.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_detail" => row("Neural Rendering detail",
+            "Fine surface detail and micro-contrast added by DLSS 5. Lower values reduce sharpening without lowering resolution.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_local_tone" => row("Neural Rendering local tone",
+            "Local contrast and tone mapping strength applied by DLSS 5 (default 0%). Updates live without recreating the model.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_skin_detail" => row("Neural Rendering skin detail",
+            "Detail strength on character skin: Auto follows the model default, or set 0% to 100% live without recreating the model.")
+            .when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_auto_mask" => row("Neural Rendering auto mask",
+            "Lets DLSS 5 automatically mask characters and foreground elements (default on). Updates live.")
+            .when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_preset" => row("Neural Rendering preset",
+            "Model variant: Auto lets the driver choose, A is the main model, and B is the lighter, faster model.")
+            .when(|v| v("neural_rendering") > 0.0),
     }
     SCREEN("Screen") {
         "display_mode" => row("Display mode", "Alt+Enter switches between them while you play."),
@@ -482,6 +506,9 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
         (_, "ultra performance") => "Ultra performance",
         (_, "borderless") => "Borderless",
         (_, "windowed") => "Windowed",
+        ("neural_rendering_style", "natural") => "Natural",
+        ("neural_rendering_style", "standard") => "Standard",
+        ("neural_rendering_style", "cinematic") => "Cinematic",
         (_, "linear") => "Linear",
         (_, "quadratic") => "Quadratic",
         (_, "auto") => "Auto",
@@ -504,6 +531,10 @@ pub(super) fn kind(def: &Setting) -> Kind {
 
 pub(super) fn order(def: &Setting) -> Vec<usize> {
     let mut indices: Vec<_> = (0..def.choices.len()).collect();
+    // NGX style numbers are identifiers. Show the same order as the launcher.
+    if def.key == "neural_rendering_style" {
+        return indices;
+    }
     indices.sort_unstable_by(|&a, &b| def.choices[a].value.total_cmp(&def.choices[b].value));
     if entry(def.key).is_some_and(|e| e.descending) {
         indices.reverse();
@@ -592,6 +623,11 @@ mod tests {
             "Ultra performance", "Performance", "Balanced", "Quality", "Ultra quality", "Native",
         ]);
         assert_eq!(steps("neural_rendering_scale"), ["25%", "50%", "75%", "100%"]);
+        assert_eq!(steps("neural_rendering_passes"), ["1x", "2x", "3x"]);
+        assert_eq!(steps("neural_rendering_style"), ["Natural", "Standard", "Cinematic"]);
+        assert_eq!(steps("neural_rendering_strength"), ["20%", "40%", "60%", "80%", "100%"]);
+        assert_eq!(steps("neural_rendering_skin_detail"), ["Auto", "0%", "25%", "50%", "75%", "100%"]);
+        assert_eq!(steps("neural_rendering_auto_mask"), ["Off", "On"]);
         assert_eq!(steps("perf_alerts"), ["Off", "Auto", "Always"]);
         assert_eq!(steps("display_mode"), ["Windowed", "Borderless"]);
         let scales = steps("scaling_mode");
@@ -601,12 +637,15 @@ mod tests {
 
     #[test]
     fn visibility_follows_effective_values() {
+        for def in definitions().filter(|d| d.key.starts_with("neural_rendering_")) {
+            assert!(!relevant(def.key, &|_| 0.0), "{}", def.key);
+            assert!(relevant(def.key, &|key| if key == "neural_rendering" { 1.0 } else { 0.0 }), "{}", def.key);
+        }
         for (key, parent, shown_when_on) in [
             ("upscaler_mode", "upscaler", true),
             ("upscaler_sharpening", "upscaler", true),
             ("scaling_mode", "upscaler", false),
             ("frame_generator", "frame_generation", true),
-            ("neural_rendering_scale", "neural_rendering", true),
             ("gamma", "hdr", false),
             ("hdr_peak_brightness", "hdr", true),
             ("hdr_brightness", "hdr", true),
