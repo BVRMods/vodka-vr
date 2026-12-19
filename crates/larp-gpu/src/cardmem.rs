@@ -182,6 +182,16 @@ struct Look {
     over_since: Option<u64>,
 }
 
+/// Looks taken since the start. Separate from [`LOOKS`], which the log line
+/// resets.
+static SAMPLE: AtomicU64 = AtomicU64::new(0);
+
+/// The id of the last shared look: tells a new one apart without taking
+/// [`LOOK`] on every texture release.
+pub(crate) fn sample_id() -> u64 {
+    SAMPLE.load(Relaxed)
+}
+
 static LOOK: Mutex<Look> = Mutex::new(Look {
     frame: 0, at: None, figures: None, heaps: 0, slabs: 0, placed: 0, over_since: None,
 });
@@ -190,9 +200,13 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
 /// look that gave them, plus copies admitted since. Ask the system on the
 /// first call of a frame and after [`HELD`] where none begins.
 fn look() -> Look {
+    *locked_look()
+}
+
+fn locked_look() -> std::sync::MutexGuard<'static, Look> {
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut l);
-    *l
+    l
 }
 
 fn refresh_look(l: &mut Look) {
@@ -207,6 +221,7 @@ fn refresh_look(l: &mut Look) {
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed = 0;
     l.at = Some(Instant::now());
+    SAMPLE.fetch_add(1, Relaxed);
     add(LOOKS, 1);
     if pressure_figures(l.figures).is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
@@ -234,6 +249,13 @@ pub(crate) fn fresh_figures() -> Option<Figures> {
         system,
         used,
     })
+}
+
+/// The figures with the id of the look that gave them, paired under
+/// [`LOOK`]. Includes a look taken by this call.
+pub(crate) fn sampled_figures() -> (u64, Option<Figures>) {
+    let l = locked_look();
+    (sample_id(), l.figures)
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
