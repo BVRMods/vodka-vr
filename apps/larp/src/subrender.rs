@@ -1061,6 +1061,57 @@ mod tests {
     }
 
     #[test]
+    fn late_producer_requires_consecutive_exposed_frames_and_resets_on_tier_changes() {
+        let first = ProducerHistory::default().advance(100, 4, 500);
+        let once = first.advance(101, 4, 200);
+        let twice = once.advance(102, 4, 201);
+        assert_eq!([first.streak, once.streak, twice.streak], [0, 1, 2]);
+        assert_eq!(twice.advance(103, 4, 199).streak, 0);
+        assert_eq!(twice.advance(103, 3, 900).streak, 0);
+        assert_eq!(twice.advance(104, 4, 900).streak, 0);
+        assert_eq!(twice.advance(102, 4, 900).streak, 0);
+        assert_eq!(twice.advance(103, 4, 900).streak, 2);
+        for targeted in [false, true] {
+            let mut g = LightProgress::new(1, true, targeted);
+            g.measure_producer = true;
+            g.register(LightWait::C(ThreeWaySync::Full));
+            assert!(g.b_since.is_none(), "C can also be blocked on B or A1");
+            g.register(LightWait::A);
+            g.past_46 = true;
+            g.take_wakes(true);
+            assert!(g.b_since.is_some(), "B is waiting for completion");
+            g.a_done = true;
+            g.take_wakes(true);
+            assert!(g.b_since.is_none(), "exposure ends at publication");
+        }
+    }
+
+    #[test]
+    fn late_producer_only_breaks_heavy_ready_ties_inside_the_a1_budget() {
+        let order = LightingOrder::new(true, true, 12, false, true, ThreeWaySync::Past46).unwrap();
+        let phases = [21, 12, 22, order.producer, PART_B_PHASE.addr(), PART_C_PHASE.addr()];
+        let wave = |streak, weight, limit| {
+            let mut tasks = [(1, 3000), (2, 500), (3, 3140), (4, weight), (5, 2000), (6, 1700)];
+            ProducerHistory { frame: 42, tier: 4, streak }.rank(order.producer, &phases, &mut tasks);
+            let mut out = [0; 6];
+            let count = lpt_order_wave(&mut tasks, &phases, Some(&order), LptMode::Dynamic, limit, &mut out);
+            assert!(count <= limit);
+            assert!(out[count..].is_sorted());
+            out
+        };
+        assert_eq!(wave(1, 3000, 2), [2, 3, 1, 4, 5, 6]);
+        assert_eq!(wave(2, 3000, 2), [2, 4, 1, 3, 5, 6]);
+        assert_eq!(wave(2, 2900, 2), [2, 3, 1, 4, 5, 6]);
+        assert_eq!(wave(2, 3000, 1), [2, 1, 3, 4, 5, 6]);
+        assert_eq!(wave(2, 3000, 0), [1, 2, 3, 4, 5, 6]);
+        for weight in [0, LPT_HEAVY_US - 1] {
+            let mut tasks = [(1, weight)];
+            ProducerHistory { frame: 42, tier: 4, streak: 2 }.rank(order.producer, &[order.producer], &mut tasks);
+            assert_eq!(tasks[0].1, weight);
+        }
+    }
+
+    #[test]
     fn lighting_wave_starts_a1_first_inside_the_hoist_budget() {
         let source = 12;
         let (a2, b, c) = (PART_A2_PHASE.addr(), PART_B_PHASE.addr(), PART_C_PHASE.addr());
@@ -2263,6 +2314,9 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     } else {
         (false, false, false)
     };
+    if !split_3way {
+        PRODUCER_HISTORY.set(ProducerHistory::default());
+    }
     let p11_split = if base != 0 && p11_split_installed() {
         inject_p11_split(list, base)
     } else {
@@ -2895,6 +2949,47 @@ const EMA_P11_B: usize = 505;
 const LPT_HEAVY_US: u32 = 1_200;
 const LPT_EMA_CLAMP_US: u32 = 50_000;
 static LPT_EMA_US: [AtomicU32; 512] = [const { AtomicU32::new(0) }; 512];
+
+// B can only be waiting on the exact split A (or A2 in four-way mode).
+// Measure until the producer publishes, excluding B's subsequent ready
+// time. Require two consecutive late frames before breaking a close tie.
+const LATE_TIE_US: u32 = 200;
+
+#[derive(Clone, Copy, Default)]
+struct ProducerHistory {
+    frame: u64,
+    tier: u8,
+    streak: u8,
+}
+
+impl ProducerHistory {
+    fn advance(self, frame: u64, tier: u8, previous_delay_us: u64) -> Self {
+        let consecutive = self.frame.checked_add(1) == Some(frame) && self.tier == tier && matches!(tier, 3 | 4);
+        let streak = if consecutive && previous_delay_us >= u64::from(LATE_TIE_US) {
+            (self.streak + 1).min(2)
+        } else {
+            0
+        };
+        Self { frame, tier, streak }
+    }
+
+    fn rank(self, producer: usize, phases: &[usize], tasks: &mut [(usize, u32)]) {
+        if self.streak == 2
+            && let Some(j) = phases.iter().position(|&p| p == producer)
+            && tasks[j].1 >= LPT_HEAVY_US
+        {
+            tasks[j].1 = tasks[j].1.saturating_add(LATE_TIE_US);
+        }
+    }
+}
+
+thread_local! {
+    // Render alone resets the split and orders the wave. Never update the
+    // worker EMA, readiness or the fast-pop bound with a scheduling bias.
+    static PRODUCER_HISTORY: Cell<ProducerHistory> = const {
+        Cell::new(ProducerHistory { frame: 0, tier: 0, streak: 0 })
+    };
+}
 
 static LPT_WAVE_POPS: AtomicU32 = AtomicU32::new(0);
 static ACTIVE_DYN_HOISTED: AtomicU32 = AtomicU32::new(0);
@@ -3680,6 +3775,9 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                     }
                 }
 
+                if use_ema && let Some(order) = order.as_ref() {
+                    PRODUCER_HISTORY.get().rank(order.producer, &phases[..count], &mut tasks[..count]);
+                }
                 let mut out: [usize; 128] = [0; 128];
                 let initial =
                     lpt_order_wave(&mut tasks[..count], &phases[..count], order.as_ref(), mode, limit, &mut out[..count]);
@@ -4197,6 +4295,9 @@ struct LightProgress {
     a1_claimed: bool,
     targeted: bool,
     waiting: [Option<LightWait>; 2],
+    measure_producer: bool,
+    b_since: Option<(LightWait, u64)>,
+    producer_delay_us: u64,
 }
 
 impl LightProgress {
@@ -4204,6 +4305,7 @@ impl LightProgress {
         Self {
             epoch, past_46: false, past_47: false, a_done: false, b_done: false,
             a1_done: !wait_for_a1, a1_claimed: false, targeted, waiting: [None; 2],
+            measure_producer: false, b_since: None, producer_delay_us: 0,
         }
     }
 
@@ -4216,6 +4318,9 @@ impl LightProgress {
     }
 
     fn register(&mut self, wait: LightWait) -> &'static Condvar {
+        if self.measure_producer && matches!(wait, LightWait::Past46 | LightWait::A) {
+            self.b_since.get_or_insert_with(|| (wait, light_prof_now_us()));
+        }
         if !self.targeted {
             return &LIGHT_WAKE[0];
         }
@@ -4225,6 +4330,16 @@ impl LightProgress {
     }
 
     fn take_wakes(&mut self, broadcast: bool) -> [bool; 2] {
+        if let Some((wait, since)) = self.b_since
+            && match wait {
+                LightWait::Past46 => self.past_46,
+                LightWait::A => self.a_done,
+                _ => false,
+            }
+        {
+            self.producer_delay_us = self.producer_delay_us.saturating_add(light_prof_now_us().saturating_sub(since));
+            self.b_since = None;
+        }
         if !self.targeted {
             return [broadcast, false];
         }
@@ -4348,10 +4463,22 @@ fn light_sync_reset(wait_for_a1: bool) -> u64 {
 }
 
 fn light_sync_reset_with(wait_for_a1: bool, targeted: bool) -> u64 {
+    static LATE: OnceLock<bool> = OnceLock::new();
+    let measure = *LATE.get_or_init(|| {
+        let on = default_off(std::env::var("LARP_SUBRENDER_LATE_PRODUCER").ok().as_deref());
+        tracing::info!(on, "subrender: rank repeatedly late split producers (LARP_SUBRENDER_LATE_PRODUCER)");
+        on
+    });
     let mut g = LIGHT_SYNC.lock().unwrap_or_else(|e| e.into_inner());
     let epoch = g.epoch.wrapping_add(1);
     let wakes = if g.targeted { g.waiting.map(|wait| wait.is_some()) } else { [true, false] };
+    if measure {
+        let frame = larp_gpu::frame::current();
+        let tier = LIGHT_TIER.load(Ordering::Relaxed);
+        PRODUCER_HISTORY.set(PRODUCER_HISTORY.get().advance(frame, tier, g.producer_delay_us));
+    }
     *g = LightProgress::new(epoch, wait_for_a1, targeted);
+    g.measure_producer = measure;
     SPLIT_EPOCH.store(epoch, Ordering::Release);
     PAST_46_FAST.store(false, Ordering::Release);
     PAST_47_FAST.store(false, Ordering::Release);

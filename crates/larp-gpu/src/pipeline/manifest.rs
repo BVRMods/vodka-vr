@@ -313,6 +313,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SUBRENDER_BOOST_PRIORITY",
     "LARP_SUBRENDER_WAVE_BOOST",
     "LARP_SUBRENDER_TARGETED_WAKE",
+    "LARP_SUBRENDER_LATE_PRODUCER",
     "LARP_SUBRENDER_SKIP_YIELD",
     "LARP_SUBRENDER_DEFER_WAKE",
     "LARP_LPT_HOIST_DEP",
@@ -1169,6 +1170,7 @@ mod tests {
             "LARP_DESCRIPTOR_SINGLE_PASS",
             "LARP_SUBRENDER_WAVE_BOOST",
             "LARP_SUBRENDER_TARGETED_WAKE",
+            "LARP_SUBRENDER_LATE_PRODUCER",
         ] {
             for spelling in [key.to_owned(), key.replace("LARP_", "Larp_")] {
                 assert!(!affects_blobs(OsStr::new(&spelling)));
