@@ -157,58 +157,78 @@ pub(crate) fn entries_for_bind(
     };
     #[cfg(feature = "replay")]
     let start = out.len();
-    let shape = (!persistent && count != 0 && u32::from(count) <= limit && count <= 1024
-        && byte(10) | byte(12) | byte(14) == 0)
-        .then(|| LayoutShape::lookup(layout, header, words)).flatten();
-    let slots = if let Some(shape) = &shape {
-        out.extend_from_slice(&shape.entries);
-        u32::from(count)
+    let cached = (!persistent && limit != 0)
+        .then(|| CachedLayout::lookup(layout, header, [byte(10), byte(12), byte(14)], words));
+    let (slots, shape) = if let Some(layout) = &cached {
+        out.extend_from_slice(&layout.entries);
+        let slots = u32::from(count);
+        // The same layout can be used at the very end of a different heap.
+        (slots, if slots <= limit { layout.shape.clone() } else { None })
     } else {
-        decode(header, words, out)
+        (decode(header, words, out), None)
     };
     #[cfg(feature = "replay")]
-    replay::record(header, persistent, words, slots, &out[start..]);
+    replay::record(header, persistent, cached.as_ref().map_or(words, |l| &l.source), slots, &out[start..]);
     Some((slots, shape))
+}
+
+/// Also keep the canonical, compacted entries of unsupported layouts. A
+/// negative hit saves decoding but never opts into the specialized builder.
+struct CachedLayout {
+    header: Layout,
+    extra: [u8; 3],
+    source: Box<[[u8; 4]]>,
+    entries: Box<[u32]>,
+    shape: Option<Rc<LayoutShape>>,
+}
+
+impl CachedLayout {
+    fn lookup(layout: u64, header: Layout, extra: [u8; 3], words: &[[u8; 4]]) -> Rc<Self> {
+        // Two ways per set, most recently used first. The address selects
+        // a set only. Every byte affecting decoding or eligibility must match.
+        const SETS: usize = 64;
+        thread_local! {
+            static SHAPES: RefCell<[[Option<Rc<CachedLayout>>; 2]; SETS]> =
+                const { RefCell::new([const { [None, None] }; SETS]) };
+        }
+        SHAPES.with_borrow_mut(|cache| {
+            let set = &mut cache[((layout >> 4) ^ (layout >> 12)) as usize % SETS];
+            if let Some(way) = set.iter().position(|way| way.as_ref().is_some_and(|old| {
+                old.header == header && old.extra == extra && old.source.as_ref() == words
+            })) {
+                set.swap(0, way);
+                add(N::LayoutCacheHits, 1);
+                return set[0].as_ref().unwrap().clone();
+            }
+            add(N::LayoutCacheMisses, 1);
+            // Decode only the owned key. A second read of title memory
+            // here could associate a changed fingerprint with stale entries.
+            let source: Box<[[u8; 4]]> = words.into();
+            let mut entries = Vec::with_capacity(source.len());
+            decode(header, &source, &mut entries);
+            let shape = if extra == [0; 3] && header.count <= 1024 && entries.len() == source.len() {
+                LayoutShape::compile(header, &entries).map(Rc::new)
+            } else {
+                None
+            };
+            let item = Rc::new(Self { header, extra, source, entries: entries.into_boxed_slice(), shape });
+            set[1] = set[0].replace(item.clone());
+            item
+        })
+    }
 }
 
 /// Immutable, recorder-local interpretation of the title's layout. The
 /// entry packs slot (hence byte offset = slot * 32) and class, in original
 /// execution order. Runs only describe coverage, never reorder effects.
 pub(crate) struct LayoutShape {
-    header: Layout,
-    source: Box<[[u8; 4]]>,
-    entries: Box<[u32]>,
     at: Box<[u16]>,
     runs: Box<[std::ops::Range<u16>]>,
 }
 
 impl LayoutShape {
-    fn lookup(layout: u64, header: Layout, words: &[[u8; 4]]) -> Option<Rc<Self>> {
-        // A bounded content-checked cache per recorder. The pointer is
-        // only a bucket hint. Reusing a layout address cannot alias data.
-        const SETS: usize = 64;
-        thread_local! {
-            static SHAPES: RefCell<[Option<Rc<LayoutShape>>; SETS]> =
-                const { RefCell::new([const { None }; SETS]) };
-        }
-        SHAPES.with_borrow_mut(|cache| {
-            let bucket = &mut cache[((layout >> 4) ^ (layout >> 12)) as usize % SETS];
-            if let Some(old) = bucket && old.header == header && old.source.as_ref() == words {
-                return Some(old.clone());
-            }
-            let shape = Rc::new(Self::compile(header, words)?);
-            *bucket = Some(shape.clone());
-            Some(shape)
-        })
-    }
-
-    fn compile(header: Layout, words: &[[u8; 4]]) -> Option<Self> {
-        if words.is_empty() || words.len() > usize::from(header.count) {
-            return None;
-        }
-        let mut entries = Vec::with_capacity(words.len());
-        decode(header, words, &mut entries);
-        if entries.len() != words.len() {
+    fn compile(header: Layout, entries: &[u32]) -> Option<Self> {
+        if entries.is_empty() || entries.len() > usize::from(header.count) {
             return None;
         }
         let mut at = vec![0; usize::from(header.count)];
@@ -233,7 +253,6 @@ impl LayoutShape {
             runs.push(start as u16..k as u16);
         }
         Some(Self {
-            header, source: words.into(), entries: entries.into_boxed_slice(),
             at: at.into_boxed_slice(), runs: runs.into_boxed_slice(),
         })
     }
@@ -388,6 +407,37 @@ mod layout_tests {
             assert!(check(&layout, 7).is_none());
             layout[i] = 0;
         }
+    }
+
+    #[test]
+    fn layout_cache_keeps_two_colliding_keys_and_negative_decodes() {
+        let header = Layout { count: 2, sizes: [0, 1, 0, 1, 0] };
+        let mut words = [[0; 4], [0, 0, 1, 0]];
+        // Same set, changing content, including a malformed second entry.
+        let lookup = |words: &[[u8; 4]]| CachedLayout::lookup(0x1000, header, [0; 3], words);
+        let good = lookup(&words);
+        words[1][2] = 2;
+        let bad = lookup(&words);
+        assert!(bad.shape.is_none());
+        assert_eq!(&*bad.entries, &[0]);
+        assert_eq!(good.source[1][2], 1);
+        assert_eq!(&*good.entries, &[0, (UAV << CLASS_SHIFT) | 1]);
+        assert!(Rc::ptr_eq(&good, &lookup(&good.source)));
+        assert!(Rc::ptr_eq(&bad, &lookup(&words)));
+        // Unsupported header bytes are part of the negative key even
+        // where they do not affect the canonical transient decoder.
+        let odd = || CachedLayout::lookup(0x1000, header, [0, 0, 1], &good.source);
+        let unsupported = odd();
+        assert!(unsupported.shape.is_none());
+        assert_eq!(unsupported.entries, good.entries);
+        assert!(Rc::ptr_eq(&unsupported, &odd()));
+        assert!(Rc::ptr_eq(&bad, &lookup(&words)));
+        assert!(!Rc::ptr_eq(&good, &lookup(&good.source)), "least recently used way was evicted");
+        words[1][2] = 0;
+        let conflict = lookup(&words);
+        assert!(conflict.shape.is_none());
+        assert_eq!(&*conflict.entries, &[0, UAV << CLASS_SHIFT]);
+        assert!(Rc::ptr_eq(&conflict, &lookup(&words)));
     }
 
     #[test]
@@ -731,9 +781,12 @@ pub(crate) enum N {
     StagesEpochMissed,
     StagesIneligibleUav,
     ClampPsoResets,
+    ClampHoistHits,
     IndirectSameEpoch,
     ForcedSameRootEmits,
     SrvCreates,
+    LayoutCacheHits,
+    LayoutCacheMisses,
     /// Draws and dispatches dropped for a table nothing described.
     Dropped,
     /// Fills whose layout has +10 or +12 set.
@@ -895,13 +948,16 @@ fn bind_text(v: &[f64; COUNTS]) -> String {
 }
 
 fn driver_text(v: &[f64; COUNTS]) -> String {
-    let counts = &v[N::ClampPsoResets as usize..=N::SrvCreates as usize];
+    let counts = &v[N::ClampPsoResets as usize..=N::LayoutCacheMisses as usize];
     if counts.iter().all(|&n| n == 0.0) {
         return String::new();
     }
     format!(
-        "; clamp_pso_resets={:.1} indirect_same_epoch={:.1} forced_same_root_emits={:.1} srv_creates={:.1}",
-        counts[0], counts[1], counts[2], counts[3]
+        "; clamp_pso_resets={:.1} clamp_hoist_hits={:.1} indirect_same_epoch={:.1} forced_same_root_emits={:.1} \
+         srv_creates={:.1} layout_cache_hits={:.1} layout_cache_misses={:.1}",
+        v[N::ClampPsoResets as usize], v[N::ClampHoistHits as usize], v[N::IndirectSameEpoch as usize],
+        v[N::ForcedSameRootEmits as usize], v[N::SrvCreates as usize],
+        v[N::LayoutCacheHits as usize], v[N::LayoutCacheMisses as usize],
     )
 }
 
@@ -945,7 +1001,13 @@ mod count_tests {
         let mut v = [0.0; COUNTS];
         assert!(driver_text(&v).is_empty());
         v[N::ForcedSameRootEmits as usize] = 0.5;
-        assert!(driver_text(&v).contains("forced_same_root_emits=0.5"));
+        v[N::ClampHoistHits as usize] = 1.5;
+        v[N::LayoutCacheHits as usize] = 7.0;
+        v[N::LayoutCacheMisses as usize] = 3.0;
+        let text = driver_text(&v);
+        assert!(text.contains("forced_same_root_emits=0.5"));
+        assert!(text.contains("clamp_hoist_hits=1.5"));
+        assert!(text.contains("layout_cache_hits=7.0 layout_cache_misses=3.0"));
     }
 
     #[test]

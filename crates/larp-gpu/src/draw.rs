@@ -1349,6 +1349,12 @@ impl ResolvedInput {
     }
 }
 
+enum InputSource {
+    Captured([u64; 4]),
+    Transient(u64),
+    Persistent,
+}
+
 /// Stack scratch for a single bind. The pipeline assigns ordinals once.
 /// Only transient fills are immutable through a bind. Persistent or
 /// unnoted tables keep the existing reads, locks and fallback paths.
@@ -1434,37 +1440,43 @@ impl ResolveOnce<'_> {
         let gathered = self.collect(uses, |slot, entry, captured| {
             let &Root::Table(table) = roots.get(usize::from(slot))? else { return None };
             let source = slots.get(usize::from(slot))?;
-            if table == 0 || table != source.table || !matches!(source.described, Described::Transient(_))
-                || heap.handle(heap.index(table)?)? != table || entry >= view_records_in(heap, table)
-            {
+            if table == 0 || table != source.table {
                 return None;
             }
-            let words = if captured {
+            match source.described {
+                Described::Persistent(_) => return Some(InputSource::Persistent),
+                Described::None => return None,
+                Described::Transient(_) => {}
+            }
+            if heap.handle(heap.index(table)?)? != table || entry >= view_records_in(heap, table) {
+                return None;
+            }
+            if captured {
                 let b = &source.built;
                 let i = usize::from(*b.at.get(entry as usize)?).checked_sub(1)?;
                 if !b.made || entry_kind(b.entries[i]) == ResourceType::Uav {
                     return None;
                 }
-                Some(*b.records.get(i)?)
+                Some(InputSource::Captured(*b.records.get(i)?))
             } else {
-                None
-            };
-            Some((table.checked_add(u64::from(entry) * 32)?, words))
+                Some(InputSource::Transient(table.checked_add(u64::from(entry) * 32)?))
+            }
         });
-        if gathered.is_none() {
+        let Some(partial) = gathered else {
             self.invalidate();
             return None;
-        }
-        if !self.current(sample()) {
+        };
+        if !self.current(sample()) || (partial && uses.iter().all(|view| self.get(view).is_none())) {
             return None;
         }
-        Some(ResolvedBatch { inputs: self, uses })
+        Some(ResolvedBatch { inputs: self, uses, partial })
     }
 
     fn collect(
         &mut self, uses: &[ViewUse],
-        mut source: impl FnMut(u8, u32, bool) -> Option<(u64, Option<[u64; 4]>)>,
-    ) -> Option<()> {
+        mut source: impl FnMut(u8, u32, bool) -> Option<InputSource>,
+    ) -> Option<bool> {
+        let mut partial = false;
         let mut handles = [0; VIEW_INPUTS];
         let mut ordinals = [0; VIEW_INPUTS];
         let mut pending = 0u32;
@@ -1475,14 +1487,17 @@ impl ResolveOnce<'_> {
                 continue;
             }
             let captured = self.captured[usize::from(slot / 64)] & (1 << (slot % 64)) != 0;
-            let (handle, snapshot) = source(slot, entry, captured)?;
-            if let Some(words) = snapshot {
-                self.publish(input, words);
-            } else {
-                handles[n] = handle;
-                ordinals[n] = input;
-                pending |= bit;
-                n += 1;
+            match source(slot, entry, captured)? {
+                InputSource::Captured(words) => self.publish(input, words),
+                InputSource::Transient(handle) => {
+                    handles[n] = handle;
+                    ordinals[n] = input;
+                    pending |= bit;
+                    n += 1;
+                }
+                // The caller's regular batch reads each persistent occurrence,
+                // even when a second consumer has the very same ordinal.
+                InputSource::Persistent => partial = true,
             }
         }
         if n != 0 {
@@ -1493,7 +1508,7 @@ impl ResolveOnce<'_> {
                 self.publish(ordinals[i], unsafe { records[i].assume_init() });
             }
         }
-        Some(())
+        Some(partial)
     }
 }
 
@@ -1501,11 +1516,12 @@ impl ResolveOnce<'_> {
 struct ResolvedBatch<'a> {
     inputs: &'a ResolveOnce<'a>,
     uses: &'a [ViewUse],
+    partial: bool,
 }
 
 impl ResolvedBatch<'_> {
-    fn input(self, i: usize) -> ResolvedInput {
-        self.inputs.get(&self.uses[i]).expect("gather initialized every input").1
+    fn input(self, i: usize) -> Option<ResolvedInput> {
+        self.inputs.get(&self.uses[i]).map(|record| record.1)
     }
 }
 
@@ -6812,7 +6828,12 @@ impl State {
             for (bp, slots) in self.table_slots.iter_mut().enumerate() {
                 for (index, old) in slots.iter_mut().enumerate() {
                     if (bp, index) == (usize::from(compute), s)
-                        || !old.built.made || !matches!(old.described, Described::Transient(_))
+                        || !matches!(old.described, Described::Transient(_))
+                        // Both transient counts are u16. Reject distant tables
+                        // from the inline fields before following the Built box.
+                        || old.table.abs_diff(handle) >= u64::from(u16::MAX) * 32
+                        || end.is_some_and(|end| old.table >= end)
+                        || !old.built.made
                         || handle >= old.table.saturating_add(u64::from(old.built.count) * 32)
                     {
                         continue;
@@ -7944,7 +7965,7 @@ impl State {
                 if !stage.promoted_srvs.is_empty() {
                     let mut srv_buf = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; PROMOTED_BATCH];
                     let batch = inputs.gather(self, list, compute, input_heap, uses(ViewGroup::RootSrv));
-                    let (srv_records, srv_valid) = if batch.is_none() && stage.promoted_srvs.len() >= 2
+                    let (srv_records, srv_valid) = if batch.is_none_or(|b| b.partial) && stage.promoted_srvs.len() >= 2
                         && stage.promoted_srvs.len() <= PROMOTED_BATCH
                     {
                         let n = stage.promoted_srvs.len();
@@ -7953,6 +7974,9 @@ impl State {
                         let mut valid = 0u32;
                         let mut last = (u8::MAX, 0u64);
                         for (i, &(_, table_slot, entry, _, _)) in stage.promoted_srvs.iter().enumerate() {
+                            if batch.is_some_and(|b| b.input(i).is_some()) {
+                                continue;
+                            }
                             if table_slot != last.0 {
                                 last = (
                                     table_slot,
@@ -7975,7 +7999,7 @@ impl State {
                     };
                     for (idx, &(srv_idx, table_slot, entry, max_bytes, param)) in stage.promoted_srvs.iter().enumerate() {
                         let mut steady = true;
-                        let pre_read = batch.map(|b| b.input(idx)).or_else(|| {
+                        let pre_read = batch.and_then(|b| b.input(idx)).or_else(|| {
                             (idx < 32 && srv_valid & (1u32 << idx) != 0).then(|| ResolvedInput::of(srv_records[idx]))
                         });
                         let Ok((gpu, bias)) = self.promoted_srv_gpu_with(
@@ -8009,7 +8033,7 @@ impl State {
                     if !stage.promoted_table_srvs.is_empty() {
                         let mut tsrv_buf = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; PROMOTED_BATCH];
                         let batch = inputs.gather(self, list, compute, input_heap, uses(ViewGroup::TableSrv));
-                        let (tsrv_records, tsrv_valid) = if batch.is_none() && stage.promoted_table_srvs.len() >= 2
+                        let (tsrv_records, tsrv_valid) = if batch.is_none_or(|b| b.partial) && stage.promoted_table_srvs.len() >= 2
                             && stage.promoted_table_srvs.len() <= PROMOTED_BATCH
                         {
                             let n = stage.promoted_table_srvs.len();
@@ -8018,6 +8042,9 @@ impl State {
                             let mut valid = 0u32;
                             let mut last = (u8::MAX, 0u64, 0u32);
                             for (i, &(_, table_slot, entry, _, _)) in stage.promoted_table_srvs.iter().enumerate() {
+                                if batch.is_some_and(|b| b.input(i).is_some()) {
+                                    continue;
+                                }
                                 if table_slot != last.0 {
                                     last = match roots.get(usize::from(table_slot)) {
                                         Some(&Root::Table(t)) if t != 0 => (table_slot, t, view_records_in(heap, t)),
@@ -8039,7 +8066,7 @@ impl State {
                             stage.promoted_table_srvs.iter().enumerate()
                         {
                             let mut steady = true;
-                            let pre_read = batch.map(|b| b.input(idx)).or_else(|| {
+                            let pre_read = batch.and_then(|b| b.input(idx)).or_else(|| {
                                 (idx < 32 && tsrv_valid & (1u32 << idx) != 0).then(|| ResolvedInput::of(tsrv_records[idx]))
                             });
                             let Some((handle, bias)) = self
@@ -8394,7 +8421,7 @@ impl State {
                     const CBV_BATCH: usize = 24;
                     let mut cbv_buf = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; CBV_BATCH];
                     let batch = inputs.gather(self, list, compute, input_heap, uses(ViewGroup::Cbv));
-                    let (cbv_records, cbv_valid) = if batch.is_none() && stage.promoted_cbvs.len() >= 2
+                    let (cbv_records, cbv_valid) = if batch.is_none_or(|b| b.partial) && stage.promoted_cbvs.len() >= 2
                         && stage.promoted_cbvs.len() <= CBV_BATCH
                     {
                         let n = stage.promoted_cbvs.len();
@@ -8403,6 +8430,9 @@ impl State {
                         let mut valid = 0u32;
                         let mut last = (u8::MAX, 0u64);
                         for (i, &(table_slot, entry, _)) in stage.promoted_cbvs.iter().enumerate() {
+                            if batch.is_some_and(|b| b.input(i).is_some()) {
+                                continue;
+                            }
                             if table_slot != last.0 {
                                 last = (
                                     table_slot,
@@ -8425,7 +8455,7 @@ impl State {
                     };
                     for (idx, &(table_slot, entry, param)) in stage.promoted_cbvs.iter().enumerate() {
                         let mut steady = true;
-                        let pre_read = batch.map(|b| b.input(idx)).or_else(|| {
+                        let pre_read = batch.and_then(|b| b.input(idx)).or_else(|| {
                             (idx < 32 && cbv_valid & (1u32 << idx) != 0).then(|| ResolvedInput::of(cbv_records[idx]))
                         });
                         let Ok(gpu) =
@@ -10391,6 +10421,7 @@ impl State {
             self.held.push(HeldResource(KeptResource::new(buffer.clone(), direct_lease.cloned())));
         });
         host.raw_at_fast(slot, buffer, offset, len, write_shadow, false);
+        crate::tablefill::add(crate::tablefill::N::SrvCreates, 1);
     }
 
     /// Cache only the descriptor. Always resolve the source, request its
@@ -10937,6 +10968,7 @@ impl State {
         }
         let slot = self.single(heap_key, host)?;
         host.null_srv_of_shape(slot, encoded_shape);
+        crate::tablefill::add(crate::tablefill::N::SrvCreates, 1);
         self.null_shape_slots.insert((heap_key, encoded_shape), slot);
         Some(slot)
     }
@@ -11068,7 +11100,7 @@ impl State {
         records: &mut [[u64; 4]; BUNDLE_RECORDS],
     ) -> Option<()> {
         let mut uninit = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; BUNDLE_RECORDS];
-        let filled = self.read_bundle_records_uninit(compute, heap, bundle, &mut uninit)?;
+        let filled = self.read_bundle_records_uninit(compute, heap, bundle, None, &mut uninit)?;
         records[..filled.len()].copy_from_slice(filled);
         Some(())
     }
@@ -11081,6 +11113,7 @@ impl State {
         compute: bool,
         heap: &crate::descriptor::Heap,
         bundle: &crate::pipeline::host::BundlePlan,
+        resolved: Option<ResolvedBatch<'_>>,
         records: &'a mut [std::mem::MaybeUninit<[u64; 4]>; BUNDLE_RECORDS],
     ) -> Option<&'a [[u64; 4]]> {
         let n = bundle.entries.len();
@@ -11090,7 +11123,10 @@ impl State {
         let roots = self.roots_ref(compute);
         let mut handles = [0; BUNDLE_RECORDS];
         let mut last = (u8::MAX, 0u64, 0u32);
-        for (handle, &(_, _, slot, entry, _)) in handles.iter_mut().zip(&bundle.entries) {
+        for (i, (handle, &(_, _, slot, entry, _))) in handles.iter_mut().zip(&bundle.entries).enumerate() {
+            if resolved.is_some_and(|b| b.input(i).is_some()) {
+                continue;
+            }
             if slot != last.0 {
                 let &Root::Table(table) = roots.get(usize::from(slot))? else { return None };
                 heap.index(table)?;
@@ -11102,6 +11138,14 @@ impl State {
             *handle = last.1 + u64::from(entry) * 32;
         }
         crate::descriptor::read_records_handles_uninit(&handles[..n], &mut records[..n]);
+        // The bundle key must contain exactly the bytes used by its consumers.
+        if let Some(batch) = resolved {
+            for (dst, view) in records[..n].iter_mut().zip(batch.uses) {
+                if let Some((words, _)) = batch.inputs.get(view) {
+                    dst.write(*words);
+                }
+            }
+        }
         // SAFETY: `read_records_handles_uninit` initialized every element in `..n`.
         Some(unsafe { std::slice::from_raw_parts(records.as_ptr().cast::<[u64; 4]>(), n) })
     }
@@ -11126,7 +11170,7 @@ impl State {
     ) -> Option<u32> {
         let mut records_buf = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; BUNDLE_RECORDS];
         let can_cache_records = kind == ResourceType::Srv && staged_here.is_some() && self.flags.bundle_record_cache;
-        let records: &[[u64; 4]] = if let Some(batch) = resolved {
+        let records: &[[u64; 4]] = if let Some(batch) = resolved.filter(|b| !b.partial) {
             let n = batch.uses.len();
             for (dst, view) in records_buf[..n].iter_mut().zip(batch.uses) {
                 dst.write(batch.inputs.get(view)?.0);
@@ -11134,7 +11178,7 @@ impl State {
             // SAFETY: the entire n-record prefix was initialized above.
             unsafe { std::slice::from_raw_parts(records_buf.as_ptr().cast::<[u64; 4]>(), n) }
         } else if (can_cache_records || bundle.entries.len() >= 2)
-            && let Some(filled) = self.read_bundle_records_uninit(compute, heap, bundle, &mut records_buf)
+            && let Some(filled) = self.read_bundle_records_uninit(compute, heap, bundle, resolved, &mut records_buf)
         {
             filled
         } else {
@@ -11158,7 +11202,7 @@ impl State {
         // Cache only the bundle's contribution, never shifts from earlier roots.
         let mut shifts = 0;
         let mut pre_read = records.iter().enumerate().map(|(i, &words)| {
-            resolved.map_or_else(|| ResolvedInput::of(words), |batch| batch.input(i))
+            resolved.and_then(|batch| batch.input(i)).unwrap_or_else(|| ResolvedInput::of(words))
         });
         let all = resolve_bundle_entries(
             bundle,
@@ -11444,7 +11488,6 @@ impl State {
                         avail + u64::from(bias),
                         in_bundle,
                     );
-                    crate::tablefill::add(crate::tablefill::N::SrvCreates, 1);
                     self.fed_table_srv_cache.insert(fed_key, slot, bias, in_bundle);
                     inc_promoted_table_srv(1);
                     return Some((slot, bias));
@@ -11778,6 +11821,7 @@ impl State {
             host.make_held(slot, &view)
         };
         let made = self.finish_held_view(heap_key, slot, made).ok()?;
+        Self::count_srv_write(&view);
         // The staged path tracks its own readiness in Seen.
         let steady = if already_readable { None } else { readable(list, kind, &view, None).ok()? };
         let actual = host.slot_shape(slot);
@@ -12408,7 +12452,7 @@ impl State {
                 tablefill::entries(described, &mut built.entries)?
             }
         };
-        if !stands && inputs.scope.is_some() {
+        if !stands && inputs.scope.is_some() && matches!(described, Described::Transient(_)) {
             if shape.is_some() {
                 // Consumed only after stand and the entire stage list succeed.
                 inputs.captured(slot);
@@ -13235,6 +13279,7 @@ impl State {
                                 None => {
                                     let index = self.single(heap_key, host)?;
                                     host.make_null_for(index, &view);
+                                    Self::count_srv_write(&view);
                                     index
                                 }
                             };
@@ -13438,9 +13483,6 @@ impl State {
             return Some(host.title_null());
         };
         let index = self.held_view(heap_key, host, &view).ok()??;
-        if matches!(view, View::Placed(false, ..) | View::Shader(..)) {
-            crate::tablefill::add(crate::tablefill::N::SrvCreates, 1);
-        }
         readable(list, kind, &view, None).ok()?;
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
         self.byte_views.insert(key, index);
@@ -13507,6 +13549,7 @@ impl State {
         }
         let index = self.single(heap_key, host)?;
         host.null_raw_at(index);
+        crate::tablefill::add(crate::tablefill::N::SrvCreates, 1);
         self.list_views.insert((heap_key, 0), index);
         Some(index)
     }
@@ -13516,7 +13559,17 @@ impl State {
     fn held_view(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap, view: &View) -> Lookup<u32> {
         let Some(index) = self.single(heap_key, host) else { return Ok(None) };
         self.finish_held_view(heap_key, index, host.make_held(index, view))?;
+        Self::count_srv_write(view);
         Ok(Some(index))
+    }
+
+    // Successful null and placeholder SRVs also write a descriptor. A
+    // refused upload, a CBV/UAV or a cache hit did not create an SRV.
+    #[inline]
+    fn count_srv_write(view: &View) {
+        if matches!(view, View::Placed(false, ..) | View::Shader(..)) {
+            crate::tablefill::add(crate::tablefill::N::SrvCreates, 1);
+        }
     }
 
     /// Promoted and ordinary views publish their slot only on success.
@@ -14318,6 +14371,9 @@ impl State {
                 )
             {
                 ran_compute = recorded;
+                if !recorded {
+                    crate::tablefill::add(crate::tablefill::N::ClampHoistHits, 1);
+                }
                 Some((Some(buffer), at, kind, stride))
             } else if parts.is_some() {
                 ran_compute = true;
@@ -15602,7 +15658,11 @@ mod tests {
         inputs.collect(&[a, a, b, b], |slot, _, captured| {
             reads += 1;
             assert_eq!(captured, slot == a.slot);
-            Some((records[1].as_ptr() as u64, captured.then_some(records[0])))
+            Some(if captured {
+                InputSource::Captured(records[0])
+            } else {
+                InputSource::Transient(records[1].as_ptr() as u64)
+            })
         }).unwrap();
         assert_eq!(reads, 2);
         assert!(inputs.current(scope));
@@ -15645,7 +15705,7 @@ mod tests {
         let mut fresh = ResolveOnce::new(Some(scope));
         let batch = fresh.gather_with(&state, false, &heap, &uses, || scope).unwrap();
         for i in 0..2 {
-            assert!(matches!(batch.input(i).decoded, Some(DecodedRecord::Constant(0x4000, 256))));
+            assert!(matches!(batch.input(i).unwrap().decoded, Some(DecodedRecord::Constant(0x4000, 256))));
         }
         let mut off = ResolveOnce::new(None);
         assert!(off.gather_with(&state, false, &heap, &uses, || panic!("disabled")).is_none());
@@ -15674,6 +15734,47 @@ mod tests {
         rejected(&state, false);
         state.set_table_noted(false, 0, heap.start + 4, note);
         rejected(&state, false);
+    }
+
+    #[test]
+    fn unified_mixed_bundle_rereads_persistent_entries_and_keeps_transient_inputs() {
+        let mut state = State::default();
+        let mut heap = crate::descriptor::test_view_heap();
+        let mut data = [[0u64; 4]; 32];
+        heap.start = data.as_mut_ptr() as u64;
+        let mut layout = [0u8; 28];
+        layout[8] = 1;
+        layout[11] = 1;
+        state.set_table_noted(false, 0, heap.start, Some(layout.as_ptr() as u64));
+        state.set_table_noted(false, 1, heap.start + 32, None);
+        state.table_slots[0][1].described = Described::Persistent(0);
+        let transient = ViewUse { slot: 0, entry: 0, input: 0 };
+        let persistent = ViewUse { slot: 1, entry: 1, input: 1 };
+        let uses = [persistent, transient, persistent];
+        let bundle = crate::pipeline::host::BundlePlan {
+            param: 3, count: 3, entries: vec![(0, 0, 1, 1, 11), (1, 0, 0, 0, 11), (2, 0, 1, 1, 11)],
+        };
+        let scope = PromotedStageEpoch::default();
+        let mut inputs = ResolveOnce::new(Some(scope));
+        // Model a value already resolved for another stage. Only the two
+        // persistent occurrences should read the heap in this bundle.
+        inputs.publish(transient.input, [9; 4]);
+        for changed in [7, 8] {
+            data[2] = [changed; 4];
+            let batch = inputs.gather_with(&state, false, &heap, &uses, || scope).unwrap();
+            assert!(batch.partial && batch.input(1).is_some());
+            assert!(batch.input(0).is_none() && batch.input(2).is_none());
+            let mut buf = [std::mem::MaybeUninit::uninit(); BUNDLE_RECORDS];
+            let got = state.read_bundle_records_uninit(false, &heap, &bundle, Some(batch), &mut buf).unwrap();
+            assert_eq!(got, &[data[2], [9; 4], data[2]]);
+            assert!(inputs.gather_with(&state, false, &heap, &[persistent], || scope).is_none());
+            assert!(inputs.get(&persistent).is_none());
+            assert_eq!(inputs.get(&transient).unwrap().0, [9; 4]);
+        }
+        let later = [transient];
+        let batch = inputs.gather_with(&state, false, &heap, &later, || scope).unwrap();
+        assert!(!batch.partial);
+        assert_eq!(batch.inputs.get(&transient).unwrap().0, [9; 4]);
     }
 
     #[test]
@@ -15764,7 +15865,7 @@ mod tests {
                 if kind == ResourceType::Uav {
                     inputs.invalidate();
                 } else if inputs.scope.is_some() {
-                    inputs.collect(&[view], |_, _, _| Some((0, Some(b.records[0])))).unwrap();
+                    inputs.collect(&[view], |_, _, _| Some(InputSource::Captured(b.records[0]))).unwrap();
                 }
                 slot.reuse(kind, false, 0, || {
                     effects.push(kind);

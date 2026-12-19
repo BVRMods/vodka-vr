@@ -658,7 +658,8 @@ const REPEAT_RECORD: u32 = 128;
 const _: () = assert!(RUN <= RECORDS_PER_GROUP);
 
 fn hoist_setting(value: Option<&str>) -> bool {
-    value.is_none_or(|s| s.trim() != "0")
+    // Opt in until gameplay measurements establish a benefit.
+    value.is_some_and(|s| s.trim() == "1")
 }
 
 pub(crate) fn hoist_enabled() -> bool {
@@ -1184,7 +1185,8 @@ mod guarded_tests {
 
     #[test]
     fn clamp_hoist_off_keeps_legacy_recording() {
-        assert!(hoist_setting(None));
+        assert!(!hoist_setting(None));
+        assert!(!hoist_setting(Some("unknown")));
         assert!(hoist_setting(Some("1")));
         assert!(!hoist_setting(Some(" 0 ")));
     }
@@ -1505,15 +1507,70 @@ mod tests {
         groups: u32,
         spent: u32,
     ) -> windows::core::Result<([[u32; 3]; N], [u32; 10])> {
-        use crate::host::transition;
-        use std::time::{Duration, Instant};
-        use windows::core::Interface;
-
         let clamp = if N == SPLIT as usize {
             make_for(device)?
         } else {
             make_from(device, &clamp_source(N as u32))?
         };
+        clamp_readback(device, &clamp, groups, spent, split_flags("2dc364df5d3278b8"), None)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a D3D12 adapter"]
+    fn repeat_record_d3d12_readback() -> windows::core::Result<()> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        let mut device = None;
+        // SAFETY: request the default adapter directly, without initializing the game host.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device)? };
+        let device = device.ok_or_else(windows::core::Error::empty)?;
+        let clamp = make_for(&device)?;
+        for split in [false, true] {
+            let groups = if split { PART + 9 } else { 123 };
+            let cost = groups * 64;
+            let flags = REPEAT_RECORD | if split { IN_PARTS } else { 0 };
+            for lanes in 1..=RUN {
+                // Leave one unit too little for the last of the first three
+                // lanes, testing both the rejected lane and the spent tail.
+                for spent in [0, BUDGET - 3 * cost + 1] {
+                    let (records, words) = clamp_readback::<{ (RUN * SPLIT) as usize }>(
+                        &device, &clamp, groups, spent, flags, Some(lanes),
+                    )?;
+                    let fit = lanes.min((BUDGET - spent) / cost);
+                    assert_eq!(words[0], BUDGET.min(spent + lanes * cost));
+                    assert_eq!(words[5], lanes - fit);
+                    let stride = if split { SPLIT } else { 1 };
+                    for (i, &record) in records.iter().enumerate() {
+                        let lane = i as u32 / stride;
+                        let part = i as u32 % stride;
+                        let expected = if lane >= lanes {
+                            [u32::MAX; 3] // no write past the active lanes
+                        } else if lane >= fit {
+                            [0; 3]
+                        } else {
+                            [groups.saturating_sub(part * PART).min(PART), 1, 1]
+                        };
+                        assert_eq!(record, expected, "split={split} lanes={lanes} spent={spent} record={i}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn clamp_readback<const N: usize>(
+        device: &ID3D12Device,
+        clamp: &Clamp,
+        groups: u32,
+        spent: u32,
+        flags: u32,
+        lanes: Option<u32>,
+    ) -> windows::core::Result<([[u32; 3]; N], [u32; 10])> {
+        use crate::host::transition;
+        use std::time::{Duration, Instant};
+        use windows::core::Interface;
+
         let split_bytes = N as u64 * PART_BYTES;
         // Only four tiny committed buffers. No global host, pools, or presentation.
         let buffer = |kind, bytes, state| -> windows::core::Result<ID3D12Resource> {
@@ -1540,9 +1597,11 @@ mod tests {
             resource.ok_or_else(windows::core::Error::empty)
         };
         const BUDGET_BYTES: u64 = 10 * 4;
+        const COUNT_AT: u64 = PART_BYTES + BUDGET_BYTES;
+        const SENTINEL_AT: u64 = COUNT_AT + 4;
         let upload = buffer(
             D3D12_HEAP_TYPE_UPLOAD,
-            PART_BYTES + BUDGET_BYTES,
+            SENTINEL_AT + split_bytes,
             D3D12_RESOURCE_STATE_GENERIC_READ,
         )?;
         let budget = buffer(
@@ -1553,7 +1612,7 @@ mod tests {
         let dst = buffer(
             D3D12_HEAP_TYPE_DEFAULT,
             split_bytes,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_DEST,
         )?;
         let back = buffer(
             D3D12_HEAP_TYPE_READBACK,
@@ -1562,7 +1621,8 @@ mod tests {
         )?;
         let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
-        // SAFETY: the upload holds one argument and ten initialized budget words.
+        // SAFETY: the upload holds one argument, ten budget words, the run
+        // length and one sentinel per output word, all DWORD aligned.
         // All resources stay alive through submission and fence completion.
         unsafe {
             let mut ptr = std::ptr::null_mut();
@@ -1571,7 +1631,9 @@ mod tests {
             let mut initial = [0u32; 10];
             initial[0] = spent;
             ptr.cast::<u8>().add(PART_BYTES as usize).cast::<[u32; 10]>().write_unaligned(initial);
-            upload.Unmap(0, None);
+            let count = ptr.cast::<u8>().add(COUNT_AT as usize).cast::<u32>();
+            count.write(1);
+            ptr.cast::<u8>().add(SENTINEL_AT as usize).write_bytes(0xff, split_bytes as usize);
 
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: direct,
@@ -1582,18 +1644,26 @@ mod tests {
                 device.CreateCommandList(0, direct, &allocator, None)?;
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             list.CopyBufferRegion(&budget, 0, &upload, PART_BYTES, BUDGET_BYTES);
-            list.ResourceBarrier(&[transition(&budget, D3D12_RESOURCE_STATE_COPY_DEST, uav)]);
+            list.CopyBufferRegion(&dst, 0, &upload, SENTINEL_AT, split_bytes);
+            list.ResourceBarrier(&[
+                transition(&budget, D3D12_RESOURCE_STATE_COPY_DEST, uav),
+                transition(&dst, D3D12_RESOURCE_STATE_COPY_DEST, uav),
+            ]);
             // One clamp group only. The generated indirect records are never executed.
             assert!(record_clamp_at(
-                &clamp,
+                clamp,
                 &list,
                 (&dst, 0),
                 budget.GetGPUVirtualAddress(),
                 (&upload, 0),
-                None,
+                lanes.map(|_| (&upload, COUNT_AT)),
                 (2, PART_BYTES as u32, 1),
-                split_flags("2dc364df5d3278b8")
+                flags,
             ));
+            // Like bound_run, extend the private count after recording
+            // the clamp and before the GPU can see this list.
+            count.write(lanes.unwrap_or(1));
+            upload.Unmap(0, None);
             list.ResourceBarrier(&[
                 transition(&dst, uav, D3D12_RESOURCE_STATE_COPY_SOURCE),
                 transition(&budget, uav, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -1607,7 +1677,7 @@ mod tests {
             while fence.GetCompletedValue() < 1 {
                 assert!(
                     start.elapsed() < Duration::from_secs(10),
-                    "AMD clamp fence timed out"
+                    "clamp fence timed out"
                 );
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -1622,11 +1692,10 @@ mod tests {
                 .cast::<[u32; 10]>()
                 .read_unaligned();
             back.Unmap(0, Some(&D3D12_RANGE::default()));
-            eprintln!("AMD clamp readback parts={N} groups={groups} spent={spent}: {records:?}, budget {words:?}");
-            let probe = cfg!(feature = "diagnostics");
+            let probe = flags & FINAL_GATHER != 0;
             assert_eq!(words[3], if probe { groups } else { 0 });
             assert_eq!(words[4], u32::from(probe && groups > N as u32 * PART));
-            assert_eq!(words[6], 1);
+            assert_eq!(words[6], lanes.unwrap_or(1));
             Ok((records, words))
         }
     }
