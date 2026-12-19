@@ -145,6 +145,18 @@ impl BurstTimer {
         self.due = self.due.map(|due| due.max(allowed));
     }
 
+    /// After a scheduled look. One that RAM pressure pulled forward wants the
+    /// views trimmed before as well, as they can be what came back. It never
+    /// trims those itself: the request waits for the shared cooldown.
+    fn looked(&mut self, now: Instant, trimmed: bool, early: bool, critical: &AtomicBool, pending: &AtomicBool) {
+        if trimmed {
+            self.cool_down(now);
+        }
+        if early {
+            request_critical(critical, pending);
+        }
+    }
+
     // A proactive pass neither consumes a scheduled look nor restarts the
     // pressure sample interval. After the last look, park until notified.
     fn wait(&mut self, until: Option<Instant>, mut inspect: impl FnMut()) {
@@ -537,32 +549,16 @@ fn run(schedule: Schedule, mut adaptive: bool) {
             0
         };
         let earlier = done.len();
-        let mut skipped = if trim { trim_views(&mut done, &fresh, retrim, take_out) } else { 0 };
+        let skipped = if trim { trim_views(&mut done, &fresh, retrim, take_out) } else { 0 };
         // A fresh cache may first reach full size after the startup probe.
         // Only a successfully trimmed view in DONE can open the claim gate.
         if !needs_probe(&done) {
             WARM_MAPPED.store(true, Ordering::Relaxed);
         }
-        let mut trimmed = trim && (!fresh.is_empty() || retrim && earlier != 0);
+        let trimmed = trim && (!fresh.is_empty() || retrim && earlier != 0);
         if trial && early {
-            // Only revisit the same mapping under continued physical pressure.
-            // take_out revalidates each piece, including the mapped file name.
-            let mut retried = 0;
-            for view in &done[..earlier] {
-                if !crate::pipeline::recovering_preloads()
-                    || !physical_pressure(
-                        crate::pipeline::avail_memory_headroom(),
-                        crate::pipeline::drawn_preload_floor(),
-                    )
-                {
-                    break;
-                }
-                retried += 1;
-                trimmed = true;
-                skipped += take_out(view);
-            }
             tracing::info!(
-                look, retried, before_commit_physical_mb = ?before_trim,
+                look, new_views = fresh.len(), before_commit_physical_mb = ?before_trim,
                 after_commit_physical_mb = ?headroom(), elapsed_ms = t0.elapsed().as_millis(),
                 "driver shader cache: startup RAM pressure check finished"
             );
@@ -650,14 +646,8 @@ fn run(schedule: Schedule, mut adaptive: bool) {
         if early {
             tracing::info!(look, "driver shader cache: advancing check under sustained startup RAM pressure");
         }
-        if inspect(Some(look), early) {
-            bursts.cool_down(Instant::now());
-        }
-        // The views trimmed at the start can be what came back since. (The
-        // trial has had its own second round.)
-        if early && !trial {
-            request_critical(&CRITICAL, &PENDING);
-        }
+        let trimmed = inspect(Some(look), early);
+        bursts.looked(Instant::now(), trimmed, early, &CRITICAL, &PENDING);
         adaptive &= schedule.keep_waiting(look, early);
         PRESSURE_CHECK.store(adaptive, Ordering::Relaxed);
     }
@@ -1162,6 +1152,20 @@ mod tests {
         timer.completed(due);
         request_critical(&critical, &pending);
         assert_eq!(timer.delay(due, true), Some(BurstTimer::COOLDOWN));
+        // The trial's two 500 ms samples pull a look forward 1 s after the
+        // trim at the start. It finds nothing new, and the earlier views wait.
+        let (critical, pending) = (AtomicBool::new(false), AtomicBool::new(false));
+        let mut timer = BurstTimer::default();
+        timer.completed(start);
+        timer.looked(later, false, false, &critical, &pending);
+        assert!(!critical.load(Ordering::Relaxed) && !pending.load(Ordering::Acquire), "no pressure, no request");
+        timer.looked(later, false, true, &critical, &pending);
+        assert_eq!(timer.delay(later, pending.load(Ordering::Acquire)), Some(BurstTimer::COOLDOWN - Duration::from_secs(1)));
+        // Had it trimmed a new view, the cooldown would start over.
+        timer.looked(later, true, true, &critical, &pending);
+        assert_eq!(timer.delay(later, pending.load(Ordering::Acquire)), Some(BurstTimer::COOLDOWN));
+        assert!(!take_critical(&critical, Some(2), || panic!("a look never takes it")));
+        assert!(take_critical(&critical, None, || true));
         // A request already timed waits for a look that trims before it.
         let mut timer = BurstTimer::default();
         assert_eq!(timer.delay(start, true), Some(BurstTimer::DEBOUNCE));
