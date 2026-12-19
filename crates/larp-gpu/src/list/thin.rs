@@ -118,6 +118,14 @@ use trace::RecordingTrace;
 /// (`crate::list::carrier_goes_on`). A carrier is one of the lists a submission
 /// names, so a queue that sends a submission in groups parts it between
 /// carriers and never inside one.
+///
+/// A recording is placed by one submission ([`Recording::placer`]). Another
+/// that names it meanwhile (the title submits a list again while the first
+/// submission is still being translated) changes nothing of it: not its
+/// chain, not its place among the queued, and it does not look at its list
+/// of ours, which a thread may be translating into. It waits until the first
+/// is through with the whole list the recording is in, then names that list
+/// as any submission names a list taken before.
 mod carriers {
     use super::*;
 
@@ -1760,6 +1768,11 @@ pub(crate) struct Recording {
     appended: AtomicBool,
     /// The words of the recordings chained behind it, for the order of work.
     chain_words: AtomicU64,
+    /// The submission that placed it ([`Batch::place`]) and is not through
+    /// with it yet, by its number (0: none). Only that one may chain it, take
+    /// it from the queued or look at its list of ours: a second submission
+    /// that names it meanwhile waits ([`Placed::waits`]).
+    placer: AtomicU64,
 }
 
 #[derive(Default)]
@@ -1794,6 +1807,10 @@ struct Inner {
     /// behind one translated before, else when the recording before it in its
     /// run ends.
     carrier: Option<Arc<Recording>>,
+    /// The last recording placed in the list of ours this one is in (none,
+    /// or gone: nothing is to come there). Until that one is translated the
+    /// list is open and a thread may be at it ([`Recording::group_done`]).
+    group_last: std::sync::Weak<Recording>,
 }
 
 impl Inner {
@@ -1883,6 +1900,7 @@ impl Recording {
             continues: AtomicBool::new(false),
             appended: AtomicBool::new(false),
             chain_words: AtomicU64::new(0),
+            placer: AtomicU64::new(0),
         }
     }
 
@@ -1953,6 +1971,26 @@ impl Recording {
         let was_held = std::mem::take(&mut inner.held);
         inner.scheduled |= was_held;
         was_held
+    }
+
+    /// Whether every recording placed in its list of ours is translated: the
+    /// list is whole, and no thread translates into it.
+    fn group_done(&self) -> bool {
+        let last = held(&self.inner).group_last.upgrade();
+        last.is_none_or(|last| last.done())
+    }
+
+    /// The submission numbered `placer` is through with it: another may
+    /// place it. Tells who waits for that ([`Placed::waits`]).
+    fn release_placement(&self, placer: u64) {
+        // (With the lock a waiter checks under before it sleeps.)
+        let inner = held(&self.inner);
+        let released = self.placer.compare_exchange(placer, 0, AcqRel, Acquire).is_ok();
+        let wake = released && self.waiters.load(Acquire) != 0;
+        drop(inner);
+        if wake {
+            self.moved.notify_all();
+        }
     }
 
     /// How its `CLOSE` ends its list of ours.
@@ -2703,17 +2741,19 @@ impl Prefix {
                     if !rec.done() {
                         return check_cut && rec.cut.load(Acquire);
                     }
-                    // Translated into the list of a recording before it
-                    // ([`carriers`]): that one's slot named it.
-                    if placed.follows[self.next] && rec.appended.load(Acquire) {
-                        self.next += 1;
-                        continue;
-                    }
-                    // A list is named once every recording placed in it is
-                    // translated: it is whole, and closed, only then.
-                    let last = placed.group_end[self.next];
-                    if slots[self.next + 1..=last].iter().flatten().any(|r| !r.done()) {
-                        return false;
+                    if placed.on {
+                        // Translated into the list of a recording before it
+                        // ([`carriers`]): that one's slot named it.
+                        if placed.follows(self.next) && rec.appended.load(Acquire) {
+                            self.next += 1;
+                            continue;
+                        }
+                        // A list is named once every recording placed in it
+                        // is translated (it is whole, and closed, only then),
+                        // and once the submission that placed it is through.
+                        if placed.waits_at(self.next) || !rec.group_done() {
+                            return false;
+                        }
                     }
                     let back = rec.back();
                     if back.is_null() {
@@ -2783,36 +2823,63 @@ fn submitted_prefix(lists: &[This], send: Option<impl FnOnce(&[This])>) -> Vec<T
 
 /// What [`Batch::place`] made of a submission's slots ([`carriers`]).
 struct Placed {
+    /// Something was placed. Not ([`Self::apart`]): every recording is in a
+    /// list of its own, nothing below holds anything (no memory is taken for
+    /// it) and none of it is looked at.
+    on: bool,
     /// By slot: its recording was placed behind another one, in that one's
     /// list of ours (which it took, unless the carrier was parted before it:
     /// [`Recording::appended`]).
     follows: Vec<bool>,
-    /// By slot: the last slot whose recording was placed in this one's list
-    /// (the slot itself where none was).
-    group_end: Vec<usize>,
     /// Recordings translated before whose lists were left open and that
     /// nothing follows in: closed before the queue has them.
     seal: Vec<Arc<Recording>>,
     /// The words of the recordings no thread had begun.
     free_words: u64,
+    /// Slots whose recording is another submission's to place, with that
+    /// one's number ([`Recording::placer`]), or is in a list an earlier one
+    /// left unfinished ([`NOBODY`]): not named, and its list not looked at,
+    /// until it is [`settled`].
+    waits: Vec<(usize, u64)>,
+}
+
+/// In [`Placed::waits`]: no submission is waited for, only the list.
+const NOBODY: u64 = u64::MAX;
+
+/// The numbers of the submissions that place recordings ([`Recording::placer`]).
+static PLACERS: AtomicU64 = AtomicU64::new(1);
+
+/// Whether the submission numbered `placer` is through with `rec` and the
+/// list of ours it is in is whole: translated to its last recording, with no
+/// thread at it. Only then may another submission name or look at that list.
+fn settled(rec: &Recording, placer: u64) -> bool {
+    rec.placer.load(Acquire) != placer && rec.done() && rec.group_done()
+}
+
+/// [`settled`] with `rec`'s lock held, so that a submission that lets go
+/// of it meanwhile tells the caller ([`Recording::release_placement`]).
+fn settled_unlocked(rec: &Recording, inner: &Inner, placer: u64) -> bool {
+    rec.placer.load(Acquire) != placer && rec.done() && inner.group_last.upgrade().is_none_or(|last| last.done())
 }
 
 impl Placed {
     /// Every recording in a list of its own.
-    fn apart(slots: usize) -> Self {
-        Placed { follows: vec![false; slots], group_end: (0..slots).collect(), seal: Vec::new(), free_words: 0 }
+    fn apart() -> Self {
+        Placed { on: false, follows: Vec::new(), seal: Vec::new(), free_words: 0, waits: Vec::new() }
     }
 
-    /// The recording a submission waits for at slot `next` before it can
-    /// name that slot's list: the slot's own, else the first not translated
-    /// of those placed in its list.
-    fn gap<'a>(&self, slots: &'a [Option<Arc<Recording>>], next: usize) -> Option<&'a Arc<Recording>> {
-        let first = slots.get(next)?.as_ref()?;
-        if !first.done() {
-            return Some(first);
-        }
-        let last = self.group_end[next];
-        Some(slots[next + 1..=last].iter().flatten().find(|r| !r.done()).unwrap_or(first))
+    fn follows(&self, slot: usize) -> bool {
+        self.follows.get(slot).is_some_and(|&follows| follows)
+    }
+
+    /// Whether the recording at `slot` is still waited for ([`Self::waits`]).
+    fn waits_at(&self, slot: usize) -> bool {
+        self.waits.iter().any(|&(waited, _)| waited == slot)
+    }
+
+    /// Lets go of the slots whose recordings are [`settled`].
+    fn settle(&mut self, slots: &[Option<Arc<Recording>>]) {
+        self.waits.retain(|&(slot, placer)| slots[slot].as_ref().is_some_and(|rec| !settled(rec, placer)));
     }
 }
 
@@ -2848,9 +2915,29 @@ struct Batch {
     pending: Vec<Arc<Recording>>,
     priority: Option<Submission>,
     placed: Placed,
+    /// Its number as the one that places its recordings
+    /// ([`Recording::placer`]; 0: it places none).
+    placer: u64,
     lists: usize,
     began: std::time::Instant,
     closed_us: u64,
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        // Finished or let go of: its recordings are another's to place.
+        release_placed(&self.slots, &mut self.placer);
+    }
+}
+
+/// The submission numbered `placer` is through with its recordings.
+fn release_placed(slots: &[Option<Arc<Recording>>], placer: &mut u64) {
+    let through = std::mem::take(placer);
+    if through != 0 {
+        for rec in slots.iter().flatten() {
+            rec.release_placement(through);
+        }
+    }
 }
 
 // SAFETY: `out` is the only field that is not Send by itself. It holds null or
@@ -2906,31 +2993,58 @@ impl Batch {
             }
         }
         // Its order is known from here: which of its recordings share lists.
-        let placed = if carriers::on() {
-            Self::place(&slots, carriers::limits(), LIVE_WORKERS.load(Acquire) as u64 + 1, &READY)
+        let (placer, placed) = if carriers::on() {
+            let placer = PLACERS.fetch_add(1, Relaxed);
+            let parts = LIVE_WORKERS.load(Acquire) as u64 + 1;
+            let open = |back: This| super::tail_open(back).is_some();
+            (placer, Self::place(&slots, placer, carriers::limits(), parts, &READY, open, super::claim_tail))
         } else {
-            Placed::apart(slots.len())
+            (0, Placed::apart())
         };
         let closed_us = if trace_us() != 0 { began.elapsed().as_micros() as u64 } else { 0 };
-        Batch { out, slots, pending, priority, placed, lists: lists.len(), began, closed_us }
+        Batch { out, slots, pending, priority, placed, placer, lists: lists.len(), began, closed_us }
     }
 
     /// Places the recordings of a submission that no thread has begun
     /// ([`carriers`]): those held for it and those still among `queue`. Each
     /// run of them is chained, its first queued for one thread, and goes into
     /// one list of ours: that of the recording just before the run if it was
-    /// translated before and left its list open, else one the run's first
-    /// opens. `parts`: the threads that may each take a run.
-    fn place(slots: &[Option<Arc<Recording>>], limits: &carriers::Limits, parts: u64, queue: &Mutex<ReadyQueue>) -> Placed {
+    /// translated before and left its list open (`tail_open`, taken with
+    /// `claim_tail`), else one the run's first opens. `parts`: the threads
+    /// that may each take a run.
+    ///
+    /// The submission is numbered `placer`, and places only the recordings
+    /// it is the first to name: one another submission placed and is not
+    /// through with is left exactly as it is, its list of ours not looked at,
+    /// and waited for ([`Placed::waits`]).
+    fn place(
+        slots: &[Option<Arc<Recording>>],
+        placer: u64,
+        limits: &carriers::Limits,
+        parts: u64,
+        queue: &Mutex<ReadyQueue>,
+        tail_open: impl Fn(This) -> bool,
+        claim_tail: impl Fn(This) -> bool,
+    ) -> Placed {
         let key = |rec: &Arc<Recording>| Arc::as_ptr(rec) as usize;
-        let mut placed = Placed::apart(slots.len());
-        // How often the submission names each: one named twice is run twice.
+        let mut placed = Placed { on: true, follows: vec![false; slots.len()], ..Placed::apart() };
+        // This submission's to place, and how often it names each: one named
+        // twice is run twice.
         let mut named = crate::host::FastMap::<usize, u32>::default();
-        for rec in slots.iter().flatten() {
-            // The submission has come: a recording still being translated
-            // closes its list, with no recording to wait for behind it.
-            rec.planned.store(true, Release);
-            *named.entry(key(rec)).or_default() += 1;
+        for (slot, rec) in slots.iter().enumerate() {
+            let Some(rec) = rec else { continue };
+            match rec.placer.compare_exchange(0, placer, AcqRel, Acquire) {
+                Ok(_) => {
+                    // The submission has come: a recording still being
+                    // translated closes its list, with no recording to
+                    // wait for behind it.
+                    rec.planned.store(true, Release);
+                    named.insert(key(rec), 1);
+                }
+                Err(mine) if mine == placer => *named.entry(key(rec)).or_default() += 1,
+                // Another submission's, until that one is through.
+                Err(other) => placed.waits.push((slot, other)),
+            }
         }
         // Those queued and not begun are taken back from the threads.
         let mut queued = crate::host::FastSet::<usize>::default();
@@ -2947,18 +3061,26 @@ impl Batch {
         // Taken, and to be translated each by itself.
         let mut alone: Vec<Arc<Recording>> = Vec::new();
         let mut kinds = Vec::with_capacity(slots.len());
-        for slot in slots {
-            let Some(rec) = slot else {
+        for (slot, rec) in slots.iter().enumerate() {
+            let Some(rec) = rec else {
                 kinds.push(carriers::Slot::Alone);
                 continue;
             };
-            let twice = named[&key(rec)] > 1;
-            let solo = twice || rec.solo.load(Relaxed);
+            let Some(&times) = named.get(&key(rec)) else {
+                kinds.push(carriers::Slot::Alone);
+                continue;
+            };
+            let solo = times > 1 || rec.solo.load(Relaxed);
             if rec.done() {
                 let back = rec.back();
                 kinds.push(if back.is_null() {
                     carriers::Slot::Empty
-                } else if !solo && held(&rec.inner).back != 0 && super::tail_open(back).is_some() {
+                } else if !rec.group_done() {
+                    // In a list whose submission let go of it unfinished: a
+                    // thread may still be at that list.
+                    placed.waits.push((slot, NOBODY));
+                    carriers::Slot::Alone
+                } else if !solo && held(&rec.inner).back != 0 && tail_open(back) {
                     carriers::Slot::Tail { words: rec.handed_words.load(Relaxed), kind: rec.kind }
                 } else {
                     carriers::Slot::Alone
@@ -2987,9 +3109,14 @@ impl Batch {
         let mut followed = crate::host::FastSet::<usize>::default();
         for run in carriers::plan(&kinds, limits, parts) {
             let recs: Vec<&Arc<Recording>> = run.slots.iter().filter_map(|&i| slots[i].as_ref()).collect();
+            let Some(&last) = recs.last() else { continue };
             // The open list before the run, if it is still to be had.
-            let onto = run.onto.filter(|&tail| slots[tail].as_ref().is_some_and(|head| super::claim_tail(head.back())));
+            let onto = run.onto.filter(|&tail| slots[tail].as_ref().is_some_and(|head| claim_tail(head.back())));
             let head = onto.and_then(|tail| slots[tail].as_ref());
+            if let Some(head) = head {
+                // Its list is open again until the run's last is translated.
+                held(&head.inner).group_last = Arc::downgrade(last);
+            }
             let mut after: u64 = recs.iter().map(|rec| rec.handed_words.load(Relaxed)).sum();
             placed.free_words += after;
             for (j, rec) in recs.iter().enumerate() {
@@ -2998,12 +3125,11 @@ impl Batch {
                 rec.continues.store(j + 1 < recs.len(), Release);
                 let mut inner = held(&rec.inner);
                 inner.chain = recs.get(j + 1).map(|&next| next.clone());
+                inner.group_last = Arc::downgrade(last);
                 if j == 0 {
                     inner.carrier = head.cloned();
                 }
             }
-            let first = onto.unwrap_or(run.slots[0]);
-            placed.group_end[first] = *run.slots.last().expect("a run has a recording");
             for (j, &slot) in run.slots.iter().enumerate() {
                 placed.follows[slot] = j != 0 || onto.is_some();
             }
@@ -3039,7 +3165,7 @@ impl Batch {
     /// thread may translate queued lists itself. That needs a stack a pipeline
     /// can be made on (`crate::pipeline::worker_builder`).
     fn finish(&mut self, mut send: Option<impl FnOnce(&[This])>, steal: bool) -> Vec<This> {
-        let Batch { out, slots, pending, priority, placed, lists, began, closed_us } = self;
+        let Batch { out, slots, pending, priority, placed, placer, lists, began, closed_us } = self;
         let (lists, began, closed_us) = (*lists, *began, *closed_us);
         let mut out = std::mem::take(out);
         let thin_t0 = if steal { began } else { std::time::Instant::now() };
@@ -3060,7 +3186,7 @@ impl Batch {
         let mut inline_lists = 0usize;
         let mut waits = 0usize;
         let incomplete = pending.len();
-        if !pending.is_empty() {
+        if !pending.is_empty() || !placed.waits.is_empty() {
             // Immediately elevate any worker already translating an in-flight
             // recording from this batch so it runs in parallel with our inline work.
             if demand_boost {
@@ -3091,7 +3217,8 @@ impl Batch {
             let mut check_ready = steal;
             loop {
                 pending.retain(|r| !r.done());
-                if pending.is_empty() {
+                placed.settle(slots);
+                if pending.is_empty() && placed.waits.is_empty() {
                     break;
                 }
                 // Only the immediate group before a real memory wait is
@@ -3136,6 +3263,19 @@ impl Batch {
                     Self::seal(&rec);
                     continue;
                 }
+                if pending.is_empty() {
+                    // All of its own are translated: what is left is another
+                    // submission's to finish ([`Placed::waits`]). Told when
+                    // that one lets go, and looked at again before long.
+                    if let Some((rec, placer)) = placed.waits.first().and_then(|&(slot, placer)| Some((slots[slot].as_ref()?, placer)))
+                    {
+                        let inner = held(&rec.inner);
+                        if !settled_unlocked(rec, &inner, placer) {
+                            rec.wait_for_change(inner, true, std::time::Duration::from_millis(2));
+                        }
+                    }
+                    continue;
+                }
                 if demand_boost {
                     for rec in pending.iter() {
                         boost_owner(rec, false);
@@ -3143,7 +3283,10 @@ impl Batch {
                 }
                 // While a prefix can still be sent, donate to the first gap
                 // in guest order. Promotion order is only for scheduling.
-                let gap = send.as_ref().and_then(|_| placed.gap(slots, prefix.next));
+                let gap = send.as_ref().and_then(|_| slots.get(prefix.next)).and_then(Option::as_ref);
+                // (A slot translated but not named yet waits for the rest of
+                // its list, or for another submission: not for itself.)
+                let gap = gap.filter(|rec| !placed.on || !rec.done());
                 let target = gap.unwrap_or(&pending[0]);
                 // A list in its last chunk: its end may be nearer than a wake.
                 let most = spin_us();
@@ -3178,7 +3321,7 @@ impl Batch {
             placed.seal.clear();
             for (slot, rec) in slots.iter().enumerate().skip(prefix.next) {
                 if let Some(rec) = rec
-                    && !placed.follows[slot]
+                    && !placed.follows(slot)
                 {
                     Self::seal(rec);
                 }
@@ -3191,6 +3334,9 @@ impl Batch {
         };
         prefix.advance(slots, placed, &mut out, false);
         out.truncate(prefix.written);
+        // Each of its lists is whole and closed: its recordings are another
+        // submission's to name.
+        release_placed(slots, placer);
         let total_us = (thin_t0.elapsed().as_micros() as u64).saturating_sub(send_us);
         crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
         if threshold != 0 && total_us >= threshold {
@@ -4605,14 +4751,14 @@ mod scheduler_tests {
         let slots = [None, Some(missing.clone()), Some(gap.clone()), Some(later), None];
         let mut out = [ptr, std::ptr::null(), std::ptr::null(), std::ptr::null(), ptr];
         let mut cursor = Prefix::default();
-        assert!(!cursor.advance(&slots, &Placed::apart(slots.len()), &mut out, true));
+        assert!(!cursor.advance(&slots, &Placed::apart(), &mut out, true));
         assert_eq!((cursor.next, cursor.written), (1, 1));
         missing.mark_empty_done();
-        assert!(!cursor.advance(&slots, &Placed::apart(slots.len()), &mut out, true));
+        assert!(!cursor.advance(&slots, &Placed::apart(), &mut out, true));
         assert_eq!((cursor.next, cursor.written), (2, 1));
         gap.back_ptr.store(ptr as usize, Release);
         gap.mark_empty_done();
-        assert!(!cursor.advance(&slots, &Placed::apart(slots.len()), &mut out, true));
+        assert!(!cursor.advance(&slots, &Placed::apart(), &mut out, true));
         assert_eq!(&out[..cursor.written], &[ptr, ptr, ptr]);
     }
 
@@ -6691,8 +6837,10 @@ mod upload_tests {
 }
 
 /// Title recordings that share a host list ([`carriers`]): how they are
-/// placed, held, chained and named, with no host device (the lists of ours
-/// hold no host list, so a reset and a close record nothing).
+/// placed, held, chained and named. The recordings hold draws with no
+/// pipeline bound, which record nothing, so a run is a host list of resets
+/// and closes where there is a host device and none at all where there is
+/// not; a test says nothing that depends on which.
 #[cfg(test)]
 mod carrier_tests {
     use super::carriers::{Limits, Run, Slot, plan};
@@ -6732,6 +6880,21 @@ mod carrier_tests {
 
     fn slots_of(recordings: &[Arc<Recording>]) -> Vec<Option<Arc<Recording>>> {
         recordings.iter().cloned().map(Some).collect()
+    }
+
+    /// [`Batch::place`] by the submission numbered `placer`, with no list
+    /// left open anywhere (there is no host list to leave open).
+    fn place(slots: &[Option<Arc<Recording>>], placer: u64, queue: &Mutex<ReadyQueue>) -> Placed {
+        let no_tail = |_: This| -> bool { panic!("no list of ours is looked at") };
+        Batch::place(slots, placer, &WIDE, 1, queue, |_| false, no_tail)
+    }
+
+    /// The lists a submission may name now, in its order.
+    fn named(slots: &[Option<Arc<Recording>>], placed: &Placed) -> Vec<This> {
+        let (mut out, mut cursor) = (vec![NULL; slots.len()], Prefix::default());
+        assert!(!cursor.advance(slots, placed, &mut out, false));
+        out.truncate(cursor.written);
+        out
     }
 
     #[test]
@@ -6972,11 +7135,19 @@ mod carrier_tests {
             Some(recs[5].clone()),
             Some(recs[5].clone()),
         ];
-        let placed = Batch::place(&slots, &WIDE, 1, &queue);
+        let placed = place(&slots, 7, &queue);
+        assert!(placed.on && placed.waits.is_empty());
         assert_eq!(placed.follows, [false, true, false, false, false, true, false, false]);
-        assert_eq!(placed.group_end, [1, 1, 2, 3, 5, 5, 6, 7]);
         assert_eq!(placed.free_words, 4 * 8);
         assert!(placed.seal.is_empty());
+        // Each is this submission's to place, and no other's.
+        assert!(recs[..6].iter().all(|r| r.placer.load(Acquire) == 7));
+        // A list is whole when the last recording placed in it is translated.
+        for (i, last) in [(0, 1), (1, 1), (3, 4), (4, 4)] {
+            assert!(Arc::ptr_eq(&held(&recs[i].inner).group_last.upgrade().unwrap(), &recs[last]), "{i}");
+            assert!(!recs[i].group_done());
+        }
+        assert!(recs[2].group_done() && recs[5].group_done());
         let chain = |i: usize| held(&recs[i].inner).chain.clone();
         assert!(Arc::ptr_eq(&chain(0).unwrap(), &recs[1]) && Arc::ptr_eq(&chain(3).unwrap(), &recs[4]));
         assert!([1, 2, 4, 5].iter().all(|&i| chain(i).is_none()));
@@ -7000,6 +7171,7 @@ mod carrier_tests {
         }
         // Not of this submission: still held for its own.
         assert!(held(&recs[6].inner).held && !recs[6].planned.load(Acquire));
+        assert_eq!(recs[6].placer.load(Acquire), 0);
     }
 
     #[test]
@@ -7018,10 +7190,9 @@ mod carrier_tests {
         held(&queue).queue.extend([queued.clone(), other.clone()]);
         let small = held_recording(1);
         let slots = slots_of(&[small.clone(), queued.clone(), begun.clone()]);
-        let placed = Batch::place(&slots, &WIDE, 1, &queue);
+        let placed = place(&slots, 1, &queue);
         // The two no thread has share a list; the third is its thread's.
         assert_eq!(placed.follows, [false, true, false]);
-        assert_eq!(placed.group_end, [1, 1, 2]);
         assert!(held(&begun.inner).chain.is_none() && !begun.continues.load(Acquire));
         let left: Vec<_> = held(&queue).queue.iter().cloned().collect();
         assert_eq!(left.len(), 2);
@@ -7035,7 +7206,7 @@ mod carrier_tests {
         let recs: Vec<_> = (0..4).map(|_| held_recording(2)).collect();
         recs[3].solo.store(true, Relaxed);
         let slots = slots_of(&recs);
-        let placed = Batch::place(&slots, &WIDE, 1, &queue);
+        let placed = place(&slots, 1, &queue);
         let first = held(&queue).queue.pop_front().unwrap();
         assert!(Arc::ptr_eq(&first, &recs[0]));
         let mut out = vec![NULL; 4];
@@ -7076,8 +7247,10 @@ mod carrier_tests {
         let recs: Vec<_> = (0..4).map(|_| Arc::new(Recording::new(0))).collect();
         let slots = slots_of(&recs);
         // 0 to 2 placed in one list (0's), 3 in its own.
-        let placed =
-            Placed { follows: vec![false, true, true, false], group_end: vec![2, 1, 2, 3], seal: Vec::new(), free_words: 0 };
+        let placed = Placed { on: true, follows: vec![false, true, true, false], ..Placed::apart() };
+        for rec in &recs[..3] {
+            held(&rec.inner).group_last = Arc::downgrade(&recs[2]);
+        }
         // (The fixture owns the lists: only their pointers are published.)
         let finish = |i: usize, list: This, appended: bool| {
             recs[i].back_ptr.store(list as usize, Release);
@@ -7087,42 +7260,236 @@ mod carrier_tests {
         let mut out = vec![NULL; 4];
         let mut cursor = Prefix::default();
         // Its first recording is translated, the others are not: nothing
-        // is named (the list is still open), and the wait is for the first
-        // of them that is not done.
+        // is named, for the list is still open.
         finish(0, back(0), false);
+        assert!(!recs[0].group_done());
         assert!(!cursor.advance(&slots, &placed, &mut out, true));
         assert_eq!((cursor.next, cursor.written), (0, 0));
-        assert!(Arc::ptr_eq(placed.gap(&slots, 0).unwrap(), &recs[1]));
-        finish(2, back(0), true);
-        assert!(!cursor.advance(&slots, &placed, &mut out, true));
-        assert_eq!(cursor.written, 0);
-        assert!(Arc::ptr_eq(placed.gap(&slots, 0).unwrap(), &recs[1]));
         finish(1, back(0), true);
         assert!(!cursor.advance(&slots, &placed, &mut out, true));
+        assert_eq!(cursor.written, 0);
+        finish(2, back(0), true);
+        assert!(recs[0].group_done());
+        assert!(!cursor.advance(&slots, &placed, &mut out, true));
         assert_eq!((cursor.next, cursor.written), (3, 1));
-        assert!(Arc::ptr_eq(placed.gap(&slots, 3).unwrap(), &recs[3]));
         finish(3, back(1), false);
-        assert!(!cursor.advance(&slots, &placed, &mut out, false));
-        assert_eq!(&out[..cursor.written], [back(0), back(1)]);
+        assert_eq!(named(&slots, &placed), [back(0), back(1)]);
 
         // One placed behind another that had to open its own list (the
         // carrier was parted before it) names that list, in its place.
         finish(2, back(2), false);
-        let (mut out, mut cursor) = (vec![NULL; 4], Prefix::default());
-        assert!(!cursor.advance(&slots, &placed, &mut out, false));
-        assert_eq!(&out[..cursor.written], [back(0), back(2), back(1)]);
+        assert_eq!(named(&slots, &placed), [back(0), back(2), back(1)]);
 
-        // Every recording apart: each slot waits for itself, as before.
-        let apart = Placed::apart(4);
-        assert_eq!(apart.follows, [false; 4]);
-        assert_eq!(apart.group_end, [0, 1, 2, 3]);
-        for (i, rec) in recs.iter().enumerate() {
-            assert!(Arc::ptr_eq(apart.gap(&slots, i).unwrap(), rec));
+        // Every recording apart: nothing of the placing is looked at, and
+        // each slot names its own list, as before.
+        assert_eq!(named(&slots, &Placed::apart()), [back(0), back(0), back(2), back(1)]);
+    }
+
+    /// With nothing placed a submission takes no memory for the placing.
+    #[test]
+    fn a_submission_that_places_nothing_allocates_nothing_for_it() {
+        let apart = Placed::apart();
+        assert!(!apart.on && !apart.follows(0) && !apart.follows(usize::MAX) && !apart.waits_at(0));
+        assert_eq!((apart.follows.capacity(), apart.seal.capacity(), apart.waits.capacity()), (0, 0, 0));
+    }
+
+    /// The title submits a list again while its first submission is still
+    /// queued: the second leaves the first's chain and its place among the
+    /// queued alone, and names the list only once the first is through.
+    #[test]
+    fn a_second_submission_leaves_a_queued_chain_to_the_one_that_placed_it() {
+        let queue = Mutex::new(ReadyQueue::new());
+        let recs: Vec<_> = (0..3).map(|_| held_recording(1)).collect();
+        let first = slots_of(&recs);
+        let placed = place(&first, 1, &queue);
+        assert_eq!(placed.follows, [false, true, true]);
+        // The head of the chain again, with one of its own.
+        let own = held_recording(1);
+        let second = slots_of(&[recs[0].clone(), own.clone()]);
+        let mut repeat = place(&second, 2, &queue);
+        assert_eq!(repeat.waits, [(0, 1)]);
+        assert_eq!(repeat.follows, [false, false]);
+        // Nothing of the first's changed: its owner, its chain, its place.
+        assert_eq!((recs[0].placer.load(Acquire), own.placer.load(Acquire)), (1, 2));
+        assert!(Arc::ptr_eq(held(&recs[0].inner).chain.as_ref().unwrap(), &recs[1]));
+        assert!(Arc::ptr_eq(held(&recs[1].inner).chain.as_ref().unwrap(), &recs[2]));
+        assert!(recs[0].continues.load(Acquire) && held(&own.inner).chain.is_none());
+        let queued: Vec<_> = held(&queue).queue.iter().cloned().collect();
+        assert_eq!(queued.len(), 2);
+        assert!(Arc::ptr_eq(&queued[0], &recs[0]) && Arc::ptr_eq(&queued[1], &own));
+        // The first submission's list, whole.
+        held(&queue).queue.pop_front().unwrap().run_guarded();
+        assert!(recs.iter().all(|r| r.done() && r.back() == recs[0].back()));
+        assert_eq!(named(&first, &placed), [recs[0].back()]);
+        // Translated, but the first is not through with it: not named yet.
+        repeat.settle(&second);
+        assert_eq!(repeat.waits, [(0, 1)]);
+        assert!(named(&second, &repeat).is_empty());
+        let mut placer = 1;
+        release_placed(&first, &mut placer);
+        assert_eq!((placer, recs[0].placer.load(Acquire)), (0, 0));
+        repeat.settle(&second);
+        assert!(repeat.waits.is_empty());
+        assert_eq!(named(&second, &repeat), [recs[0].back()]);
+        held(&queue).queue.pop_front().unwrap().run_guarded();
+        assert_eq!(named(&second, &repeat), [recs[0].back(), own.back()]);
+        // Letting go twice, or of another's, changes nothing.
+        let mut other = 1;
+        release_placed(&second, &mut other);
+        assert_eq!(own.placer.load(Acquire), 2);
+    }
+
+    /// The same while a thread is in the middle of the first's chain.
+    #[test]
+    fn a_second_submission_waits_for_the_whole_list_of_a_follower_being_translated() {
+        let queue = Mutex::new(ReadyQueue::new());
+        let recs: Vec<_> = (0..3).map(|_| held_recording(1)).collect();
+        let first = slots_of(&recs);
+        let _placed = place(&first, 1, &queue);
+        // A thread has taken the chain and is at its first recording.
+        let head = held(&queue).queue.pop_front().unwrap();
+        // The middle one again, and the last: neither is this one's.
+        let second = slots_of(&[recs[1].clone(), recs[2].clone()]);
+        let mut repeat = place(&second, 2, &queue);
+        assert_eq!(repeat.waits, [(0, 1), (1, 1)]);
+        assert!(held(&queue).queue.is_empty(), "nothing of it is queued a second time");
+        assert!(Arc::ptr_eq(held(&recs[1].inner).chain.as_ref().unwrap(), &recs[2]));
+        assert!(recs[1].continues.load(Acquire) && !recs[2].continues.load(Acquire));
+        assert!(!held(&recs[1].inner).held && recs[1].placer.load(Acquire) == 1);
+        // The thread goes on to the end of the chain, undisturbed.
+        head.run_guarded();
+        assert_eq!(recs.iter().map(|r| r.appended.load(Acquire)).collect::<Vec<_>>(), [false, true, true]);
+        assert!(recs.iter().all(|r| r.back() == recs[0].back()));
+        repeat.settle(&second);
+        assert_eq!(repeat.waits.len(), 2);
+        assert!(named(&second, &repeat).is_empty());
+        // The first let go of unfinished would not be enough either: the
+        // list has to be whole. Here it is, and the first is through.
+        let mut placer = 1;
+        release_placed(&first, &mut placer);
+        repeat.settle(&second);
+        assert!(repeat.waits.is_empty());
+        // Each naming names the list both are in, as a repeat does.
+        assert_eq!(named(&second, &repeat), [recs[0].back(), recs[0].back()]);
+    }
+
+    /// A second submission's wait, whole: with everything translated it
+    /// still names nothing while the submission that placed a recording of
+    /// its is not through with it, and is told when that one lets go.
+    #[test]
+    fn a_submission_waits_for_the_one_that_placed_its_recording_before_it_names_the_list() {
+        let queue = Mutex::new(ReadyQueue::new());
+        let recs: Vec<_> = (0..3).map(|_| held_recording(1)).collect();
+        let first = slots_of(&recs);
+        let _placed = place(&first, 1, &queue);
+        // The last of the first's chain again, and one of its own.
+        let own = held_recording(1);
+        let second = slots_of(&[recs[2].clone(), own.clone()]);
+        let repeat = place(&second, 2, &queue);
+        assert_eq!(repeat.waits, [(0, 1)]);
+        // Each thread translates what it took: the chain, then the other.
+        while let Some(job) = { held(&queue).queue.pop_front() } {
+            job.run_guarded();
         }
-        assert!(apart.gap(&slots, 4).is_none());
-        let (mut out, mut cursor) = (vec![NULL; 4], Prefix::default());
-        assert!(!cursor.advance(&slots, &apart, &mut out, false));
-        assert_eq!(out, [back(0), back(0), back(2), back(1)]);
+        assert!(recs.iter().chain([&own]).all(|r| r.done()));
+        let mut batch = Batch {
+            out: vec![NULL; 2],
+            slots: second.clone(),
+            pending: Vec::new(),
+            priority: None,
+            placed: repeat,
+            placer: 2,
+            lists: 2,
+            began: std::time::Instant::now(),
+            closed_us: 0,
+        };
+        let (named, lists) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let out = batch.finish(None::<fn(&[This])>, false);
+                named.send(out.iter().map(|&list| list as usize).collect::<Vec<_>>()).unwrap();
+            });
+            // The first submission still has the list.
+            assert!(lists.recv_timeout(std::time::Duration::from_millis(150)).is_err());
+            let mut placer = 1;
+            release_placed(&first, &mut placer);
+            let out = lists.recv_timeout(std::time::Duration::from_secs(20)).expect("told when the first let go");
+            assert_eq!(out, [recs[0].back() as usize, own.back() as usize]);
+        });
+        // Through with its own as well: another may place them.
+        assert_eq!((own.placer.load(Acquire), recs[2].placer.load(Acquire)), (0, 0));
+    }
+
+    /// A list left open by a recording translated before is one submission's
+    /// to take. A second one that names the recording while a run is being
+    /// translated into that list neither looks at the list nor takes it.
+    #[test]
+    fn a_second_submission_never_looks_at_an_open_tail_another_one_took() {
+        let queue = Mutex::new(ReadyQueue::new());
+        // Translated before its submission came, its list left open.
+        let tail = held_recording(1);
+        assert!(tail.claim() && tail.run(false).is_none() && tail.done());
+        let open = std::cell::Cell::new(true);
+        let (looked, claimed) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let tail_open = |back: This| {
+            assert_eq!(back, tail.back());
+            looked.set(looked.get() + 1);
+            open.get()
+        };
+        let claim_tail = |back: This| {
+            assert_eq!(back, tail.back());
+            claimed.set(claimed.get() + 1);
+            open.replace(false)
+        };
+        let follower = held_recording(1);
+        let first = slots_of(&[tail.clone(), follower.clone()]);
+        let placed = Batch::place(&first, 1, &WIDE, 1, &queue, tail_open, claim_tail);
+        assert_eq!(placed.follows, [false, true]);
+        assert_eq!((looked.get(), claimed.get()), (1, 1));
+        assert!(placed.seal.is_empty());
+        assert!(Arc::ptr_eq(held(&follower.inner).carrier.as_ref().unwrap(), &tail));
+        // Open again until the follower is translated.
+        assert!(!tail.group_done() && tail.placer.load(Acquire) == 1);
+        // The tail's list again, with a recording that could go on in it.
+        let late = held_recording(1);
+        let second = slots_of(&[tail.clone(), late.clone()]);
+        let mut repeat = Batch::place(&second, 2, &WIDE, 1, &queue, tail_open, claim_tail);
+        assert_eq!((looked.get(), claimed.get()), (1, 1), "the list is the first submission's");
+        assert_eq!(repeat.waits, [(0, 1)]);
+        assert_eq!(repeat.follows, [false, false], "it opens a list of its own");
+        assert!(held(&late.inner).carrier.is_none());
+        assert!(Arc::ptr_eq(held(&follower.inner).carrier.as_ref().unwrap(), &tail));
+        // The follower goes into the tail's list. (As its translation leaves
+        // it: the list here was only said to be open, so nothing is
+        // translated into it.)
+        let job = held(&queue).queue.pop_front().unwrap();
+        assert!(Arc::ptr_eq(&job, &follower));
+        follower.back_ptr.store(tail.back() as usize, Release);
+        follower.appended.store(true, Release);
+        follower.done.store(true, Release);
+        assert!(tail.group_done());
+        assert_eq!(named(&first, &placed), [tail.back()]);
+        // Let go of unfinished (its submission dropped), then translated:
+        // a third looks at nothing until the list is whole.
+        let third_tail = held_recording(1);
+        assert!(third_tail.claim() && third_tail.run(false).is_none());
+        let pending = held_recording(1);
+        held(&third_tail.inner).group_last = Arc::downgrade(&pending);
+        let third = slots_of(&[third_tail.clone()]);
+        let never = |_: This| -> bool { panic!("a list a thread may be at is not looked at") };
+        let mut waiting = Batch::place(&third, 3, &WIDE, 1, &queue, never, never);
+        assert_eq!(waiting.waits, [(0, NOBODY)]);
+        assert!(named(&third, &waiting).is_empty());
+        pending.done.store(true, Release);
+        waiting.settle(&third);
+        assert!(waiting.waits.is_empty());
+        assert_eq!(named(&third, &waiting), [third_tail.back()]);
+        // And the second names the first's list once that one is through.
+        let mut placer = 1;
+        release_placed(&first, &mut placer);
+        repeat.settle(&second);
+        held(&queue).queue.pop_front().unwrap().run_guarded();
+        assert_eq!(named(&second, &repeat), [tail.back(), late.back()]);
     }
 
     #[test]
@@ -7142,7 +7509,7 @@ mod carrier_tests {
         waits.solo.store(false, Relaxed);
         let recs = [held_recording(1), waits, held_recording(1), held_recording(1)];
         let slots = slots_of(&recs);
-        let placed = Batch::place(&slots, &WIDE, 1, &queue);
+        let placed = place(&slots, 1, &queue);
         assert_eq!(placed.follows, [false, true, true, true]);
         let first = held(&queue).queue.pop_front().unwrap();
         first.run_guarded();
@@ -7155,9 +7522,7 @@ mod carrier_tests {
         assert_eq!(recs.iter().map(|r| r.appended.load(Acquire)).collect::<Vec<_>>(), [false, true, false, true]);
         assert_eq!(held(&recs[2].inner).back, recs[2].back() as usize);
         // Both lists, in the submission's order.
-        let (mut out, mut cursor) = (vec![NULL; 4], Prefix::default());
-        assert!(!cursor.advance(&slots, &placed, &mut out, false));
-        assert_eq!(&out[..cursor.written], [recs[0].back(), recs[2].back()]);
+        assert_eq!(named(&slots, &placed), [recs[0].back(), recs[2].back()]);
     }
 
     #[test]
@@ -7190,10 +7555,12 @@ mod carrier_tests {
         }
         let fronts: Vec<This> = lists.iter().map(|list| (&raw const **list).cast()).collect();
         let mut batch = Batch::close(&fronts, false);
-        assert_eq!(batch.placed.follows, [false; 3]);
-        assert_eq!(batch.placed.group_end, [0, 1, 2]);
-        assert!(batch.placed.seal.is_empty() && batch.placed.free_words == 0);
+        // Nothing is placed, owned or waited for, and no memory is taken.
+        assert!(!batch.placed.on && batch.placer == 0 && batch.placed.free_words == 0);
+        let placed = &batch.placed;
+        assert_eq!((placed.follows.capacity(), placed.seal.capacity(), placed.waits.capacity()), (0, 0, 0));
         assert!(!recording.planned.load(Acquire) && !recording.continues.load(Acquire));
+        assert_eq!(recording.placer.load(Acquire), 0);
         // (Named twice: twice, as a repeat is.)
         assert_eq!(batch.finish(None::<fn(&[This])>, false), [recording.back(), recording.back()]);
     }

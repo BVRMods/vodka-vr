@@ -4531,6 +4531,17 @@ pub(crate) fn carriers_on() -> bool {
     })
 }
 
+/// Whether a title recording that charged the list's indirect budget
+/// (`zeroed`) shares it with the recordings after it in the same host list.
+/// With a copy of the budget on the card each recording zeroes it in the
+/// list, before its first clamp, and has the whole of it. Without one the
+/// budget is zeroed once, in mapped memory when the list is submitted: the
+/// recordings of a carrier would spend one budget between them, so none
+/// follows such a recording in its list.
+fn budget_is_shared(zeroed: bool, on_card: bool) -> bool {
+    zeroed && !on_card
+}
+
 fn carriers_requested(value: Option<&str>) -> bool {
     value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
 }
@@ -8543,6 +8554,15 @@ impl Deferred {
 }
 
 impl Deferred {
+    /// Another title recording goes on in the same host list (a carrier,
+    /// [`carriers_on`]): its first clamp zeroes the card's copy of the
+    /// indirect budget again, in the list, as the first clamp of a list of
+    /// its own does. The recording before gave that buffer back to the
+    /// common state at its end ([`HostList::card_budget_out`]).
+    fn next_recording(&mut self) {
+        self.budget_zeroed = false;
+    }
+
     fn note_gpu_write(&mut self, address: usize, len: usize) {
         let end = address.saturating_add(len);
         if address >= end {
@@ -16717,6 +16737,13 @@ impl HostList {
             && self.repeat.load(Ordering::Relaxed) == 0
             && !self.released()
             && !self.ends_at_write()
+            && !self.shares_budget()
+    }
+
+    /// Whether the title recording in the list charged an indirect budget
+    /// that the recordings after it would share ([`budget_is_shared`]).
+    fn shares_budget(&self) -> bool {
+        budget_is_shared(self.deferred().budget_zeroed, matches!(self.card_budget.get(), Some(Some(_))))
     }
 
     /// Whether the list was left open for the recordings after it
@@ -16734,9 +16761,16 @@ impl HostList {
         if !self.can_carry() {
             return false;
         }
-        self.close_state().claim(|| {
+        let claimed = self.close_state().claim(|| {
             PENDING_CLOSES.fetch_sub(1, Ordering::Relaxed);
-        })
+        });
+        if claimed {
+            // Its title close gave the budget's buffer back to the common
+            // state: the recording that goes on here zeroes it again and
+            // has the whole of it, as after [`HostList::end_segment`].
+            self.deferred().next_recording();
+        }
+        claimed
     }
 
     /// A title recording begins in the open list behind another one
@@ -16762,8 +16796,12 @@ impl HostList {
     pub(crate) fn end_segment(&self) {
         self.prepare_close();
         // The next recording's first clamp zeroes the budget again, as in a
-        // list of its own: each title list has the whole of it.
-        self.deferred().budget_zeroed = false;
+        // list of its own: each title list has the whole of it. Not where
+        // it has no copy on the card: no recording goes on behind this one
+        // then ([`HostList::carries_on`]).
+        if !self.shares_budget() {
+            self.deferred().next_recording();
+        }
     }
 
     /// Whether a title recording may go on behind the one that just ended
@@ -16774,6 +16812,7 @@ impl HostList {
             && self.repeat.load(Ordering::Relaxed) == 0
             && !self.released()
             && !self.ends_at_write()
+            && !self.shares_budget()
     }
 
     /// Closes a list left open ([`HostList::close_tail`]) that no recording
@@ -24829,6 +24868,26 @@ mod removal_report_tests {
         }
     }
 
+    /// Each title recording has the whole indirect budget. One that goes on
+    /// in a host list (behind a recording's end, or in a list left open)
+    /// zeroes the card's copy again; where the budget has no copy on the
+    /// card and is zeroed only at the list's submission, none goes on.
+    #[test]
+    fn each_segment_has_its_own_indirect_budget_or_none_follows() {
+        // (charged by the recording, a copy of it on the card)
+        assert!(!budget_is_shared(false, true));
+        assert!(!budget_is_shared(false, false), "not charged: nothing to share");
+        assert!(!budget_is_shared(true, true), "zeroed in the list by each recording");
+        assert!(budget_is_shared(true, false), "zeroed once, when the list is submitted");
+        // What a recording's end and the taking of an open list both do.
+        let mut deferred = Deferred::default();
+        deferred.budget_zeroed = true;
+        deferred.next_recording();
+        assert!(!deferred.budget_zeroed, "the next clamp zeroes the budget again");
+        deferred.next_recording();
+        assert!(!deferred.budget_zeroed);
+    }
+
     #[test]
     fn carrier_ratio_is_title_recordings_per_host_list() {
         assert_eq!(carried::ratio(177, 177), 1.0);
@@ -24863,6 +24922,23 @@ mod removal_report_tests {
         assert!(!list.carries_on() && !list.claim_tail());
         list.release();
         assert_eq!(list.segments(), 0);
+        // A list left open by a recording that charged the card's budget:
+        // its close gave the buffer back, so the recording that takes the
+        // list zeroes it again.
+        list.open();
+        list.note_gpu_work();
+        assert!(list.budget_with_notes(false).is_some() && list.deferred().budget_zeroed);
+        assert!(!list.shares_budget());
+        list.prepare_close();
+        PENDING_CLOSES.fetch_add(1, Ordering::Relaxed);
+        *list.close_state() = closing::State::Parked;
+        assert!(list.tail_open() && list.claim_tail());
+        assert!(!list.deferred().budget_zeroed);
+        assert!(matches!(*list.close_state(), closing::State::Open));
+        list.begin_segment();
+        assert!(list.budget_with_notes(false).is_some() && list.deferred().budget_zeroed);
+        list.close();
+        list.release();
     }
 
     #[test]

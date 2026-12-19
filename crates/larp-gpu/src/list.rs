@@ -1239,19 +1239,25 @@ fn reset_segment(this: This, pipeline: This) {
     with_back_state(list, |host, state| {
         host.begin_segment();
         crate::cardzones::own(host, crate::cardzones::START);
-        state.begin_segment(pipeline);
+        state.begin_segment(host, pipeline);
     });
 }
 
 /// [`close`] of the list of ours `this` where another title recording
 /// follows in the same host list: the host list stays open
-/// (`crate::host::HostList::end_segment`). What is owed before its close (the
-/// heap's pass, the objects kept) is settled when it does close.
+/// (`crate::host::HostList::end_segment`).
+///
+/// What the recording owes before a close is settled here, as at a close:
+/// the heap's pass names a heap of the title's that only this recording
+/// keeps from being released, and the stream lets go of it once its `CLOSE`
+/// is translated.
 fn close_segment(this: This) {
     let _zone = larp_tracy::zone!("list: close");
     // SAFETY: the one translator of the carrier, at a recording's end.
     let list = unsafe { recording(this) };
     if let Some(host) = list.host.as_ref() {
+        list.state.settle_before_close(host);
+        debug_assert_eq!(list.state.heap_pass_owed, 0);
         host.end_segment();
     }
 }
@@ -3782,8 +3788,8 @@ mod lease_tests {
     }
 
     /// A segment's reset leaves the list of ours what it holds for the
-    /// recordings before it; a reset proper lets it go. With no host device:
-    /// there is no open end to take, and nothing to close.
+    /// recordings before it; a reset proper lets it go. A list closed by its
+    /// recording has no open end to take, and nothing left to close.
     #[test]
     fn a_segment_reset_keeps_what_the_recordings_before_it_left() {
         let mut back = boxed(0, std::ptr::null(), Made::Back);
@@ -3807,7 +3813,7 @@ mod lease_tests {
         }
         assert!(!carrier_goes_on(this));
         assert_eq!(close(this), S_OK);
-        // Hostless: nothing was left open, nothing is there to take or close.
+        // Closed by its recording: nothing was left open to take or close.
         assert!(tail_open(this).is_none() && !claim_tail(this) && !seal_tail(this));
         assert_eq!(reset(this, allocator, std::ptr::null()), S_OK);
         let list = back.recorded.get_mut().unwrap();

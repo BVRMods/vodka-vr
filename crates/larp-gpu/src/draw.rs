@@ -19,7 +19,7 @@ use crate::descriptor::host::{BufferCopy, HeldView, HeldViewKind, KeptResource, 
 use crate::descriptor::{DecodedRecord, View};
 use crate::directslab::DirectLease;
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
+use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_UNDEFINED};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
@@ -621,6 +621,13 @@ pub(crate) struct State {
     /// what this recording has not set by its first draw is put back to that
     /// ([`State::flush_replay`]).
     inherited: u8,
+    /// Fixed-function state a pass of the layer's left on the host list in
+    /// this recording (the pass that draws a depth plane's twin, something
+    /// not of ours: [`State::mark_replay_needed`]), as [`State::inherited`]'s
+    /// bits. The recording goes on as it did before carriers (the replay
+    /// gives the list what the title set). The one after it in the same host
+    /// list is told ([`State::begin_segment`]): it begins as in a new list.
+    pass_dirtied: u8,
     /// What the title set that goes straight onto the host list, kept for
     /// the host list that continues this one after a cut ([`State::replay`]):
     /// the render target and depth handles, viewports, scissors, blend
@@ -762,6 +769,11 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// The host copies the input buffers of the title recordings before this
+    /// one in the same host list were recorded from ([`State::begin_segment`]
+    /// takes them out of `input_copies`): the list's commands still name
+    /// their buffers, so they are kept until it has run.
+    carried_inputs: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     /// Cached zero-GS `TOPO(19)` expanded indirect argument buffer for the
     /// current `(host_list_id, host_list_indirect_epoch, kind, stride, max, arguments, count)`.
     rect_indirect_cache: Option<RectIndirectCache>,
@@ -914,22 +926,48 @@ const INHERITED_SCISSORS: u8 = 1 << 1;
 const INHERITED_BLEND: u8 = 1 << 2;
 const INHERITED_STENCIL: u8 = 1 << 3;
 const INHERITED_DEPTH_BOUNDS: u8 = 1 << 4;
+const INHERITED_TOPOLOGY: u8 = 1 << 5;
+
+/// What a pass of the layer's leaves on a host list besides its targets
+/// (which [`State::dirty_targets`] says): its viewport, its scissor
+/// rectangle and its topology ([`State::pass_dirtied`]).
+const PASS_DIRTIES: u8 = INHERITED_VIEWPORTS | INHERITED_SCISSORS | INHERITED_TOPOLOGY;
+
+/// Which of the fixed-function state is set: by the title, or on a host list.
+#[derive(Clone, Copy, Default)]
+struct FixedSet {
+    viewports: bool,
+    scissors: bool,
+    blend: bool,
+    stencil: bool,
+    depth_bounds: bool,
+    topology: bool,
+}
 
 /// What a title recording that set these may have left on its host list.
 /// (It may have set one and drawn nothing: then the list never got it, and
 /// putting the default there again changes nothing.)
-fn inherited_from(viewports: bool, scissors: bool, blend: bool, stencil: bool, depth_bounds: bool) -> u8 {
-    u8::from(viewports) * INHERITED_VIEWPORTS
-        | u8::from(scissors) * INHERITED_SCISSORS
-        | u8::from(blend) * INHERITED_BLEND
-        | u8::from(stencil) * INHERITED_STENCIL
-        | u8::from(depth_bounds) * INHERITED_DEPTH_BOUNDS
+fn inherited_from(set: FixedSet) -> u8 {
+    u8::from(set.viewports) * INHERITED_VIEWPORTS
+        | u8::from(set.scissors) * INHERITED_SCISSORS
+        | u8::from(set.blend) * INHERITED_BLEND
+        | u8::from(set.stencil) * INHERITED_STENCIL
+        | u8::from(set.depth_bounds) * INHERITED_DEPTH_BOUNDS
+        | u8::from(set.topology) * INHERITED_TOPOLOGY
 }
 
 /// Of `inherited`, what the recording being replayed did not set itself: the
 /// replay gave the host list the title's own for the rest.
-fn stale_defaults(inherited: u8, viewports: bool, scissors: bool, blend: bool, stencil: bool, depth_bounds: bool) -> u8 {
-    inherited & !inherited_from(viewports, scissors, blend, stencil, depth_bounds)
+fn stale_defaults(inherited: u8, title: FixedSet) -> u8 {
+    inherited & !inherited_from(title)
+}
+
+/// Takes what a title recording's input buffers were recorded from out of
+/// the next recording's way: the copies go to `kept`, which holds them as
+/// long as the host list may run, and `copies` is empty, so the next
+/// recording notes no use of buffers it never set.
+fn carry_inputs<T>(copies: &mut Vec<(bool, T, u64, u64)>, kept: &mut Vec<T>) {
+    kept.extend(copies.drain(..).map(|(_, copy, ..)| copy));
 }
 
 /// Free-threaded D3D12 `IUnknown` hold buffered on `State` until list close/cut.
@@ -3055,6 +3093,7 @@ impl State {
         self.input_vertex = None;
         self.input_index = None;
         self.input_copies.clear();
+        self.carried_inputs.clear();
         // The staged slots its lists named may be given back.
         self.live.end();
         if self.tables_gone && self.dynamic.is_empty() {
@@ -6323,6 +6362,7 @@ impl State {
             pending_replay,
             dirty_targets,
             inherited,
+            pass_dirtied,
             target_handles,
             depth_handle,
             targets_set,
@@ -6378,6 +6418,7 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            carried_inputs,
             rect_indirect_cache,
             clamp_run,
             fed_held,
@@ -6433,6 +6474,7 @@ impl State {
         *pending_replay = true;
         *dirty_targets = false;
         *inherited = 0;
+        *pass_dirtied = 0;
         target_handles.reuse();
         *depth_handle = 0;
         *targets_set = false;
@@ -6498,6 +6540,7 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.clear();
+        carried_inputs.clear();
         *rect_indirect_cache = None;
         *clamp_run = None;
         *fed_held = (0, 0);
@@ -6554,7 +6597,24 @@ impl State {
     /// The fixed-function state is replayed before the recording's first
     /// draw ([`State::flush_replay`]), where what it did not set is put back
     /// to a new list's ([`State::inherited`]).
-    pub(crate) fn begin_segment(&mut self, pipeline: This) {
+    ///
+    /// Not kept: what the host list's input buffers were recorded from. The
+    /// title's are none again, and a recording that sets none must not find
+    /// the buffers of the one before as its own, so the next draw that reads
+    /// them records them anew (null ones too). The copies they named stay
+    /// held for the list's commands ([`State::carried_inputs`]).
+    pub(crate) fn begin_segment(&mut self, list: &HostList, pipeline: This) {
+        // A pass of the layer's recorded behind the last draw of the
+        // recording before left the list with a state of its own, and no
+        // draw has seen it yet.
+        if list.pass_state_left() {
+            self.mark_replay_needed(true);
+        }
+        self.begin_segment_state(pipeline);
+    }
+
+    /// [`State::begin_segment`], of the state alone.
+    fn begin_segment_state(&mut self, pipeline: This) {
         use crate::host::Reuse;
         let State {
             pipeline: title_pipeline,
@@ -6571,10 +6631,11 @@ impl State {
             topology,
             topology_set,
             // The host list's: kept until the title sets another.
-            host_topology: _,
+            host_topology,
             pending_replay,
             dirty_targets,
             inherited,
+            pass_dirtied,
             target_handles,
             depth_handle,
             targets_set,
@@ -6629,10 +6690,10 @@ impl State {
             part: _,
             scratch: _,
             memo: _,
-            // What the host list's input buffers were recorded from.
-            input_vertex: _,
-            input_index: _,
-            input_copies: _,
+            input_vertex,
+            input_index,
+            input_copies,
+            carried_inputs,
             rect_indirect_cache: _,
             clamp_run,
             fed_held: _,
@@ -6661,23 +6722,34 @@ impl State {
             bundle_slots: _,
             bundle_records: _,
             promoted_stage_cache: _,
-            // Owed until the host list closes, whichever recording asked.
-            heap_pass_owed: _,
-            heap_pass_heap: _,
+            heap_pass_owed,
+            heap_pass_heap,
             heap_use_notes: _,
             flags: _,
             indirect_args_pin: _,
             indirect_count_pin: _,
         } = self;
-        // What the recording before may have left on the host list.
-        *inherited |= inherited_from(
-            !viewports.is_empty(),
-            !scissors.is_empty() || *quad_hidden,
-            blend.is_some(),
-            stencil.is_some(),
-            depth_bounds.is_some(),
-        );
+        // What the recording before may have left on the host list: what the
+        // title set there, and what a pass of the layer's put in its place.
+        *inherited |= inherited_from(FixedSet {
+            viewports: !viewports.is_empty(),
+            scissors: !scissors.is_empty() || *quad_hidden,
+            blend: blend.is_some(),
+            stencil: stencil.is_some(),
+            depth_bounds: depth_bounds.is_some(),
+            topology: host_topology.is_some(),
+        }) | std::mem::take(pass_dirtied);
         *dirty_targets |= *targets_set;
+        // The title's input buffers are none again: nothing recorded for
+        // the recording before stands for this one.
+        *input_vertex = None;
+        *input_index = None;
+        carry_inputs(input_copies, carried_inputs);
+        // The heap's pass a recording owes is settled at its own close, with
+        // the title's heap it names still held (`crate::list::close_segment`):
+        // no title heap is named across recordings.
+        debug_assert_eq!(*heap_pass_owed, 0, "a recording's heap pass is settled at its close");
+        *heap_pass_heap = 0;
         *title_pipeline = pipeline as usize;
         *heaps = [0; 2];
         graphics.reuse();
@@ -7401,6 +7473,11 @@ impl State {
         // The replay sets the title's scissor rectangles.
         self.quad_hidden = false;
         self.dirty_targets |= dirty_targets;
+        if dirty_targets {
+            // A pass with targets of its own set its viewport, scissor
+            // rectangle and topology with them.
+            self.pass_dirtied |= PASS_DIRTIES;
+        }
     }
 
     /// Replays deferred graphics fixed-function state onto `list` just before
@@ -7438,16 +7515,21 @@ impl State {
         }
         // In a carrier: what an earlier recording left on the host list and
         // this one did not set is as in a list just reset.
-        let stale = stale_defaults(
-            std::mem::take(&mut self.inherited),
-            !self.viewports.is_empty(),
-            !self.scissors.is_empty(),
-            self.blend.is_some(),
-            self.stencil.is_some(),
-            self.depth_bounds.is_some(),
-        );
+        let stale = stale_defaults(std::mem::take(&mut self.inherited), self.title_fixed());
         if stale != 0 {
             self.restore_defaults(list, stale);
+        }
+    }
+
+    /// Which of the fixed-function state the title set in this recording.
+    fn title_fixed(&self) -> FixedSet {
+        FixedSet {
+            viewports: !self.viewports.is_empty(),
+            scissors: !self.scissors.is_empty(),
+            blend: self.blend.is_some(),
+            stencil: self.stencil.is_some(),
+            depth_bounds: self.depth_bounds.is_some(),
+            topology: self.topology_set,
         }
     }
 
@@ -7455,9 +7537,14 @@ impl State {
     /// back to what a host list has after its reset: no viewport and no
     /// scissor rectangle (one of no area: nothing is drawn through it), the
     /// blend factor all ones, the stencil reference zero, the depth bounds
-    /// the whole range.
+    /// the whole range, the topology undefined.
     #[cold]
     fn restore_defaults(&mut self, list: &HostList, stale: u8) {
+        if stale & INHERITED_TOPOLOGY != 0 {
+            self.host_topology = None;
+            // SAFETY: an open list.
+            unsafe { list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_UNDEFINED) };
+        }
         if stale & INHERITED_VIEWPORTS != 0 {
             crate::draw::viewports(list, &[D3D12_VIEWPORT::default()]);
         }
@@ -9021,24 +9108,32 @@ impl State {
         Some(gpu)
     }
 
+    /// The heap's pass this part owes, taken: its stamp, and the title's view
+    /// heap to run it for (the one bound now, else the one bound when it
+    /// came to be owed; 0 for none). The state names neither afterwards: the
+    /// heap is the title's object, kept from being released only as long as
+    /// the recording that bound it is being translated, so whoever takes the
+    /// debt settles it before that recording ends.
+    fn take_owed_pass(&mut self) -> Option<(u64, usize)> {
+        let owed = std::mem::take(&mut self.heap_pass_owed);
+        let owed_heap = std::mem::take(&mut self.heap_pass_heap);
+        (owed != 0).then(|| (owed, if self.heaps[0] != 0 { self.heaps[0] } else { owed_heap }))
+    }
+
     /// Settle while this part is still open. A previous owner may have
     /// unwound, or finished only an earlier frame's pass (larp #5504).
     pub(crate) fn settle_before_close(&mut self, list: &HostList) {
         self.flush_kept(list);
-        let owed = std::mem::take(&mut self.heap_pass_owed);
-        let owed_heap = std::mem::take(&mut self.heap_pass_heap);
-        if owed == 0 || HEAP_PASS.completed.load(Ordering::Acquire) >= owed {
+        let Some((owed, heap_this)) = self.take_owed_pass() else {
+            return;
+        };
+        if HEAP_PASS.completed.load(Ordering::Acquire) >= owed {
             return;
         }
         let started = std::time::Instant::now();
         let turn = HEAP_PASS.turn(owed, true);
         HEAP_PASS_SETTLE_WAITS.fetch_add(1, Ordering::Relaxed);
         HEAP_PASS_SETTLE_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-        let heap_this = if self.heaps[0] != 0 {
-            self.heaps[0]
-        } else {
-            owed_heap
-        };
         if let PassTurn::Run(pass) = turn
             && heap_this != 0
         {
@@ -18015,12 +18110,13 @@ mod tests {
         s.noted_pipelines.insert(0x1234);
         s.upload_blocks.push(UploadBlock { start: 0x6000, len: 256, copy: None });
         s.part = 2;
-        s.heap_pass_owed = 9;
+        s.input_vertex = Some(((5, 0), 7, 3, 1));
+        s.input_index = Some(((5, 0), 7, 3, 0));
         s.table_slots[0].resize_with(2, SlotTable::default);
         s.table_slots[0][1].table = 0x9000;
         s.table_slots[0][1].used = true;
 
-        s.begin_segment(0x20 as This);
+        s.begin_segment_state(0x20 as This);
 
         // The title's: as after a reset, with the pipeline its reset names.
         assert_eq!((s.pipeline, s.heaps), (0x20, [0; 2]));
@@ -18049,7 +18145,10 @@ mod tests {
         assert_eq!(s.fed_srv_pad_cache[&(0x1004, 4, 16)], 0x2100);
         assert!(s.kept_list == 5 && s.kept_ptrs.contains(&0x1234) && s.noted_pipelines.contains(&0x1234));
         assert!(s.in_upload_block(0x6010));
-        assert_eq!((s.part, s.heap_pass_owed), (2, 9), "the heap's pass is owed until the list closes");
+        assert_eq!(s.part, 2);
+        // But not what its input buffers were recorded from: the title's are
+        // none again, and the next draw that reads them records them.
+        assert_eq!((s.input_vertex, s.input_index), (None, None));
         // Nothing of it is in the way of a reset proper.
         s.dynamic.clear();
         s.clear();
@@ -18061,17 +18160,24 @@ mod tests {
     /// put back to a new list's before that one's first draw, once.
     #[test]
     fn segment_defaults_are_restored_only_for_what_the_title_left_unset() {
-        const ALL: u8 =
-            INHERITED_VIEWPORTS | INHERITED_SCISSORS | INHERITED_BLEND | INHERITED_STENCIL | INHERITED_DEPTH_BOUNDS;
-        assert_eq!(inherited_from(false, false, false, false, false), 0);
-        assert_eq!(inherited_from(true, true, true, true, true), ALL);
+        const ALL: u8 = INHERITED_VIEWPORTS
+            | INHERITED_SCISSORS
+            | INHERITED_BLEND
+            | INHERITED_STENCIL
+            | INHERITED_DEPTH_BOUNDS
+            | INHERITED_TOPOLOGY;
+        let none = FixedSet::default();
+        let all =
+            FixedSet { viewports: true, scissors: true, blend: true, stencil: true, depth_bounds: true, topology: true };
+        assert_eq!(inherited_from(none), 0);
+        assert_eq!(inherited_from(all), ALL);
         // The recording set all of them again: the replay gave the list its own.
-        assert_eq!(stale_defaults(ALL, true, true, true, true, true), 0);
+        assert_eq!(stale_defaults(ALL, all), 0);
         // It set none: all go back.
-        assert_eq!(stale_defaults(ALL, false, false, false, false, false), ALL);
+        assert_eq!(stale_defaults(ALL, none), ALL);
         // Only what was inherited, and only what it left.
-        assert_eq!(stale_defaults(INHERITED_STENCIL | INHERITED_BLEND, false, false, true, false, false), INHERITED_STENCIL);
-        assert_eq!(stale_defaults(0, false, false, false, false, false), 0);
+        assert_eq!(stale_defaults(INHERITED_STENCIL | INHERITED_BLEND, FixedSet { blend: true, ..none }), INHERITED_STENCIL);
+        assert_eq!(stale_defaults(0, none), 0);
 
         let mut s = State::default();
         s.clear();
@@ -18084,28 +18190,137 @@ mod tests {
         // rectangle on the list in place of the title's (none).
         s.quad_hidden = true;
         s.pending_replay = false;
-        s.begin_segment(std::ptr::null());
+        s.begin_segment_state(std::ptr::null());
         assert_eq!(s.inherited, INHERITED_VIEWPORTS | INHERITED_SCISSORS | INHERITED_BLEND | INHERITED_STENCIL);
         assert!(!s.quad_hidden);
         // A recording that draws nothing takes none of it off: the one
-        // after it still finds it, with what that one set added.
+        // after it still finds it, with what that one set added. The
+        // topology the list was given counts as the rest does.
         s.depth_bounds = Some([0.0, 0.5]);
-        s.begin_segment(std::ptr::null());
+        s.host_topology = Some(4);
+        s.begin_segment_state(std::ptr::null());
         assert_eq!(s.inherited, ALL);
         // The third sets its own stencil reference and viewports: its replay
         // sends those, and the rest go back to a new list's.
         s.stencil = Some(1);
         s.viewports.push(D3D12_VIEWPORT::default());
-        let stale = stale_defaults(
-            std::mem::take(&mut s.inherited),
-            !s.viewports.is_empty(),
-            !s.scissors.is_empty(),
-            s.blend.is_some(),
-            s.stencil.is_some(),
-            s.depth_bounds.is_some(),
-        );
-        assert_eq!(stale, INHERITED_SCISSORS | INHERITED_BLEND | INHERITED_DEPTH_BOUNDS);
+        let stale = stale_defaults(std::mem::take(&mut s.inherited), s.title_fixed());
+        assert_eq!(stale, INHERITED_SCISSORS | INHERITED_BLEND | INHERITED_DEPTH_BOUNDS | INHERITED_TOPOLOGY);
         assert_eq!(s.inherited, 0, "once");
+        // With a topology of its own, that is the one the replay sends.
+        s.topology_set = true;
+        assert_eq!(stale_defaults(ALL, s.title_fixed()) & INHERITED_TOPOLOGY, 0);
+    }
+
+    /// What the host list's input buffers were recorded from is the
+    /// recording's that set them. The one after it in the list begins with
+    /// none, so its first draw records its own (or none), whatever the list
+    /// still has; and the copies the list's commands name stay held.
+    #[test]
+    fn a_segment_never_finds_the_input_buffers_of_the_one_before_as_its_own() {
+        let mut s = State::default();
+        s.clear();
+        // Recorded for a draw of the recording before, and standing.
+        let key: InputKey = ((5, 0), 7, 3, 0b11);
+        s.vertex[0] = VertexView { address: 0x5000, size: 64, stride: 16 };
+        s.index = IndexView { address: 0x7000, size: 12, format: 57 };
+        s.input_vertex = Some(key);
+        s.input_index = Some((key.0, key.1, key.2, 0));
+        s.begin_segment_state(std::ptr::null());
+        // The title's are none, and nothing stands for them: a draw that
+        // reads input buffers sets the list's again, null ones too.
+        assert_eq!((s.vertex[0], s.index), (VertexView::default(), IndexView::default()));
+        assert_eq!((s.input_vertex, s.input_index), (None, None));
+        assert!(s.input_copies.is_empty());
+        // The same buffers set again are recorded again, not taken as set.
+        s.set_vertex_buffers(0, &[VertexView { address: 0x5000, size: 64, stride: 16 }]);
+        assert_eq!(s.input_vertex, None);
+
+        // The copies those recordings named: out of the next one's way, and
+        // alive for as long as the list may run.
+        let (vertex, index) = (std::sync::Arc::new(1), std::sync::Arc::new(2));
+        let mut copies = vec![(false, vertex.clone(), 0x5000, 64), (true, index.clone(), 0x7000, 12)];
+        let mut kept = vec![std::sync::Arc::new(0)];
+        carry_inputs(&mut copies, &mut kept);
+        assert!(copies.is_empty());
+        assert_eq!(kept.iter().map(|copy| **copy).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!((std::sync::Arc::strong_count(&vertex), std::sync::Arc::strong_count(&index)), (2, 2));
+        carry_inputs(&mut copies, &mut kept);
+        assert_eq!(kept.len(), 3);
+        // They go when the list has run, or is reset.
+        assert!(s.carried_inputs.is_empty());
+        s.tables_done();
+        s.clear();
+        assert!(s.carried_inputs.is_empty() && s.input_copies.is_empty());
+    }
+
+    /// A pass of the layer's leaves its viewport, scissor rectangle and
+    /// topology on the host list with its targets. The recording it was
+    /// recorded in goes on as before; the one after it in the same list puts
+    /// back whatever of that it does not set itself.
+    #[test]
+    fn what_a_layer_pass_leaves_is_put_back_for_the_next_segment() {
+        let mut s = State::default();
+        s.clear();
+        s.pending_replay = false;
+        s.host_topology = Some(4);
+        // The plane's pass, or something not of ours.
+        s.mark_replay_needed(true);
+        assert_eq!(s.pass_dirtied, PASS_DIRTIES);
+        assert!(s.dirty_targets && s.host_topology.is_none());
+        // In its own recording nothing more is put back than before.
+        assert_eq!(s.inherited, 0);
+        // Seen again in the same recording: the same.
+        s.mark_replay_needed(true);
+        assert_eq!((s.pass_dirtied, s.inherited), (PASS_DIRTIES, 0));
+        s.begin_segment_state(std::ptr::null());
+        // The next recording inherits it, though the title set none of it
+        // and the list's topology is no longer known.
+        assert_eq!(s.inherited, INHERITED_VIEWPORTS | INHERITED_SCISSORS | INHERITED_TOPOLOGY);
+        assert_eq!(s.pass_dirtied, 0);
+        assert!(s.pending_replay && s.dirty_targets);
+        // It sets viewports only: the scissor and the topology go back.
+        s.viewports.push(D3D12_VIEWPORT::default());
+        assert_eq!(stale_defaults(s.inherited, s.title_fixed()), INHERITED_SCISSORS | INHERITED_TOPOLOGY);
+        // A host list that only continues a title list after a cut is new:
+        // nothing was left on it.
+        let mut cut = State::default();
+        cut.clear();
+        cut.mark_replay_needed(false);
+        assert_eq!((cut.pass_dirtied, cut.dirty_targets), (0, false));
+        // And a reset proper forgets it.
+        s.mark_replay_needed(true);
+        s.clear();
+        assert_eq!((s.pass_dirtied, s.inherited), (0, 0));
+    }
+
+    /// The heap's pass a recording owes names a view heap of the title's,
+    /// which only that recording keeps from being released. Whoever settles
+    /// the debt takes the heap with it, and nothing of it crosses into the
+    /// recording after.
+    #[test]
+    fn an_owed_heap_pass_names_no_title_heap_past_its_recording() {
+        let mut s = State::default();
+        s.clear();
+        assert_eq!(s.take_owed_pass(), None);
+        // Owed with the heap bound then, which the title has since unbound.
+        (s.heap_pass_owed, s.heap_pass_heap) = (7, 0x1234);
+        assert_eq!(s.take_owed_pass(), Some((7, 0x1234)));
+        assert_eq!((s.heap_pass_owed, s.heap_pass_heap), (0, 0));
+        assert_eq!(s.take_owed_pass(), None, "settled once");
+        // The heap bound at the close is the one the pass is run for.
+        (s.heap_pass_owed, s.heap_pass_heap, s.heaps[0]) = (9, 0x1234, 0x5678);
+        assert_eq!(s.take_owed_pass(), Some((9, 0x5678)));
+        assert_eq!((s.heap_pass_owed, s.heap_pass_heap), (0, 0));
+        // A heap named with nothing owed is not carried either.
+        s.heap_pass_heap = 0x1234;
+        assert_eq!(s.take_owed_pass(), None);
+        assert_eq!(s.heap_pass_heap, 0);
+        // The recording's close has settled: the next begins owing nothing
+        // and naming no heap, bound or remembered.
+        s.heap_pass_heap = 0x1234;
+        s.begin_segment_state(std::ptr::null());
+        assert_eq!((s.heap_pass_owed, s.heap_pass_heap, s.heaps), (0, 0, [0; 2]));
     }
 
     #[test]
