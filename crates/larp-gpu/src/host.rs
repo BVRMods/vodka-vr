@@ -963,6 +963,10 @@ impl<L> UploadPrelude<L> {
         let list = self.open.get_or_insert_with(open);
         // (destination, upload): a drain names few destinations, in runs.
         let mut written: smallvec::SmallVec<[(usize, usize); 8]> = smallvec::SmallVec::new();
+        // The buffers the copies recorded read. Not `reads`: an upload
+        // whose bytes a later one of the drain covers is never copied
+        // ([`copy_stream::prepare`]), and its source is promoted by nothing.
+        let mut copied = CopyEnds::new();
         crate::submitzones::host(|| {
             if !returned.is_empty() {
                 release(list, &returned);
@@ -972,9 +976,12 @@ impl<L> UploadPrelude<L> {
                     self.counts[2 * class as usize] += 1;
                     self.counts[2 * class as usize + 1] += len;
                 }
-                let to = upload(index).to;
-                if written.last().is_none_or(|&(last, _)| last != to) {
-                    written.push((to, index));
+                let copy = upload(index);
+                if written.last().is_none_or(|&(last, _)| last != copy.to) {
+                    written.push((copy.to, index));
+                }
+                if copied.last() != Some(&copy.from) {
+                    copied.push(copy.from);
                 }
             });
             written.sort_unstable();
@@ -983,7 +990,9 @@ impl<L> UploadPrelude<L> {
             finish(list, &uploads);
         });
         self.written.add(n, upload);
-        ends_add(&mut self.promoted, &reads);
+        copied.sort_unstable();
+        copied.dedup();
+        ends_add(&mut self.promoted, &copied);
     }
 
     fn end_list(&mut self) {
@@ -1737,6 +1746,38 @@ mod prelude_upload_tests {
         prelude.sent();
         drain_from(&mut prelude, PreludeList::Uploads, &[(UPLOAD, B, 0, 8)]);
         assert_eq!(prelude.take().0, [vec![(B, 0, 0, 8), (B, DONE, 0, 0)]]);
+    }
+
+    /// An upload whose bytes a later one of its drain covers is never
+    /// copied, so its source was never promoted: a later copy into that
+    /// buffer must not move it "back" from a state it is not in.
+    #[test]
+    fn a_source_no_copy_read_is_never_moved_back() {
+        const COVERED: usize = 1;
+        const READ: usize = 2;
+        const PARTLY: usize = 3;
+        const UPLOAD: usize = 100;
+        let mut prelude = UploadPrelude::default();
+        // The second upload covers the first whole, and the fourth covers
+        // the head of the third, which is still copied for its tail.
+        drain_from(&mut prelude, PreludeList::Uploads, &[(COVERED, 50, 0, 8), (READ, 50, 0, 8)]);
+        drain_from(&mut prelude, PreludeList::Uploads, &[(PARTLY, 51, 0, 16), (UPLOAD, 51, 0, 8)]);
+        let (lists, counts) = prelude.take();
+        assert_eq!(lists, [vec![
+            (50, 1, 0, 8), (50, DONE, 0, 0),
+            (51, 1, 0, 8), (51, 0, 8, 8), (51, DONE, 0, 0),
+        ]]);
+        assert_eq!(counts[2 * CopyClass::Object as usize..][..2], [3, 24]);
+        // Same call: only what a recorded copy read is moved back.
+        drain_from(&mut prelude, PreludeList::Uploads, &[(UPLOAD, COVERED, 0, 8)]);
+        drain_from(&mut prelude, PreludeList::Uploads, &[(UPLOAD, READ, 0, 8)]);
+        drain_from(&mut prelude, PreludeList::Uploads, &[(UPLOAD, PARTLY, 0, 8)]);
+        let entries: List = prelude.take().0.into_iter().flatten().collect();
+        assert_eq!(entries, [
+            (COVERED, 0, 0, 8), (COVERED, DONE, 0, 0),
+            (READ, RETURNED, 0, 0), (READ, 0, 0, 8), (READ, DONE, 0, 0),
+            (PARTLY, RETURNED, 0, 0), (PARTLY, 0, 0, 8), (PARTLY, DONE, 0, 0),
+        ]);
     }
 
     #[test]

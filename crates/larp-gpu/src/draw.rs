@@ -434,6 +434,42 @@ impl HostViewKey {
     }
 }
 
+/// A slot of a host list's own for a raw view, and what became of the view
+/// ([`State::raw_view`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RawSlot {
+    /// The host list had a slot that shows the view.
+    Found(u32),
+    /// The view was made at this slot now.
+    Made(u32),
+    /// The runtime refused the view: the slot shows what it showed before.
+    /// It is handed on for the bind that asked, as it always was, and kept
+    /// by nothing that would find it again: not under the view's key and
+    /// not in a cache of the caller's.
+    Refused(u32),
+}
+
+impl RawSlot {
+    fn slot(self) -> u32 {
+        match self {
+            RawSlot::Found(slot) | RawSlot::Made(slot) | RawSlot::Refused(slot) => slot,
+        }
+    }
+
+    /// The slot, if it shows the view: what a cache may keep.
+    fn shown(self) -> Option<u32> {
+        match self {
+            RawSlot::Found(slot) | RawSlot::Made(slot) => Some(slot),
+            RawSlot::Refused(_) => None,
+        }
+    }
+
+    /// Whether a slot was taken for it now (the counts' "made").
+    fn taken_now(self) -> bool {
+        !matches!(self, RawSlot::Found(_))
+    }
+}
+
 /// `LARP_VIEW_CACHE_HOST_KEY` (default on; `0`, `off` or `false` turns it
 /// off): a host list finds the slots it made by what they show
 /// ([`HostViewKey`]), not by the title's epochs. Off, a raw view of constants
@@ -11014,25 +11050,85 @@ impl State {
         }
     }
 
-    /// The slot of the host list's own that shows `key` and whether it was
-    /// made now: the one found by the key, else what `make` gives (a slot,
-    /// and whether the view was made at it). A slot whose view the runtime
-    /// refused is handed on as before and never kept under the key: it
-    /// shows something else, and the next entry has to try again.
+    /// The slot of the host list's own for the view `key`: the one found by
+    /// the key, else what `make` gives (a slot, and whether the view was
+    /// made at it). A slot whose view the runtime refused is never kept
+    /// under the key: it shows something else, and the next entry has to
+    /// try again ([`RawSlot::Refused`]).
     #[inline]
     fn host_view_slot(
         &mut self,
         key: HostViewKey,
         make: impl FnOnce(&mut Self) -> Option<(u32, bool)>,
-    ) -> Option<(u32, bool)> {
+    ) -> Option<RawSlot> {
         if let Some(slot) = self.reused_view(&key) {
-            return Some((slot, false));
+            return Some(RawSlot::Found(slot));
         }
         let (slot, made) = make(self)?;
-        if made {
-            self.made_view(key, slot);
+        if !made {
+            return Some(RawSlot::Refused(slot));
         }
-        Some((slot, true))
+        self.made_view(key, slot);
+        Some(RawSlot::Made(slot))
+    }
+
+    /// The slot of `view`, a raw view of constants at the title address and
+    /// size `key` names, kept for that address (`const_raw_srv`) only if it
+    /// shows the view.
+    #[inline]
+    fn keep_const_raw(&mut self, key: (usize, u64, u32), view: RawSlot) -> u32 {
+        if let Some(slot) = view.shown() {
+            self.const_raw_srv.insert(key, slot);
+        }
+        view.slot()
+    }
+
+    /// The slot of `view`, a raw view into the fed graphics heap for the
+    /// title range `key` names, kept for that range (`fed_table_srv_cache`)
+    /// only if it shows the view.
+    #[inline]
+    fn keep_fed_raw(&mut self, key: (usize, u64, u32), view: RawSlot, bias: u32, in_bundle: bool) -> u32 {
+        if let Some(slot) = view.shown() {
+            self.fed_table_srv_cache.insert(key, slot, bias, in_bundle);
+        }
+        view.slot()
+    }
+
+    /// The binding of `view`, a promoted table's buffer through a raw
+    /// view, kept for the table's entry (`table_srv_slot_cache`) only if
+    /// its slot shows the view. Never steady: resolved again at every bind.
+    #[inline]
+    fn keep_promoted_raw(
+        &mut self,
+        key: (usize, u32, u32, u8),
+        view: RawSlot,
+        bias: u32,
+        steady_out: &mut bool,
+    ) -> (u32, u32) {
+        match view.shown() {
+            Some(slot) => self.insert_promoted_raw_srv(key, slot, bias, steady_out),
+            None => {
+                *steady_out = false;
+                inc_promoted_table_srv(7);
+                (view.slot(), bias)
+            }
+        }
+    }
+
+    /// `view`, a single slot taken for the raw view of scratch chunk
+    /// `chunk`, is the chunk's (`list_views`) if the view was `made`. If
+    /// the runtime refused it the slot goes back and the chunk has no view,
+    /// as with no slot free: a stage would read its tables' lists through
+    /// whatever the slot showed.
+    #[inline]
+    fn keep_list_view(&mut self, heap_key: usize, chunk: usize, view: u32, made: bool) -> Option<()> {
+        if !made {
+            self.return_single(heap_key, view);
+            return None;
+        }
+        self.list_views.insert((heap_key, chunk), view);
+        self.last_list_view = (heap_key, chunk, view);
+        Some(())
     }
 
     /// A slot of the list's own, in the view heap `heap_key`, that shows
@@ -11052,7 +11148,7 @@ impl State {
         offset: u64,
         len: u64,
         write_shadow: bool,
-    ) -> Option<(u32, bool)> {
+    ) -> Option<RawSlot> {
         let resource = Self::hold_id(buffer, direct_lease);
         let key = HostViewKey::Raw { heap: heap_key, resource, offset, len, write_shadow };
         self.host_view_slot(key, |state| {
@@ -11129,21 +11225,36 @@ impl State {
         in_bundle: bool,
     ) -> Option<(u32, bool)> {
         if self.flags.host_view_cache {
-            let found = self.raw_view(SrvSite::Constants, heap_key, host, buffer, direct_lease, offset, len, in_bundle);
+            let found = self.raw_view(SrvSite::Constants, heap_key, host, buffer, direct_lease, offset, len, in_bundle)?;
             #[cfg(feature = "diagnostics")]
-            if matches!(found, Some((_, false))) {
+            if matches!(found, RawSlot::Found(_)) {
                 TABLE_CONST_RAW_HITS.fetch_add(1, Ordering::Relaxed);
             }
-            return found;
+            return Some((found.slot(), found.taken_now()));
         }
-        self.table_raw_slot((heap_key, buffer.as_raw() as usize, offset, len, in_bundle), |state| {
+        let key = (heap_key, buffer.as_raw() as usize, offset, len, in_bundle);
+        let mut refused = false;
+        let found = self.table_raw_slot(key, |state| {
             let slot = state.single(heap_key, host)?;
             if state.write_raw_srv(SrvSite::Constants, host, slot, buffer, direct_lease, offset, len, in_bundle) {
                 let resource = Self::hold_id(buffer, direct_lease);
                 state.made_view(HostViewKey::Raw { heap: heap_key, resource, offset, len, write_shadow: in_bundle }, slot);
+            } else {
+                refused = true;
             }
             Some(slot)
-        })
+        });
+        if refused {
+            self.forget_table_raw(key);
+        }
+        found
+    }
+
+    /// The slot `table_const_raw_srv` just kept for `key` does not show
+    /// the view (the runtime refused it): not found again.
+    #[inline]
+    fn forget_table_raw(&mut self, key: (usize, usize, u64, u64, bool)) {
+        self.table_const_raw_srv.remove(&key);
     }
 
     fn cache_cbv(&mut self, range: (u64, u32), gpu: u64, fill: Option<CbvFill>) {
@@ -12132,8 +12243,8 @@ impl State {
                     // const_raw_srv is shared by direct and bundled bindings.
                     // (A snapshot at a new place in the scratch memory: a
                     // view no slot of the list shows yet.)
-                    let (slot, _) = self.raw_view(SrvSite::Constants, heap_key, host, &buf, None, off, u64::from(size), true)?;
-                    self.const_raw_srv.insert(key, slot);
+                    let view = self.raw_view(SrvSite::Constants, heap_key, host, &buf, None, off, u64::from(size), true)?;
+                    let slot = self.keep_const_raw(key, view);
                     inc_promoted_table_srv(3);
                     return Some((slot, 0));
                 }
@@ -12165,7 +12276,7 @@ impl State {
                 let avail = copy.left(at).min(u64::from(len));
                 if offset >= u64::from(bias) && avail > 0 {
                     hold_fed_once(&mut self.fed_held, list, copy, at, avail, Who::TableSrv);
-                    let (slot, _) = self.raw_view(
+                    let view = self.raw_view(
                         SrvSite::FedHeap,
                         heap_key,
                         host,
@@ -12175,7 +12286,7 @@ impl State {
                         avail + u64::from(bias),
                         in_bundle,
                     )?;
-                    self.fed_table_srv_cache.insert(fed_key, slot, bias, in_bundle);
+                    let slot = self.keep_fed_raw(fed_key, view, bias, in_bundle);
                     inc_promoted_table_srv(1);
                     return Some((slot, bias));
                 }
@@ -12459,7 +12570,7 @@ impl State {
                 let avail = u64::from(len).min(block_left);
                 if offset >= u64::from(bias) && avail >= 4 {
                     // Both fallback raw paths share table_srv_slot_cache with bundles.
-                    let (slot, _) = self.raw_view(
+                    let view = self.raw_view(
                         SrvSite::TableBuffer,
                         heap_key,
                         host,
@@ -12469,7 +12580,7 @@ impl State {
                         avail + u64::from(bias),
                         true,
                     )?;
-                    return Some(self.insert_promoted_raw_srv(slot_key, slot, bias, steady_out));
+                    return Some(self.keep_promoted_raw(slot_key, view, bias, steady_out));
                 }
             }
             if let Some((shadow, address, len)) = crate::descriptor::host::try_buffer_copy(&view).ok()?
@@ -12489,7 +12600,7 @@ impl State {
                     let offset = shadow.offset(address);
                     let bias = (offset & 15) as u32;
                     if offset >= u64::from(bias) {
-                        let (slot, _) = self.raw_view(
+                        let view = self.raw_view(
                             SrvSite::TableBuffer,
                             heap_key,
                             host,
@@ -12499,7 +12610,7 @@ impl State {
                             refresh_len + u64::from(bias),
                             true,
                         )?;
-                        return Some(self.insert_promoted_raw_srv(slot_key, slot, bias, steady_out));
+                        return Some(self.keep_promoted_raw(slot_key, view, bias, steady_out));
                     }
                 }
             }
@@ -13745,14 +13856,13 @@ impl State {
                 // SAFETY: a live buffer.
                 let width = unsafe { buffer.GetDesc() }.Width;
                 // (`list_views` finds it by its chunk: one view a chunk.)
-                if self.write_raw_srv(SrvSite::Scratch, host, view, buffer, None, 0, width, false) {
+                let made = self.write_raw_srv(SrvSite::Scratch, host, view, buffer, None, 0, width, false);
+                if made {
                     let resource = Self::hold_id(buffer, None);
                     let shown = HostViewKey::Raw { heap: heap_key, resource, offset: 0, len: width, write_shadow: false };
                     self.made_view(shown, view);
                 }
-                self.list_views.insert((heap_key, chunk), view);
-                self.last_list_view = (heap_key, chunk, view);
-                Some(())
+                self.keep_list_view(heap_key, chunk, view, made)
             },
         );
         self.place_slab = slab;
@@ -17188,15 +17298,25 @@ mod tests {
         let refused = |s: &mut State| Some((s.singles.take(7)?, false));
         let made = |s: &mut State| Some((s.singles.take(7)?, true));
         // The slot is handed on, as it was before the cache, and not kept.
-        assert_eq!(state.host_view_slot(key, refused), Some((9, true)));
+        assert_eq!(state.host_view_slot(key, refused), Some(RawSlot::Refused(9)));
         assert!(state.host_views.is_empty());
         assert_eq!(state.reused_view(&key), None);
         // Every later entry tries again at a slot of its own, until one is made.
-        assert_eq!(state.host_view_slot(key, refused), Some((10, true)));
+        assert_eq!(state.host_view_slot(key, refused), Some(RawSlot::Refused(10)));
         assert!(state.host_views.is_empty());
-        assert_eq!(state.host_view_slot(key, made), Some((11, true)));
-        assert_eq!(state.host_view_slot(key, |_| panic!("the slot that shows it is there")), Some((11, false)));
+        assert_eq!(state.host_view_slot(key, made), Some(RawSlot::Made(11)));
+        let found = state.host_view_slot(key, |_| panic!("the slot that shows it is there"));
+        assert_eq!(found, Some(RawSlot::Found(11)));
         assert_eq!(state.host_views.len(), 1);
+        // Only a slot that shows the view is one a cache may keep; the
+        // counts take a refused one as taken now, as before.
+        for (view, shown, taken_now) in [
+            (RawSlot::Found(11), Some(11), false),
+            (RawSlot::Made(11), Some(11), true),
+            (RawSlot::Refused(9), None, true),
+        ] {
+            assert_eq!((view.slot(), view.shown(), view.taken_now()), (shown.unwrap_or(9), shown, taken_now));
+        }
         // No slot free: nothing to find later either.
         let other = HostViewKey::Raw { heap: 7, resource: 0x1004, offset: 512, len: 256, write_shadow: true };
         assert_eq!(state.host_view_slot(other, |_| None), None);
@@ -17204,8 +17324,61 @@ mod tests {
         // With the cache off a refused view is not counted as shown either.
         state.flags.host_view_cache = false;
         state.host_views.clear();
-        assert_eq!(state.host_view_slot(key, refused), Some((12, true)));
+        assert_eq!(state.host_view_slot(key, refused), Some(RawSlot::Refused(12)));
         assert!(state.host_views.is_empty());
+    }
+
+    /// The callers of a raw view keep its slot too, each under a key of the
+    /// title's side or of the list's scratch memory. A slot whose view the
+    /// runtime refused must be in none of them: found there, the stale
+    /// slot would be bound again with no further try.
+    #[test]
+    fn a_refused_view_is_kept_by_no_cache_of_its_callers() {
+        let mut state = State::default();
+        state.singles = SingleSlots { heap: 7, remaining: 9..32 };
+        let (refused, made, found) = (RawSlot::Refused(9), RawSlot::Made(10), RawSlot::Found(11));
+        // Constants at a title address (`const_raw_srv`).
+        let constants = (7, 0x9004, 64);
+        assert_eq!(state.keep_const_raw(constants, refused), 9, "handed on for this bind");
+        assert!(state.const_raw_srv.is_empty());
+        assert_eq!(state.keep_const_raw(constants, made), 10);
+        assert_eq!(state.const_raw_srv[&constants], 10);
+        assert_eq!(state.keep_const_raw(constants, found), 11);
+        assert_eq!(state.const_raw_srv[&constants], 11);
+        // A range of the fed graphics heap (`fed_table_srv_cache`), for a
+        // direct bind and for a bundle's.
+        let range = (7, 0x5000, 64);
+        for in_bundle in [false, true] {
+            assert_eq!(state.keep_fed_raw(range, refused, 4, in_bundle), 9);
+            assert_eq!(state.fed_table_srv_cache.get(range, in_bundle), None);
+        }
+        assert_eq!(state.keep_fed_raw(range, made, 4, true), 10);
+        assert_eq!(state.fed_table_srv_cache.get(range, true), Some((10, 4)));
+        // A promoted table's entry (`table_srv_slot_cache`).
+        let entry = (7, 3, 1, 11);
+        let mut steady = true;
+        assert_eq!(state.keep_promoted_raw(entry, refused, 4, &mut steady), (9, 4));
+        assert!(!steady, "resolved again at the next bind");
+        assert!(state.table_srv_slot_cache.is_empty());
+        steady = true;
+        assert_eq!(state.keep_promoted_raw(entry, made, 4, &mut steady), (10, 4));
+        assert!(!steady);
+        assert_eq!(state.table_srv_slot_cache[&entry].slot, 10);
+        // A chunk of the list's scratch memory (`list_views`): no view, and
+        // the slot goes back, so the stage does not read its tables through it.
+        let slot = state.singles.take(7).unwrap();
+        assert_eq!(state.keep_list_view(7, 0xbeef, slot, false), None);
+        assert!(state.list_views.is_empty() && !state.has_list_view(7, 0xbeef));
+        assert_eq!(state.singles.take(7), Some(slot), "the unpublished slot is the next one taken");
+        assert_eq!(state.keep_list_view(7, 0xbeef, slot, true), Some(()));
+        assert_eq!(state.list_views[&(7, 0xbeef)], slot);
+        assert!(state.has_list_view(7, 0xbeef));
+        // And the map of the cache-off path (`table_const_raw_srv`).
+        let raw = (7, 0x1004, 256, 256, false);
+        assert_eq!(state.table_raw_slot(raw, |s| s.singles.take(7)), Some((10, true)));
+        state.forget_table_raw(raw);
+        assert!(state.table_const_raw_srv.is_empty());
+        assert_eq!(state.table_raw_slot(raw, |s| s.singles.take(7)), Some((11, true)), "made again, not found");
     }
 
     #[test]
