@@ -71,6 +71,7 @@ pub(crate) struct IndexView {
 /// (`crate::host::HostList::uses`).
 const DEPTH_WRITE: u32 = 0x10;
 const DEPTH_READ: u32 = 0x20;
+const SHADER_READ: u32 = 0x40 | 0x80;
 
 thread_local! {
     /// While a stage's tables are walked (`State::bind`): whether that
@@ -4017,20 +4018,31 @@ struct StagedScope {
 }
 
 impl StagedScope {
-    /// Only staged slots go in the memo. Unlike fallback views and GPU
-    /// addresses these follow the same MOVED contract as standing lists.
-    /// A concurrent invalidation can finish after this sample. Live keeps
-    /// the old slot valid and the next sample sees the revocation, including
-    /// a view met during construction. Never stamp that answer again later.
-    #[inline]
-    fn for_memo(self, isolate: bool) -> Self {
-        if isolate { Self { seq: 0, ..self } } else { self }
-    }
-
     #[inline]
     fn can_carry(self, built: &Built, moved: u64, isolate: bool) -> bool {
         self.moved == moved && built.counts.moved == moved
             && built.revision.1 == self.published && (isolate || built.revision.0 == self.seq)
+    }
+}
+
+#[inline]
+fn staged_slot_answers(record: &crate::descriptor::Record, slot: u32) -> bool {
+    crate::descriptor::stage::quick(record).is_some_and(|q| q.index == slot)
+}
+
+/// Inline heap offsets stand for the run. A staged word must still
+/// answer for the captured record, even if its old slot is pinned.
+/// Retry nulls, unindexed answers and private descriptors.
+#[inline]
+fn carry_after_streaming(own: Own, words: [u64; 4], slot: u32, region: Option<(u32, u32)>) -> bool {
+    match own {
+        Own::None => region.is_some_and(|(base, slots)| {
+            crate::descriptor::stage::numbered_in(base, slots, slot).is_some()
+                && matches!(crate::descriptor::record_from_words(words),
+                    Some(DecodedRecord::Staged(r)) if staged_slot_answers(&r, slot))
+        }),
+        Own::Place => true,
+        _ => false,
     }
 }
 
@@ -4364,13 +4376,18 @@ impl Built {
     }
 }
 
-/// Live pins the descriptor and its shape/shift, even after its frame set
-/// ends or an idle shared view leaves its shard. SEQ covers later buffer
-/// changes and PUBLISHED covers mip exchanges after removal from the index.
-/// Never retain a Taken pointer or a readability decision here.
+/// Live pins a descriptor and its metadata. Its address can change
+/// after an ended frame set or idle shared view leaves the range index
+/// without advancing MOVED. On a SEQ-only change, revalidate each hit
+/// once against quick. Resolve unindexed answers again.
+/// MOVED, PUBLISHED and list/heap changes discard every answer. Never
+/// retain a Taken pointer or a readability decision here.
 struct StagedMemo {
     data: Box<StagedMemoData>,
     mru: [u64; STAGED_MEMO_SETS / 64],
+    // Entries before first_valid are dead. Entries between first_valid
+    // and epoch need a quick check. Wrap clears both ways in every set.
+    first_valid: u16,
     epoch: u16,
     scope: StagedScope,
     enabled: bool,
@@ -4385,6 +4402,7 @@ impl Default for StagedMemo {
                 details: [[[0; 5]; 2]; STAGED_MEMO_SETS],
             }),
             mru: [0; STAGED_MEMO_SETS / 64],
+            first_valid: 1,
             epoch: 1,
             scope: StagedScope::default(),
             enabled: *ON.get_or_init(|| opt_flag("LARP_STAGED_MEMO")),
@@ -4409,19 +4427,28 @@ impl StagedMemo {
     }
 
     #[inline]
-    fn sync(&mut self, scope: StagedScope) {
+    fn sync(&mut self, scope: StagedScope, isolate: bool) {
         if self.scope != scope {
+            let seq_only = isolate && scope == StagedScope { seq: scope.seq, ..self.scope };
             self.scope = scope;
-            self.invalidate();
+            self.advance(seq_only);
         }
     }
 
     #[inline]
     fn invalidate(&mut self) {
+        self.advance(false);
+    }
+
+    #[inline]
+    fn advance(&mut self, seq_only: bool) {
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             self.data.entries.fill([StagedMemoEntry::default(); 2]);
             self.epoch = 1;
+            self.first_valid = 1;
+        } else if !seq_only {
+            self.first_valid = self.epoch;
         }
     }
 
@@ -4431,7 +4458,7 @@ impl StagedMemo {
     #[inline]
     fn observe_move(&mut self, moved: u64) {
         if moved != self.scope.moved {
-            self.sync(StagedScope { moved, ..self.scope });
+            self.sync(StagedScope { moved, ..self.scope }, false);
         }
     }
 
@@ -4457,13 +4484,13 @@ impl StagedMemo {
         let ways = &mut self.data.entries[index];
         // Replace a changed carry for the same identity, never leave two
         // answers for it. Otherwise prefer an expired way, then the LRU.
-        let i = if ways[0].key == key && ways[0].epoch == self.epoch {
+        let i = if ways[0].key == key && ways[0].epoch >= self.first_valid {
             0
-        } else if ways[1].key == key && ways[1].epoch == self.epoch {
+        } else if ways[1].key == key && ways[1].epoch >= self.first_valid {
             1
-        } else if ways[0].epoch != self.epoch {
+        } else if ways[0].epoch < self.first_valid {
             0
-        } else if ways[1].epoch != self.epoch {
+        } else if ways[1].epoch < self.first_valid {
             1
         } else {
             lru
@@ -4507,19 +4534,23 @@ impl StagedMemo {
         let key = Self::key(record);
         let index = Self::index(key);
         let ways = &self.data.entries[index];
-        let i = usize::from(ways[0].key != key || ways[0].epoch != self.epoch);
+        let i = usize::from(ways[0].key != key || ways[0].epoch < self.first_valid);
         let e = ways[i];
         let c = record.carried;
         let rec_has_carried = (c[0] | c[1] | c[2] | c[3] | c[4]) != 0;
         let result = if key != 0
-            && e.epoch == self.epoch
+            && e.epoch >= self.first_valid
             && e.key == key
             && e.has_carried() == rec_has_carried
             && (!rec_has_carried || carried_eq(self.data.details[index][i], c))
             && shape.is_none_or(|expected| e.shape == expected)
             && let Some(n) = crate::descriptor::stage::numbered_in(base, slots, e.slot)
             && seen.named.test(n)
+            && (e.epoch == self.epoch || staged_slot_answers(record, e.slot))
         {
+            if e.epoch != self.epoch {
+                self.data.entries[index][i].epoch = self.epoch;
+            }
             let lasts = ready(seen, n, e.texture());
             self.set_mru(index, i);
             (lasts.is_some() || !read).then_some((e, lasts))
@@ -8426,7 +8457,7 @@ impl State {
                     moved: crate::descriptor::stage::moved(),
                     seq: stage_seq,
                     published: crate::descriptor::stage::published(),
-                }.for_memo(self.flags.carry_stream_isolate));
+                }, self.flags.carry_stream_isolate);
             }
             self.prepare_cbv_cache(refresh_key, indirect_epoch, buffer_seq);
             Some((refresh_key, indirect_epoch, stage_seq))
@@ -11975,7 +12006,7 @@ impl State {
         let published = stage::published();
         let objects_emptied = self.seen.objects_emptied;
         let scope = StagedScope { heap_key, list_id, live_serial, moved, seq, published };
-        if self.staged_memo.scope != scope.for_memo(self.flags.carry_stream_isolate)
+        if self.staged_memo.scope != scope
             || self.table_srv_cache_key != (list_id, refresh_epoch, seq, objects_emptied, moved)
             || self.placeholder_epoch != published
         {
@@ -13407,7 +13438,7 @@ impl State {
             seq: crate::descriptor::stage::seq(),
             published: crate::descriptor::stage::published(),
         };
-        self.staged_memo.sync(scope.for_memo(self.flags.carry_stream_isolate));
+        self.staged_memo.sync(scope, self.flags.carry_stream_isolate);
         let revision = (scope.seq, scope.published);
         let mut insert = None;
         let mut hit = false;
@@ -13521,16 +13552,8 @@ impl State {
                 next_bytes += usize::from(was_bytes);
                 // Carried: a staged view's slot or the null slot, bytes'
                 // place, the place of constants the card reads in place.
-                // MOVED covers staged slots. Inline heap offsets stand
-                // for the run. Retry nulls and private fallback descriptors
-                // on address changes even when other entries can carry.
-                let before = before.filter(|&old| !streaming_changed || match Own::of(old) {
-                    Own::None => staged_here.is_some_and(|(base, slots)| {
-                        crate::descriptor::stage::numbered_in(base, slots, built.words[k as usize]).is_some()
-                    }),
-                    Own::Place => true,
-                    _ => false,
-                });
+                let before = before.filter(|&old| !streaming_changed
+                    || carry_after_streaming(Own::of(old), record, built.words[k as usize], staged_here));
                 let carries = |old: u32| match Own::of(old) {
                     Own::None => true,
                     Own::Place => was_bytes || built.words[k as usize] & larp_shader::emit::CONSTANTS_IN_HEAP != 0,
@@ -16098,15 +16121,15 @@ fn depth_read_sticky() -> bool {
 
 /// HostList::uses counts transitions out of the shared shader/depth
 /// read class into a write. A layer-owned texture can also transition
-/// in own_back at segment end without advancing that count. Never let
-/// a ready bit or a cached Steady answer outlive that transition.
+/// in own_back at segment end without advancing that count. Only keep
+/// readiness across that transition if rest covers both shader stages.
 #[inline]
 fn steady_texture_read(
     side: &crate::descriptor::host::TextureSide, placed: bool, flags: u32, rest: Option<u32>, sticky: bool,
 ) -> bool {
     const DEPTH_STENCIL: u32 = 0x2;
     !placed && side.alias.is_none() && if sticky {
-        rest.is_none() && !side.cast && side.twin.is_none()
+        rest.is_none_or(|state| state & SHADER_READ == SHADER_READ) && !side.cast && side.twin.is_none()
     } else {
         flags & DEPTH_STENCIL == 0
     }
@@ -16310,7 +16333,6 @@ fn readable(
                     CAST_USE.with_borrow_mut(|c| c.read(*resource))
                 };
                 if !written_here {
-                    const SHADER_READ: u32 = 0x40 | 0x80;
                     list.uses(this, copy, SHADER_READ);
                 }
                 if steady_texture_read(side, placed.is_some(), copy.flags(), copy.rest(), depth_read_sticky()) {
@@ -17273,24 +17295,93 @@ mod tests {
 
     #[test]
     fn carry_and_memo_isolate_only_unrelated_streaming() {
+        use crate::descriptor::stage;
+        if stage::run_isolated("draw::tests::carry_and_memo_isolate_only_unrelated_streaming") {
+            return;
+        }
         let (mut built, mut seen, scope) = transient_fixture();
         built.revision = (scope.seq, scope.published);
-        let record = memo_record(42);
+        let words = stage::indexed_test_record(10);
+        let Some(DecodedRecord::Staged(record)) = crate::descriptor::record_from_words(words) else { panic!() };
         let streamed = StagedScope { seq: 7, ..scope };
+        assert!(carry_after_streaming(Own::None, words, 10, Some((10, 2))));
+        assert!(!carry_after_streaming(Own::None, words, 11, Some((10, 2))));
         for (next, isolate, expected) in [
             (scope, false, true), (streamed, false, false), (streamed, true, true),
             (StagedScope { moved: 9, ..streamed }, true, false),
             (StagedScope { published: 9, ..streamed }, true, false),
         ] {
             let mut memo = StagedMemo { enabled: true, ..Default::default() };
-            memo.sync(scope.for_memo(isolate));
-            memo.insert(&record, 10, true, 0, 0);
-            memo.sync(next.for_memo(isolate));
+            memo.sync(scope, isolate);
+            memo.insert(&record, 10, false, 0, 0);
+            memo.sync(next, isolate);
             assert_eq!(memo.repeat(&record, (10, 2), &mut seen, false, None, |_, _, _| None).is_some(), expected);
             assert_eq!(next.can_carry(&built, next.moved, isolate), expected);
         }
         assert!(!streamed.can_carry(&built, scope.moved + 1, true));
         assert_eq!(State::default().flags.carry_stream_isolate, opt_flag("LARP_CARRY_STREAM_ISOLATE"));
+    }
+
+    #[test]
+    fn ended_frame_range_change_rejects_both_carry_and_memo() {
+        use crate::descriptor::stage;
+        if stage::run_isolated("draw::tests::ended_frame_range_change_rejects_both_carry_and_memo") {
+            return;
+        }
+        let mut live = stage::Live::default();
+        let live_serial = live.begin();
+        let range = (0x20000, 0x20040);
+        let (set, words) = stage::framed_test_record(range);
+        let indexed = stage::indexed_test_record(10);
+        let decode = |words| match crate::descriptor::record_from_words(words) {
+            Some(DecodedRecord::Staged(r)) => r,
+            _ => panic!("expected staged record"),
+        };
+        let (framed, other) = (decode(words), decode(indexed));
+        let sample = || StagedScope {
+            heap_key: 1, list_id: 2, live_serial, moved: stage::moved(), seq: stage::seq(), published: stage::published(),
+        };
+        let before = sample();
+        let mut memo = StagedMemo { enabled: true, ..Default::default() };
+        memo.sync(before, true);
+        memo.insert(&framed, 11, false, 0, 0);
+        memo.insert(&other, 10, false, 0, 0);
+        let mut seen = Seen::default();
+        seen.named.set(0);
+        seen.named.set(1);
+        let mut hit = |memo: &mut StagedMemo, record| {
+            memo.repeat(record, (10, 2), &mut seen, false, None, |_, _, _| None).map(|(e, _)| e.slot)
+        };
+        assert_eq!(hit(&mut memo, &framed), Some(11));
+        drop(set);
+        assert!(sample() == before);
+        stage::changed(range.0, range.1);
+        let after = sample();
+        assert!(after == StagedScope { seq: before.seq + 1, ..before });
+        memo.sync(after, true);
+        // Revalidating one way must not bless a different pending hit.
+        assert_eq!(hit(&mut memo, &other), Some(10));
+        assert_eq!(hit(&mut memo, &framed), None);
+        assert!(!carry_after_streaming(Own::None, words, 11, Some((10, 2))));
+        assert!(carry_after_streaming(Own::None, indexed, 10, Some((10, 2))));
+        // A different valid slot in the same region is also a miss.
+        memo.insert(&other, 11, false, 0, 0);
+        stage::changed(range.0, range.1);
+        memo.sync(sample(), true);
+        assert_eq!(hit(&mut memo, &other), None);
+        // An ordinary invalidation must stay final through later SEQ changes.
+        memo.insert(&other, 10, false, 0, 0);
+        memo.invalidate();
+        stage::changed(range.0, range.1);
+        memo.sync(sample(), true);
+        assert_eq!(hit(&mut memo, &other), None);
+        memo.epoch = u16::MAX;
+        memo.insert(&other, 10, false, 0, 0);
+        stage::changed(range.0, range.1);
+        memo.sync(sample(), true);
+        assert_eq!((memo.epoch, memo.first_valid), (1, 1));
+        assert_eq!(hit(&mut memo, &other), None);
+        live.end();
     }
 
     #[test]
@@ -17316,13 +17407,13 @@ mod tests {
             StagedScope { seq: 7, ..scope },
             StagedScope { published: 7, ..scope },
         ] {
-            memo.sync(scope);
+            memo.sync(scope, false);
             memo.insert(&memo_record(key), 12, false, 11, 12);
-            memo.sync(scope);
+            memo.sync(scope, false);
             assert_eq!(hit(&mut memo, key, (10, 3)), Some((12, 11, 12)));
             assert_eq!(hit(&mut memo, key, (10, 2)), None);
             assert_eq!(hit(&mut memo, key, (13, 3)), None);
-            memo.sync(changed);
+            memo.sync(changed, false);
             assert_eq!(hit(&mut memo, key, (10, 3)), None);
             assert_eq!(memo.data.entries[StagedMemo::index(key)][0].key, key);
         }
@@ -17760,8 +17851,11 @@ mod tests {
     fn segment_rest_and_special_reads_cannot_leave_texture_readiness() {
         let mut side = crate::descriptor::host::TextureSide::default();
         for flags in [0, 2] {
-            for rest in [0, DEPTH_WRITE, DEPTH_READ, 0x40 | 0x80] {
+            for rest in [0, DEPTH_WRITE, DEPTH_READ, 0x40, 0x80, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32] {
                 assert!(!steady_texture_read(&side, false, flags, Some(rest), true));
+            }
+            for rest in [SHADER_READ, SHADER_READ | D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32] {
+                assert!(steady_texture_read(&side, false, flags, Some(rest), true));
             }
             assert!(!steady_texture_read(&side, true, flags, None, true));
             side.cast = true;
