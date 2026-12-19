@@ -131,12 +131,14 @@ void main(uint3 id : SV_DispatchThreadID) {
         hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
     }
     if ((flags & 2u) != 0u) {
-        float3 c = color_in[id.xy].rgb;
-        float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
-        float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
-        float bias = saturate((luma - 4.0) / 12.0) * 0.85;
+        float bias;
         if ((flags & 4u) != 0u) {
-            bias = max(bias, saturate(reactive_in[id.xy]));
+            bias = saturate(reactive_in[id.xy]);
+        } else {
+            float3 c = color_in[id.xy].rgb;
+            float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
+            float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
+            bias = saturate((luma - 4.0) / 12.0) * 0.85;
         }
         if ((flags & 8u) != 0u) {
             bias = max(bias, saturate(transparency_in[id.xy]));
@@ -726,9 +728,18 @@ mod tests {
             assert_eq!(constants([1280, 720], None, false, true, masks)[15], flags);
             assert_eq!(constants([1280, 720], None, true, false, masks)[15], 1);
         }
-        assert!(block_after("if ((flags & 4u) != 0u) {").contains("reactive_in[id.xy]"));
-        assert!(block_after("if ((flags & 8u) != 0u) {").contains("transparency_in[id.xy]"));
         assert!(SOURCE.contains("specular = x2 * (2.0 - specular);"));
+    }
+
+    #[test]
+    fn mask_combine_uses_luminance_only_without_a_title_mask() {
+        let title = block_after("if ((flags & 4u) != 0u) {");
+        assert_eq!(title.trim(), "bias = saturate(reactive_in[id.xy]);");
+        let fallback = block_after("} else {");
+        assert!(fallback.contains("color_in[id.xy]"));
+        assert!(fallback.contains("bias = saturate((luma - 4.0) / 12.0) * 0.85;"));
+        let glass = block_after("if ((flags & 8u) != 0u) {");
+        assert_eq!(glass.trim(), "bias = max(bias, saturate(transparency_in[id.xy]));");
     }
 
     #[test]

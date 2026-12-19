@@ -90,6 +90,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RT_TRANSIENT_POOL",
     "LARP_RT_COMPACT_SEGREGATE",
     "LARP_GUARD_RT_DISPATCH",
+    "LARP_RT_FULL_TLAS",
     "LARP_RT_SCOPED_BARRIERS",
     "LARP_RT_PREBUILD_MEMO",
     "LARP_INDIRECT_ADAPTIVE_SPLIT",
@@ -1185,7 +1186,7 @@ mod tests {
     fn rt_memory_settings_preserve_blob_and_manifest_identity() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for key in ["LARP_RT_COMPACT_PREBUILT", "LARP_RT_COMPACT_MOST", "LARP_RT_SLAB_HEAPS"] {
+        for key in ["LARP_RT_COMPACT_PREBUILT", "LARP_RT_COMPACT_MOST", "LARP_RT_SLAB_HEAPS", "LARP_RT_FULL_TLAS"] {
             assert!(!affects_blobs(OsStr::new(key)));
             for value in ["0", "1", "256"] {
                 let mut changed = base.clone();

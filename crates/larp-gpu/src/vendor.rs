@@ -247,7 +247,11 @@ impl HostPolicy {
             limit_pager_budget: nvidia_wine,
             drop_unbuilt_rt: drop_unbuilt_for(amd, setting("LARP_DROP_UNBUILT_RT").as_deref()),
             keep_blas_compaction: amd,
-            full_tlas_builds: amd,
+            full_tlas_builds: match setting("LARP_RT_FULL_TLAS").as_deref().map(str::trim) {
+                Some("0") => false,
+                Some("1") => true,
+                _ => amd,
+            },
             // Prebuilt copies have caused device loss on RX 9000 and RTX 50
             // cards (#4149, #4322). Keep explicit opt-ins for diagnostics.
             compact_prebuilt_rt: match setting("LARP_RT_COMPACT_PREBUILT").as_deref().map(str::trim) {
@@ -764,6 +768,22 @@ mod tests {
             for wine in [false, true] {
                 let p = defaults(pci, 0, wine);
                 assert_eq!(p.journal_startup_psos, pci == AMD && wine);
+            }
+        }
+    }
+
+    #[test]
+    fn full_tlas_builds_default_to_radeon_and_allow_explicit_overrides() {
+        for (pci, id, default) in [(AMD, 0x73df, true), (AMD, 0x7550, true), (NVIDIA, 0x2684, false)] {
+            for wine in [false, true] {
+                assert_eq!(defaults(pci, id, wine).full_tlas_builds, default);
+                for (value, expected) in [(" 0 ", false), ("1", true), ("auto", default)] {
+                    let p = HostPolicy::detect(Vendor::from(pci), id, "", wine, || None, |key| {
+                        (key == "LARP_RT_FULL_TLAS").then(|| value.to_owned()).ok_or(VarError::NotPresent)
+                    });
+                    assert_eq!(p.full_tlas_builds, expected);
+                    assert_eq!(p.keep_blas_compaction, default);
+                }
             }
         }
     }

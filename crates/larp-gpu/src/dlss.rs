@@ -1610,11 +1610,9 @@ enum SrBackoff {
     Armed,
     /// Released at `at`; a return within 15 s holds SR for `hold`.
     Released { at: Instant, hold: Duration },
-    /// SR came back soon after a release: kept resident until `until`, then
-    /// released again when room is short. A hold never lasts the session:
-    /// a one-frame fallback early on pinned SR (650-820 MB) beside RR for
-    /// the rest of the run, past the card's budget.
-    Held { until: Instant, hold: Duration },
+    /// A quick fallback recreated SR at `since`. Keep it for a bounded
+    /// interval before releasing it again when room is short.
+    Held { since: Instant, hold: Duration },
 }
 
 /// The first hold after a quick return; each further quick return doubles
@@ -1630,7 +1628,7 @@ impl SrBackoff {
     fn created(&mut self, started: Instant) {
         if let Self::Released { at, hold } = *self && let Some(elapsed) = started.checked_duration_since(at) {
             if elapsed < Self::RECREATE_WINDOW {
-                *self = Self::Held { until: started + hold, hold };
+                *self = Self::Held { since: started, hold };
                 tracing::info!(
                     hold_s = hold.as_secs(),
                     "DLSS: SR needed again soon after release, keeping it resident for {} s",
@@ -1642,13 +1640,18 @@ impl SrBackoff {
         }
     }
 
-    /// Severe streaming pressure may end a hold early. The ordinary RR
-    /// grace period and headroom check still apply before detaching SR.
+    /// Severe pressure may shorten a hold, but detaching SR inside the
+    /// recreation window would let brief fades repeatedly recreate it.
     fn next_hold(&self, now: Instant, pressure: u32) -> Option<Duration> {
         match *self {
-            Self::Held { .. } if pressure >= crate::cardmem::MOST_PRESSURE => Some(SR_HOLD_LEAST),
-            Self::Held { until, .. } if now < until => None,
-            Self::Held { hold, .. } => Some((hold * 2).min(SR_HOLD_MOST)),
+            Self::Held { since, hold } => {
+                let elapsed = now.saturating_duration_since(since);
+                if pressure >= crate::cardmem::MOST_PRESSURE {
+                    (elapsed >= Self::RECREATE_WINDOW).then_some(SR_HOLD_LEAST)
+                } else {
+                    (elapsed >= hold).then_some((hold * 2).min(SR_HOLD_MOST))
+                }
+            }
             Self::Released { hold, .. } => Some(hold),
             Self::Armed => Some(SR_HOLD_LEAST),
         }
@@ -1899,6 +1902,18 @@ fn rr_mask_format(
         DXGI_FORMAT_R16_UNORM | DXGI_FORMAT_R16_FLOAT | DXGI_FORMAT_R32_FLOAT => Some(desc.Format),
         _ => None,
     }
+}
+
+/// Only substitute the converted mask when glass adds a readable input
+/// and the conversion can preserve any existing title mask. Otherwise
+/// NGX receives the original title resource, even for an unsupported SRV.
+fn rr_mask_pair<T, U>(reactive: Option<T>, glass: Option<T>, view: impl Fn(T) -> Option<U>) -> Option<[Option<U>; 2]> {
+    let glass = view(glass?)?;
+    let title = match reactive {
+        Some(texture) => Some(view(texture)?),
+        None => None,
+    };
+    Some([title, Some(glass)])
 }
 
 pub(crate) type RrMasks = [Option<(ID3D12Resource, DXGI_FORMAT)>; 2];
@@ -2181,14 +2196,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             |from, to| crate::barriers::title_transition(list, transparency as usize, u32::MAX, from, to),
             || resolved_input(list, transparency, glass_alias),
         );
-        let masks = [title_reactive.filter(|_| combine), glass].map(|input| {
-            let texture = input?;
+        let masks = rr_mask_pair(title_reactive, glass, |texture| {
             // SAFETY: the dispatch owns its title resources throughout recording.
             let format = rr_mask_format(&unsafe { texture.GetDesc() }, render)?;
             Some((texture.clone(), format))
         });
-        let combining = masks.iter().any(Option::is_some);
-        let guides = with_rr_masks(masks, || crate::rr::gather(list, render, ctx.flags, color_res.as_ref()));
+        let combining = masks.is_some();
+        let guides = with_rr_masks(masks.unwrap_or_default(), || {
+            crate::rr::gather(list, render, ctx.flags, color_res.as_ref())
+        });
         // Only the conversion reads the transparency texture. SR retains
         // the original reactive input even if RR creation or evaluation fails.
         drop(restore_glass);
@@ -2511,6 +2527,29 @@ mod tests {
         ] {
             assert_eq!(view(d), None);
         }
+    }
+
+    #[test]
+    fn rr_mask_pair_never_replaces_an_unreadable_title_mask_with_glass() {
+        use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+        let view = |format| {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 1280, Height: 720, DepthOrArraySize: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Format: format,
+                ..Default::default()
+            };
+            super::rr_mask_format(&desc, [1280, 720])
+        };
+        let title = Some(DXGI_FORMAT_R16_FLOAT);
+        let glass = Some(DXGI_FORMAT_R8_UNORM);
+        let invalid = Some(DXGI_FORMAT_R8_UINT);
+        assert_eq!(super::rr_mask_pair(invalid, glass, view), None);
+        assert_eq!(super::rr_mask_pair(title, invalid, view), None);
+        assert_eq!(super::rr_mask_pair(title, None, view), None);
+        assert_eq!(super::rr_mask_pair(title, glass, view), Some([title, glass]));
+        assert_eq!(super::rr_mask_pair(None, glass, view), Some([None, glass]));
     }
 
     #[test]
@@ -2867,11 +2906,17 @@ mod tests {
     }
 
     #[test]
-    fn severe_pressure_can_end_a_hold_and_resets_its_backoff() {
-        let now = Instant::now();
-        let held = SrBackoff::Held { until: now + SR_HOLD_MOST, hold: SR_HOLD_MOST };
-        assert_eq!(held.next_hold(now, crate::cardmem::MOST_PRESSURE - 1), None);
-        assert_eq!(held.next_hold(now, crate::cardmem::MOST_PRESSURE), Some(super::SR_HOLD_LEAST));
+    fn severe_pressure_keeps_recreated_sr_for_at_least_the_recreation_window() {
+        let released = Instant::now();
+        let made = released + Duration::from_secs(1);
+        let mut backoff = SrBackoff::Released { at: released, hold: SR_HOLD_MOST };
+        backoff.created(made);
+        let pressure = crate::cardmem::MOST_PRESSURE;
+        let earliest = made + SrBackoff::RECREATE_WINDOW;
+        assert_eq!(backoff.next_hold(made + Duration::from_secs(3), pressure), None);
+        assert_eq!(backoff.next_hold(earliest - Duration::from_millis(1), pressure), None);
+        assert_eq!(backoff.next_hold(earliest, pressure - 1), None);
+        assert_eq!(backoff.next_hold(earliest, pressure), Some(super::SR_HOLD_LEAST));
     }
 
     #[test]
@@ -2906,7 +2951,7 @@ mod tests {
             super::should_prewarm_sr(11 * gb, used, start + Duration::from_millis(ms), &Mutex::new(state))
         };
         assert!(allowed(SrBackoff::Armed, 0, 9 * gb));
-        assert!(allowed(SrBackoff::Held { until: start, hold: super::SR_HOLD_LEAST }, 0, 9 * gb));
+        assert!(allowed(SrBackoff::Held { since: start, hold: super::SR_HOLD_LEAST }, 0, 9 * gb));
         assert!(!allowed(SrBackoff::Released { at: start, hold: super::SR_HOLD_LEAST }, 14_999, 9 * gb));
         assert!(allowed(SrBackoff::Released { at: start, hold: super::SR_HOLD_LEAST }, 15_000, 9 * gb));
         assert!(!allowed(SrBackoff::Released { at: start, hold: super::SR_HOLD_LEAST }, 15_000, 9 * gb + 1));
@@ -2929,7 +2974,7 @@ mod tests {
 
     #[test]
     fn sr_explicit_overrides_bypass_the_budget_and_grace_period() {
-        let backoff = Mutex::new(SrBackoff::Held { until: Instant::now() + SR_HOLD_MOST, hold: SR_HOLD_MOST });
+        let backoff = Mutex::new(SrBackoff::Held { since: Instant::now(), hold: SR_HOLD_MOST });
         for (value, keep) in [
             ("1", true), (" true ", true), ("ON", true), ("Yes", true),
             ("0", false), ("False", false), ("off", false), (" no ", false),
