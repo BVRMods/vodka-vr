@@ -1109,12 +1109,27 @@ mod prelude_upload_tests {
         let (default, default_heap) = host.uav_buffer_in_heap(Pool::FedHeap, 3 * LINE).unwrap();
         assert_eq!(heap_type(&default), Some(D3D12_HEAP_TYPE_DEFAULT));
         let mut heaps = vec![(default, default_heap, None)];
-        if let Some((mapped, heap, data)) = host.uav_buffer_in_mapped_heap(Pool::FedHeap, 3 * LINE) {
-            assert_eq!(heap_type(&mapped), Some(D3D12_HEAP_TYPE_GPU_UPLOAD));
-            heaps.push((mapped, heap, Some(data)));
-        } else {
-            println!("no card memory the CPU maps here: the default heap alone");
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        // SAFETY: a plain query into a struct of its size.
+        let asked = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS16,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        };
+        match asked {
+            Ok(()) if options.GPUUploadHeapSupported.as_bool() => {
+                let (mapped, heap, data) = host
+                    .uav_buffer_in_mapped_heap(Pool::FedHeap, 3 * LINE)
+                    .expect("the adapter reports GPU upload heaps (OPTIONS16), but the fed heap's could not be made");
+                assert_eq!(heap_type(&mapped), Some(D3D12_HEAP_TYPE_GPU_UPLOAD));
+                heaps.push((mapped, heap, Some(data)));
+            }
+            Ok(()) => println!("UNSUPPORTED: the adapter reports no GPU upload heaps; the default heap alone is tested"),
+            Err(e) => println!("UNSUPPORTED: the runtime knows no OPTIONS16 ({e}); the default heap alone is tested"),
         }
+        println!("memories tested: {}", heaps.len());
         let (src, data) = host.upload_buffer(Pool::Upload, LINE).unwrap();
         let readback = host.read_back_buffer(Pool::ReadBack, 3 * LEN).unwrap();
         for (round, (dst, heap, mapped)) in heaps.iter().cycle().take(6).enumerate() {

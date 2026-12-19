@@ -46,14 +46,19 @@
 //! older releases the runtime has none, and the heap is fed through the copy
 //! queue whatever the switch says).
 //!
-//! Announcements go through the shards ([`Marks::place`]), cut at the
-//! stripes' bounds. No lock is shared by announcements of different stripes
-//! but their shard's, and that only where one is queued:
-//! - A stripe's `order` lock is held from the decision until the bytes are in
-//!   the card buffer and drained, or until the queued copy is marked and
-//!   numbered. So of two announcements of the same bytes the second one reads
-//!   title memory after the first has landed or been queued, and the card ends
-//!   with the newer bytes whichever way each one went.
+//! Announcements go through the shards ([`Marks::place`]). No lock is shared
+//! by announcements of different stripes but their shard's, and that only
+//! where one is queued:
+//! - A range is decided once, whole: in place only where every stripe of it
+//!   may be written, else as one copy. Decided stripe by stripe, a record over
+//!   a stripe's bound could reach submission `n` in one half and `n + 1` in
+//!   the other.
+//! - The `order` locks of the range's stripes, taken from the lowest up, are
+//!   held from the decision until the bytes are in the card buffer and
+//!   drained, or until the queued copy is marked and numbered. So of two
+//!   announcements of the same bytes the second one reads title memory after
+//!   the first has landed or been queued, and the card ends with the newer
+//!   bytes whichever way each one went.
 //! - A writer enters the epoch on its shard's own counter ([`Lane`]), checks
 //!   that the epoch did not move meanwhile, and only then reads the cut. A cut
 //!   moves the number first and the epoch next, and waits for the counters of
@@ -64,8 +69,8 @@
 //!   its stripes with the shards let go again, and leaves alone a mark that
 //!   names a later take.
 //!
-//! The lock order is a stripe, then a shard. A take holds the shards and never
-//! asks for a stripe.
+//! The lock order is the stripes from the lowest up, then a shard. A take
+//! holds the shards and never asks for a stripe.
 //!
 //! `LARP_HEAP_DIRECT_SHARDED=0` (also `LARP_OPT_FEED_UNLOCKED=0`, and the
 //! check of diagnostics builds) puts every decision back under the feed's
@@ -79,7 +84,7 @@ use std::sync::atomic::{
     AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release,
     Ordering::SeqCst,
 };
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 /// Bytes of a stripe: the heap's title range is cut into stripes of this
 /// size from address 0.
@@ -106,7 +111,7 @@ fn requested(value: Option<&str>) -> bool {
     })
 }
 
-/// Whether writes in place are decided stripe by stripe on the shards' path:
+/// Whether writes in place are decided on the shards' path:
 /// on unless `LARP_HEAP_DIRECT_SHARDED=0`. Read once.
 pub(super) fn sharded() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -155,7 +160,7 @@ enum Verdict {
 /// One stripe: its marks, and the order of what is decided for it.
 #[repr(align(64))]
 pub(super) struct Stripe {
-    /// Held by [`Marks::place`] over one announcement's part of the stripe.
+    /// Held by [`Marks::place`] for each range that lies in the stripe.
     order: Mutex<()>,
     copy: AtomicU64,
     direct: AtomicU64,
@@ -184,6 +189,14 @@ impl Stripe {
     fn sent(&self, number: u64, taken: usize) {
         let _ = self.copy.fetch_update(AcqRel, Acquire, |mark| {
             (mark & PENDING != 0 && mark <= pending(taken)).then_some(number)
+        });
+    }
+
+    /// Take `taken` carried a copy into the stripe that had no upload memory
+    /// and never runs: its mark waits on, for the next take that has one.
+    fn lost(&self, taken: usize) {
+        let _ = self.copy.fetch_update(AcqRel, Acquire, |mark| {
+            (mark & PENDING != 0 && mark <= pending(taken)).then_some(pending(taken + 1))
         });
     }
 }
@@ -250,11 +263,6 @@ struct Marks {
     /// Moved on by each cut ([`Marks::cut`]).
     epoch: AtomicU64,
     lanes: [Lane; super::SHARDS_MADE],
-}
-
-/// The first offset past the stripe that holds offset `at`.
-pub(super) fn stripe_end(at: usize) -> usize {
-    (at / SPAN + 1) * SPAN
 }
 
 /// The widest gap between two queued writes that a copy may bridge with
@@ -329,39 +337,54 @@ impl Marks {
         }
     }
 
-    /// Puts heap offsets `[from, to)`, which lie in one stripe, on the card:
-    /// `write` takes title memory into the mapping it is given, or, where a
-    /// write in place is not safe now, `queue` queues a copy and marks the
-    /// stripe ([`Stripe::queued`]); its result is returned. Either runs
-    /// under the stripe's lock and must not announce anything itself.
+    /// The copies of `[at, at + len)` of `ranges` that take `taken` carried
+    /// had no upload memory ([`Stripe::lost`]). Ahead of [`Marks::sent`].
+    fn lost(&self, ranges: &[(u64, u64)], taken: usize) {
+        for &(at, len) in ranges {
+            for stripe in self.stripes(at as usize, (at + len) as usize) {
+                stripe.lost(taken);
+            }
+        }
+    }
+
+    /// Puts heap offsets `[from, to)` on the card, all of it one way: `write`
+    /// takes title memory into the mapping it is given, or, where a write in
+    /// place is not safe now in every stripe of the range, `queue` queues one
+    /// copy of it all and marks the stripes it is given ([`Stripe::queued`]).
+    /// Either runs under the locks of those stripes and must not announce
+    /// anything itself; its result is returned.
     fn place<R>(
         &self,
         lane: usize,
         clock: &Clock,
         finished: impl FnOnce() -> u64,
         (from, to): (usize, usize),
-        write: impl FnOnce(*mut u8),
-        queue: impl FnOnce(&Stripe) -> R,
-    ) -> Option<R> {
-        debug_assert!(from < to && to <= stripe_end(from));
-        let stripe = &self.stripes[from / SPAN];
+        write: impl FnOnce(*mut u8) -> R,
+        queue: impl FnOnce(&[Stripe]) -> R,
+    ) -> R {
+        debug_assert!(from < to && to <= self.stripes.len() * SPAN);
+        let stripes = self.stripes(from, to);
         let lane = &self.lanes[lane];
-        let _order = stripe.order.lock().unwrap_or_else(|e| e.into_inner());
-        // Entered behind the stripe's lock, so a cut waits for copies under
+        // From the lowest up, as every other range does: no deadlock.
+        let _order: smallvec::SmallVec<[MutexGuard<'_, ()>; 4]> =
+            stripes.iter().map(|stripe| stripe.order.lock().unwrap_or_else(|e| e.into_inner())).collect();
+        // Entered behind the stripes' locks, so a cut waits for copies under
         // way and not for those that still wait for their turn.
         let writing = lane.enter(&self.epoch);
         let cut = clock.cut.load(Acquire);
         // P0: between a cut and its execute, as in [`may`].
-        let verdict =
-            if clock.executed.load(Acquire) != cut { Verdict::InFlight } else { stripe.check(finished(), cut) };
+        let verdict = if clock.executed.load(Acquire) != cut {
+            Verdict::InFlight
+        } else {
+            self.check(from, to, finished(), cut)
+        };
         lane.count(verdict, to - from);
         if verdict == Verdict::InPlace {
-            stripe.direct.fetch_max(cut + 1, AcqRel);
-            write((self.map + from) as *mut u8);
-            return None;
+            self.wrote(from, to, cut);
+            return write((self.map + from) as *mut u8);
         }
         drop(writing);
-        Some(queue(stripe))
+        queue(stripes)
     }
 
     /// Ends the epoch, behind the new number of [`Clock::cut`]: the parity
@@ -432,9 +455,9 @@ pub(super) fn start(heap_len: usize, map: usize, filled: bool) {
 pub(super) fn place<R>(
     lane: usize,
     range: (usize, usize),
-    write: impl FnOnce(*mut u8),
-    queue: impl FnOnce(&Stripe) -> R,
-) -> Option<R> {
+    write: impl FnOnce(*mut u8) -> R,
+    queue: impl FnOnce(&[Stripe]) -> R,
+) -> R {
     let marks = MARKS.get().expect("the heap is written in place");
     marks.place(lane, &CLOCK, crate::host::finished, range, write, queue)
 }
@@ -503,9 +526,11 @@ pub(super) fn queued(from: usize, to: usize) {
 }
 
 /// Submission `number`'s take `taken` of the queued copies (heap-relative
-/// offsets). Under the feed's lock.
-pub(super) fn sent(ranges: impl Iterator<Item = (u64, u64)>, number: u64, taken: usize) {
+/// offsets): `ranges` have upload memory and go with it, `lost` had none. No
+/// lock needed: a copy queued behind the take has a later take's mark.
+pub(super) fn sent(ranges: impl Iterator<Item = (u64, u64)>, lost: &[(u64, u64)], number: u64, taken: usize) {
     if let Some(m) = MARKS.get() {
+        m.lost(lost, taken);
         m.sent(ranges, number, taken);
     }
 }
@@ -823,7 +848,7 @@ mod sharded_tests {
     use std::time::Duration;
 
     use super::super::{Event, Shard, wait_for_writers};
-    use super::{Clock, Marks, PENDING, SPAN, Verdict, pending, sharded_setting, stripe_end};
+    use super::{Clock, Marks, PENDING, SPAN, Stripe, Verdict, pending, sharded_setting};
 
     #[test]
     fn sharded_is_on_unless_switched_off() {
@@ -894,7 +919,11 @@ mod sharded_tests {
         let long = Duration::from_secs(20);
         let place = |lane, stripe: usize, write: &dyn Fn()| {
             let at = stripe * SPAN;
-            marks.place(lane, &clock, || 0, (at, at + 8), |_| write(), |_| ())
+            let write = |_| {
+                write();
+                None
+            };
+            marks.place(lane, &clock, || 0, (at, at + 8), write, |_| Some(()))
         };
         std::thread::scope(|s| {
             let (entered, inside) = mpsc::channel();
@@ -945,11 +974,223 @@ mod sharded_tests {
         });
     }
 
+    /// A range over a stripe's bound with one stripe free and the other not
+    /// goes one way, whole, whichever of them is busy and why: no submission
+    /// sees half of it.
+    #[test]
+    fn a_range_over_mixed_stripes_goes_up_whole_or_not_at_all() {
+        #[derive(Debug, PartialEq)]
+        enum Way {
+            InPlace(usize),
+            Queued(usize),
+        }
+        const CUT: u64 = 7;
+        let (from, to) = (SPAN - 8, 2 * SPAN + 8);
+        let clock = Clock { cut: &AtomicU64::new(CUT), executed: &AtomicU64::new(CUT) };
+        for busy in 0..3 {
+            for behind_copy in [true, false] {
+                let marks = idle(4, 0x1000);
+                let word = |s: usize| {
+                    [&marks.stripes[s].copy, &marks.stripes[s].direct].map(|mark| mark.load(Ordering::Relaxed))
+                };
+                let at = busy * SPAN + 16;
+                if behind_copy {
+                    marks.queued(at, at + 8, 3);
+                    marks.sent([(at as u64, 8)].into_iter(), CUT, 3);
+                } else {
+                    marks.wrote(at, at + 8, CUT - 1);
+                }
+                let before: [[u64; 2]; 4] = std::array::from_fn(word);
+                let place = |finished: u64| {
+                    let queue = |stripes: &[Stripe]| {
+                        assert!(stripes.iter().all(|stripe| stripe.order.try_lock().is_err()), "all of them are held");
+                        stripes.iter().for_each(|stripe| stripe.queued(4));
+                        Way::Queued(stripes.len())
+                    };
+                    marks.place(0, &clock, || finished, (from, to), |dst| Way::InPlace(dst as usize), queue)
+                };
+                // Submission 7 is in flight: one copy, and nothing in place.
+                assert_eq!(place(CUT - 1), Way::Queued(3), "stripe {busy} is busy");
+                for s in 0..3 {
+                    assert_eq!(word(s), [pending(4), before[s][1]], "stripe {s}, stripe {busy} is busy");
+                }
+                assert_eq!(word(3), before[3]);
+                // Its copy waits for a take: still one way. Then all in place.
+                assert_eq!(place(CUT), Way::Queued(3));
+                marks.sent([(from as u64, (to - from) as u64)].into_iter(), CUT, 4);
+                assert_eq!(place(CUT), Way::InPlace(0x1000 + from));
+                for s in 0..3 {
+                    assert_eq!(word(s), [CUT, CUT + 1]);
+                }
+            }
+        }
+    }
+
+    /// Ranges over the same stripes, from either side, take the stripes' locks
+    /// in one order.
+    #[test]
+    fn ranges_of_many_stripes_never_deadlock() {
+        let marks = idle(6, 0);
+        let clock = Clock { cut: &AtomicU64::new(0), executed: &AtomicU64::new(0) };
+        let inside: [AtomicUsize; 6] = Default::default();
+        let (done, all) = mpsc::channel();
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let (marks, clock, inside, done) = (&marks, &clock, &inside, done.clone());
+                s.spawn(move || {
+                    let mut x = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(t as u64 + 1);
+                    for _ in 0..4_000 {
+                        let first = next(&mut x) % 6;
+                        let last = first + next(&mut x) % (6 - first);
+                        let write = |_| {
+                            for count in &inside[first..=last] {
+                                assert_eq!(count.fetch_add(1, Ordering::Relaxed), 0, "two writers in a stripe");
+                            }
+                            for count in &inside[first..=last] {
+                                count.fetch_sub(1, Ordering::Relaxed);
+                            }
+                        };
+                        let range = (first * SPAN + 8, last * SPAN + 16);
+                        marks.place(t, clock, || 0, range, write, |_| panic!("no stripe is busy"));
+                    }
+                    done.send(()).unwrap();
+                });
+            }
+            for _ in 0..THREADS {
+                if all.recv_timeout(Duration::from_secs(60)).is_err() {
+                    eprintln!("the writers are stuck");
+                    std::process::abort();
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_copy_without_upload_memory_leaves_its_stripes_pending() {
+        let marks = idle(3, 0);
+        let copy = |s: usize| marks.stripes[s].copy.load(Ordering::Relaxed);
+        // Take 5 carried copies into every stripe. Those into stripe 1, and
+        // one of the two into stripe 2, had no upload memory.
+        marks.queued(0, 3 * SPAN, 5);
+        marks.lost(&[(SPAN as u64 + 8, 64), (2 * SPAN as u64, 8)], 5);
+        marks.sent([(0, 64), (2 * SPAN as u64 + 64, 8)].into_iter(), 9, 5);
+        assert_eq!([0, 1, 2].map(copy), [9, pending(6), pending(6)]);
+        assert_eq!(marks.check(0, 8, 9, 9), Verdict::InPlace);
+        assert_eq!(marks.check(SPAN, SPAN + 8, 9, 9), Verdict::CopyPending);
+        // The next copy into it that goes up clears the mark.
+        marks.sent([(SPAN as u64, 8)].into_iter(), 10, 6);
+        assert_eq!(copy(1), 10);
+        // A copy queued behind the take keeps its own mark.
+        marks.queued(0, 8, 8);
+        marks.lost(&[(0, 8)], 6);
+        assert_eq!(copy(0), pending(8));
+    }
+
+    /// A frame flip hands the card a range while an announcement of it makes
+    /// its upload memory, waits for a stripe, or waits for its shard: over the
+    /// real ranges, marks and upload memory.
+    #[test]
+    #[ignore = "requires a D3D12 host for upload memory, and the process to itself"]
+    fn a_flip_under_an_announcement_keeps_it_off_the_cards_range() {
+        use super::super::{SMALL_MAX, cards_own, shards, stage_pieces, written_in_place};
+        use super::{MARKS, cut_locked, executed, start};
+        const HEAP: usize = 8 * 64 * 1024;
+        const OWN: (usize, usize) = (3 * 64 * 1024 + 512, 5 * 64 * 1024);
+        static START: AtomicUsize = AtomicUsize::new(0);
+        static FLIPS: AtomicUsize = AtomicUsize::new(0);
+        fn flip(_: bool, _: u64) {
+            let start = START.load(Ordering::Relaxed);
+            cards_own(&[(start + OWN.0, start + OWN.1)]);
+            // What held the stripes is executed: the next try goes in place.
+            executed(1);
+            FLIPS.fetch_add(1, Ordering::Relaxed);
+        }
+        let shard = || Shard { staging: crate::staging::Staging::new("upload memory of a test", flip), ..Shard::new() };
+        let (title, card) = (vec![0x5au8; HEAP], vec![0u8; HEAP]);
+        let base = title.as_ptr() as usize;
+        START.store(base, Ordering::Relaxed);
+        // Behind a cut and ahead of its execute, so queued at first.
+        cut_locked(1);
+        start(HEAP, card.as_ptr() as usize, true);
+        let range = (base + 16, base + HEAP - 16);
+        let mine = Mutex::new(shard());
+        assert_eq!(written_in_place(&mine, 0, base, range, Event::WriteBack, SMALL_MAX), OWN.1 - OWN.0);
+        assert_eq!(FLIPS.load(Ordering::Relaxed), 1);
+        assert!(mine.lock().unwrap().queued.is_empty());
+        for (i, &byte) in card.iter().enumerate() {
+            let kept = (16..HEAP - 16).contains(&i) && !(OWN.0..OWN.1).contains(&i);
+            // SAFETY: a byte of `card`, written through its address above.
+            let byte = unsafe { std::ptr::read_volatile(&byte) };
+            assert_eq!(byte, if kept { 0x5a } else { 0 }, "byte {i}");
+        }
+        // In place, the flip made while the writer waits for its stripe.
+        const SMALL: (usize, usize) = (4096, 8192);
+        const SMALL_OWN: (usize, usize) = (5000, 6000);
+        let announce = || {
+            let range = (base + SMALL.0, base + SMALL.1);
+            assert_eq!(written_in_place(&mine, 0, base, range, Event::WriteBack, SMALL_MAX), SMALL_OWN.1 - SMALL_OWN.0);
+        };
+        let flip_small = || cards_own(&[(base + SMALL_OWN.0, base + SMALL_OWN.1)]);
+        let at = |i: usize| (card.as_ptr() as usize + i) as *mut u8;
+        // SAFETY: bytes of `card`, which nobody writes now.
+        unsafe { std::ptr::write_bytes(at(SMALL.0), 0, SMALL.1 - SMALL.0) };
+        cards_own(&[]);
+        let stripe = &MARKS.get().unwrap().stripes[0];
+        std::thread::scope(|s| {
+            let held = stripe.order.lock().unwrap();
+            s.spawn(announce);
+            std::thread::sleep(Duration::from_millis(50));
+            flip_small();
+            drop(held);
+        });
+        for i in SMALL.0..SMALL.1 {
+            // SAFETY: a byte of `card`, whose writer has returned.
+            let byte = unsafe { std::ptr::read_volatile(at(i)) };
+            assert_eq!(byte, if (SMALL_OWN.0..SMALL_OWN.1).contains(&i) { 0 } else { 0x5a }, "byte {i}");
+        }
+        // Queued, the flip made while the writer waits for its shard.
+        cut_locked(2);
+        cards_own(&[]);
+        std::thread::scope(|s| {
+            let held = mine.lock().unwrap();
+            s.spawn(announce);
+            while stripe.order.try_lock().is_ok() {
+                std::thread::yield_now();
+            }
+            flip_small();
+            drop(held);
+        });
+        let small: Vec<_> = mine.lock().unwrap().pending_small.iter().map(|w| (w.at as usize, usize::from(w.len))).collect();
+        let half = |(from, to): (usize, usize)| (from, to - from);
+        assert_eq!(small, [half((SMALL.0, SMALL_OWN.0)), half((SMALL_OWN.1, SMALL.1))]);
+        // The queued way, without writes in place.
+        cards_own(&[]);
+        let held = shards()[0].lock().unwrap();
+        let held = {
+            let mut held = held;
+            *held = shard();
+            held
+        };
+        assert_eq!(stage_pieces(held, 0, base, &[range], Event::WriteBack, SMALL_MAX), OWN.1 - OWN.0);
+        assert_eq!(FLIPS.load(Ordering::Relaxed), 2);
+        let queued = std::mem::take(&mut shards()[0].lock().unwrap().queued);
+        let ranges: Vec<_> = queued.iter().map(|q| (q.at as usize, (q.at + q.len) as usize)).collect();
+        assert_eq!(ranges, [(16, OWN.0), (OWN.1, HEAP - 16)]);
+    }
+
     const THREADS: usize = 4;
     const STRIPES: usize = 12;
     const WORDS: usize = SPAN / 8;
     /// Words on either side of a stripe's bound that are announced.
     const NEAR: usize = 48;
+    /// Words on either side of every second bound that make up one record: one
+    /// thread writes them, all to one value, and announces them at once.
+    const HALF: usize = 2;
+
+    /// The bounds with a record, and the thread it belongs to.
+    fn record(bound: usize) -> Option<usize> {
+        bound.is_multiple_of(2).then_some(bound / 2 % THREADS)
+    }
 
     fn next(x: &mut u64) -> usize {
         *x ^= *x << 13;
@@ -1025,24 +1266,24 @@ mod sharded_tests {
                 }
             };
             let title = self.title.as_ptr() as usize;
-            let (mut at, end) = (from * 8, (from + words) * 8);
-            while at < end {
-                let to = stripe_end(at).min(end);
-                let words = at / 8..to / 8;
-                let queued = self.marks.place(
+            let (at, end) = (from * 8, (from + words) * 8);
+            let words = from..from + words;
+            let put = || {
+                self.marks.place(
                     thread,
                     &self.clock(),
                     || self.finished.load(Ordering::Acquire),
-                    (at, to),
+                    (at, end),
                     |dst| {
                         assert_eq!(dst as usize, self.card.as_ptr() as usize + at);
                         let taken: Vec<u64> = words.clone().map(|w| self.title[w].load(Ordering::Relaxed)).collect();
-                        wait();
                         for (w, v) in words.clone().zip(taken) {
+                            wait();
                             self.card[w].store(v, Ordering::Relaxed);
                         }
+                        true
                     },
-                    |stripe| {
+                    |stripes| {
                         let mut shard = self.shards[thread].lock().unwrap();
                         let snapshot = |scratch: &mut Vec<u8>| {
                             let off = scratch.len();
@@ -1051,21 +1292,21 @@ mod sharded_tests {
                             }
                             off
                         };
-                        if !shard.snapshot_with(thread, title, title + at, to - at, Event::WriteBack, snapshot) {
+                        if !shard.snapshot_with(thread, title, title + at, end - at, Event::WriteBack, snapshot) {
                             return false;
                         }
                         wait();
-                        stripe.queued(self.generation.load(Ordering::Relaxed));
+                        for stripe in stripes {
+                            stripe.queued(self.generation.load(Ordering::Relaxed));
+                        }
                         true
                     },
-                );
-                if queued == Some(false) {
-                    // The scratch is full until the next take. Decided anew,
-                    // as where upload memory has to be made first.
-                    std::thread::yield_now();
-                    continue;
-                }
-                at = to;
+                )
+            };
+            // False: the scratch is full until the next take. Decided anew, as
+            // where upload memory has to be made first.
+            while !put() {
+                std::thread::yield_now();
             }
         }
 
@@ -1119,6 +1360,19 @@ mod sharded_tests {
             let parity = self.marks.cut();
             wait_for_writers(self.marks.writers(parity));
             let first = (0..STRIPES).filter(|&s| self.marks.stripes[s].direct.load(Ordering::Acquire) == number).collect();
+            // What this submission sees: its copies have run, nothing else is
+            // written until it is executed.
+            let mut torn = None;
+            if next(x).is_multiple_of(2) {
+                self.run_copies(number);
+                for bound in (1..STRIPES).filter(|&b| record(b).is_some()) {
+                    let words = bound * WORDS - HALF..bound * WORDS + HALF;
+                    let seen: Vec<u64> = words.map(|w| self.card[w].load(Ordering::Acquire)).collect();
+                    if seen.iter().any(|&v| v != seen[0]) {
+                        torn = Some(format!("{number} sees half a record over bound {bound}: {seen:?}"));
+                    }
+                }
+            }
             // From the cut to the execute nothing but the copy queue writes.
             let quiet = {
                 let copies = self.copies.lock().unwrap();
@@ -1130,6 +1384,9 @@ mod sharded_tests {
             };
             self.executed.store(number, Ordering::SeqCst);
             queue.send(Sent { number, stated, first }).unwrap();
+            if let Some(torn) = torn {
+                return Err(torn);
+            }
             if quiet { Ok(()) } else { Err(format!("written in place between the cut and the execute of {number}")) }
         }
 
@@ -1167,7 +1424,8 @@ mod sharded_tests {
 
     /// Threads write title words and announce them through shards of their
     /// own, over the same bytes and over bytes of their own, within a stripe
-    /// and across two, while submissions are cut, run and finish.
+    /// and across two, while submissions are cut, run and finish. No submission
+    /// sees half of a record that lies over a stripe's bound.
     #[test]
     fn concurrent_announcements_keep_the_last_writer_and_every_cut() {
         const SUBMISSIONS: u64 = 6_000;
@@ -1200,8 +1458,28 @@ mod sharded_tests {
                             continue;
                         }
                         made += 1;
-                        let bound = (1 + next(&mut x) % (STRIPES - 1)) * WORDS;
-                        let (from, words) = if next(&mut x).is_multiple_of(3) {
+                        let pause = next(&mut x).is_multiple_of(16);
+                        let at = 1 + next(&mut x) % (STRIPES - 1);
+                        let bound = at * WORDS;
+                        if record(at) == Some(t) && next(&mut x).is_multiple_of(2) {
+                            let words = bound - HALF..bound + HALF;
+                            let value = world.title[words.start].load(Ordering::Relaxed) + 1;
+                            for w in words.clone() {
+                                world.title[w].store(value, Ordering::Release);
+                            }
+                            world.announce(t, words.start, 2 * HALF, pause);
+                            for w in words {
+                                world.stated[w].fetch_max(value, Ordering::AcqRel);
+                            }
+                            continue;
+                        }
+                        let (from, words) = if record(at).is_some() {
+                            // Beside the record, in either of its stripes.
+                            let most = NEAR - HALF;
+                            let from = next(&mut x) % most;
+                            let side = [bound - NEAR, bound + HALF][next(&mut x) % 2];
+                            (side + from, 1 + next(&mut x) % (most - from))
+                        } else if next(&mut x).is_multiple_of(3) {
                             // Bytes of this thread's, beside the others'.
                             (bound + t * (NEAR / THREADS), 1 + next(&mut x) % (NEAR / THREADS))
                         } else {
@@ -1210,7 +1488,7 @@ mod sharded_tests {
                         };
                         let written = from + next(&mut x) % words;
                         let value = world.title[written].fetch_add(1, Ordering::AcqRel) + 1;
-                        world.announce(t, from, words, next(&mut x).is_multiple_of(16));
+                        world.announce(t, from, words, pause);
                         world.stated[written].fetch_max(value, Ordering::AcqRel);
                     }
                     left.fetch_sub(1, Ordering::Release);
