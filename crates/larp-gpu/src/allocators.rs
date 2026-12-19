@@ -34,6 +34,12 @@
 //! value. Its allocator comes from the frame's allocators for carriers,
 //! which belong to no thread: one that is parked or ends keeps none of them
 //! from being reset.
+//!
+//! A carrier's list belongs to its queue's [`Landing`] from before it is sent
+//! until that queue's fence says the card is done with it. Where nothing ever
+//! says so (the sending failed halfway, the device is gone, the landing is
+//! dropped early) the list and its allocator are never reset or released:
+//! memory lost, but none the card may still read.
 
 use std::cell::RefCell;
 use std::sync::atomic::{
@@ -258,8 +264,33 @@ mod tests {
         assert!(claim_retirement(&last, 3));
     }
 
-    /// A device without hardware, a queue and its fence, and allocators of its
-    /// own: the host device's pool is not touched.
+    /// A bench whose allocators are a static of the test: the host device's
+    /// pool is not touched, and nothing is leaked for a `'static` one.
+    macro_rules! bench {
+        () => {{
+            static HOME: Home = Home::new();
+            let Some(bench) = Bench::new(&HOME) else { return };
+            bench
+        }};
+    }
+
+    /// The card stands here until it is opened, at the latest with the test.
+    struct Gate(ID3D12Fence);
+
+    impl Gate {
+        fn open(&self) {
+            // SAFETY: a live fence the queue waits for.
+            let _ = unsafe { self.0.Signal(1) };
+        }
+    }
+
+    impl Drop for Gate {
+        fn drop(&mut self) {
+            self.open();
+        }
+    }
+
+    /// A device without hardware, a queue and its fence.
     struct Bench {
         device: ID3D12Device,
         queue: ID3D12CommandQueue,
@@ -268,7 +299,7 @@ mod tests {
     }
 
     impl Bench {
-        fn new() -> Option<Self> {
+        fn new(home: &'static Home) -> Option<Self> {
             use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
             use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
             // SAFETY: plain creation of a standalone software device.
@@ -281,7 +312,7 @@ mod tests {
                         queue: device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())?,
                         fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
                         device,
-                        home: Box::leak(Box::new(Home::new())),
+                        home,
                     })
                 })
             };
@@ -301,22 +332,36 @@ mod tests {
             Carrier::open_on(self.claim(frame), self.list()).unwrap()
         }
 
-        fn send(&self, landing: &Landing, batch: Vec<Recorded>, value: u64) {
-            landing.send(batch, |lists| {
-                use windows::core::Interface;
-                let lists: Vec<_> = lists.iter().map(|l| Some(l.cast::<ID3D12CommandList>().unwrap())).collect();
-                // SAFETY: closed lists of this device, kept by `landing`.
-                unsafe {
-                    self.queue.ExecuteCommandLists(&lists);
-                    self.queue.Signal(&self.fence, value).unwrap();
-                }
-                value
-            });
+        fn landing(&self) -> Landing {
+            Landing::new(self.fence.clone())
         }
 
-        fn completed(&self) -> u64 {
-            // SAFETY: a plain query.
-            unsafe { self.fence.GetCompletedValue() }
+        fn gate(&self) -> Gate {
+            // SAFETY: plain object creation, and a wait on this queue.
+            let gate: ID3D12Fence = unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+            unsafe { self.queue.Wait(&gate, 1) }.unwrap();
+            Gate(gate)
+        }
+
+        fn execute(&self, lists: &[Option<ID3D12CommandList>], value: u64) -> windows::core::Result<u64> {
+            // SAFETY: closed lists of this device, kept by the landing.
+            unsafe {
+                self.queue.ExecuteCommandLists(lists);
+                self.queue.Signal(&self.fence, value)?;
+            }
+            Ok(value)
+        }
+
+        fn send(&self, landing: &Landing, batch: Vec<Recorded>, value: u64) {
+            // SAFETY: signalled behind the lists, in values that only grow.
+            unsafe { landing.send(batch, |lists| self.execute(lists, value)) }.unwrap();
+        }
+
+        /// A closed list of `frame`, and its allocator.
+        fn recorded(&self, frame: u64) -> (Recorded, std::sync::Weak<Pooled>) {
+            let carrier = self.open(frame);
+            let allocator = Arc::downgrade(carrier.pooled());
+            (carrier.close().unwrap(), allocator)
         }
 
         fn wait(&self, value: u64) {
@@ -333,15 +378,29 @@ mod tests {
             let past = std::mem::replace(&mut *self.home.carriers.lock().unwrap(), Taken::at(frame + 1));
             drop(past);
         }
+
+        /// Neither reset nor released, with the list's lease still out.
+        fn assert_leased(&self, allocator: &std::sync::Weak<Pooled>) {
+            let pooled = allocator.upgrade().expect("not released");
+            assert_eq!(lock(&pooled).leases, 1);
+            assert!(!self.home.free()[DIRECT].iter().any(|p| Arc::ptr_eq(p, &pooled)), "not reset");
+        }
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            let past = std::mem::replace(&mut *self.home.carriers.lock().unwrap_or_else(|e| e.into_inner()), Taken::at(0));
+            drop(past);
+            let free = std::mem::take(&mut *self.home.free());
+            drop(free);
+        }
     }
 
     #[test]
     fn carrier_moves_between_threads_and_its_allocator_waits_for_the_fence() {
-        let Some(b) = Bench::new() else { return };
-        let landing = Landing::new();
-        // SAFETY: plain object creation. The queue stands here until it is set.
-        let gate: ID3D12Fence = unsafe { b.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
-        unsafe { b.queue.Wait(&gate, 1) }.unwrap();
+        let b = bench!();
+        let landing = b.landing();
+        let gate = b.gate();
 
         // Opened, recorded twice and closed by four threads, each ending
         // before the next begins.
@@ -353,7 +412,7 @@ mod tests {
                 s.spawn(move || {
                     let recorder = carrier.record().expect("the writer before has ended");
                     // SAFETY: an open list, no descriptors needed.
-                    unsafe { recorder.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) };
+                    unsafe { recorder.list().IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) };
                     drop(recorder);
                     carrier
                 }).join().unwrap()
@@ -365,15 +424,14 @@ mod tests {
         // The frame is over, the thread that opened it gone; the card is not
         // done.
         b.end(1);
-        assert!(landing.landed(b.completed()).is_empty());
-        assert!(landing.landed(u64::MAX).is_empty(), "a removed device has finished nothing");
+        assert!(landing.landed().is_empty());
+        assert!(landing.landed_at(u64::MAX).is_empty(), "a removed device has finished nothing");
         assert_eq!(b.kept(), 0, "not reset under the card");
         assert_eq!(lock(&allocator.upgrade().unwrap()).leases, 1);
 
-        // SAFETY: lets the queue go on.
-        unsafe { gate.Signal(1) }.unwrap();
+        gate.open();
         b.wait(1);
-        let lists = landing.landed(b.completed());
+        let lists = landing.landed();
         assert_eq!((lists.len(), b.kept()), (1, 1));
         // Both are used again, by any thread.
         let again = b.claim(2);
@@ -382,9 +440,101 @@ mod tests {
         assert!(carrier.record().is_some());
     }
 
+    /// The landing goes first, the card still at the lists: nothing is reset
+    /// under it, then or later.
+    #[test]
+    fn landing_dropped_early_never_resets_an_allocator_under_the_card() {
+        let b = bench!();
+        let landing = b.landing();
+        let gate = b.gate();
+        let (recorded, allocator) = b.recorded(1);
+        b.send(&landing, vec![recorded], 1);
+        b.end(1);
+        drop(landing);
+        b.assert_leased(&allocator);
+        assert_eq!(b.kept(), 0);
+        gate.open();
+        b.wait(1);
+        b.assert_leased(&allocator);
+        // The frames after go on with others.
+        let (recorded, next) = b.recorded(2);
+        assert!(!next.ptr_eq(&allocator));
+        drop(recorded);
+        b.end(2);
+        assert_eq!(b.kept(), 1);
+    }
+
+    #[test]
+    fn landing_shut_down_gives_back_what_has_run_and_keeps_the_rest() {
+        let b = bench!();
+        let landing = b.landing();
+        let (ran, first) = b.recorded(1);
+        b.send(&landing, vec![ran], 1);
+        b.wait(1);
+        let gate = b.gate();
+        let ((two, second), (three, third)) = (b.recorded(2), b.recorded(2));
+        b.send(&landing, vec![two], 2);
+        b.send(&landing, vec![three], 3);
+        b.end(2);
+        assert_eq!(landing.shut_down().len(), 1);
+        assert_eq!(b.kept(), 1);
+        assert!(std::ptr::eq(Arc::as_ptr(&b.home.free()[DIRECT][0]), first.as_ptr()));
+        gate.open();
+        b.wait(3);
+        // Two lists closed one after the other share the frame's allocator.
+        assert!(second.ptr_eq(&third));
+        assert_eq!(lock(&second.upgrade().unwrap()).leases, 2);
+        assert_eq!(b.kept(), 1);
+    }
+
+    /// The queue has the lists, then the sending goes wrong before it can say
+    /// when the card is done with them.
+    #[test]
+    fn landing_keeps_lists_whose_sending_failed_after_the_queue_had_them() {
+        for way in ["panic", "error", "unknown value"] {
+            let b = bench!();
+            let landing = b.landing();
+            let gate = b.gate();
+            let (recorded, allocator) = b.recorded(1);
+            let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let submit = |lists: &[Option<ID3D12CommandList>]| {
+                    assert_eq!(lists.len(), 1);
+                    b.execute(lists, 1)?;
+                    // Owned by the landing already, with no value to land at.
+                    assert!(landing.landed_at(u64::MAX - 1).is_empty());
+                    match way {
+                        "panic" => panic!("after the queue had the lists (meant to)"),
+                        "error" => Err(windows::core::Error::empty()),
+                        _ => Ok(u64::MAX),
+                    }
+                };
+                // SAFETY: no value is given that the fence reaches.
+                unsafe { landing.send(vec![recorded], submit) }
+            }));
+            assert_eq!(sent.is_err(), way == "panic");
+            assert_eq!(sent.is_ok_and(|s| s.is_err()), way == "error");
+            b.end(1);
+            b.assert_leased(&allocator);
+            assert!(landing.landed_at(u64::MAX).is_empty());
+            gate.open();
+            b.wait(1);
+            assert!(landing.landed().is_empty(), "{way}: nothing said which value is its");
+
+            // The landing still works for what comes after.
+            let (next, other) = b.recorded(2);
+            assert!(!other.ptr_eq(&allocator));
+            b.send(&landing, vec![next], 2);
+            b.end(2);
+            b.wait(2);
+            assert_eq!((landing.landed().len(), b.kept()), (1, 1));
+            assert!(landing.shut_down().is_empty());
+            b.assert_leased(&allocator);
+        }
+    }
+
     #[test]
     fn carrier_has_one_writer_at_a_time() {
-        let Some(b) = Bench::new() else { return };
+        let b = bench!();
         let carrier = b.open(1);
         let first = carrier.record().unwrap();
         assert!(carrier.record().is_none());
@@ -392,18 +542,19 @@ mod tests {
         drop(first);
 
         let (inside, most, turns) = (AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
         std::thread::scope(|s| {
             for _ in 0..4 {
                 s.spawn(|| {
                     let mut mine = 0;
-                    while mine < 200 {
+                    while mine < 200 && std::time::Instant::now() < until {
                         let Some(recorder) = carrier.record() else {
                             std::thread::yield_now();
                             continue;
                         };
                         most.fetch_max(inside.fetch_add(1, Relaxed) + 1, Relaxed);
                         // SAFETY: an open list this thread alone records into.
-                        unsafe { recorder.OMSetStencilRef(mine) };
+                        unsafe { recorder.list().OMSetStencilRef(mine) };
                         inside.fetch_sub(1, Relaxed);
                         turns.fetch_add(1, Relaxed);
                         mine += 1;
@@ -417,7 +568,7 @@ mod tests {
 
     #[test]
     fn carriers_open_together_never_share_an_allocator_but_follow_on_one() {
-        let Some(b) = Bench::new() else { return };
+        let b = bench!();
         let (one, two) = (b.open(5), b.open(5));
         let (first, second) = (Arc::as_ptr(one.pooled()), Arc::as_ptr(two.pooled()));
         assert_ne!(first, second);
@@ -440,7 +591,7 @@ mod tests {
 
     #[test]
     fn carrier_dropped_open_closes_its_list_and_gives_the_allocator_back() {
-        let Some(b) = Bench::new() else { return };
+        let b = bench!();
         let list = b.list();
         let carrier = Carrier::open_on(b.claim(1), list.clone()).unwrap();
         b.end(1);
@@ -458,8 +609,8 @@ mod tests {
     /// them on, over many frames: at the end every allocator made is back once.
     #[test]
     fn carriers_passed_between_threads_leak_no_allocator() {
-        let Some(b) = Bench::new() else { return };
-        let (b, landing) = (&b, &Landing::new());
+        let b = bench!();
+        let (b, landing) = (&b, &b.landing());
         let made = &AtomicU32::new(0);
         const FRAMES: u64 = 40;
         let (opened, opens) = std::sync::mpsc::channel::<Carrier>();
@@ -488,7 +639,7 @@ mod tests {
             s.spawn(move || {
                 for carrier in opens {
                     // SAFETY: an open list this thread alone records into.
-                    unsafe { carrier.record().unwrap().OMSetStencilRef(1) };
+                    unsafe { carrier.record().unwrap().list().OMSetStencilRef(1) };
                     closed.send(carrier.close().unwrap()).unwrap();
                 }
             });
@@ -498,13 +649,13 @@ mod tests {
                     value += 1;
                     let batch = std::iter::once(first).chain(closes.try_iter().take(3)).collect();
                     b.send(landing, batch, value);
-                    landing.landed(b.completed());
+                    landing.landed();
                 }
                 b.wait(value);
-                landing.landed(b.completed());
+                landing.landed();
             });
         });
-        assert!(landing.landed(b.completed()).is_empty());
+        assert!(landing.landed().is_empty());
         b.end(FRAMES);
         let kept = b.home.free();
         assert_eq!(kept[DIRECT].len(), made.load(Relaxed) as usize);
@@ -522,7 +673,7 @@ mod tests {
     /// allocators, closed on a second, let go on a third after the first ended.
     #[test]
     fn thread_lease_still_outlives_its_thread_and_returns_once() {
-        let Some(b) = Bench::new() else { return };
+        let b = bench!();
         let b = &b;
         let lease = std::thread::scope(|s| {
             s.spawn(|| {
@@ -707,6 +858,8 @@ fn take_from(
 // their own.
 #[allow(dead_code)]
 pub(crate) mod carrier {
+    use std::mem::ManuallyDrop;
+
     use super::*;
 
     /// An open list and the lease of its allocator. Whoever has the value has
@@ -735,9 +888,32 @@ pub(crate) mod carrier {
         lease: Lease,
     }
 
-    /// What was sent to one host queue and has not landed, each with the value
-    /// of that queue's fence from which the card is done with it.
-    pub(crate) struct Landing(Mutex<Vec<(u64, Recorded)>>);
+    /// What was sent to one host queue and has not landed. Dropped, it gives
+    /// back none of that: end it with [`Self::shut_down`] once the queue has
+    /// run.
+    pub(crate) struct Landing {
+        /// The queue's.
+        fence: ID3D12Fence,
+        line: Mutex<Line>,
+    }
+
+    struct Line {
+        sent: u64,
+        flights: Vec<Flight>,
+    }
+
+    /// Lists sent together. Dropped, it gives nothing back; only
+    /// [`Landing::landed`] takes the lists out.
+    struct Flight {
+        number: u64,
+        /// The fence's value from which the card is done with them.
+        after: u64,
+        batch: ManuallyDrop<Vec<Recorded>>,
+    }
+
+    /// No value of a fence: not sent yet, or it is not known when the card is
+    /// done. A removed device's fence reads the same and says as little.
+    const UNKNOWN: u64 = u64::MAX;
 
     impl Carrier {
         /// Opens `list`, closed and of `kind`. Its earlier submission need not
@@ -796,10 +972,16 @@ pub(crate) mod carrier {
         }
     }
 
-    impl std::ops::Deref for Recorder<'_> {
-        type Target = ID3D12GraphicsCommandList;
-
-        fn deref(&self) -> &Self::Target {
+    impl Recorder<'_> {
+        /// The open list, to record into.
+        ///
+        /// # Safety
+        ///
+        /// The list is a COM reference, and a clone of it outlives every borrow
+        /// the compiler sees. The caller keeps no clone past this recorder's
+        /// end, gives none to another thread, and does not close or reset the
+        /// list: [`Carrier::close`] does, with the lease.
+        pub(crate) unsafe fn list(&self) -> &ID3D12GraphicsCommandList {
             &self.carrier.open.as_ref().expect("open while a recorder borrows it").list
         }
     }
@@ -811,36 +993,81 @@ pub(crate) mod carrier {
     }
 
     impl Landing {
-        pub(crate) const fn new() -> Self {
-            Landing(Mutex::new(Vec::new()))
+        pub(crate) fn new(fence: ID3D12Fence) -> Self {
+            Landing { fence, line: Mutex::new(Line { sent: 0, flights: Vec::new() }) }
         }
 
-        fn line(&self) -> MutexGuard<'_, Vec<(u64, Recorded)>> {
-            self.0.lock().unwrap_or_else(|e| e.into_inner())
+        fn line(&self) -> MutexGuard<'_, Line> {
+            self.line.lock().unwrap_or_else(|e| e.into_inner())
         }
 
-        /// Sends `batch` in order: `submit` gives its lists to the queue and
-        /// says the fence value it signals behind them.
-        pub(crate) fn send(&self, batch: Vec<Recorded>, submit: impl FnOnce(&[&ID3D12GraphicsCommandList]) -> u64) {
-            let lists: smallvec::SmallVec<[_; 8]> = batch.iter().map(|r| &r.list).collect();
-            let after = submit(&lists);
-            drop(lists);
-            self.line().extend(batch.into_iter().map(|r| (after, r)));
+        /// Sends `batch` in order: `submit` gives its lists to the queue,
+        /// signals the fence behind them and says with which value.
+        ///
+        /// The batch is in the line before `submit` runs. If that fails or
+        /// panics, the card may have the lists all the same, so they are kept
+        /// for good.
+        ///
+        /// # Safety
+        ///
+        /// The value is one the fence reaches only after the card has run every
+        /// one of the lists, and `submit` keeps no clone of them.
+        pub(crate) unsafe fn send(
+            &self,
+            batch: Vec<Recorded>,
+            submit: impl FnOnce(&[Option<ID3D12CommandList>]) -> windows::core::Result<u64>,
+        ) -> windows::core::Result<()> {
+            let lists: smallvec::SmallVec<[_; 8]> = batch.iter().map(|r| Some(r.list.clone().into())).collect();
+            let number = {
+                let mut line = self.line();
+                line.sent += 1;
+                let number = line.sent;
+                line.flights.push(Flight { number, after: UNKNOWN, batch: ManuallyDrop::new(batch) });
+                number
+            };
+            let after = submit(&lists)?;
+            // (It is still there: with no value known it cannot have landed.)
+            if let Some(flight) = self.line().flights.iter_mut().find(|f| f.number == number) {
+                flight.after = after;
+            }
+            Ok(())
         }
 
-        /// Gives back what the fence, now at `completed`, says has run: the
-        /// allocators to their pool, the closed lists to the caller to open
-        /// again. A removed device reads as `u64::MAX`, which says nothing.
-        pub(crate) fn landed(&self, completed: u64) -> Vec<ID3D12GraphicsCommandList> {
-            if completed == u64::MAX {
+        /// Gives back what the fence says has run: the allocators to their
+        /// pool, the closed lists to the caller to open again.
+        pub(crate) fn landed(&self) -> Vec<ID3D12GraphicsCommandList> {
+            // SAFETY: a plain query.
+            self.landed_at(unsafe { self.fence.GetCompletedValue() })
+        }
+
+        pub(super) fn landed_at(&self, completed: u64) -> Vec<ID3D12GraphicsCommandList> {
+            if completed == UNKNOWN {
                 return Vec::new();
             }
-            let done: Vec<_> = self.line().extract_if(.., |(after, _)| *after <= completed).collect();
+            let done: Vec<_> = self.line().flights.extract_if(.., |f| f.after <= completed).collect();
             // An allocator's reset is the driver's: not under the lock.
-            done.into_iter().map(|(_, Recorded { list, lease })| {
+            done.into_iter().flat_map(|f| ManuallyDrop::into_inner(f.batch)).map(|Recorded { list, lease }| {
                 drop(lease);
                 list
             }).collect()
+        }
+
+        /// The end of the queue: gives back what has run, as [`Self::landed`].
+        /// It does not wait, so the caller does first; what the fence has not
+        /// reached by now is kept for good.
+        pub(crate) fn shut_down(self) -> Vec<ID3D12GraphicsCommandList> {
+            self.landed()
+        }
+    }
+
+    impl Drop for Landing {
+        fn drop(&mut self) {
+            let line = self.line.get_mut().unwrap_or_else(|e| e.into_inner());
+            let lists: usize = line.flights.iter().map(|f| f.batch.len()).sum();
+            if lists != 0 {
+                // [`Flight`] keeps them.
+                tracing::warn!(lists, "command allocators: a queue ended with lists the card may still run; they are kept for good");
+            }
         }
     }
 }

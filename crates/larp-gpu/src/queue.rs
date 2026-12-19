@@ -430,7 +430,67 @@ enum AheadWork {
     /// Translated on the title's thread, and the host lists taken.
     Detached { to: usize, head: Vec<(Vec<crate::list::Detached>, Vec<usize>)>, tail: crate::list::Parts },
     /// Still being translated ([`ahead_translates`]).
-    Translating(Box<dyn Translation>),
+    Translating(Box<dyn Translation>, Untaken),
+}
+
+/// Submissions given to the layer thread before their host lists were taken,
+/// and how many of them have them by now.
+struct Line {
+    given: u64,
+    taken: u64,
+}
+
+static LINE: (std::sync::Mutex<Line>, std::sync::Condvar) =
+    (std::sync::Mutex::new(Line { given: 0, taken: 0 }), std::sync::Condvar::new());
+
+/// One of them, until its host lists are taken (or it is let go of).
+struct Untaken(());
+
+impl Untaken {
+    fn new() -> Self {
+        lock(&LINE.0).given += 1;
+        Untaken(())
+    }
+
+    /// Waits until every submission given so far has its host lists. The layer
+    /// thread goes through them in order, so a count says which.
+    ///
+    /// A list submitted twice runs with the first submission, and nothing is
+    /// left of it for the second. So a submission whose lists are taken on the
+    /// title's thread must not do that ahead of an earlier one in the line.
+    /// Call it with no queue locked: the layer thread locks them on its way.
+    fn wait_for_earlier() {
+        if crate::submitahead::on_worker() {
+            return;
+        }
+        let mut line = lock(&LINE.0);
+        let given = line.given;
+        while line.taken < given {
+            line = LINE.1.wait(line).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for Untaken {
+    fn drop(&mut self) {
+        lock(&LINE.0).taken += 1;
+        LINE.1.notify_all();
+    }
+}
+
+/// Gives a submission to the layer thread while its lists are translated. If
+/// one of them cannot wait for that ([`ThinBatch::defer`]), false: the title's
+/// thread goes on with the submission, and may take its lists now.
+fn deferred(this: This, lists: &[This]) -> bool {
+    let began = std::time::Instant::now();
+    let Some(translation) = ThinBatch::defer(lists) else {
+        Untaken::wait_for_earlier();
+        return false;
+    };
+    larp_tracy::title_thread_name("title: submits");
+    let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+    crate::submitahead::push_lists(Ahead::translating(this, lists.len(), translation), began);
+    true
 }
 
 // SAFETY: detached host command lists and a `Translation` are Send, and the queue stays live
@@ -450,7 +510,7 @@ impl Ahead {
     }
 
     fn translating(this: This, lists: usize, translation: Box<dyn Translation>) -> Ahead {
-        Ahead { queue: this as usize, lists, work: AheadWork::Translating(translation) }
+        Ahead { queue: this as usize, lists, work: AheadWork::Translating(translation, Untaken::new()) }
     }
 
     pub(crate) fn lists(&self) -> usize {
@@ -464,7 +524,7 @@ impl Ahead {
         };
         let (to, head, tail) = match self.work {
             AheadWork::Detached { to, head, tail } => (to, head, tail),
-            AheadWork::Translating(mut translation) => {
+            AheadWork::Translating(mut translation, _untaken) => {
                 // The path of a submission without the switch, on this thread.
                 let mut call = ThinBatch { host, queue: queue(this), order: None, sent: 0 };
                 let mut prefix = |ready: &[This]| call.send_prefix(ready);
@@ -923,14 +983,8 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
-        if !this.is_null() && ahead_translates() && crate::list::thin_on() {
-            let began = std::time::Instant::now();
-            if let Some(translation) = ThinBatch::defer(lists) {
-                larp_tracy::title_thread_name("title: submits");
-                let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
-                crate::submitahead::push_lists(Ahead::translating(this, lists.len(), translation), began);
-                return;
-            }
+        if !this.is_null() && ahead_translates() && crate::list::thin_on() && deferred(this, lists) {
+            return;
         }
         // Lists whose calls are written down: the lists of ours made from them.
         let made;
@@ -1555,6 +1609,41 @@ mod tests {
         // SAFETY: our live fence's IUnknown slot 2 is Release.
         let release_fence: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*fence).table().add(2)) };
         release_fence(fence);
+    }
+
+    /// A list written down is submitted, then again beside one recorded
+    /// directly, which keeps the second submission on the title's thread. The
+    /// list belongs to the first, still being translated.
+    #[test]
+    fn ahead_mixed_submission_leaves_an_earlier_one_its_lists() {
+        use std::sync::{Arc, Mutex, mpsc};
+        let _test = lock(&QUEUE_TEST);
+        let host_list = Arc::new(Mutex::new(Some(7)));
+        let (begun, begins) = mpsc::channel();
+        let (go, goes) = mpsc::channel::<()>();
+        let (first, untaken) = (host_list.clone(), Untaken::new());
+        let (gave, given) = mpsc::channel();
+        crate::submitahead::push_call(move || {
+            let _untaken = untaken;
+            begun.send(()).unwrap();
+            let _ = goes.recv();
+            gave.send(lock(&first).take()).unwrap();
+        });
+        begins.recv().unwrap();
+        let (tell, told) = mpsc::channel();
+        std::thread::spawn(move || {
+            // (No list: none that can be given to the layer thread.)
+            let on_layer = deferred(std::ptr::null(), &[]);
+            tell.send((on_layer, lock(&host_list).take())).unwrap();
+        });
+        let early = told.recv_timeout(std::time::Duration::from_millis(100));
+        go.send(()).unwrap();
+        assert!(early.is_err(), "it went on before the first had its lists: {early:?}");
+        let bound = std::time::Duration::from_secs(10);
+        assert_eq!(given.recv_timeout(bound), Ok(Some(7)));
+        assert_eq!(told.recv_timeout(bound), Ok((false, None)));
+        // With nothing left in the line it does not wait.
+        assert!(!deferred(std::ptr::null(), &[]));
     }
 
     /// A held wait and a held signal keep a reference of their own to their
