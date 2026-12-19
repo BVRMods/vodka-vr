@@ -116,8 +116,10 @@ const HEADROOM_LOW: u64 = 6 << 30;
 const HEADROOM_CRITICAL: u64 = 3 << 30;
 const HEADROOM_REFRESH: Duration = Duration::from_millis(250);
 /// With [`keep_commit`], the pool may also take this share (1/4) of the
-/// commit and physical headroom past [`KEEP_SPARE`], up to [`WARM_CAP_KEEP`].
-/// A host without that much to spare keeps [`warm_cap_for_headroom`]'s caps.
+/// commit and physical headroom past [`KEEP_SPARE`], up to [`WARM_CAP_KEEP`],
+/// on a host with more than [`KEEP_INSTALLED`] of memory. Every other host
+/// keeps [`warm_cap_for_headroom`]'s caps, however much is free.
+const KEEP_INSTALLED: u64 = 16 << 30;
 const KEEP_SPARE: u64 = 8 << 30;
 const KEEP_SHARE: u64 = 4;
 const WARM_CAP_KEEP: u64 = 2 << 30;
@@ -170,10 +172,26 @@ fn warm_cap_for_headroom(headroom: Option<u64>) -> u64 {
     }
 }
 
-/// The warm pool's cap for the host's commit and physical headroom.
-fn warm_cap_for(keep: bool, headroom: Option<(u64, u64)>) -> u64 {
+/// The host's physical memory in bytes, None if it cannot be told. Windows
+/// leaves out what the firmware reserves, so 16 GiB installed reads as less.
+fn installed_memory() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    static BYTES: OnceLock<Option<u64>> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        // SAFETY: plain data the call fills in.
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: a sized structure.
+        let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+        (ok && m.ullTotalPhys != 0).then_some(m.ullTotalPhys)
+    })
+}
+
+/// The warm pool's cap for the host's installed memory and its commit and
+/// physical headroom.
+fn warm_cap_for(keep: bool, installed: Option<u64>, headroom: Option<(u64, u64)>) -> u64 {
     let cap = warm_cap_for_headroom(headroom.map(|(commit, _)| commit));
-    if !keep || cap < WARM_CAP_NORMAL {
+    if !keep || cap < WARM_CAP_NORMAL || installed.is_none_or(|bytes| bytes <= KEEP_INSTALLED) {
         return cap;
     }
     // Both, as kept pages are resident: a large page file is no spare RAM.
@@ -198,7 +216,7 @@ fn cached_warm_cap() -> u64 {
     {
         let headroom = TEST_HEADROOM.load(Relaxed);
         if headroom != u64::MAX {
-            return warm_cap_for(keep_commit(), Some((headroom, headroom)));
+            return warm_cap_for(keep_commit(), installed_memory(), Some((headroom, headroom)));
         }
     }
     if crate::heaps::low_ram() {
@@ -208,7 +226,7 @@ fn cached_warm_cap() -> u64 {
     if let Ok(mut checked) = WARM_CAP_CACHE.try_lock() {
         let now = std::time::Instant::now();
         if checked.is_none_or(|last| now.saturating_duration_since(last) >= HEADROOM_REFRESH) {
-            let cap = warm_cap_for(keep_commit(), crate::pipeline::avail_memory_headroom());
+            let cap = warm_cap_for(keep_commit(), installed_memory(), crate::pipeline::avail_memory_headroom());
             LAST_WARM_CAP.store(cap, Relaxed);
             *checked = Some(now);
         }
@@ -650,8 +668,11 @@ fn close_current_arena_locked(_lifecycle: &std::sync::MutexGuard<'_, ()>) {
         ARENA.publish(0, 0);
         g.take()
     };
-    drop(prev);
+    // A batch still off-lock owns its pages until it ends: the old state may
+    // hold the prefix of a block whose tail is being given back there. With
+    // the state detached no other batch can start.
     wait_pending_decommits();
+    drop(prev);
 }
 
 fn clear_arena() {
@@ -984,13 +1005,16 @@ impl Drop for State {
     fn drop(&mut self) {
         // The lifecycle lock excludes a reopen. The old state has already
         // been detached from STATE and needs no buddy returns.
+        debug_assert_eq!(ACTIVE_DECOMMITS.load(Ordering::Acquire), 0, "a batch still owns pages of this arena");
         self.resting.extend(self.trimming.values().flatten().copied());
         self.resting.extend(self.inherited.drain(..).map(|page| (page, 0, 1)));
         for (page, order, committed) in self.resting.drain(..) {
             if Self::written_at(self.base, page, order) {
                 retire_pages(self.base, page, committed);
             } else {
-                self.pending_decommits.push(PendingDecommit { page, order: Some(order), committed });
+                // Just these pages, not the whole block: a tail whose trim
+                // failed is retired on its own.
+                self.pending_decommits.push(PendingDecommit { page, order: None, committed });
             }
         }
         // These pages still have owners, whose memory stays as it is. Only
@@ -3252,13 +3276,14 @@ mod tests {
     #[test]
     fn kept_pool_grows_only_with_spare_commit_and_physical_memory() {
         const GB: u64 = 1 << 30;
+        let warm_cap_for = |keep, headroom| warm_cap_for(keep, Some(32 * GB), headroom);
         // Switched off, physical memory and a large page file change nothing.
         for (commit, physical, cap) in [
             (40, 30, WARM_CAP_NORMAL), (6, 1, WARM_CAP_NORMAL), (5, 30, WARM_CAP_LOW), (2, 30, WARM_CAP_CRITICAL),
         ] {
             assert_eq!(warm_cap_for(false, Some((commit * GB, physical * GB))), cap);
         }
-        // A 16 GB host in the game keeps the same caps, page file or not.
+        // Without 8 GB to spare the caps stay the same, page file or not.
         for (commit, physical, cap) in [
             (40, 8, WARM_CAP_NORMAL), (40, 2, WARM_CAP_NORMAL), (8, 30, WARM_CAP_NORMAL), (5, 5, WARM_CAP_LOW),
             (5, 30, WARM_CAP_LOW), (2, 30, WARM_CAP_CRITICAL),
@@ -3271,6 +3296,26 @@ mod tests {
         assert_eq!(warm_cap_for(true, Some((10 * GB, 40 * GB))), GB);
         assert_eq!(warm_cap_for(true, Some((10 * GB + 5, 40 * GB))) % PAGE as u64, 0);
         assert_eq!(warm_cap_for(true, Some((90 * GB, 80 * GB))), WARM_CAP_KEEP);
+    }
+
+    #[test]
+    fn hosts_up_to_16_gib_never_keep_more_than_before_however_much_is_free() {
+        const GB: u64 = 1 << 30;
+        let expanded = warm_cap_for(true, Some(16 * GB + 1), Some((40 * GB, 10 * GB)));
+        assert_eq!(expanded, GB);
+        for installed in [None, Some(0), Some(8 * GB), Some(16 * GB - 1), Some(16 * GB)] {
+            for (commit, physical) in [(40, 16), (40, 10), (16, 12), (6, 6), (5, 5), (3, 10), (2, 16), (0, 0)] {
+                let headroom = Some((commit * GB, physical * GB));
+                let before = warm_cap_for(false, installed, headroom);
+                assert!([WARM_CAP_NORMAL, WARM_CAP_LOW, WARM_CAP_CRITICAL].contains(&before));
+                assert_eq!(warm_cap_for(true, installed, headroom), before, "{installed:?} {commit} {physical}");
+            }
+            assert_eq!(warm_cap_for(true, installed, None), WARM_CAP_NORMAL);
+        }
+        // Just over it the pool still needs the headroom.
+        assert_eq!(warm_cap_for(true, Some(16 * GB + 1), Some((40 * GB, 8 * GB))), WARM_CAP_NORMAL);
+        assert_eq!(warm_cap_for(false, Some(64 * GB), Some((90 * GB, 50 * GB))), WARM_CAP_NORMAL);
+        assert!(installed_memory().is_some_and(|bytes| bytes > 0));
     }
 
     #[test]
@@ -3420,6 +3465,78 @@ mod tests {
         }
         drop(arena);
         assert_eq!(COMMITTED.load(Relaxed), committed0);
+    }
+
+    #[test]
+    fn teardown_waits_for_a_trim_in_flight_and_leaves_its_tail_to_it() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE};
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        for fail in [false, true] {
+            let arena = TestArena::open(8, 8 * PAGE as u64);
+            let base = arena.base;
+            let committed0 = COMMITTED.load(Relaxed);
+            let mut four = single_virtual_map(4 * PAGE as u64);
+            let mut three = single_virtual_map(3 * PAGE as u64);
+            let mut beside = four;
+            // SAFETY: single-chunk maps in the test arena.
+            let batch = unsafe {
+                assert!(alloc_map(four.as_mut_ptr()));
+                assert!(alloc_map(beside.as_mut_ptr()));
+                free_map(four.as_mut_ptr());
+                assert!(alloc_map(three.as_mut_ptr()));
+                assert_eq!((map_dest(&three), map_dest(&beside)), (base, base + 4 * PAGE));
+                let batch = {
+                    let mut g = state();
+                    let st = g.as_mut().unwrap();
+                    st.trim_tails(0, usize::MAX);
+                    st.take_pending().unwrap()
+                };
+                // The prefix waits for its tail, beside a warm block that
+                // would make one run with the whole of the first.
+                free_map(three.as_mut_ptr());
+                free_map(beside.as_mut_ptr());
+                batch
+            };
+            assert_eq!(state().as_ref().unwrap().trimming.len(), 1);
+            let decommits = FRAME[DECOMMITS].load(Relaxed);
+            let worker = std::thread::spawn(clear_arena);
+            let deadline = std::time::Instant::now() + WAIT_READY_TIMEOUT;
+            while state().is_some() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            // Nothing goes back while the other thread owns the tail.
+            assert!(!worker.is_finished());
+            assert_eq!(FRAME[DECOMMITS].load(Relaxed), decommits);
+            for page in 0..8 {
+                assert_eq!(query_page_state(base + page * PAGE), MEM_COMMIT);
+            }
+            FAIL_DECOMMIT.store(fail, Relaxed);
+            finish_decommits(Some(batch));
+            worker.join().unwrap();
+
+            let tail = base + 3 * PAGE;
+            let left = if fail { MEM_COMMIT } else { MEM_RESERVE };
+            for page in 0..8 {
+                let expected = if page == 3 { left } else { MEM_RESERVE };
+                assert_eq!(query_page_state(base + page * PAGE), expected, "page {page}, fail {fail}");
+            }
+            assert_eq!(RETIRED_PAGES.lock().unwrap().contains(&tail), fail);
+            assert_eq!(COMMITTED.load(Relaxed), committed0 + u64::from(fail) * PAGE as u64);
+            // An arena opened there takes a tail left committed over.
+            open(base, 8 * PAGE);
+            // SAFETY: as above.
+            unsafe {
+                assert!(alloc_map(four.as_mut_ptr()));
+                assert!(alloc_map(beside.as_mut_ptr()));
+                assert_eq!(COMMITTED.load(Relaxed), committed0 + 8 * PAGE as u64);
+                free_map(four.as_mut_ptr());
+                free_map(beside.as_mut_ptr());
+            }
+            drop(arena);
+            assert_eq!(COMMITTED.load(Relaxed), committed0);
+            assert!(!RETIRED_PAGES.lock().unwrap().contains(&tail));
+        }
     }
 
     #[test]

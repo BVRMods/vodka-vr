@@ -5,7 +5,7 @@ use super::{HRESULT, MEMORY_SOURCE, Request, Scratch, SourceBytes, ZLIB};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 const SHARDS: usize = 16;
 const MIB: usize = 1 << 20;
@@ -86,26 +86,24 @@ const SPARE_COUNT: usize = 64;
 struct Spares {
     idle: Vec<Vec<u8>>,
     bytes: usize,
-    /// [`RELEASES`] when these were kept.
-    releases: u64,
 }
 
-/// Times the decoded blocks were given back under pressure. A worker drops
-/// what it kept before the last one at its next output.
+/// Times the decoded blocks were given back under pressure. Buffers that
+/// were in use before the last one are freed, not kept.
 static RELEASES: AtomicU64 = AtomicU64::new(0);
+/// Every worker's buffers, so that pressure also reaches those of a worker
+/// that is parked. A worker that ended takes its own along.
+static WORKER_SPARES: Mutex<Vec<Weak<Mutex<Spares>>>> = Mutex::new(Vec::new());
 
 impl Spares {
     const fn new() -> Self {
-        Self { idle: Vec::new(), bytes: 0, releases: 0 }
+        Self { idle: Vec::new(), bytes: 0 }
     }
 
     /// The smallest buffer that holds `size`, if it wastes no more than an
     /// eighth of it: the cache is charged for whole buffers. Empty, and its
     /// old bytes are never exposed.
-    fn take(&mut self, size: usize, releases: u64) -> Option<Vec<u8>> {
-        if self.releases != releases {
-            *self = Self { releases, ..Self::new() };
-        }
+    fn take(&mut self, size: usize) -> Option<Vec<u8>> {
         let (i, _) = self.idle.iter().enumerate()
             .filter(|(_, data)| (size..=size + size / 8).contains(&data.capacity()))
             .min_by_key(|(_, data)| data.capacity())?;
@@ -132,13 +130,35 @@ impl Spares {
 
 thread_local! {
     static RETIRED: RefCell<Vec<Arc<Vec<u8>>>> = const { RefCell::new(Vec::new()) };
-    static SPARES: RefCell<Spares> = const { RefCell::new(Spares::new()) };
+    static SPARES: Arc<Mutex<Spares>> = {
+        let spares = Arc::new(Mutex::new(Spares::new()));
+        let mut workers = WORKER_SPARES.lock().unwrap_or_else(|e| e.into_inner());
+        workers.retain(|worker| worker.strong_count() != 0);
+        workers.push(Arc::downgrade(&spares));
+        spares
+    };
+}
+
+fn lock_spares(spares: &Mutex<Spares>) -> MutexGuard<'_, Spares> {
+    spares.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn take_spare(size: usize, limit: usize) -> Option<Vec<u8>> {
-    let data = SPARES.with_borrow_mut(|spares| spares.take(size, RELEASES.load(Relaxed)))?;
+    let data = SPARES.with(|spares| lock_spares(spares).take(size))?;
     // Never spend an output the cache would refuse for its slack.
     (data.capacity() <= limit).then_some(data)
+}
+
+/// Keeps `buffers` for this worker, unless memory was given back since
+/// `releases` was read. The count is raised before any worker's buffers are
+/// cleared, so these are either seen here to be late or cleared after.
+fn keep_spares(releases: u64, buffers: impl Iterator<Item = Vec<u8>>) {
+    SPARES.with(|spares| {
+        let mut spares = lock_spares(spares);
+        if RELEASES.load(Relaxed) == releases {
+            buffers.for_each(|data| spares.put(data));
+        }
+    });
 }
 
 // Reserve before locking. At most one full shard can be retired per insert.
@@ -230,7 +250,12 @@ static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
 #[cold]
 pub(super) fn release_decoded() {
     RELEASES.fetch_add(1, Relaxed);
-    SPARES.set(Spares::new());
+    for worker in WORKER_SPARES.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        if let Some(spares) = worker.upgrade() {
+            let old = std::mem::replace(&mut *lock_spares(&spares), Spares::new());
+            drop(old);
+        }
+    }
     if let Some(shards) = CACHE.get() {
         for shard in shards {
             let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
@@ -393,6 +418,7 @@ impl Miss {
             data.truncate(n);
             return Ok(Entry::Uncached(data));
         };
+        let releases = RELEASES.load(Relaxed);
         let mut data = match take_spare(size, limit) {
             Some(data) => data,
             None => allocate_output(request, Vec::try_reserve_exact, release_decoded)?,
@@ -401,7 +427,7 @@ impl Miss {
         // fails, with no reliable byte count. Keep the same source alive
         // through recovery and any final replay inside into_destination.
         if inflate_uninit(&compressed, &mut data, size).is_err() {
-            SPARES.with_borrow_mut(|spares| spares.put(data));
+            keep_spares(releases, std::iter::once(data));
             return Ok(Entry::Replay(compressed));
         }
 
@@ -411,12 +437,12 @@ impl Miss {
     fn remember(key: Key, limit: usize, data: Vec<u8>) -> Arc<Vec<u8>> {
         let decoded = Arc::new(data);
         RETIRED.with_borrow_mut(|retired| {
+            let releases = RELEASES.load(Relaxed);
             insert_and_collect(shard(&key), key, &decoded, limit, retired);
-            SPARES.with_borrow_mut(|spares| {
-                // A buffer still being copied or written to disk is freed by
-                // its last owner instead.
-                retired.drain(..).filter_map(Arc::into_inner).for_each(|data| spares.put(data));
-            });
+            // A buffer still being copied or written to disk is freed by its
+            // last owner instead.
+            keep_spares(releases, retired.drain(..).filter_map(Arc::into_inner));
+            retired.clear();
         });
         decoded
     }
@@ -933,7 +959,8 @@ pub(super) mod tests {
     }
 
     fn spare_bytes() -> (usize, usize) {
-        SPARES.with_borrow(|spares| {
+        SPARES.with(|spares| {
+            let spares = lock_spares(spares);
             assert_eq!(spares.bytes, spares.idle.iter().map(Vec::capacity).sum::<usize>());
             assert!(spares.bytes <= SPARE_BYTES && spares.idle.len() <= SPARE_COUNT);
             assert!(spares.idle.iter().all(Vec::is_empty));
@@ -953,19 +980,16 @@ pub(super) mod tests {
             spares.put(buffer(capacity));
         }
         // The closest first, then up to an eighth more, never less or more.
-        assert_eq!(spares.take(65536, 0).map(|d| (d.len(), d.capacity())), Some((0, 65536)));
-        assert_eq!(spares.take(65536, 0).map(|d| d.capacity()), Some(73728));
-        assert_eq!(spares.take(65536, 0), None);
-        assert_eq!(spares.take(73730, 0), None);
+        assert_eq!(spares.take(65536).map(|d| (d.len(), d.capacity())), Some((0, 65536)));
+        assert_eq!(spares.take(65536).map(|d| d.capacity()), Some(73728));
+        assert_eq!(spares.take(65536), None);
+        assert_eq!(spares.take(73730), None);
         assert_eq!(spares.bytes, 73729);
 
         // Too large for the bound: dropped, and what is kept stays.
         spares.put(buffer(SPARE_BYTES + 1));
         spares.put(Vec::new());
         assert_eq!((spares.idle.len(), spares.bytes), (1, 73729));
-        // Memory given back elsewhere takes these along at the next output.
-        assert_eq!(spares.take(73729, 1), None);
-        assert_eq!((spares.idle.len(), spares.bytes), (0, 0));
         // The oldest make room, by bytes and by count.
         for capacity in [4096, SPARE_BYTES - 4096, 8192] {
             spares.put(buffer(capacity));
@@ -1009,7 +1033,7 @@ pub(super) mod tests {
             let (stream, code) = zlib_rs::compress_slice(&mut packed, &expected, Default::default());
             assert_eq!(code, zlib_rs::ReturnCode::Ok);
             // One entry a shard: each insert into a used shard evicts one.
-            let spare = SPARES.with_borrow(|spares| spares.idle.first().map(|data| data.as_ptr()));
+            let spare = SPARES.with(|spares| lock_spares(spares).idle.first().map(|data| data.as_ptr()));
             let data = decode(stream, size, size);
             assert_eq!(*data, expected);
             assert_eq!(data.capacity(), size);
@@ -1044,6 +1068,52 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn pressure_frees_the_buffers_of_parked_workers_at_once() {
+        const CHILD: &str = "LARP_TEST_INFLATE_PARKED";
+        if !alone(CHILD) {
+            return;
+        }
+        let size = 65536;
+        let held = || -> usize {
+            WORKER_SPARES.lock().unwrap().iter().filter_map(Weak::upgrade).map(|s| lock_spares(&s).bytes).sum()
+        };
+        let (parked, resume) = (std::sync::Barrier::new(4), std::sync::Barrier::new(4));
+        std::thread::scope(|scope| {
+            let workers = [0, 1, 2u8].map(|i| {
+                let (parked, resume) = (&parked, &resume);
+                scope.spawn(move || {
+                    let releases = RELEASES.load(Relaxed);
+                    keep_spares(releases, (0..=i).map(|_| Vec::with_capacity(size)));
+                    assert_eq!(spare_bytes().0, usize::from(i) + 1);
+                    parked.wait();
+                    resume.wait();
+                    // Awake again: nothing old to reuse, and what was in use
+                    // across the release is not kept either.
+                    assert!(take_spare(size, size).is_none());
+                    keep_spares(releases, std::iter::once(Vec::with_capacity(size)));
+                    assert_eq!(spare_bytes(), (0, 0));
+                    // New ones are.
+                    keep_spares(RELEASES.load(Relaxed), std::iter::once(Vec::with_capacity(size)));
+                    assert_eq!(spare_bytes(), (1, size));
+                })
+            });
+            parked.wait();
+            let before = held();
+            release_decoded();
+            let after = held();
+            // Let the workers go before a failure here could leave them waiting.
+            resume.wait();
+            assert_eq!((before, after), (6 * size, 0), "freed while every worker was parked");
+            // The scope alone does not wait for thread-local destructors.
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        });
+        // Workers that ended leave nothing.
+        assert_eq!(held(), 0);
+    }
+
+    #[test]
     fn a_buffer_still_being_copied_is_never_reused() {
         const CHILD: &str = "LARP_TEST_INFLATE_SHARED";
         if !alone(CHILD) {
@@ -1064,10 +1134,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_spare_the_cache_would_refuse_is_not_spent_on_an_output() {
-        SPARES.with_borrow_mut(|spares| {
-            spares.releases = RELEASES.load(Relaxed);
-            spares.put(Vec::with_capacity(9000));
-        });
+        SPARES.with(|spares| lock_spares(spares).put(Vec::with_capacity(9000)));
         assert!(take_spare(8192, 8999).is_none());
     }
 
