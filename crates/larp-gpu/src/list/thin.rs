@@ -110,6 +110,9 @@ fn deferring() -> bool {
 /// A frame the title presented (`crate::host`'s meter): with
 /// `LARP_DEFER_LISTS=auto`, tells [`adapt`], which may switch who translates.
 pub(crate) fn frame(now: std::time::Instant) {
+    if on() {
+        scheduling_line(now);
+    }
     if !AUTO.get().copied().unwrap_or(false) {
         return;
     }
@@ -409,7 +412,7 @@ impl Front {
             } else {
                 ready.queue.push_back(recording.clone());
             }
-            ready.idle != 0
+            ready.given()
         };
         if wake {
             WORK.notify_one();
@@ -553,12 +556,139 @@ fn give_back_to(mut streams: impl AsMut<[Vec<u64>]>, pool: &Mutex<Pool>) {
 struct ReadyQueue {
     queue: VecDeque<Arc<Recording>>,
     idle: usize,
+    /// Workers watching [`GIVEN`] instead of sleeping (`LARP_THIN_SPIN_US`).
+    /// Each takes this lock and looks at the queue once more before it sleeps.
+    spinning: usize,
 }
 
 impl ReadyQueue {
     const fn new() -> Self {
-        Self { queue: VecDeque::new(), idle: 0 }
+        Self { queue: VecDeque::new(), idle: 0, spinning: 0 }
     }
+
+    /// An entry was just queued: whether a sleeping worker has to be woken for
+    /// it. Not while a spinning worker is there for every entry: each leaves
+    /// its spin under this lock and takes an entry before it could sleep, so
+    /// none is left behind, also when its time runs out right now.
+    fn given(&self) -> bool {
+        if self.spinning != 0 {
+            GIVEN.fetch_add(1, Release);
+        }
+        self.idle != 0 && self.queue.len() > self.spinning
+    }
+}
+
+/// Moves when an entry is queued while a worker spins.
+static GIVEN: AtomicU64 = AtomicU64::new(0);
+
+/// Workers that may spin at once: the recorders are up to six, but each
+/// spinner takes a processor a title thread could have.
+const SPINNERS_MOST: usize = 2;
+
+/// `LARP_THIN_SPIN_US`: the longest a translator (after a list that still
+/// records) or a submitter (before a list about to end) watches for the next
+/// step before it sleeps. Off by default: it trades processor time for wakes,
+/// which only a run on the machine can price.
+fn spin_us() -> u32 {
+    static US: OnceLock<u32> = OnceLock::new();
+    *US.get_or_init(|| spin_us_from(std::env::var("LARP_THIN_SPIN_US").ok().as_deref()))
+}
+
+fn spin_us_from(asked: Option<&str>) -> u32 {
+    asked.and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0).min(200)
+}
+
+/// One thread's spin before it sleeps, sized by whether the last ones paid:
+/// doubled (to the limit) when the awaited step came in time, halved when it
+/// did not. Once too short to matter it rests, and only one chance in
+/// [`Spin::REST`] is tried, so a thread with nothing to do sleeps.
+#[derive(Default)]
+struct Spin {
+    us: u32,
+    rest: u32,
+}
+
+impl Spin {
+    const LEAST: u32 = 8;
+    const REST: u32 = 16;
+
+    const fn new(most: u32) -> Self {
+        Self { us: most, rest: 0 }
+    }
+
+    /// How long to spin now (0: sleep at once).
+    fn next(&mut self, most: u32) -> u32 {
+        if self.rest > 1 {
+            self.rest -= 1;
+            return 0;
+        }
+        if self.rest == 1 {
+            self.rest = 0;
+            self.us = Self::LEAST;
+        }
+        self.us.min(most)
+    }
+
+    fn ended(&mut self, came: bool, most: u32) {
+        if came {
+            SPINS[0].fetch_add(1, Relaxed);
+            self.us = (self.us * 2).min(most);
+        } else {
+            SPINS[1].fetch_add(1, Relaxed);
+            self.us /= 2;
+            if self.us < Self::LEAST {
+                self.rest = Self::REST;
+            }
+        }
+    }
+}
+
+/// Watches `came` for at most `us` microseconds: whether it was seen.
+fn spin_until(us: u32, came: impl Fn() -> bool) -> bool {
+    let start = std::time::Instant::now();
+    let most = std::time::Duration::from_micros(us.into());
+    loop {
+        for _ in 0..32 {
+            if came() {
+                return true;
+            }
+            std::hint::spin_loop();
+        }
+        if start.elapsed() >= most {
+            return came();
+        }
+    }
+}
+
+/// Spins that saw what they waited for, and those that did not.
+static SPINS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Times a translator went to sleep.
+static PARKS: AtomicU64 = AtomicU64::new(0);
+/// Translator priority calls into the OS: to above normal, and back.
+static PRIORITY_CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Every 5 s, what the translators' sleeps and priority changes were a frame.
+fn scheduling_line(now: std::time::Instant) {
+    static SINCE: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
+    let mut since = held(&SINCE);
+    let (start, frames) = since.get_or_insert((now, 0));
+    *frames += 1;
+    if now.saturating_duration_since(*start) < std::time::Duration::from_secs(5) {
+        return;
+    }
+    let frames = *frames as f64;
+    *since = None;
+    drop(since);
+    let per = |n: &AtomicU64| n.swap(0, Relaxed) as f64 / frames;
+    tracing::debug!(
+        "deferred lists, a frame: translators slept {:.1} times, priority raised {:.1} and dropped {:.1} times; \
+         spins that paid {:.1}, that did not {:.1}",
+        per(&PARKS),
+        per(&PRIORITY_CALLS[0]),
+        per(&PRIORITY_CALLS[1]),
+        per(&SPINS[0]),
+        per(&SPINS[1]),
+    );
 }
 
 /// Recordings with words to translate, waiting for a thread.
@@ -963,6 +1093,7 @@ fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> b
     } else {
         return false;
     };
+    PRIORITY_CALLS[usize::from(!above_normal)].fetch_add(1, Relaxed);
     let level = if above_normal { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
     // SAFETY: `target` is either this thread's pseudo-handle or a live worker handle.
     unsafe { SetThreadPriority(target, level) != 0 }
@@ -1081,6 +1212,28 @@ impl WorkerSlot {
             self.boosted.store(false, Release);
             false
         }
+    }
+
+    /// The worker is about to sleep: it keeps its raised priority, which costs
+    /// nothing while it sleeps, and gives up its place among the running
+    /// raised workers (`count`). Whether it had one; [`Self::woken`] then
+    /// takes it back. No OS call.
+    ///
+    /// Called between recordings, so no new raise can begin. One under way has
+    /// published `boosted` already and is waited for at `ctrl`.
+    fn sleeps_raised(&self, count: &AtomicUsize) -> bool {
+        if !self.is_boosted() || !held(&self.ctrl).boosted {
+            return false;
+        }
+        count.fetch_sub(1, AcqRel);
+        true
+    }
+
+    /// Counted again without asking for room: the thread is raised and runs.
+    /// With too many, the first chunk boundary lowers one
+    /// ([`Self::demote_excess`]).
+    fn woken(&self, count: &AtomicUsize) {
+        count.fetch_add(1, AcqRel);
     }
 
     fn ensure_normal(&self) -> bool {
@@ -1234,6 +1387,35 @@ fn reserve_boost(count: &AtomicUsize, limit: usize, apply: impl FnOnce() -> bool
 
 fn should_demote(required: bool, waiting: bool) -> bool {
     !required && !waiting
+}
+
+/// [`should_demote`], but with `LARP_THIN_PRIORITY_HOLD` not while a list a
+/// submission waits for is still queued: this worker takes it at its next
+/// chunk boundary and would be raised again at once.
+fn demotion_due(required: bool, waiting: bool, hold: bool, urgent: impl FnOnce() -> bool) -> bool {
+    should_demote(required, waiting) && !(hold && urgent())
+}
+
+/// Whether a blocked submission's list still waits for a worker.
+fn urgent_queued() -> bool {
+    SUBMITTING.load(Acquire) != 0 && held(&READY).queue.iter().any(|r| r.required.load(Acquire))
+}
+
+/// `LARP_THIN_PRIORITY_HOLD` (default on): a raised translator is not lowered
+/// where that only hurts. On a busy processor the OS takes a thread off its
+/// core the moment it is lowered, so:
+/// - not between taking a recording and publishing its owner: a submission
+///   that needs the recording could not raise the worker again and would wait
+///   behind the title's threads for it;
+/// - not just before sleeping: the worker would stay runnable but neither
+///   asleep nor at work, and a submission would count and wake one too few;
+/// - not while urgent work is queued ([`demotion_due`]).
+///
+/// It is lowered once it has background work in hand, where it can be raised
+/// again. `0` lowers at each of these points, as before.
+fn priority_hold() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| default_on_flag(std::env::var("LARP_THIN_PRIORITY_HOLD").ok().as_deref()))
 }
 
 fn boost_owner(rec: &Recording, blocked: bool) {
@@ -1695,7 +1877,7 @@ impl Recording {
                 let required = self.required.load(Acquire);
                 let waiting = self.waiters.load(Acquire) != 0;
                 if slot.is_boosted() {
-                    if demand_prio && should_demote(required, waiting) {
+                    if demand_prio && demotion_due(required, waiting, priority_hold(), urgent_queued) {
                         slot.ensure_normal();
                     } else {
                         let limit = boost_limit(stream_pressure(), waiting);
@@ -1771,6 +1953,11 @@ thread_local! {
     static TRANSLATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// A submitting thread's spin before it sleeps on a list.
+    static SUBMIT_SPIN: std::cell::RefCell<Option<Spin>> = const { std::cell::RefCell::new(None) };
+}
+
 fn fast_cores_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -1838,7 +2025,14 @@ fn start() {
             }
             let _registration = (prio_mode.peak_priority() > 0)
                 .then(|| WORKER_SLOTS[slot].register_current_thread());
+            let hold = priority_hold();
+            let spin_most = spin_us();
+            let mut spin = Spin::new(spin_most);
+            // The last recording was left open: its recorder has more to come.
+            let mut expecting = false;
             loop {
+                // Raised, but not among BOOSTED_WORKERS while there is no work.
+                let mut asleep_raised = false;
                 let (mut recording, mut active) = {
                     let mut ready = held(&READY);
                     let mut tried_restore = false;
@@ -1855,11 +2049,31 @@ fn start() {
                         // Recheck READY after the OS call, even if it failed.
                         if !tried_restore && prio_mode.peak_priority() > 0 && WORKER_SLOTS[slot].is_boosted() {
                             drop(ready);
-                            WORKER_SLOTS[slot].ensure_normal();
+                            if hold {
+                                asleep_raised = WORKER_SLOTS[slot].sleeps_raised(&BOOSTED_WORKERS);
+                            } else {
+                                WORKER_SLOTS[slot].ensure_normal();
+                            }
                             tried_restore = true;
                             ready = held(&READY);
                             continue;
                         }
+                        // Once per recording, and never raised: a spin must not
+                        // keep a title thread off a processor.
+                        if std::mem::take(&mut expecting) && !capped && !asleep_raised && ready.spinning < SPINNERS_MOST {
+                            let us = spin.next(spin_most);
+                            if us != 0 {
+                                ready.spinning += 1;
+                                let seen = GIVEN.load(Acquire);
+                                drop(ready);
+                                let came = spin_until(us, || GIVEN.load(Acquire) != seen);
+                                spin.ended(came, spin_most);
+                                ready = held(&READY);
+                                ready.spinning -= 1;
+                                continue;
+                            }
+                        }
+                        PARKS.fetch_add(1, Relaxed);
                         ready.idle += 1;
                         ready = if capped {
                             // Hysteresis can expire without another producer event.
@@ -1871,8 +2085,13 @@ fn start() {
                         ready.idle -= 1;
                     }
                 };
+                if asleep_raised {
+                    WORKER_SLOTS[slot].woken(&BOOSTED_WORKERS);
+                }
                 loop {
-                    if prio_mode == PriorityMode::Demand
+                    // Held back, run_inner lowers it with the owner published.
+                    if !hold
+                        && prio_mode == PriorityMode::Demand
                         && WORKER_SLOTS[slot].is_boosted()
                         && (!recording.required.load(Acquire) || SUBMITTING.load(Acquire) == 0)
                     {
@@ -1880,7 +2099,10 @@ fn start() {
                     }
                     match recording.run_slice(Some(&mut active)) {
                         Some(next) => recording = next,
-                        None => break,
+                        None => {
+                            expecting = spin_most != 0 && !recording.done() && !recording.abandoned.load(Acquire);
+                            break;
+                        }
                     }
                 }
             }
@@ -1896,6 +2118,8 @@ fn start() {
         early_priority = early_priority(),
         largest_first = by_size,
         priority = prio_mode.label(),
+        priority_hold = priority_hold(),
+        spin_us = spin_us(),
         disable_throttling = prio_mode.disable_throttling(),
         cores = if fast_cores { "fast" } else { "all" },
         "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)"
@@ -2260,6 +2484,17 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
             // in guest order. Promotion order is only for scheduling.
             let gap = send.as_ref().and_then(|_| slots.get(prefix.next)).and_then(Option::as_ref);
             let target = gap.unwrap_or(&pending[0]);
+            // A list in its last chunk: its end may be nearer than a wake.
+            let most = spin_us();
+            if most != 0 && target.remaining_work() <= CHUNK as u64 {
+                SUBMIT_SPIN.with_borrow_mut(|spin| {
+                    let us = spin.get_or_insert_with(|| Spin::new(most)).next(most);
+                    if us != 0 {
+                        let came = spin_until(us, || target.done() || gap.is_some() && target.cut.load(Acquire));
+                        spin.as_mut().unwrap().ended(came, most);
+                    }
+                });
+            }
             let inner = held(&target.inner);
             if !target.done() && !(gap.is_some() && target.cut.load(Acquire)) {
                 let start = (threshold != 0).then(std::time::Instant::now);
@@ -3614,6 +3849,7 @@ mod scheduler_tests {
             ("LARP_THIN_BOOST_CAP_STREAMING", streaming_boost_cap()),
             ("LARP_THIN_STEAL_SMALLEST", steal_smallest()),
             ("LARP_THIN_PREFIX_FLUSH", prefix_flush()),
+            ("LARP_THIN_PRIORITY_HOLD", priority_hold()),
         ] {
             let value = std::env::var(key).ok();
             assert_eq!(actual, default_on_flag(value.as_deref()), "{key}");
@@ -3808,7 +4044,7 @@ mod scheduler_tests {
             for r in expected {
                 assert!(Arc::ptr_eq(&take_required(&mut queue, by_size).unwrap(), r));
             }
-            let queue = Mutex::new(ReadyQueue { queue: VecDeque::from(pending.clone()), idle: 3 });
+            let queue = Mutex::new(ReadyQueue { queue: VecDeque::from(pending.clone()), idle: 3, spinning: 0 });
             let (first, wake) = promote_pending(&mut pending, &queue, by_size, false);
             assert!(Arc::ptr_eq(&first.unwrap(), &compute));
             assert_eq!(wake, 3);
@@ -3855,7 +4091,7 @@ mod scheduler_tests {
             let mut pending = jobs.clone();
             pending.push(jobs[0].clone());
             let other = job(false);
-            let queue = Mutex::new(ReadyQueue { queue: jobs.iter().rev().cloned().collect(), idle: n });
+            let queue = Mutex::new(ReadyQueue { queue: jobs.iter().rev().cloned().collect(), idle: n, spinning: 0 });
             held(&queue).queue.push_front(other.clone());
             let (first, wake) = promote_pending(&mut pending, &queue, true, true);
             assert!(first.is_none());
@@ -3913,6 +4149,7 @@ mod scheduler_tests {
             let queue = Mutex::new(ReadyQueue {
                 queue: VecDeque::from([other.clone(), tie.clone(), small.clone(), big.clone()]),
                 idle: 4,
+                spinning: 0,
             });
             let (first, wake) = promote_pending(&mut pending, &queue, by_size, false);
             let first = first.unwrap();
@@ -3946,7 +4183,7 @@ mod scheduler_tests {
                     let mut pending: Vec<_> = (0..n).map(|_| jobs[random() % 60].clone()).collect();
                     let mut expected = VecDeque::from(jobs[8..].to_vec());
                     expected.rotate_left(random() % 60);
-                    let queue = Mutex::new(ReadyQueue { queue: expected.clone(), idle });
+                    let queue = Mutex::new(ReadyQueue { queue: expected.clone(), idle, spinning: 0 });
                     let mut sorted = pending.clone();
                     sorted.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
                     let mut hits = VecDeque::new();
@@ -3968,7 +4205,7 @@ mod scheduler_tests {
     #[test]
     fn racing_promotions_and_worker_claim_each_entry_once() {
         let jobs: Vec<_> = (0..64).map(|_| job(true)).collect();
-        let queue = Mutex::new(ReadyQueue { queue: jobs.clone().into(), idle: 1 });
+        let queue = Mutex::new(ReadyQueue { queue: jobs.clone().into(), idle: 1, spinning: 0 });
         let gate = std::sync::Barrier::new(3);
         let mut claims = std::thread::scope(|scope| {
             let submit = || {
@@ -4002,6 +4239,7 @@ mod scheduler_tests {
         let queue = Mutex::new(ReadyQueue {
             queue: VecDeque::from([tiny_one_chunk.clone(), heavy_one_chunk.clone(), multi_chunk.clone()]),
             idle: 1,
+            spinning: 0,
         });
         let (first, wake) = promote_pending(&mut pending, &queue, true, false);
         assert!(Arc::ptr_eq(&first.unwrap(), &multi_chunk));
@@ -4327,6 +4565,210 @@ mod scheduler_tests {
         });
         assert!(!slot.is_boosted());
         assert_eq!(level.load(Acquire), 0);
+    }
+
+    #[test]
+    fn priority_hold_lowers_only_background_work_with_nothing_urgent_queued() {
+        for hold in [false, true] {
+            for urgent in [false, true] {
+                // Wanted or waited for: never, and the queue is not looked at.
+                assert!(!demotion_due(true, false, hold, || unreachable!()));
+                assert!(!demotion_due(false, true, hold, || unreachable!()));
+                assert_eq!(demotion_due(false, false, hold, || urgent), !(hold && urgent));
+            }
+        }
+        // As before the switch: one answer, without taking READY.
+        assert!(demotion_due(false, false, false, || unreachable!()));
+    }
+
+    #[test]
+    fn priority_hold_sleeps_and_wakes_raised_without_an_os_call_or_a_held_place() {
+        let slot = WorkerSlot::new();
+        let count = AtomicUsize::new(0);
+        assert!(!slot.sleeps_raised(&count), "a worker at normal priority has no place to give up");
+        assert_eq!(count.load(Relaxed), 0);
+
+        let ep = slot.begin_recording();
+        assert!(slot.boost_if_epoch_with(ep, true, |_, _, _| reserve_boost(&count, 1, || true)));
+        slot.end_recording();
+        assert_eq!(count.load(Relaxed), 1);
+        assert!(slot.sleeps_raised(&count));
+        // Asleep it is still raised, and the one place is another's to take.
+        assert!(slot.is_boosted());
+        assert!(reserve_boost(&count, 1, || true));
+
+        // Woken with the limit met: counted over it, until a chunk boundary
+        // lowers exactly one.
+        slot.woken(&count);
+        assert_eq!(count.load(Relaxed), 2);
+        let mut lowered = 0;
+        for _ in 0..2 {
+            slot.demote_excess(&count, 1, |_, _, above| {
+                assert!(!above);
+                lowered += 1;
+                true
+            });
+        }
+        assert_eq!((lowered, count.load(Relaxed), slot.is_boosted()), (1, 1, false));
+        assert!(!slot.sleeps_raised(&count));
+    }
+
+    #[test]
+    fn priority_hold_waits_for_a_raise_under_way_before_sleeping() {
+        let slot = WorkerSlot::new();
+        let count = AtomicUsize::new(0);
+        let ep = slot.begin_recording();
+        let (inside, entered) = std::sync::mpsc::channel();
+        let (go, proceed) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let (slot, count) = (&slot, &count);
+            scope.spawn(move || {
+                assert!(slot.boost_if_epoch_with(ep, false, |_, _, _| {
+                    inside.send(()).unwrap();
+                    proceed.recv().unwrap();
+                    reserve_boost(count, 1, || true)
+                }));
+            });
+            entered.recv().unwrap();
+            // The raise passed its epoch check; the worker finishes now.
+            slot.end_recording();
+            let sleeper = scope.spawn(move || slot.sleeps_raised(count));
+            go.send(()).unwrap();
+            assert!(sleeper.join().unwrap(), "the late raise is seen");
+        });
+        assert_eq!(count.load(Relaxed), 0);
+        assert!(slot.is_boosted());
+        // No raise can land on a sleeping worker.
+        assert!(!slot.boost_if_epoch_with(ep, false, |_, _, _| unreachable!()));
+    }
+
+    #[test]
+    fn spin_is_off_unless_asked_for_and_bounded() {
+        for asked in [None, Some(""), Some("0"), Some("off"), Some("-5")] {
+            assert_eq!(spin_us_from(asked), 0);
+        }
+        assert_eq!(spin_us_from(Some(" 50 ")), 50);
+        assert_eq!(spin_us_from(Some("100000")), 200);
+        assert_eq!(Spin::new(0).next(0), 0);
+    }
+
+    #[test]
+    fn spin_grows_on_success_and_an_idle_thread_almost_never_spins() {
+        let mut spin = Spin::new(64);
+        assert_eq!(spin.next(64), 64);
+        spin.ended(false, 64);
+        assert_eq!(spin.next(64), 32);
+        spin.ended(true, 64);
+        assert_eq!(spin.next(64), 64);
+        spin.ended(true, 64);
+        assert_eq!(spin.next(64), 64, "never past the limit");
+        // Nothing ever comes: what it burns over many sleeps stays small.
+        let mut burnt = 0;
+        for _ in 0..1600 {
+            let us = spin.next(64);
+            if us != 0 {
+                burnt += us;
+                spin.ended(false, 64);
+            }
+        }
+        assert!(burnt <= 64 + 32 + 16 + 8 + 100 * Spin::LEAST, "{burnt} us");
+        // One success after a rest and it grows again.
+        while spin.next(64) == 0 {}
+        spin.ended(true, 64);
+        assert_eq!(spin.next(64), 2 * Spin::LEAST);
+    }
+
+    #[test]
+    fn spin_ends_when_the_step_comes_or_its_time_is_up() {
+        let calls = std::cell::Cell::new(0);
+        assert!(spin_until(1_000_000, || {
+            calls.set(calls.get() + 1);
+            calls.get() == 40
+        }));
+        assert_eq!(calls.get(), 40);
+        assert!(!spin_until(20, || false));
+    }
+
+    #[test]
+    fn spin_takes_the_wake_only_while_a_spinner_is_there_for_every_entry() {
+        let mut ready = ReadyQueue::new();
+        ready.queue.push_back(job(false));
+        assert!(!ready.given(), "nobody sleeps");
+        ready.idle = 2;
+        assert!(ready.given(), "no spinner: wake a sleeper");
+        ready.spinning = 1;
+        let before = GIVEN.load(Acquire);
+        assert!(!ready.given(), "the spinner takes the one entry");
+        assert_ne!(GIVEN.load(Acquire), before, "and is told");
+        ready.queue.push_back(job(false));
+        assert!(ready.given(), "a second entry needs a sleeper");
+    }
+
+    /// The race a skipped wake must survive: a spin's time runs out as an
+    /// entry is queued. The workers really sleep here, and only a wake that
+    /// [`ReadyQueue::given`] asks for ends it: a stranded entry times out.
+    #[test]
+    fn spin_that_times_out_never_strands_an_entry() {
+        const ENTRIES: usize = 3_000;
+        let queue = Mutex::new(ReadyQueue::new());
+        let work = Condvar::new();
+        let stop = AtomicBool::new(false);
+        let (taken, took) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                let (queue, work, stop, taken) = (&queue, &work, &stop, taken.clone());
+                scope.spawn(move || {
+                    let mut expecting = false;
+                    let mut ready = held(queue);
+                    loop {
+                        if ready.queue.pop_front().is_some() {
+                            taken.send(()).unwrap();
+                            expecting = true;
+                            continue;
+                        }
+                        if stop.load(Acquire) {
+                            return;
+                        }
+                        if std::mem::take(&mut expecting) && ready.spinning < SPINNERS_MOST {
+                            ready.spinning += 1;
+                            let seen = GIVEN.load(Acquire);
+                            drop(ready);
+                            spin_until(2, || GIVEN.load(Acquire) != seen);
+                            ready = held(queue);
+                            ready.spinning -= 1;
+                            continue;
+                        }
+                        ready.idle += 1;
+                        ready = work.wait(ready).unwrap();
+                        ready.idle -= 1;
+                    }
+                });
+            }
+            let mut stranded = 0;
+            for i in 0..ENTRIES {
+                let wake = {
+                    let mut ready = held(&queue);
+                    ready.queue.push_back(job(false));
+                    ready.given()
+                };
+                if wake {
+                    work.notify_one();
+                }
+                // One at a time, so that nobody but the waker's choice helps;
+                // a varying pause walks the push across the spin's end.
+                if took.recv_timeout(std::time::Duration::from_secs(5)).is_err() {
+                    stranded += 1;
+                    break;
+                }
+                spin_until((i % 5) as u32, || false);
+            }
+            stop.store(true, Release);
+            drop(held(&queue));
+            work.notify_all();
+            assert_eq!(stranded, 0);
+        });
+        let ready = held(&queue);
+        assert_eq!((ready.spinning, ready.idle), (0, 0));
     }
 
     #[test]

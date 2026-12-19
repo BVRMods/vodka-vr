@@ -107,6 +107,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_THIN_BOOST_CAP_STREAMING",
     "LARP_THIN_STEAL_SMALLEST",
     "LARP_THIN_PREFIX_FLUSH",
+    // Who translates lists when, never what is translated.
+    "LARP_THIN_PRIORITY_HOLD",
+    "LARP_THIN_SPIN_US",
     "LARP_STAGE_QUICK_META",
     "LARP_COPY_SIMPLE_FAST_WRITE",
     "LARP_COMPACT_TRANSIENT_CACHE",
@@ -1184,6 +1187,22 @@ mod tests {
             }
         }
         assert!(affects_blobs(OsStr::new("LARP_MFG_UNLOCKER")));
+    }
+
+    #[test]
+    fn list_scheduling_switches_preserve_blob_and_manifest_identity() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in ["LARP_THIN_PRIORITY_HOLD", "LARP_THIN_SPIN_US"] {
+            assert!(RUNTIME_ONLY.contains(&key));
+            assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))));
+            for value in ["0", "1", "50"] {
+                let mut changed = base.clone();
+                changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+                assert_eq!(base.identity(), changed.identity());
+                assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+            }
+        }
     }
 
     #[test]
