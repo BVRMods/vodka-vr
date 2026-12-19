@@ -212,6 +212,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
     "LARP_SUBMIT_AHEAD",
+    // Which thread waits for a submission's lists.
+    "LARP_SUBMIT_AHEAD_TRANSLATE",
     "LARP_HIDE_PIPELINE_BANNER",
     "LARP_GAME_LANGUAGE",
     "LARP_WEATHER",
@@ -1193,7 +1195,7 @@ mod tests {
     fn list_scheduling_switches_preserve_blob_and_manifest_identity() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for key in ["LARP_THIN_PRIORITY_HOLD", "LARP_THIN_SPIN_US"] {
+        for key in ["LARP_THIN_PRIORITY_HOLD", "LARP_THIN_SPIN_US", "LARP_SUBMIT_AHEAD_TRANSLATE"] {
             assert!(RUNTIME_ONLY.contains(&key));
             assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))));
             for value in ["0", "1", "50"] {

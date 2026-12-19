@@ -285,6 +285,33 @@ fn send_late(
     }
 }
 
+/// `LARP_SUBMIT_AHEAD_TRANSLATE` (default on, with `LARP_SUBMIT_AHEAD=1`
+/// only): the layer thread also waits for the lists' translation. `0` waits on
+/// the title's thread and hands over the finished lists.
+///
+/// Not with the diagnostics' per-call records, which look at every list of ours
+/// inside the title's call.
+fn ahead_translates() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !cfg!(feature = "diagnostics")
+        && crate::submitahead::on()
+        && *ON.get_or_init(|| ahead_translates_for(std::env::var("LARP_SUBMIT_AHEAD_TRANSLATE").ok().as_deref()))
+}
+
+fn ahead_translates_for(asked: Option<&str>) -> bool {
+    !asked.map(str::trim).is_some_and(|v| ["0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off)))
+}
+
+/// The lists of a submission that may still be translated, owned apart from
+/// the title's (`crate::list`'s thin lists make it, [`ThinBatch::defer`]). The
+/// place where a submission's order is known and its lists are not yet needed.
+pub(crate) trait Translation: Send {
+    /// Waits for all of them: the lists to run, in the submission's order,
+    /// which live as long as `self`. `send` is given the part before the first
+    /// memory wait once that part is done, at most once.
+    fn finish(&mut self, send: Option<&mut dyn FnMut(&[This])>) -> Vec<This>;
+}
+
 /// A submission to a queue whose lists are cut at their waits.
 /// The lists before the first one that waits run at once if the queue
 /// holds nothing; the rest goes behind what the queue holds, part by part
@@ -303,6 +330,12 @@ fn submit_cut(this: This, lists: &[This], sent: usize) {
         crate::submitahead::push_lists(ahead, began);
         return;
     }
+    submit_now(this, host, lists, sent);
+}
+
+/// [`submit_cut`] on the thread that sends: the title's, or the layer thread
+/// in the order of the title's calls.
+fn submit_now(this: This, host: &crate::host::Host, lists: &[This], sent: usize) {
     // A pipelined prefix still owns the queue order guard. Its tail
     // needs held only when appending the detached parts below.
     let held = (sent == 0).then(|| lock(&queue(this).held));
@@ -378,19 +411,30 @@ fn submit_cut(this: This, lists: &[This], sent: usize) {
     release_held(false, Releaser::Queue);
 }
 
-/// `LARP_SUBMIT_AHEAD` (`crate::submitahead`): detached title submission sent on the layer thread.
+/// `LARP_SUBMIT_AHEAD` (`crate::submitahead`): a title submission sent on the
+/// layer thread, in the order of the title's queue calls.
+///
+/// Either way the title's lists are its own again when its call returns. What
+/// the lists read stays as it is until the title sees its fence, and a queue's
+/// `Signal` goes behind this in the same line ([`signal`]), so the fence moves
+/// only after the lists were translated, sent and run.
 /// Ported from LarpCity PR #5706 (GPL-3.0-or-later), adapted to VODKA's
 /// queue (`VecDeque<Held>` with the `WAITING_LEN` mirror).
 pub(crate) struct Ahead {
     queue: usize,
-    to: usize,
-    head: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
-    tail: crate::list::Parts,
     lists: usize,
+    work: AheadWork,
 }
 
-// SAFETY: detached host command lists are Send, and the queue stays live until `release`,
-// which drains `submitahead` first.
+enum AheadWork {
+    /// Translated on the title's thread, and the host lists taken.
+    Detached { to: usize, head: Vec<(Vec<crate::list::Detached>, Vec<usize>)>, tail: crate::list::Parts },
+    /// Still being translated ([`ahead_translates`]).
+    Translating(Box<dyn Translation>),
+}
+
+// SAFETY: detached host command lists and a `Translation` are Send, and the queue stays live
+// until `release`, which drains `submitahead` first.
 unsafe impl Send for Ahead {}
 
 impl Ahead {
@@ -400,11 +444,13 @@ impl Ahead {
         let tail = if cut < lists.len() { crate::list::detach_parts(&lists[cut..]) } else { Vec::new() };
         Ahead {
             queue: this as usize,
-            to: crate::queues::for_kind(queue(this).kind),
-            head,
-            tail,
             lists: lists.len(),
+            work: AheadWork::Detached { to: crate::queues::for_kind(queue(this).kind), head, tail },
         }
+    }
+
+    fn translating(this: This, lists: usize, translation: Box<dyn Translation>) -> Ahead {
+        Ahead { queue: this as usize, lists, work: AheadWork::Translating(translation) }
     }
 
     pub(crate) fn lists(&self) -> usize {
@@ -416,14 +462,28 @@ impl Ahead {
         let Some(host) = crate::host::host() else {
             return;
         };
+        let (to, head, tail) = match self.work {
+            AheadWork::Detached { to, head, tail } => (to, head, tail),
+            AheadWork::Translating(mut translation) => {
+                // The path of a submission without the switch, on this thread.
+                let mut call = ThinBatch { host, queue: queue(this), order: None, sent: 0 };
+                let mut prefix = |ready: &[This]| call.send_prefix(ready);
+                let send: Option<&mut dyn FnMut(&[This])> =
+                    if ThinBatch::prefix_enabled() { Some(&mut prefix) } else { None };
+                let lists = translation.finish(send);
+                submit_now(this, host, &lists, call.sent);
+                // `translation` kept the lists of ours until they were taken.
+                return;
+            }
+        };
         let (now, behind) = if lock(&queue(this).held).is_empty() {
-            (self.head, Vec::new())
+            (head, Vec::new())
         } else {
-            (Vec::new(), self.head)
+            (Vec::new(), head)
         };
         for (taken, order) in now {
             crate::list::mark_sent(&taken, &order);
-            host.execute_late(taken, order, self.to, [0; 2]);
+            host.execute_late(taken, order, to, [0; 2]);
         }
         let mut pushed = false;
         {
@@ -432,7 +492,7 @@ impl Ahead {
                 held.push_back(Held::Run(taken, order, [0; 2]));
                 pushed = true;
             }
-            for (waits, taken, order) in self.tail {
+            for (waits, taken, order) in tail {
                 held.extend(waits.into_iter().map(Held::Value));
                 held.push_back(Held::Run(taken, order, [0; 2]));
                 pushed = true;
@@ -863,6 +923,15 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        if !this.is_null() && ahead_translates() && crate::list::thin_on() {
+            let began = std::time::Instant::now();
+            if let Some(translation) = ThinBatch::defer(lists) {
+                larp_tracy::title_thread_name("title: submits");
+                let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+                crate::submitahead::push_lists(Ahead::translating(this, lists.len(), translation), began);
+                return;
+            }
+        }
         // Lists whose calls are written down: the lists of ours made from them.
         let made;
         let mut batch = None;
@@ -1428,6 +1497,64 @@ mod tests {
         // SAFETY: our live fence's IUnknown slot 2 is Release.
         let release_fence: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*fence).table().add(2)) };
         assert_eq!(release_fence(fence), 0);
+    }
+
+    #[test]
+    fn ahead_translation_is_on_by_default_but_only_with_submit_ahead() {
+        for asked in [None, Some(""), Some("1"), Some("on")] {
+            assert!(ahead_translates_for(asked));
+        }
+        for asked in ["0", "off", " OFF ", "false", "no"] {
+            assert!(!ahead_translates_for(Some(asked)));
+        }
+        if !crate::submitahead::on() {
+            assert!(!ahead_translates(), "LARP_SUBMIT_AHEAD=0 keeps the title's thread on its own path");
+        }
+    }
+
+    /// The title's call is over while its lists are translated, and a signal
+    /// made after it stays behind it in the line: the fence, by which the
+    /// title frees what the lists read, must not move first.
+    #[test]
+    fn ahead_signal_waits_for_the_translation_of_the_submission_before_it() {
+        struct Slow {
+            begun: std::sync::mpsc::Sender<()>,
+            go: std::sync::mpsc::Receiver<()>,
+            fence: usize,
+        }
+        impl Translation for Slow {
+            fn finish(&mut self, _: Option<&mut dyn FnMut(&[This])>) -> Vec<This> {
+                self.begun.send(()).unwrap();
+                self.go.recv().unwrap();
+                assert_eq!(crate::fence::value(self.fence as This), 0, "the fence moved before the lists were ready");
+                Vec::new()
+            }
+        }
+        let _test = lock(&QUEUE_TEST);
+        let mut fence = std::ptr::null();
+        assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), S_OK);
+        let (begun, begins) = std::sync::mpsc::channel();
+        let (go, goes) = std::sync::mpsc::channel();
+        let (done, ran) = std::sync::mpsc::channel();
+        let mut work: Box<dyn Translation> = Box::new(Slow { begun, go: goes, fence: fence as usize });
+        crate::submitahead::push_call(move || {
+            assert!(work.finish(None).is_empty());
+        });
+        let held = crate::fence::FenceRef::retain(fence);
+        crate::submitahead::push_call(move || {
+            assert_eq!(signal_now(std::ptr::null(), held.as_this(), 5), S_OK);
+            done.send(()).unwrap();
+        });
+        // Both calls have returned here, with the first still at work.
+        begins.recv().unwrap();
+        assert_eq!(crate::fence::value(fence), 0);
+        assert!(ran.try_recv().is_err());
+        go.send(()).unwrap();
+        ran.recv().unwrap();
+        assert_eq!(crate::fence::value(fence), 5);
+        // SAFETY: our live fence's IUnknown slot 2 is Release.
+        let release_fence: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*fence).table().add(2)) };
+        release_fence(fence);
     }
 
     /// A held wait and a held signal keep a reference of their own to their

@@ -2346,6 +2346,27 @@ impl crate::queue::ThinBatch<'_> {
     pub(crate) fn translate(&mut self, lists: &[This]) -> Vec<This> {
         submitted_prefix(lists, Some(|ready: &[This]| self.send_prefix(ready)))
     }
+
+    /// Takes a submission off the title's lists without waiting for their
+    /// translation: afterwards the title may reset or release them. None, with
+    /// nothing touched, if a list is recorded directly (its host side can only
+    /// be taken now) or no thread of ours could translate what is left.
+    pub(crate) fn defer(lists: &[This]) -> Option<Box<dyn crate::queue::Translation>> {
+        if LIVE_WORKERS.load(Acquire) == 0 || !deferrable(lists) {
+            return None;
+        }
+        Some(Box::new(Batch::close(lists, false)))
+    }
+}
+
+fn deferrable(lists: &[This]) -> bool {
+    !lists.is_empty() && lists.iter().all(|&l| l.is_null() || is_front(l))
+}
+
+impl crate::queue::Translation for Batch {
+    fn finish(&mut self, send: Option<&mut dyn FnMut(&[This])>) -> Vec<This> {
+        Batch::finish(self, send, false)
+    }
 }
 
 /// The lists of ours for the title lists of a submission, in order, each
@@ -2360,177 +2381,224 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     submitted_prefix(lists, None::<fn(&[This])>)
 }
 
-fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> Vec<This> {
-    let mut prefix = Prefix::default();
-    let mut send_us = 0;
-    let thin_t0 = std::time::Instant::now();
-    let threshold = trace_us();
-    let prioritize = early_priority();
-    let by_size = largest_first();
-    let demand_boost = priority_mode() == PriorityMode::Demand;
-    let mut priority = None;
-    let mut inline_us = 0u64;
-    let mut sleep_us = 0u64;
-    let mut inline_lists = 0usize;
-    let mut waits = 0usize;
-    let mut out = Vec::with_capacity(lists.len());
-    let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
-    let mut pending: Vec<Arc<Recording>> = Vec::new();
-    // Pre-mark every incomplete recording in this batch before closing any list
-    // so workers waking or hitting a chunk boundary immediately see the full
-    // batch (including large recordings near the end of `lists`).
-    if prioritize && lists.len() > 1 {
+fn submitted_prefix(lists: &[This], send: Option<impl FnOnce(&[This])>) -> Vec<This> {
+    Batch::close(lists, true).finish(send, true)
+}
+
+/// The recordings of one submission in its order, closed and owned: what is
+/// left to do needs nothing of the title's lists. The lists of ours that
+/// [`Self::finish`] names live as long as this does.
+struct Batch {
+    out: Vec<This>,
+    slots: Vec<Option<Arc<Recording>>>,
+    pending: Vec<Arc<Recording>>,
+    priority: Option<Submission>,
+    lists: usize,
+    began: std::time::Instant,
+    closed_us: u64,
+}
+
+// SAFETY: `out` is the only field that is not Send by itself. It holds null or
+// lists of ours kept alive by `slots`, and for a batch that changes threads
+// ([`deferrable`]) no list of the title's. One thread has the batch at a time.
+unsafe impl Send for Batch {}
+
+impl Batch {
+    /// Closes the title's `lists`. `urgent`: the caller goes on to wait for
+    /// them now, so their translation goes ahead of all other from here on.
+    /// Else [`Self::finish`] says so, once the batch is the next to be sent.
+    fn close(lists: &[This], urgent: bool) -> Self {
+        let began = std::time::Instant::now();
+        let prioritize = urgent && early_priority();
+        let mut priority = None;
+        let mut out = Vec::with_capacity(lists.len());
+        let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
+        let mut pending: Vec<Arc<Recording>> = Vec::new();
+        // Pre-mark every incomplete recording in this batch before closing any list
+        // so workers waking or hitting a chunk boundary immediately see the full
+        // batch (including large recordings near the end of `lists`).
+        if prioritize && lists.len() > 1 {
+            for &l in lists {
+                if is_front(l)
+                    && let Some(r) = &locked_front(l).recording
+                    && !r.done()
+                {
+                    priority.get_or_insert_with(Submission::begin);
+                    r.required.store(true, Release);
+                }
+            }
+        }
         for &l in lists {
-            if is_front(l)
-                && let Some(r) = &locked_front(l).recording
-                && !r.done()
-            {
+            if !is_front(l) {
+                out.push(l);
+                slots.push(None);
+                continue;
+            }
+            let mut front = locked_front(l);
+            // Workers may take work while this loop closes the rest of the batch.
+            if prioritize && let Some(r) = &front.recording && !r.done() {
+                priority.get_or_insert_with(Submission::begin);
+                r.required.store(true, Release);
+            }
+            front.close();
+            front.submitted = true;
+            if let Some(recording) = front.recording.clone() {
+                if !recording.done() {
+                    pending.push(recording.clone());
+                }
+                out.push(std::ptr::null());
+                slots.push(Some(recording));
+            }
+        }
+        let closed_us = if trace_us() != 0 { began.elapsed().as_micros() as u64 } else { 0 };
+        Batch { out, slots, pending, priority, lists: lists.len(), began, closed_us }
+    }
+
+    /// Waits until the whole batch is translated: the lists of ours, in the
+    /// order of the submission. `send` gets the part before the first list cut
+    /// at a memory wait as soon as that is known, once at most. `steal`: this
+    /// thread may translate queued lists itself. That needs a stack a pipeline
+    /// can be made on (`crate::pipeline::worker_builder`).
+    fn finish(&mut self, mut send: Option<impl FnOnce(&[This])>, steal: bool) -> Vec<This> {
+        let Batch { out, slots, pending, priority, lists, began, closed_us } = self;
+        let (lists, began, closed_us) = (*lists, *began, *closed_us);
+        let mut out = std::mem::take(out);
+        let thin_t0 = if steal { began } else { std::time::Instant::now() };
+        // It became the next to be sent: what [`Self::close`] left out.
+        if priority.is_none() && early_priority() {
+            for r in pending.iter().filter(|r| !r.done()) {
                 priority.get_or_insert_with(Submission::begin);
                 r.required.store(true, Release);
             }
         }
-    }
-    for &l in lists {
-        if !is_front(l) {
-            out.push(l);
-            slots.push(None);
-            continue;
-        }
-        let mut front = locked_front(l);
-        // Workers may take work while this loop closes the rest of the batch.
-        if prioritize && let Some(r) = &front.recording && !r.done() {
-            priority.get_or_insert_with(Submission::begin);
-            r.required.store(true, Release);
-        }
-        front.close();
-        front.submitted = true;
-        if let Some(recording) = front.recording.clone() {
-            if !recording.done() {
-                pending.push(recording.clone());
-            }
-            out.push(std::ptr::null());
-            slots.push(Some(recording));
-        }
-    }
-    let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
-    let incomplete = pending.len();
-    if !pending.is_empty() {
-        // Immediately elevate any worker already translating an in-flight
-        // recording from this batch so it runs in parallel with our inline work.
-        if demand_boost {
-            for rec in &pending {
-                boost_owner(rec, false);
-            }
-        }
-        let mut run_inline = |rec: Arc<Recording>| {
-            let start = (threshold != 0).then(std::time::Instant::now);
-            rec.run_guarded();
-            if let Some(start) = start {
-                inline_us += start.elapsed().as_micros() as u64;
-                inline_lists += 1;
-            }
-        };
-        // Wake the pool with the entire promoted batch before considering
-        // an inline claim. Rollback retains the original eager first claim.
-        let smallest = steal_smallest();
-        let (mut first, wake) = promote_pending(&mut pending, &READY, by_size, smallest);
-        wake_workers(wake);
-        // Drain all remaining incomplete recordings: prefer stealing any
-        // queued item in this batch over sleeping on an in-flight item.
-        let mut check_ready = true;
-        loop {
-            pending.retain(|r| !r.done());
-            if pending.is_empty() {
-                break;
-            }
-            // Only the immediate group before a real memory wait is
-            // independent of the untranslated suffix. An arbitrary gap
-            // could hide a setup sync, a readback or a preparation hazard.
-            if send.is_some() && prefix.advance(&slots, &mut out, true) {
-                let flush = send.take().unwrap();
-                if prefix.written != 0 {
-                    let start = std::time::Instant::now();
-                    flush(&out[..prefix.written]);
-                    send_us = start.elapsed().as_micros() as u64;
-                }
-            }
-            if let Some(rec) = first.take() {
-                run_inline(rec);
-                continue;
-            }
-            if check_ready {
-                let claimed = {
-                    let mut ready = held(&READY);
-                    // Retry after a completion if workers are still waking.
-                    // With no queued work, only a timed-out wait needs a rescan.
-                    check_ready = smallest && !ready.queue.is_empty();
-                    claim_pending(
-                        &mut ready.queue, &pending, smallest,
-                        ACTIVE_WORKERS.load(Acquire), LIVE_WORKERS.load(Acquire),
-                    )
-                };
-                if let Some(rec) = claimed {
-                    check_ready = true;
-                    run_inline(rec);
-                    continue;
-                }
-            }
+        let mut prefix = Prefix::default();
+        let mut send_us = 0;
+        let threshold = trace_us();
+        let by_size = largest_first();
+        let demand_boost = priority_mode() == PriorityMode::Demand;
+        let mut inline_us = 0u64;
+        let mut sleep_us = 0u64;
+        let mut inline_lists = 0usize;
+        let mut waits = 0usize;
+        let incomplete = pending.len();
+        if !pending.is_empty() {
+            // Immediately elevate any worker already translating an in-flight
+            // recording from this batch so it runs in parallel with our inline work.
             if demand_boost {
-                for rec in &pending {
+                for rec in pending.iter() {
                     boost_owner(rec, false);
                 }
             }
-            // While a prefix can still be sent, donate to the first gap
-            // in guest order. Promotion order is only for scheduling.
-            let gap = send.as_ref().and_then(|_| slots.get(prefix.next)).and_then(Option::as_ref);
-            let target = gap.unwrap_or(&pending[0]);
-            // A list in its last chunk: its end may be nearer than a wake.
-            let most = spin_us();
-            if most != 0 && target.remaining_work() <= CHUNK as u64 {
-                SUBMIT_SPIN.with_borrow_mut(|spin| {
-                    let us = spin.get_or_insert_with(|| Spin::new(most)).next(most);
-                    if us != 0 {
-                        let came = spin_until(us, || target.done() || gap.is_some() && target.cut.load(Acquire));
-                        spin.as_mut().unwrap().ended(came, most);
-                    }
-                });
-            }
-            let inner = held(&target.inner);
-            if !target.done() && !(gap.is_some() && target.cut.load(Acquire)) {
+            let mut run_inline = |rec: Arc<Recording>| {
                 let start = (threshold != 0).then(std::time::Instant::now);
-                let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
-                if !notified {
-                    check_ready = true;
-                }
+                rec.run_guarded();
                 if let Some(start) = start {
-                    sleep_us += start.elapsed().as_micros() as u64;
-                    waits += 1;
+                    inline_us += start.elapsed().as_micros() as u64;
+                    inline_lists += 1;
+                }
+            };
+            // Wake the pool with the entire promoted batch before considering
+            // an inline claim. Rollback retains the original eager first claim.
+            let smallest = steal_smallest();
+            let (mut first, wake) = promote_pending(pending, &READY, by_size, smallest || !steal);
+            wake_workers(wake);
+            // Drain all remaining incomplete recordings: prefer stealing any
+            // queued item in this batch over sleeping on an in-flight item.
+            let mut check_ready = steal;
+            loop {
+                pending.retain(|r| !r.done());
+                if pending.is_empty() {
+                    break;
+                }
+                // Only the immediate group before a real memory wait is
+                // independent of the untranslated suffix. An arbitrary gap
+                // could hide a setup sync, a readback or a preparation hazard.
+                if send.is_some() && prefix.advance(slots, &mut out, true) {
+                    let flush = send.take().unwrap();
+                    if prefix.written != 0 {
+                        let start = std::time::Instant::now();
+                        flush(&out[..prefix.written]);
+                        send_us = start.elapsed().as_micros() as u64;
+                    }
+                }
+                if let Some(rec) = first.take() {
+                    run_inline(rec);
+                    continue;
+                }
+                if check_ready {
+                    let claimed = {
+                        let mut ready = held(&READY);
+                        // Retry after a completion if workers are still waking.
+                        // With no queued work, only a timed-out wait needs a rescan.
+                        check_ready = smallest && !ready.queue.is_empty();
+                        claim_pending(
+                            &mut ready.queue, pending, smallest,
+                            ACTIVE_WORKERS.load(Acquire), LIVE_WORKERS.load(Acquire),
+                        )
+                    };
+                    if let Some(rec) = claimed {
+                        check_ready = true;
+                        run_inline(rec);
+                        continue;
+                    }
+                }
+                if demand_boost {
+                    for rec in pending.iter() {
+                        boost_owner(rec, false);
+                    }
+                }
+                // While a prefix can still be sent, donate to the first gap
+                // in guest order. Promotion order is only for scheduling.
+                let gap = send.as_ref().and_then(|_| slots.get(prefix.next)).and_then(Option::as_ref);
+                let target = gap.unwrap_or(&pending[0]);
+                // A list in its last chunk: its end may be nearer than a wake.
+                let most = spin_us();
+                if most != 0 && target.remaining_work() <= CHUNK as u64 {
+                    SUBMIT_SPIN.with_borrow_mut(|spin| {
+                        let us = spin.get_or_insert_with(|| Spin::new(most)).next(most);
+                        if us != 0 {
+                            let came = spin_until(us, || target.done() || gap.is_some() && target.cut.load(Acquire));
+                            spin.as_mut().unwrap().ended(came, most);
+                        }
+                    });
+                }
+                let inner = held(&target.inner);
+                if !target.done() && !(gap.is_some() && target.cut.load(Acquire)) {
+                    let start = (threshold != 0).then(std::time::Instant::now);
+                    let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
+                    if !notified {
+                        check_ready = steal;
+                    }
+                    if let Some(start) = start {
+                        sleep_us += start.elapsed().as_micros() as u64;
+                        waits += 1;
+                    }
                 }
             }
         }
-    }
-    drop(priority);
-    let last_done = if threshold != 0 && thin_t0.elapsed().as_micros() >= u128::from(threshold) {
-        trace::last_done(&slots, thin_t0)
-    } else {
-        None
-    };
-    prefix.advance(&slots, &mut out, false);
-    out.truncate(prefix.written);
-    let total_us = (thin_t0.elapsed().as_micros() as u64).saturating_sub(send_us);
-    crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
-    if threshold != 0 && total_us >= threshold {
-        tracing::info!(
-            total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,
-            lists = lists.len(),
-            other_us = total_us.saturating_sub(closed_us + inline_us + sleep_us),
-            "deferred lists: submission time on the calling thread"
-        );
-        if let Some(t) = last_done {
-            t.report(thin_t0);
+        drop(priority.take());
+        let last_done = if threshold != 0 && thin_t0.elapsed().as_micros() >= u128::from(threshold) {
+            trace::last_done(slots, thin_t0)
+        } else {
+            None
+        };
+        prefix.advance(slots, &mut out, false);
+        out.truncate(prefix.written);
+        let total_us = (thin_t0.elapsed().as_micros() as u64).saturating_sub(send_us);
+        crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
+        if threshold != 0 && total_us >= threshold {
+            tracing::info!(
+                total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,
+                lists,
+                other_us = total_us.saturating_sub(closed_us + inline_us + sleep_us),
+                "deferred lists: submission time on the calling thread"
+            );
+            if let Some(t) = last_done {
+                t.report(thin_t0);
+            }
         }
+        out
     }
-    out
 }
 
 /// Before the title rewrites a global block's table (once a frame): while the
@@ -3758,6 +3826,150 @@ mod scheduler_tests {
         executed.extend_from_slice(&all[executed.len()..]);
         assert_eq!(executed, [ptr(0), ptr(1), ptr(2), ptr(3), std::ptr::null()]);
         assert_eq!(all, executed);
+    }
+
+    fn front_of(recording: Arc<Recording>) -> Box<List> {
+        let mut list = super::upload_tests::closed_list();
+        list.object = Object::new(&THIN_FUNCTIONS);
+        list.thin.get_mut().unwrap().recording = Some(recording);
+        list
+    }
+
+    /// The contract `Ahead` rests on: the title's call is over and its lists
+    /// are recorded again, and what was submitted is still translated, whole
+    /// and in order, on another thread.
+    #[test]
+    fn deferred_batch_outlives_the_title_lists_and_keeps_their_order() {
+        use crate::queue::Translation;
+        let backs: Vec<_> = (0..3).map(|_| super::upload_tests::closed_list()).collect();
+        let back = |i: usize| (&raw const *backs[i]).cast::<Object>() as usize;
+        let records: Vec<_> = (0..4).map(|_| job(false)).collect();
+        // Nothing recorded in slot 1: it has no list of ours.
+        records[1].mark_empty_done();
+        for (rec, i) in [(0, 0), (2, 1), (3, 2)] {
+            records[rec].back_ptr.store(back(i), Release);
+        }
+        let mut fronts: Vec<_> = records.iter().map(|r| front_of(r.clone())).collect();
+        let lists: Vec<This> = fronts.iter().map(|f| (&raw const **f).cast()).collect();
+        let lists = [lists[0], lists[1], std::ptr::null(), lists[2], lists[3], lists[0]];
+        assert!(deferrable(&lists));
+        // No worker runs here: a close that waited would hang.
+        let mut batch = Batch::close(&lists, false);
+        assert!(records.iter().all(|r| !r.required.load(Acquire)), "urgent only once it is next in line");
+        // The title resets one list and releases the others at once.
+        fronts[0].thin.get_mut().unwrap().begin(0, std::ptr::null());
+        fronts.truncate(1);
+        assert!(records.iter().all(|r| !r.abandoned.load(Acquire)), "submitted: it must still run");
+
+        let jobs = records.clone();
+        drop(records);
+        std::thread::scope(|scope| {
+            let layer = scope.spawn(move || {
+                let got: Vec<usize> = Translation::finish(&mut batch, None).iter().map(|&l| l as usize).collect();
+                (got, batch)
+            });
+            // Finished out of order.
+            for i in [3, 0, 2] {
+                while early_priority() && !jobs[i].required.load(Acquire) {
+                    std::hint::spin_loop();
+                }
+                assert!(!layer.is_finished());
+                jobs[i].mark_empty_done();
+            }
+            let (got, batch) = layer.join().unwrap();
+            assert_eq!(got, [back(0), 0, back(1), back(2), back(0)]);
+            // The lists of ours live as long as the batch, also when nobody
+            // else has their recordings any more.
+            let weak: Vec<_> = jobs.iter().map(Arc::downgrade).collect();
+            drop(jobs);
+            assert!(weak.iter().all(|w| w.strong_count() != 0));
+            drop(batch);
+            assert!(weak.iter().all(|w| w.strong_count() == 0), "and no longer");
+        });
+    }
+
+    #[test]
+    fn deferred_batch_is_refused_whole_for_a_directly_recorded_list() {
+        let direct = super::upload_tests::closed_list();
+        let direct: This = (&raw const *direct).cast();
+        let rec = job(false);
+        let front = front_of(rec.clone());
+        let front_ptr: This = (&raw const *front).cast();
+        assert!(deferrable(&[front_ptr, std::ptr::null()]));
+        assert!(!deferrable(&[front_ptr, direct]));
+        assert!(!deferrable(&[]));
+        assert!(crate::queue::ThinBatch::defer(&[front_ptr, direct]).is_none());
+        assert!(!locked_front(front_ptr).submitted, "left for the title's thread as it was");
+        assert!(!rec.required.load(Acquire));
+    }
+
+    /// The layer thread's stack is not made for pipeline creation.
+    #[test]
+    fn deferred_batch_never_translates_on_the_waiting_thread() {
+        use crate::queue::Translation;
+        let rec = job(false);
+        held(&rec.inner).scheduled = true;
+        held(&READY).queue.push_back(rec.clone());
+        let front = front_of(rec.clone());
+        let mut batch = Batch::close(&[(&raw const *front).cast()], false);
+        std::thread::scope(|scope| {
+            let layer = scope.spawn(move || Translation::finish(&mut batch, None).len());
+            // It sleeps, is timed out and sleeps again, several times over.
+            for _ in 0..4 {
+                while rec.waiters.load(Acquire) == 0 {
+                    std::hint::spin_loop();
+                }
+                while rec.waiters.load(Acquire) != 0 {
+                    std::hint::spin_loop();
+                }
+            }
+            assert!(rec.claim(), "still queued for a worker");
+            held(&rec.inner).scheduled = false;
+            rec.mark_empty_done();
+            assert_eq!(layer.join().unwrap(), 0);
+        });
+    }
+
+    /// Two submissions of one list with no reset between: both name the same
+    /// list of ours, so the second is seen as the repeat it is.
+    #[test]
+    fn deferred_batches_of_one_recording_name_the_same_list() {
+        use crate::queue::Translation;
+        let back = super::upload_tests::closed_list();
+        let back: This = (&raw const *back).cast();
+        let rec = job(false);
+        rec.back_ptr.store(back as usize, Release);
+        let front = front_of(rec.clone());
+        let lists = [(&raw const *front).cast()];
+        let (mut a, mut b) = (Batch::close(&lists, false), Batch::close(&lists, false));
+        rec.mark_empty_done();
+        assert_eq!(Translation::finish(&mut a, None), [back]);
+        drop(a);
+        assert_eq!(Translation::finish(&mut b, None), [back]);
+    }
+
+    #[test]
+    fn deferred_batch_sends_the_part_before_a_wait_once() {
+        use crate::queue::Translation;
+        let backs: Vec<_> = (0..2).map(|_| super::upload_tests::closed_list()).collect();
+        let back = |i: usize| (&raw const *backs[i]).cast::<Object>();
+        let records: Vec<_> = (0..2).map(|_| job(false)).collect();
+        for i in 0..2 {
+            records[i].back_ptr.store(back(i) as usize, Release);
+        }
+        let fronts: Vec<_> = records.iter().map(|r| front_of(r.clone())).collect();
+        let lists: Vec<This> = fronts.iter().map(|f| (&raw const **f).cast()).collect();
+        let mut batch = Batch::close(&lists, false);
+        records[0].mark_empty_done();
+        records[1].publish_cut();
+        let mut sent = Vec::new();
+        let all = Translation::finish(&mut batch, Some(&mut |ready: &[This]| {
+            assert!(!records[1].done());
+            sent.extend_from_slice(ready);
+            records[1].mark_empty_done();
+        }));
+        assert_eq!(sent, [back(0)]);
+        assert_eq!(all, [back(0), back(1)]);
     }
 
     #[test]
