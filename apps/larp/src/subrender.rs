@@ -1060,26 +1060,77 @@ mod tests {
     }
 
     #[test]
-    fn lighting_wave_starts_a1_first_and_keeps_a2_ahead_of_c() {
+    fn lighting_wave_starts_a1_first_inside_the_hoist_budget() {
         let source = 12;
         let (a2, b, c) = (PART_A2_PHASE.addr(), PART_B_PHASE.addr(), PART_C_PHASE.addr());
         let order = LightingOrder::new(true, true, source, false, true, ThreeWaySync::Past46).unwrap();
         assert_eq!(order.a1, Some(source));
-        // The weights put C and B ahead: A2 changes places with C, then A1
-        // moves to the front past everything else, which keeps its order.
-        let ready = [(11, source), (22, a2), (33, b), (44, c)];
-        let mut out = [44, 99, 33, 22, 11, 77];
-        order.order_wave(&mut out, ready.into_iter());
-        assert_eq!(out, [11, 22, 99, 33, 44, 77]);
-        order.order_wave(&mut out, ready.into_iter());
-        assert_eq!(out, [11, 22, 99, 33, 44, 77]);
-        // An A1 that is not ready in this wave is left where it is.
-        let mut out = [44, 22, 11];
-        order.order_wave(&mut out, [(22, a2), (44, c)].into_iter());
-        assert_eq!(out, [22, 44, 11]);
-        // No A1 without the switch, nor below four-way (the source is the producer).
-        assert_eq!(LightingOrder::new(true, true, source, false, false, ThreeWaySync::Past46).unwrap().a1, None);
+        // Six workers leave four hoists (two always drain FIFO).
+        let mut credits = Credits::new();
+        let limit = credits.start_wave(LptMode::Dynamic, 6, 6, true);
+        assert_eq!(limit, 4);
+        // (task, phase, weight) in FIFO order: four tasks outweigh A1.
+        let fifo = [
+            (1, 0xF0, 400),
+            (2, 0xF1, 300),
+            (3, source, 5_000),
+            (4, a2, 6_000),
+            (5, b, 7_500),
+            (6, c, 5_500),
+            (7, 76, 9_500),
+            (8, 25, 9_200),
+            (9, 78, 7_900),
+        ];
+        let wave = |order: Option<&LightingOrder>, limit| {
+            let mut tasks = fifo.map(|(task, _, weight)| (task, weight));
+            let phases = fifo.map(|(_, phase, _)| phase);
+            let mut out = [0; 9];
+            let hoisted = lpt_order_wave(&mut tasks, &phases, order, LptMode::Dynamic, limit, &mut out);
+            (hoisted, out)
+        };
+        // A1 is one of the four, not a fifth ahead of them: B, the lightest
+        // of the four winners, stays in FIFO order behind A2.
+        let (hoisted, out) = wave(Some(&order), limit);
+        assert_eq!(hoisted, 4);
+        assert_eq!(out, [3, 7, 8, 9, 1, 2, 4, 5, 6]);
+        // The four credited pops take the hoists, and the two FIFO workers
+        // the head of the untouched FIFO order.
+        for _ in 0..hoisted {
+            assert_eq!(credits.pop(9), PopCredit::InheritInitial);
+        }
+        assert_eq!([credits.pop(5), credits.pop(4)], [PopCredit::Fifo; 2]);
+        assert_eq!(out[hoisted..hoisted + 2], [1, 2]);
+        // Without an A1 to wait for, the four heaviest are the hoists.
+        let plain = LightingOrder::new(true, true, source, false, false, ThreeWaySync::Past46).unwrap();
+        assert_eq!(wave(Some(&plain), limit), (4, [7, 8, 9, 5, 1, 2, 3, 4, 6]));
+        assert_eq!(wave(None, limit), (4, [7, 8, 9, 5, 1, 2, 3, 4, 6]));
+
+        // Whatever the budget: never more hoists than it, A1 first whenever
+        // there is one to give, and every task behind the hoists in FIFO order.
+        for limit in 0..=7 {
+            let (hoisted, out) = wave(Some(&order), limit);
+            assert!(hoisted <= limit, "limit={limit}");
+            assert_eq!(hoisted, limit.min(7), "limit={limit}");
+            if limit > 0 {
+                assert_eq!(out[0], 3, "limit={limit}");
+            }
+            assert!(out[hoisted..].is_sorted(), "limit={limit} out={out:?}");
+            let mut all = out;
+            all.sort_unstable();
+            assert_eq!(all, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        }
+        // No hoist to give: FIFO, where injection has A1 ahead of C.
+        assert_eq!(wave(Some(&order), 0), (0, [1, 2, 3, 4, 5, 6, 7, 8, 9]));
+
+        // An A1 that is not ready in this wave takes no hoist.
+        let mut tasks = fifo.map(|(task, phase, weight)| (task, if phase == source { 0 } else { weight }));
+        let phases = fifo.map(|(_, phase, _)| phase);
+        let mut out = [0; 9];
+        assert_eq!(lpt_order_wave(&mut tasks, &phases, Some(&order), LptMode::Dynamic, 4, &mut out), 4);
+        assert_eq!(out, [7, 8, 9, 5, 1, 2, 3, 4, 6]);
+        // Nor does one below four-way or without the switch exist.
         assert_eq!(LightingOrder::new(true, false, source, false, true, ThreeWaySync::Past46).unwrap().a1, None);
+        assert_eq!(plain.a1, None);
     }
 
     #[test]
@@ -1174,8 +1225,15 @@ mod tests {
     fn a1_exit_signal_is_idempotent_and_reset_rearms_it() {
         let _guard = LIGHT_SPLIT_TEST.lock().unwrap();
         let a1_done = || (PART_A1_DONE_FAST.load(Ordering::Acquire), LIGHT_SYNC.0.lock().unwrap().5);
+        let a1_claimed = || LIGHT_SYNC.0.lock().unwrap().6;
+        // A set that does not wait for A1 records no claim.
+        light_sync_reset(false);
+        light_claim_part_a1();
+        assert!(!a1_claimed());
         let epoch = light_sync_reset(true);
         assert_eq!(a1_done(), (false, false));
+        light_claim_part_a1();
+        assert!(a1_claimed());
         light_signal_part_a1_done();
         light_signal_part_a1_done();
         assert_eq!(a1_done(), (true, true));
@@ -1184,12 +1242,46 @@ mod tests {
         assert_eq!((g.0, g.1, g.2, g.3, g.4), (epoch, false, false, false, false));
         assert_eq!(light_sync_reset(true), epoch.wrapping_add(1));
         assert_eq!(a1_done(), (false, false));
+        assert!(!a1_claimed(), "the next set's A1 has not started");
         light_sync_reset(false);
         assert_eq!(a1_done(), (true, true));
     }
 
     #[test]
-    fn a1_wait_ends_at_its_cap_when_a1_never_signals() {
+    fn a1_wait_has_no_cap_once_a_worker_runs_a1() {
+        let _guard = LIGHT_SPLIT_TEST.lock().unwrap();
+        let cap = std::time::Duration::from_millis(20);
+        let timeouts = A1_WAIT_TIMEOUTS.load(Ordering::Relaxed);
+        // A1 claimed before C waits, and claimed while C's cap is running.
+        for claim_first in [true, false] {
+            let epoch = light_sync_reset(true);
+            light_signal_past_46();
+            if claim_first {
+                light_claim_part_a1();
+            }
+            let released = std::sync::Arc::new(AtomicBool::new(false));
+            let seen = released.clone();
+            let c = std::thread::spawn(move || {
+                TLS_LIGHT_EPOCH.set(epoch);
+                let in_time = light_wait_part_c_for(ThreeWaySync::Past46, if claim_first { cap } else { cap * 10 });
+                seen.store(true, Ordering::Release);
+                in_time
+            });
+            if !claim_first {
+                std::thread::sleep(cap);
+                light_claim_part_a1();
+            }
+            // Far past the cap, A1 still runs: C stays out of the lock.
+            std::thread::sleep(cap * 15);
+            assert!(!released.load(Ordering::Acquire), "Part C went on under a running Part A1");
+            light_signal_part_a1_done();
+            assert!(c.join().unwrap(), "a wait that A1's exit ended is no timeout");
+        }
+        assert_eq!(A1_WAIT_TIMEOUTS.load(Ordering::Relaxed), timeouts);
+    }
+
+    #[test]
+    fn a1_wait_ends_at_its_cap_when_no_worker_starts_a1() {
         let _guard = LIGHT_SPLIT_TEST.lock().unwrap();
         TLS_LIGHT_EPOCH.set(light_sync_reset(true));
         light_signal_past_46();
@@ -2718,11 +2810,9 @@ impl LightingOrder {
     }
 
     fn order_wave(&self, out: &mut [usize], ready: impl Iterator<Item = (usize, usize)>) {
-        let (mut a1, mut producer, mut b, mut c) = (None, None, None, None);
+        let (mut producer, mut b, mut c) = (None, None, None);
         for (task, phase) in ready {
-            if self.a1 == Some(phase) {
-                a1 = Some(task);
-            } else if phase == self.producer {
+            if phase == self.producer {
                 producer = Some(task);
             } else if self.before_b && phase == PART_B_PHASE.addr() {
                 b = Some(task);
@@ -2734,13 +2824,6 @@ impl LightingOrder {
             for consumer in [b, c].into_iter().flatten() {
                 order_lighting_producer(out, producer, consumer);
             }
-        }
-        // C waits for A1's exit, so A1 is the wave's first pop. A rotation
-        // leaves every other task in the order chosen above (A2 before C).
-        if let Some(a1) = a1
-            && let Some(at) = out.iter().position(|&task| task == a1)
-        {
-            out[..=at].rotate_right(1);
         }
     }
 
@@ -2930,6 +3013,39 @@ fn lpt_schedule_wave(tasks: &[(usize, u32)], mode: LptMode, limit: usize, out: &
         }
     }
     selected
+}
+
+/// Orders one wave's `(task, weight)` into `out` and returns how many of its
+/// first entries are hoists: the heaviest ready tasks within `limit`
+/// ([`lpt_schedule_wave`]), then the lighting producers before their
+/// consumers. `phases` has each task's phase.
+///
+/// Part C waits for Part A1's exit, so a ready A1 is the wave's first pop.
+/// It gets there as the first of the hoists, inside `limit`: the other
+/// winners share what is left, and no task leaves FIFO order without a
+/// credit. With no hoist to give, A1 keeps its place, which injection put
+/// ahead of C's.
+fn lpt_order_wave(
+    tasks: &mut [(usize, u32)],
+    phases: &[usize],
+    order: Option<&LightingOrder>,
+    mode: LptMode,
+    limit: usize,
+    out: &mut [usize],
+) -> usize {
+    if let Some(a1) = order.and_then(|order| order.a1)
+        && let Some(j) = phases.iter().position(|&phase| phase == a1)
+        && tasks[j].1 != 0
+    {
+        // Above every measured weight (the EMA is clamped to 50 ms).
+        tasks[j].1 = u32::MAX;
+    }
+    let hoisted = lpt_schedule_wave(tasks, mode, limit, out);
+    if let Some(order) = order {
+        let ready = tasks.iter().zip(phases).filter(|(task, _)| task.1 != 0).map(|(&(task, _), &phase)| (task, phase));
+        order.order_wave(out, ready);
+    }
+    hoisted
 }
 
 thread_local! {
@@ -3297,6 +3413,7 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                 let read_idx = read_idx + pinned;
                 let count = bounded - pinned;
                 let mut tasks: [(usize, u32); 128] = [(0, 0); 128];
+                let mut phases: [usize; 128] = [0; 128];
                 let use_ema = matches!(mode, LptMode::Dynamic | LptMode::All);
                 let (allow_dep, cap_hoist, dep_mode_name) = hoist_dep_cfg();
                 let limit = initial_hoist_limit(mode, cap_hoist, room);
@@ -3310,6 +3427,7 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                     let ptr = ring.add((read_idx + 1 + j) % 128).read();
                     let weight: u32 = if ptr != 0 {
                         let phase = (ptr as *const usize).read();
+                        phases[j] = phase;
                         if phase != 0 {
                             let dep_sem = (phase as *const usize).read();
                             let is_ready = if dep_sem == 0 {
@@ -3376,14 +3494,8 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                 }
 
                 let mut out: [usize; 128] = [0; 128];
-                let initial = lpt_schedule_wave(&tasks[..count], mode, limit, &mut out[..count]);
-
-                if let Some(order) = order {
-                    let ready = tasks[..count].iter().filter(|t| t.1 != 0).map(|&(task, _)| {
-                        (task, (task as *const usize).read())
-                    });
-                    order.order_wave(&mut out[..count], ready);
-                }
+                let initial =
+                    lpt_order_wave(&mut tasks[..count], &phases[..count], order.as_ref(), mode, limit, &mut out[..count]);
                 grant_initial_credits(&ACTIVE_DYN_HOISTED, &INITIAL_HOISTS, initial as u32, credit_tracking);
 
                 for j in 0..count {
@@ -3876,11 +3988,12 @@ static PART_B_DONE_FAST: AtomicBool = AtomicBool::new(true);
 /// Part A1 (four-way) has left the title, epilog included. Stays true in a
 /// set that has no A1 or does not wait for it (`LARP_LIGHTING_A1_SYNC=0`).
 static PART_A1_DONE_FAST: AtomicBool = AtomicBool::new(true);
-// (epoch, past_46, past_47, part_a_done, part_b_done, part_a1_done)
-static LIGHT_SYNC: (Mutex<(u64, bool, bool, bool, bool, bool)>, Condvar) =
-    (Mutex::new((0, true, true, true, true, true)), Condvar::new());
-/// The longest Part C waits for Part A1 alone. A1 signals when it leaves
-/// `lpt_exec_task`, so the cap only ends a wait whose A1 never ran there.
+// (epoch, past_46, past_47, part_a_done, part_b_done, part_a1_done, part_a1_claimed)
+static LIGHT_SYNC: (Mutex<(u64, bool, bool, bool, bool, bool, bool)>, Condvar) =
+    (Mutex::new((0, true, true, true, true, true, false)), Condvar::new());
+/// The longest Part C waits for a Part A1 that no worker has started. Once
+/// one has (`light_claim_part_a1`), C waits for its exit however long that
+/// takes: A1 signals when it leaves `lpt_exec_task` by any path.
 const A1_WAIT_CAP: std::time::Duration = std::time::Duration::from_millis(100);
 static A1_WAIT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
@@ -3965,6 +4078,7 @@ fn light_sync_reset(wait_for_a1: bool) -> u64 {
     g.3 = false;
     g.4 = false;
     g.5 = !wait_for_a1;
+    g.6 = false;
     let epoch = g.0;
     SPLIT_EPOCH.store(epoch, Ordering::Release);
     PAST_46_FAST.store(false, Ordering::Release);
@@ -4051,6 +4165,17 @@ fn light_wait_past_46() {
     }
 }
 
+/// A worker is about to run Part A1 (four-way). From here Part C's wait for
+/// it has no cap: an A1 that is slow or preempted still unlocks the render
+/// targets, and C must not lock them under it.
+fn light_claim_part_a1() {
+    // A set that does not wait for A1 has nothing to tell C.
+    if PART_A1_DONE_FAST.load(Ordering::Acquire) {
+        return;
+    }
+    LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner()).6 = true;
+}
+
 /// Part A1 (four-way) left `lpt_exec_task`: its depth copy, `UnlockRT` and
 /// epilog are done, so Part C may take the render target lock.
 fn light_signal_part_a1_done() {
@@ -4071,8 +4196,10 @@ fn light_wait_part_c() {
 /// waits for it, until Part A1 has left the title. Part A1 unlocks the
 /// render targets (`0x15b511b`) that Part C locks again right after this
 /// wait (`0x15b63b4`), and both go through the title's shared lock state.
-/// The wait for A1 alone ends after `a1_cap`, so a set whose A1 never
-/// signals costs one late frame and no hang. Returns false on that timeout.
+/// An A1 a worker has started is waited for without a limit. Only the wait
+/// for an A1 nobody has started ends after `a1_cap`, so a set whose A1
+/// never reaches a worker costs one late frame and no hang. Returns false
+/// on that timeout.
 fn light_wait_part_c_for(mode: ThreeWaySync, a1_cap: std::time::Duration) -> bool {
     let ready_fast = || {
         PART_A1_DONE_FAST.load(Ordering::Acquire)
@@ -4100,8 +4227,14 @@ fn light_wait_part_c_for(mode: ThreeWaySync, a1_cap: std::time::Duration) -> boo
             g = LIGHT_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
         } else if g.5 {
             break;
+        } else if g.6 {
+            // A1 is running and signals at its exit. Going on now would
+            // lock the targets it has yet to unlock.
+            g = LIGHT_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
         } else {
-            // Only A1 is outstanding. The cap runs from here.
+            // Only an A1 nobody has started is outstanding. The cap runs
+            // from here, and is looked at again under this lock, so an A1
+            // claimed before it expires is waited for.
             let now = std::time::Instant::now();
             let deadline = *a1_deadline.get_or_insert(now + a1_cap);
             if now >= deadline {
@@ -4116,7 +4249,7 @@ fn light_wait_part_c_for(mode: ThreeWaySync, a1_cap: std::time::Duration) -> boo
         let n = A1_WAIT_TIMEOUTS.fetch_add(1, Ordering::Relaxed) + 1;
         if n == 1 || (n >= 64 && n.is_power_of_two()) {
             tracing::warn!(
-                "lighting split: Part C went on after {} ms without Part A1's exit (timeouts={n})",
+                "lighting split: Part C went on after {} ms, no worker had started Part A1 (timeouts={n})",
                 a1_cap.as_millis(),
             );
         }
@@ -5275,6 +5408,10 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
         TLS_LIGHT_ROLE.with(|c| c.set(tls_role));
         TLS_LIGHT_TIER.with(|c| c.set(tier));
         TLS_LIGHT_EPOCH.with(|c| c.set(SPLIT_EPOCH.load(Ordering::Acquire)));
+        if light_kind == 1 && is_4way {
+            // Before A1 enters the title: Part C now waits for its exit.
+            light_claim_part_a1();
+        }
     } else if p11_kind != 0 {
         if p11_kind == 1 {
             // `subrender_exec_task` runs right after `0x43c42f1` cleared `dep_sem`.
