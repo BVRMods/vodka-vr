@@ -591,9 +591,9 @@ enum UploadRoute {
 ///   prelude holds uploads: the drain may write bytes one of them wrote,
 ///   and the copy queue would run it first;
 /// - a destination that is not plain. A tiled one stays under its vendor's
-///   order of mappings and copies ([`Host::tiles_send`]), and one in memory
-///   the CPU maps is not known to take the state change that the lists
-///   behind the prelude need.
+///   order of mappings and copies ([`Host::tiles_send`]), and a slab the CPU
+///   maps may be a copy's source in the same list ([`prelude_destination`]).
+///   The fed heap is neither, whichever memory it is in ([`fed_heap_plain`]).
 fn upload_route(on: bool, prelude: Option<bool>, class: CopyClass, bytes: u64, plain: bool) -> UploadRoute {
     let Some(holds) = prelude.filter(|_| on) else {
         return UploadRoute::CopyQueue;
@@ -606,12 +606,28 @@ fn upload_route(on: bool, prelude: Option<bool>, class: CopyClass, bytes: u64, p
 
 /// Whether `buffer` is a committed or placed buffer in a default heap: one
 /// whose copies the graphics queue can take in a prelude list and hand to
-/// the lists behind it in the common state. Not a reserved buffer (the
-/// query fails for it) and not one in memory the CPU maps.
+/// the lists behind it in the common state. Not a reserved buffer and not
+/// one in memory the CPU maps.
 fn plain_buffer(buffer: &ID3D12Resource) -> bool {
+    heap_type(buffer) == Some(D3D12_HEAP_TYPE_DEFAULT)
+}
+
+/// The type of the heap `buffer` lies in. `None` for a reserved buffer: the
+/// query fails for it.
+fn heap_type(buffer: &ID3D12Resource) -> Option<D3D12_HEAP_TYPE> {
     let mut heap = D3D12_HEAP_PROPERTIES::default();
     // SAFETY: a plain query of a live resource.
-    unsafe { buffer.GetHeapProperties(Some(&mut heap), None) }.is_ok() && heap.Type == D3D12_HEAP_TYPE_DEFAULT
+    unsafe { buffer.GetHeapProperties(Some(&mut heap), None) }.ok().map(|()| heap.Type)
+}
+
+/// [`plain_buffer`] for the fed heap's card buffer, given its [`heap_type`].
+/// It is placed over a heap of its own, never reserved, so no mapping of
+/// tiles has to be ordered with its copies. With `LARP_HEAP_DIRECT` that
+/// heap is card memory the CPU maps, which changes states as a default heap
+/// does (unlike upload and readback heaps), and its copies come from upload
+/// memory alone.
+fn fed_heap_plain(heap: Option<D3D12_HEAP_TYPE>) -> bool {
+    heap == Some(D3D12_HEAP_TYPE_DEFAULT) || heap == Some(D3D12_HEAP_TYPE_GPU_UPLOAD)
 }
 
 /// Uploads recorded on the graphics queue for the front of a submission's
@@ -1028,6 +1044,130 @@ mod prelude_upload_tests {
                 for holds in [false, true] {
                     assert_eq!(upload_route(true, Some(holds), class, bytes, false), UploadRoute::CopyQueue);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn the_fed_heap_takes_the_prelude_in_either_memory_it_is_made_in() {
+        use super::{
+            D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_HEAP_TYPE_READBACK,
+            D3D12_HEAP_TYPE_UPLOAD, fed_heap_plain,
+        };
+        let route = |heap, bytes, holds| upload_route(true, Some(holds), CopyClass::Heap, bytes, fed_heap_plain(heap));
+        for heap in [D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_GPU_UPLOAD] {
+            assert_eq!(route(Some(heap), EARLY_COPY_BYTES - 1, false), UploadRoute::Prelude);
+            assert_eq!(route(Some(heap), EARLY_COPY_BYTES, false), UploadRoute::CopyQueue);
+            assert_eq!(route(Some(heap), EARLY_COPY_BYTES, true), UploadRoute::Prelude);
+        }
+        // `None` is a reserved buffer: on every vendor its copies stay where
+        // the mappings of its tiles are ordered with them.
+        for heap in
+            [None, Some(D3D12_HEAP_TYPE_UPLOAD), Some(D3D12_HEAP_TYPE_READBACK), Some(D3D12_HEAP_TYPE_CUSTOM)]
+        {
+            for bytes in SIZES {
+                for holds in [false, true] {
+                    assert_eq!(route(heap, bytes, holds), UploadRoute::CopyQueue, "{heap:?}");
+                }
+            }
+        }
+    }
+
+    /// On the card, for both memories the fed heap is made in: an upload in
+    /// the prelude, and bytes the CPU writes in place beside it, are read by
+    /// the next list of the same call, through the heap's buffer and through
+    /// one placed over it, with nothing said by the debug layer.
+    #[test]
+    #[ignore = "run alone on a hardware adapter with LARP_D3D12_DEBUG=1"]
+    fn prelude_uploads_reach_the_next_list_in_default_and_cpu_mapped_heaps() {
+        use super::*;
+        const LINE: u64 = 1 << 16;
+        const LEN: u64 = 4096;
+        let host = host().expect("D3D12 host");
+        let messages = host.messages.as_ref().expect("enable the D3D12 debug layer");
+        let mut submitted = host.submitted.lock().unwrap();
+        assert_eq!(submissions(), (0, 0), "run this test alone");
+        crate::shadow::note_fed_element_alias();
+        // A reserved buffer says nothing of a heap.
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: LINE,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut reserved: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation.
+        unsafe { host.device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut reserved) }.unwrap();
+        assert_eq!(heap_type(&reserved.unwrap()), None);
+        // SAFETY: the queue lives as long as the host.
+        unsafe { messages.ClearStoredMessages() };
+
+        let (default, default_heap) = host.uav_buffer_in_heap(Pool::FedHeap, 3 * LINE).unwrap();
+        assert_eq!(heap_type(&default), Some(D3D12_HEAP_TYPE_DEFAULT));
+        let mut heaps = vec![(default, default_heap, None)];
+        if let Some((mapped, heap, data)) = host.uav_buffer_in_mapped_heap(Pool::FedHeap, 3 * LINE) {
+            assert_eq!(heap_type(&mapped), Some(D3D12_HEAP_TYPE_GPU_UPLOAD));
+            heaps.push((mapped, heap, Some(data)));
+        } else {
+            println!("no card memory the CPU maps here: the default heap alone");
+        }
+        let (src, data) = host.upload_buffer(Pool::Upload, LINE).unwrap();
+        let readback = host.read_back_buffer(Pool::ReadBack, 3 * LEN).unwrap();
+        for (round, (dst, heap, mapped)) in heaps.iter().cycle().take(6).enumerate() {
+            let alias = host.uav_buffer_from(heap, LINE, 2 * LINE).unwrap();
+            let number = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+            let bytes = |salt: usize| (0..LEN as usize).map(|i| (i * 7 + salt + round * 31) as u8).collect::<Vec<u8>>();
+            let (copied, written) = (bytes(1), bytes(100));
+            // SAFETY: both mappings hold the range, and nothing is in flight.
+            unsafe {
+                std::ptr::copy_nonoverlapping(copied.as_ptr(), data, copied.len());
+                if let Some(map) = mapped {
+                    std::ptr::copy_nonoverlapping(written.as_ptr(), map.add(2 * LINE as usize), written.len());
+                }
+            }
+            let mut prelude = PreludeSends::default();
+            let copies = [CopyUp { class: CopyClass::Heap, to: dst, from: &src, at: LINE, offset: 0, len: LEN }];
+            host.prelude_uploads(number, &copies, &mut prelude, true);
+            let (lease, list) = host.small_list().unwrap();
+            // SAFETY: live buffers that hold the ranges; waited for below.
+            unsafe {
+                list.CopyBufferRegion(&readback, 0, &alias, 0, LEN);
+                list.ResourceBarrier(&[scatter_alias_barrier(&alias)]);
+                list.CopyBufferRegion(&readback, LEN, dst, LINE, LEN);
+                list.CopyBufferRegion(&readback, 2 * LEN, dst, 2 * LINE, LEN);
+                list.Close().unwrap();
+                prelude.push(list.cast().unwrap());
+                host.flush_prelude_sends(&mut submitted, &mut prelude);
+                host.fences[crate::queues::GRAPHICS]
+                    .SetEventOnCompletion(submitted[crate::queues::GRAPHICS], HANDLE::default())
+                    .unwrap();
+                host.device.GetDeviceRemovedReason().unwrap();
+                let mut ptr = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut ptr)).unwrap();
+                let result = std::slice::from_raw_parts(ptr.cast::<u8>(), 3 * LEN as usize).to_vec();
+                readback.Unmap(0, Some(&D3D12_RANGE::default()));
+                let [by_alias, by_heap, in_place] = std::array::from_fn(|i| &result[i * LEN as usize..][..LEN as usize]);
+                assert!(by_alias == copied && by_heap == copied, "round {round}: the prelude's upload");
+                assert!(mapped.is_none() || in_place == written, "round {round}: the write in place");
+            }
+            keep_small(number, (lease, list), Vec::new());
+            FINISHED.store(number, Ordering::Release);
+            bury(number);
+        }
+        // SAFETY: each message buffer is sized by the debug queue.
+        unsafe {
+            for i in 0..messages.GetNumStoredMessages() {
+                let mut size = 0;
+                messages.GetMessage(i, None, &mut size).unwrap();
+                let mut buffer = vec![0u64; size.div_ceil(8)];
+                let msg = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                messages.GetMessage(i, Some(msg), &mut size).unwrap();
+                let description = std::slice::from_raw_parts((*msg).pDescription, (*msg).DescriptionByteLength);
+                assert!((*msg).Severity.0 > D3D12_MESSAGE_SEVERITY_WARNING.0, "{}", String::from_utf8_lossy(description));
             }
         }
     }
@@ -12044,7 +12184,7 @@ impl Host {
                 && let Some(heap) = copies.first().map(|copy| copy.to)
             {
                 let bytes: u64 = copies.iter().map(|copy| copy.len).sum();
-                let plain = copies.iter().all(|copy| copy.to == heap) && plain_buffer(heap);
+                let plain = copies.iter().all(|copy| copy.to == heap) && fed_heap_plain(heap_type(heap));
                 if upload_route(true, Some(sends.holds_uploads()), CopyClass::Heap, bytes, plain) == UploadRoute::Prelude {
                     self.prelude_uploads(number, copies, sends, true);
                     return;
