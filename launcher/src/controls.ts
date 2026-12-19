@@ -324,7 +324,7 @@ export const launchFields: LaunchFieldMeta[] = [
     description: '',
     control: 'integer',
     min: 0,
-    placeholder: '256',
+    placeholder: '16',
     unit: 'GB',
   },
   {
