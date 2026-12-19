@@ -944,8 +944,15 @@ impl FirstBind {
     /// Runs `bind` for the object at `key`: under its stripe's lock until a
     /// first bind of it has returned, then without any lock.
     pub(crate) fn run<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
+        self.run_if(first_bind_lock_enabled, key, bind)
+    }
+
+    /// [`FirstBind::run`], with the lock only if `enabled`, which is asked
+    /// only while no first bind has returned.
+    #[inline]
+    fn run_if<R>(&self, enabled: impl FnOnce() -> bool, key: usize, bind: impl FnOnce() -> R) -> R {
         // Acquire: whatever the finished first bind did happens before ours.
-        if self.0.load(std::sync::atomic::Ordering::Acquire) || !first_bind_lock_enabled() {
+        if self.0.load(std::sync::atomic::Ordering::Acquire) || !enabled() {
             return bind();
         }
         self.run_locked(key, bind)
@@ -2908,32 +2915,63 @@ mod tests {
 
     #[test]
     fn first_binds_of_one_pso_never_overlap_and_later_binds_skip_the_lock() {
-        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-        let first = FirstBind::default();
-        let inside = AtomicUsize::new(0);
-        let most = AtomicUsize::new(0);
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use std::sync::mpsc::channel;
         let key = 0x7ff0_1234_5670;
-        let bind = || {
-            let now = inside.fetch_add(1, SeqCst) + 1;
-            most.fetch_max(now, SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            inside.fetch_sub(1, SeqCst);
-        };
-        let start = std::sync::Barrier::new(8);
+        let stripe = &FIRST_BIND_LOCKS[first_bind_stripe(key)];
+        let (first, finished) = (&FirstBind::default(), &AtomicBool::new(false));
         std::thread::scope(|scope| {
-            for _ in 0..8 {
-                scope.spawn(|| {
-                    start.wait();
-                    first.run(key, bind);
+            let (entered, is_in) = channel();
+            let (let_go, go) = channel::<()>();
+            scope.spawn(move || {
+                first.run_if(|| true, key, || {
+                    entered.send(()).unwrap();
+                    go.recv().unwrap();
+                    finished.store(true, SeqCst);
                 });
+            });
+            is_in.recv().unwrap();
+            // The first bind is held open: it runs under its stripe, and
+            // none has returned, so the others below have to take that too.
+            assert!(stripe.try_lock().is_err(), "the first bind runs without its lock");
+            assert!(!first.done(), "done before it returned");
+            let (asked, asking) = channel();
+            let others: Vec<_> = (0..7)
+                .map(|_| {
+                    let asked = asked.clone();
+                    scope.spawn(move || {
+                        // `enabled` is asked on the way to the lock alone.
+                        let enabled = || {
+                            asked.send(()).unwrap();
+                            true
+                        };
+                        first.run_if(enabled, key, || finished.load(SeqCst))
+                    })
+                })
+                .collect();
+            for _ in &others {
+                asking.recv().unwrap();
+            }
+            // All seven saw no bind done and are on the locked path.
+            let_go.send(()).unwrap();
+            for other in others {
+                assert!(other.join().unwrap(), "a bind ran beside the first");
             }
         });
         assert!(first.done());
-        assert_eq!(most.load(SeqCst), 1, "first binds overlapped");
         // Once a bind has finished, others run side by side, even while the
-        // stripe is held (here by this thread).
-        let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap();
-        assert_eq!(first.run(key, || 7), 7);
+        // stripe is held (here by this thread), and do not ask for the policy.
+        let _held = stripe.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(first.run_if(|| unreachable!(), key, || 7), 7);
+    }
+
+    #[test]
+    fn a_first_bind_with_the_lock_turned_off_takes_none() {
+        let key = 0x7ff0_1234_5670;
+        let first = FirstBind::default();
+        let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(first.run_if(|| false, key, || 7), 7);
+        assert!(!first.done(), "nothing is noted of it");
     }
 
     #[test]

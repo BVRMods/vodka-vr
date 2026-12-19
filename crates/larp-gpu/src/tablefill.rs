@@ -535,11 +535,11 @@ pub(crate) enum N {
     RootViewsSame,
     RootConstants,
     RootConstantsSame,
-    /// Binds of draws and of dispatches, the dispatches of them with the
-    /// pipeline of the dispatch before on their host list, and the stages of
-    /// each that read their tables through lists. These and the counts below
-    /// are taken only with the card's time (`crate::draw`'s
-    /// `State::count_bind`).
+    /// Binds of draws and of dispatches begun, the dispatches of them made
+    /// whole with the pipeline of the dispatch before on their host list, and
+    /// the stages of each that read their tables through lists. These and the
+    /// counts down to [`N::StagesIneligibleUav`] are taken only with the
+    /// card's time (`crate::draw`'s `State::count_bind`).
     BindsGraphics,
     BindsCompute,
     ComputeRepeat,
@@ -563,13 +563,18 @@ pub(crate) enum N {
     UnreadSingles,
     UnreadStaged,
     UnreadBytes,
-    /// The unread ones again, of tables a stage of the pipeline also reaches
-    /// at a place its code computes: it may read any of them.
+    /// The unread ones again, of tables with `TablePlan::every_slot` for a
+    /// translated stage of the pipeline: it takes a view's slot at a place
+    /// its code computes, so it may read any of them. Not every entry that
+    /// may be read so: raw buffer views and constant buffers picked at such a
+    /// place do not set it, and replacements are left out. So the rest of
+    /// [`N::Unread`] is not proven unread.
     UnreadComputed,
     /// Compute stages whose promoted arguments were found in the cache of
     /// them or not, of the latter those it has for the same tables from
     /// before an epoch moved, and stages it does not take for their promoted
-    /// unordered access views alone.
+    /// unordered access views alone (their other arguments and the tables of
+    /// those are no more than it keeps, each table described).
     StagesFoundCompute,
     StagesMissedCompute,
     StagesEpochMissed,
@@ -694,8 +699,12 @@ fn text(v: &[f64; COUNTS]) -> String {
 }
 
 /// The counts of binds and of who reads what a transient table's list holds,
-/// for [`text`].
+/// for [`text`]. Nothing where none was counted: they are taken only with the
+/// card's time, and a diagnostics report without it would say zeros of them.
 fn bind_text(v: &[f64; COUNTS]) -> String {
+    if v[N::BindsGraphics as usize..=N::StagesIneligibleUav as usize].iter().all(|&n| n == 0.0) {
+        return String::new();
+    }
     let at = |n: N| v[n as usize];
     format!(
         "; binds: {:.0} of draws with {:.0} stages that read tables through lists, {:.0} of dispatches with {:.0} such \
@@ -703,7 +712,7 @@ fn bind_text(v: &[f64; COUNTS]) -> String {
          {:.0} for dispatches, {:.0} entries in all and {:.0} in those for dispatches; of all these entries {:.0} read by \
          the stage the list was built for, {:.0} only by another stage of its pipeline, {:.0} by neither; of the unread ones \
          {:.0} carried, {:.0} constants, {:.0} at single slots, {:.0} staged or null, {:.0} named by their bytes' place, and \
-         {:.0} in tables a stage also reaches at a computed place; promoted arguments of compute stages: {:.0} found, \
+         at least {:.0} that a computed place may name (every_slot: raw views, constants and replacements not told); promoted arguments of compute stages: {:.0} found, \
          {:.0} missed ({:.0} of them for an epoch that moved alone), {:.0} not kept for their unordered access views alone",
         at(N::BindsGraphics),
         at(N::ListStagesGraphics),
@@ -771,6 +780,20 @@ mod count_tests {
         let said = text(&v);
         for value in v {
             assert_eq!(said.matches(&format!("{value:.0}")).count(), 1, "count {}", value - 7e6);
+        }
+    }
+
+    #[test]
+    fn counts_taken_only_with_the_cards_time_are_not_said_without_it() {
+        let timed = N::BindsGraphics as usize..=N::StagesIneligibleUav as usize;
+        // As a diagnostics build counts without the card's time.
+        let mut v: [f64; COUNTS] = std::array::from_fn(|i| if timed.contains(&i) { 0.0 } else { 5.0 });
+        assert_eq!(bind_text(&v), "");
+        assert!(!text(&v).contains("; binds: "));
+        for i in timed {
+            v[i] = 1.0;
+            assert!(text(&v).contains("; binds: "), "count {i}");
+            v[i] = 0.0;
         }
     }
 }

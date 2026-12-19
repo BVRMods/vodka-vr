@@ -2184,6 +2184,14 @@ fn snapshot_promoted_slots(
     Some((tables, slots.len() as u8))
 }
 
+/// Whether the promoted arguments of a stage that reads tables at `slots`
+/// (`Stage::promoted_slots`: none when they are more than the cache takes)
+/// could be kept, but for what it writes.
+#[cold]
+fn could_keep_promoted(slots: Option<&[u8]>, roots: &[Root], table_slots: &[SlotTable]) -> bool {
+    slots.is_some_and(|slots| snapshot_promoted_slots(slots, roots, table_slots, 0).is_some())
+}
+
 #[cfg(test)]
 fn collect_promoted_table_slots(
     srvs: &[(u8, u8, u32, u32, u32)],
@@ -3054,18 +3062,25 @@ impl Reads<'_> {
 struct CountedBinds {
     /// The bind being made is a dispatch's.
     compute: bool,
-    /// The host list and the pipeline of the last dispatch bound.
+    /// The host list and the pipeline of the last dispatch whose bind was
+    /// made whole: one given up on is never recorded.
     last_compute: (u64, usize),
     /// What the bound pipeline's stages read of each table.
     tables: Vec<PipelineReads>,
 }
 
 impl CountedBinds {
-    /// A bind on host list `list`: whether it is a dispatch's with the
-    /// pipeline of the dispatch before there, whatever was drawn between.
-    fn bound(&mut self, list: u64, pso: usize, compute: bool) -> bool {
+    /// A bind begins: what the one before read of its tables is forgotten.
+    fn begin(&mut self, compute: bool) {
         self.compute = compute;
-        compute && std::mem::replace(&mut self.last_compute, (list, pso)) == (list, pso)
+        self.tables.clear();
+    }
+
+    /// The bind begun last was made whole, on host list `list`: whether it is
+    /// a dispatch's with the pipeline of the dispatch before there, whatever
+    /// was drawn or given up on between.
+    fn bound(&mut self, list: u64, pso: usize) -> bool {
+        self.compute && std::mem::replace(&mut self.last_compute, (list, pso)) == (list, pso)
     }
 
     fn table(&mut self, slot: u8) -> &mut PipelineReads {
@@ -3083,8 +3098,10 @@ impl CountedBinds {
 struct PipelineReads {
     slot: u8,
     bits: smallvec::SmallVec<[u64; 4]>,
-    /// A stage also reaches the table at a place its code computes. (Not said
-    /// of a replacement, whose tables are all marked so: `TablePlan::every_slot`.)
+    /// `TablePlan::every_slot` of a stage: its translation takes a view's
+    /// slot at a place its code computes. Not all such reads: a raw buffer
+    /// view or a constant buffer picked so does not set it. Nor is it said of
+    /// a replacement, whose tables are all marked so.
     computed: bool,
 }
 
@@ -7351,7 +7368,7 @@ impl State {
         // Every count of the bind below is behind this.
         let counting = crate::cardzones::times();
         if counting {
-            self.count_bind(list_id, p, compute);
+            self.count_bind(p, compute);
         }
         let epochs = || (list_id, list.indirect_epoch(), list.texture_writes(), list.rt_write_epoch());
         let sent_epochs = epochs();
@@ -7617,7 +7634,13 @@ impl State {
                 && promoted_total_args <= PROMOTED_STAGE_MAX_ARGS
                 && (!has_promoted_views || list_ctx.is_some());
             let stage_cache_eligible = eligible_but_for_uavs && promoted_read_only;
-            if counting && compute && eligible_but_for_uavs && !promoted_read_only {
+            if counting
+                && compute
+                && eligible_but_for_uavs
+                && !promoted_read_only
+                && hoisted_epochs.is_some()
+                && could_keep_promoted(stage.promoted_slots(), &self.compute, &self.table_slots[1])
+            {
                 crate::tablefill::add(crate::tablefill::N::StagesIneligibleUav, 1);
             }
             let stage_ptr = std::ptr::from_ref(stage) as usize;
@@ -8226,6 +8249,11 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {
             crate::formatviews::both_ways(&p.name);
+        }
+        // Only here: a bind given up on above records no dispatch.
+        if counting {
+            let repeat = self.counted.bound(list_id, p.pso.as_raw() as usize);
+            crate::tablefill::add(crate::tablefill::N::ComputeRepeat, u64::from(repeat));
         }
         true
     }
@@ -11537,12 +11565,11 @@ impl State {
     /// time (`crate::cardzones::times`), as that.
     #[cold]
     #[inline(never)]
-    fn count_bind(&mut self, list: u64, p: &HostPipeline, compute: bool) {
+    fn count_bind(&mut self, p: &HostPipeline, compute: bool) {
         use crate::tablefill::{N, add};
         add(if compute { N::BindsCompute } else { N::BindsGraphics }, 1);
         let mut counted = std::mem::take(&mut self.counted);
-        add(N::ComputeRepeat, u64::from(counted.bound(list, p.pso.as_raw() as usize, compute)));
-        counted.tables.clear();
+        counted.begin(compute);
         for stage in p.stages.iter().filter(|s| s.plan.lists) {
             for plan in &stage.plan.tables {
                 let reads = counted.table(plan.slot);
@@ -16146,7 +16173,10 @@ mod tests {
     #[test]
     fn a_repeated_dispatch_is_one_with_the_pipeline_of_the_dispatch_before_on_its_list() {
         let mut counted = CountedBinds::default();
-        let mut bind = |list, pso, compute| counted.bound(list, pso, compute);
+        let mut bind = |list, pso, compute| {
+            counted.begin(compute);
+            counted.bound(list, pso)
+        };
         assert!(!bind(1, 10, true));
         assert!(bind(1, 10, true));
         assert!(!bind(1, 10, false), "a draw");
@@ -16154,6 +16184,39 @@ mod tests {
         assert!(!bind(1, 11, true));
         assert!(!bind(2, 11, true), "another list");
         assert!(bind(2, 11, true));
+    }
+
+    #[test]
+    fn a_bind_given_up_on_is_no_dispatch_before() {
+        let mut counted = CountedBinds::default();
+        counted.begin(true);
+        assert!(counted.tables.is_empty() && counted.compute);
+        counted.table(3).add(0, 1);
+        // That bind was given up on: it ends without `bound`.
+        counted.begin(true);
+        assert!(counted.tables.is_empty(), "its tables are forgotten");
+        assert!(!counted.bound(1, 10), "nothing was dispatched with it before");
+        // Nor does one with another pipeline come between two that were made.
+        counted.begin(true);
+        counted.begin(true);
+        assert!(counted.bound(1, 10));
+    }
+
+    #[test]
+    fn only_unordered_access_views_keep_a_stage_out_when_the_rest_could_be_kept() {
+        let slot = |table, described| SlotTable { table, described, ..Default::default() };
+        let slots: Vec<_> = (0..6).map(|i| slot(0x1000 + i, Described::Transient(8))).collect();
+        let mut roots: Vec<_> = (0..6).map(|i| Root::Table(0x1000 + i)).collect();
+        let srvs = |n: u8| (0..n).map(|i| (0, i, 0, 0, 0)).collect::<Vec<_>>();
+        let most = PROMOTED_STAGE_MAX_TABLES as u8;
+        let kept = |n, roots: &[Root]| {
+            let of = crate::pipeline::host::promoted_slots(&srvs(n), &[], None, &[]);
+            could_keep_promoted(of.as_deref(), roots, &slots)
+        };
+        assert!(kept(1, &roots) && kept(most, &roots));
+        assert!(!kept(most + 1, &roots), "over the cache's tables, whatever it writes");
+        roots[0] = Root::Table(0x9000);
+        assert!(!kept(1, &roots), "a table nothing described");
     }
 
     #[test]
