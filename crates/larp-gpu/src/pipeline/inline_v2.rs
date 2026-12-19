@@ -764,6 +764,40 @@ mod tests {
                     assert!(!super::super::replace(bytes, hash, "compute", &mut live, false).unwrap());
                     assert_eq!(live, out);
                 }
+                if matches!(stage, HwStage::Vs | HwStage::Ms) && graphics() {
+                    let live = super::super::shader(crate::shader_replace::stage_name(stage).unwrap(), bytes);
+                    // Seed the precise translation under test. A lazy live
+                    // translation would probe adapter limits and change the
+                    // emission profile in the middle of a CPU-only run.
+                    if live.translated.get().is_none() {
+                        let c = Container::parse(bytes).unwrap();
+                        let programs = larp_shader::native_programs(c.part(FourCC::DXIL).unwrap().data).unwrap();
+                        let mut t = super::super::native_half(s.clone(), programs);
+                        t.store_dxil();
+                        assert!(live.translated.set(Some(t)).is_ok());
+                    }
+                    let mut attempts = 0;
+                    let failed: Option<()> = try_pair(std::slice::from_ref(&live), |selected| {
+                        attempts += 1;
+                        assert!(trying_pair());
+                        let stage = &selected[0];
+                        assert!(!Arc::ptr_eq(stage, &live));
+                        let plan = stage.translated().unwrap().plan();
+                        assert!(plan.inline.as_ref().is_some_and(|p| p.v2));
+                        assert_eq!(plan.lists, s.root_srvs.contains(&emit::SLOT_TABLES));
+                        // The base cache can only reload the unmodified program.
+                        assert!(
+                            stage
+                                .shed_dxil_if_safe_with(false, true, &|_, _| Some(s.dxil.clone()))
+                                .is_none()
+                        );
+                        assert!(stage.dxil_bytes(false, false).unwrap().as_ref() == out.dxil, "{hash}");
+                        None
+                    });
+                    assert!(failed.is_none() && attempts == 1 && !trying_pair());
+                    assert!(live.translated().unwrap().plan().inline.is_none());
+                    assert!(live.dxil_bytes(false, false).unwrap().as_ref() == s.dxil, "{hash}");
+                }
                 mixed += usize::from(s.root_srvs.contains(&emit::SLOT_TABLES));
                 for v in host::InlinePlan::decode(&out).unwrap().views.iter() {
                     *shapes
