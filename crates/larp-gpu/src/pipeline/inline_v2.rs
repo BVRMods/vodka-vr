@@ -312,6 +312,19 @@ pub(super) fn legacy_pass() -> blake3::Hash {
             r#"blake3::hash(include_bytes!("pipeline.rs"))"#,
         )
         .replace("pub(crate) mod inline_v2;\n\n", "")
+        .replace("pub(crate) mod headroom;\n", "")
+        .replace(
+            "\n/// Whether startup or loading holds the title for pipeline compiles.\npub(crate) fn bulk_building() -> bool {\n    make::bulk_building()\n}\n",
+            "",
+        )
+        .replace(
+            "avail_memory_headroom, drawn_preload_floor, memory_freed, recovering_preloads, resample_drawn_preloads,",
+            "avail_memory_headroom, drawn_preload_floor, recovering_preloads, resample_drawn_preloads,",
+        )
+        .replace(
+            "budget_for(max, headroom::sample(headroom::MAX_AGE).map(|(commit, ram, _)| (commit, ram)))",
+            "budget_for(max, make::avail_memory_headroom())",
+        )
         .replace(
             "\n            .or_else(|| inline_v2::specialize(container, hash, host))",
             "",
