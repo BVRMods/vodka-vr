@@ -177,6 +177,7 @@ pub(crate) struct HostPolicy {
     pub limit_pager_budget: bool,
     pub drop_unbuilt_rt: bool,
     pub keep_blas_compaction: bool,
+    pub full_tlas_builds: bool,
     pub compact_prebuilt_rt: bool,
     pub keep_updatable_rt_whole: bool,
     pub order_rt_position_copies: bool,
@@ -246,6 +247,7 @@ impl HostPolicy {
             limit_pager_budget: nvidia_wine,
             drop_unbuilt_rt: drop_unbuilt_for(amd, setting("LARP_DROP_UNBUILT_RT").as_deref()),
             keep_blas_compaction: amd,
+            full_tlas_builds: amd,
             // Prebuilt copies have caused device loss on RX 9000 and RTX 50
             // cards (#4149, #4322). Keep explicit opt-ins for diagnostics.
             compact_prebuilt_rt: match setting("LARP_RT_COMPACT_PREBUILT").as_deref().map(str::trim) {
@@ -304,6 +306,7 @@ impl HostPolicy {
             (self.limit_pager_budget, "pager-cap"),
             (self.drop_unbuilt_rt, "drop-unbuilt-rt"),
             (self.keep_blas_compaction, "blas-compaction"),
+            (self.full_tlas_builds, "full-tlas-builds"),
             (self.compact_prebuilt_rt, "compact-prebuilt-rt"),
             (self.keep_updatable_rt_whole, "whole-updatable-rt"),
             (self.order_rt_position_copies, "order-position-copies"),
@@ -837,6 +840,7 @@ mod tests {
                     p.cbv_stride_word,
                     p.drop_unbuilt_rt,
                     p.keep_blas_compaction,
+                    p.full_tlas_builds,
                     p.tiles_after_copies,
                 ] {
                     assert_eq!(flag, amd);

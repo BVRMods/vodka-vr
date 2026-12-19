@@ -991,7 +991,7 @@ fn count(hash: &str, what: usize) {
         }
     }
 }
-/// Bytes of the layer's own scratch (a rehydrate call's builds) of one call, the most.
+/// Most private scratch bytes used in one call, including full TLAS builds.
 static SCRATCH_MOST: AtomicU64 = AtomicU64::new(0);
 
 /// Why a structure gets no host structure. Those [`header`] and [`describe`] find (a format, a
@@ -1467,6 +1467,13 @@ impl<T> Versions<T> {
         self.pending.iter().rev().find(|g| g.list == list).or(self.submitted.as_ref())
     }
 
+    /// A TLAS may be recorded concurrently with the first BLAS build on
+    /// another list (#3699). Prefer certain sources. Only a foreign first
+    /// build needs confirmation before the GPU can read its address.
+    fn for_instances(&self, list: u64) -> Option<(&Arc<Generation<T>>, bool)> {
+        self.for_list(list).map(|g| (g, false)).or_else(|| self.pending.last().map(|g| (g, true)))
+    }
+
     fn readers(&self) -> impl Iterator<Item = &Arc<Generation<T>>> {
         self.pending.iter().chain(self.submitted.iter())
     }
@@ -1617,6 +1624,22 @@ mod generation_tests {
     }
 
     #[test]
+    fn only_instance_tables_can_await_a_foreign_first_build() {
+        let mut v = Versions::<u64>::new();
+        assert!(v.for_instances(2).is_none());
+        let first = v.record_on(0x1000, false, 1);
+        let second = v.record_on(0x2000, false, 3);
+        assert!(v.for_list(2).is_none());
+        let (picked, pending) = v.for_instances(2).unwrap();
+        assert!(pending && Arc::ptr_eq(picked, &second));
+        let (picked, pending) = v.for_instances(1).unwrap();
+        assert!(!pending && Arc::ptr_eq(picked, &first));
+        v.submit(&first, false).unwrap();
+        let (picked, pending) = v.for_instances(2).unwrap();
+        assert!(!pending && Arc::ptr_eq(picked, &first));
+    }
+
+    #[test]
     fn rejected_title_scratch_preserves_submitted_and_unrelated_pending_builds() {
         let mut v = Versions::<u64>::new();
         let standing = v.record_on(4096, false, 1);
@@ -1632,7 +1655,7 @@ mod generation_tests {
             access.recheck_scratch(dest, gpu, range, 1024)?;
             Some(v.record_on(1024, true, 3))
         };
-        assert!(prepare(super::title_scratch(0, &[], 256).map(|(gpu, range, _)| (gpu, range))).is_none());
+        assert!(super::title_scratch(0, &[], 256, true).is_err());
         assert!(prepare(super::checked_title_scratch(0x1001, 1024, 256)).is_none());
         assert!(prepare(super::checked_title_scratch(0x1000, 512, 256)).is_none());
         assert!(!COPY_ACCESS.lock().unwrap().contains_key(&dest));
@@ -1998,7 +2021,10 @@ struct Recordings {
 impl Recordings {
     fn put(&mut self, m: &mut Structures, at: u64, list: u64, data: Structure) {
         let old = m.get(&at);
-        let changed = old.and_then(|s| s.for_list(list)).and_then(|g| bottom(g)) != bottom(&data);
+        // Awaited entries also depend on the exact first build, even when
+        // a new writer uses the same address and backing.
+        let changed = (!data.top && old.is_none_or(|s| s.submitted.is_none()))
+            || old.and_then(|s| s.for_list(list)).and_then(|g| bottom(g)) != bottom(&data);
         let replacement = old.is_some_and(|s| {
             s.top != data.top
                 || s.gpu != data.gpu
@@ -2076,7 +2102,9 @@ impl Drop for Recordings {
                 if s.latest().is_none() {
                     m.remove(at);
                 }
-                if before != m.get(at).and_then(|v| v.for_list(g.list)).and_then(|p| bottom(p)) {
+                if (!g.top && m.get(at).is_none_or(|v| v.submitted.is_none()))
+                    || before != m.get(at).and_then(|v| v.for_list(g.list)).and_then(|p| bottom(p))
+                {
                     BOTTOMS.fetch_add(1, Ordering::Release);
                 }
             }
@@ -2203,11 +2231,58 @@ struct Live {
     gpu: Option<LiveGpu>,
     holds: Arc<Holds>,
     ranges: Arc<Vec<Arc<Range>>>,
+    awaited: Vec<Awaited>,
+    settled: std::sync::Once,
 }
-// SAFETY: D3D12 objects are free-threaded.
+// SAFETY: D3D12 objects are free-threaded. Awaited entries belong to
+// just one list and are patched once, before its first execution.
 unsafe impl Send for Live {}
 // SAFETY: as above.
 unsafe impl Sync for Live {}
+
+struct Awaited {
+    entry: usize,
+    title: u64,
+    build: u64,
+    previous: u64,
+}
+
+/// The instance shader uses lower_bound and tests the name alone. Zeroing
+/// just the GPU address would leave an active instance and a stale position
+/// offset. Repeat the preceding surviving key (or zero) so the table stays
+/// sorted and every lookup still finds the first, original entry.
+fn hide_unbuilt(awaited: &[Awaited], mut submitted: impl FnMut(&Awaited) -> bool, mut hide: impl FnMut(usize, u64)) {
+    let mut last = None;
+    for a in awaited {
+        if !submitted(a) {
+            let key = match last {
+                Some((i, key)) if i + 1 == a.entry => key,
+                _ => a.previous,
+            };
+            hide(a.entry, key);
+            last = Some((a.entry, key));
+        }
+    }
+}
+
+impl Live {
+    fn settle(&self) {
+        let Some(gpu) = &self.gpu else { return };
+        self.settled.call_once(|| {
+            let guard = map_read();
+            let submitted = |a: &Awaited| {
+                guard.as_ref().and_then(|m| m.get(&a.title)).and_then(|v| v.submitted.as_ref())
+                    .is_some_and(|g| g.build == a.build)
+            };
+            let start = (gpu.table_gpu - gpu.slab.gpu) as usize;
+            hide_unbuilt(&self.awaited, submitted, |entry, key| {
+                // SAFETY: each entry is 16 bytes in this list's own mapped
+                // slice. No submission may read it until this step finishes.
+                unsafe { gpu.slab.data.add(start + 16 * entry).cast::<[u64; 2]>().write([key, 0]) };
+            });
+        });
+    }
+}
 
 /// [`Live`]s made, for the report.
 static TABLES: AtomicU64 = AtomicU64::new(0);
@@ -2327,7 +2402,7 @@ fn live_with(
         return live;
     }
     let mut kept = cache.write().unwrap_or_else(|e| e.into_inner());
-    let (at, scoped, table, offsets, buffers, ranges, leases, spans) = {
+    let (at, scoped, table, offsets, buffers, ranges, leases, spans, awaited) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Acquire);
         if let Some(live) = kept.get(at, list) {
@@ -2344,6 +2419,7 @@ fn live_with(
         // part of the levels: grown as found, not sized for every entry.
         let mut leases: Vec<Arc<Lease>> = Vec::new();
         let mut spans: Vec<Arc<Span>> = Vec::new();
+        let mut awaited = Vec::new();
         if let Some(m) = m.as_ref() {
             // Single pass directly into output vectors, deduplicating slab
             // ID3D12Resources by raw COM pointer BEFORE cloning (avoids thousands
@@ -2353,7 +2429,18 @@ fn live_with(
                     let submitted = versions.submitted.as_ref().and_then(|g| bottom(g));
                     scoped = versions.pending.iter().any(|g| bottom(g) != submitted);
                 }
-                let Some(s) = versions.for_list(list).filter(|g| !g.top) else { continue };
+                let Some((s, pending)) = versions.for_instances(list).filter(|(g, _)| !g.top) else { continue };
+                if pending {
+                    debug_assert!(scoped);
+                    awaited.push(Awaited {
+                        entry: offsets.len(),
+                        title: a,
+                        build: s.build,
+                        previous: table.iter().rev().nth(1).copied().unwrap_or(0),
+                    });
+                }
+                // Pending and submitted entries take identical ownership.
+                // The TLAS retains these spans even after the table retires.
                 table.push(a);
                 table.push(s.gpu);
                 offsets.push(s.range.as_ref().map_or(NONE, |r| r.at as u32));
@@ -2371,7 +2458,7 @@ fn live_with(
                 }
             }
         }
-        (at, scoped, table, offsets, buffers, ranges, leases, spans)
+        (at, scoped, table, offsets, buffers, ranges, leases, spans, awaited)
     };
     let entries = (table.len() / 2) as u32;
     let gpu = upload(&table, &offsets);
@@ -2385,6 +2472,8 @@ fn live_with(
         gpu,
         ranges: Arc::new(ranges),
         holds: Arc::new(Holds { buffers, leases, spans }),
+        awaited,
+        settled: std::sync::Once::new(),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
     let old = kept.put(at, live.list, live.clone());
@@ -2427,6 +2516,10 @@ fn upload_instance_table(list: &HostList, live: &Live) -> Option<[u64; 2]> {
     unsafe {
         std::ptr::copy_nonoverlapping(live.table.as_ptr(), data.cast(), live.table.len());
         std::ptr::copy_nonoverlapping(live.offsets.as_ptr(), data.add(offsets_at).cast(), live.offsets.len());
+        // Scratch uploads cannot be patched at submission. Keep only certain entries.
+        hide_unbuilt(&live.awaited, |_| false, |i, key| {
+            data.cast::<[u64; 2]>().add(i).write([key, 0]);
+        });
     }
     Some([gpu, gpu + offsets_at as u64])
 }
@@ -3736,8 +3829,7 @@ struct Job {
     /// Decided atomically with the write claim, before taking a snapshot.
     reuse_slab: bool,
     /// A build's: its range of the title's scratch buffer, the host address and the bytes
-    /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
-    /// and the layer's own is used.
+    /// ([`title_scratch`]). `None` uses private scratch for rehydrates or a short TLAS range.
     scratch: Option<(u64, u64, ID3D12Resource)>,
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
@@ -3772,7 +3864,6 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let scratches: smallvec::SmallVec<[u64; 16]> =
         (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
     let ordered_scratches = ordered_scratch_addresses(&scratches);
-    let keep_compaction = crate::vendor::policy().keep_blas_compaction;
     let mut jobs = Vec::new();
     for i in 0..count {
         let d = descs as u64 + i * 80;
@@ -3793,7 +3884,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 let m = map_read();
                 m.as_ref().and_then(|m| m.get(&dest)).and_then(|s| {
                     let flags = resolved_build_flags(
-                        job.flags, Some(s.update_source()), job.top, job.geom_sig, keep_compaction,
+                        job.flags, Some(s.update_source()), job.top, job.geom_sig, ready.rt_host,
                     );
                     (flags & PERFORM_UPDATE != 0).then_some(s.size)
                 })
@@ -3806,10 +3897,12 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
             let scratch_need = job.scratch_size(standing.is_some());
-            let Some(scratch) = title_scratch(scratches[i as usize], &ordered_scratches, scratch_need) else { continue };
+            let full_tlas = job.top && ready.rt_host.full_tlas_builds;
+            let Ok(scratch) = title_scratch(scratches[i as usize], &ordered_scratches, scratch_need, full_tlas)
+            else { continue };
             let Some(placement) = placed(dest, need, job.top, what) else { continue };
             job.placement = placement;
-            job.scratch = Some(scratch);
+            job.scratch = scratch;
             jobs.push(job);
         }
     }
@@ -3847,11 +3940,12 @@ fn checked_title_scratch(gpu: u64, range: u64, need: u64) -> Option<(u64, u64)> 
 /// buffer in the card's memory with unordered access that nothing copies in or out
 /// (`crate::shadow`, `owned_copy`), kept by the list it is used on; between batches that
 /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
-/// counted, when missing, unowned, misaligned or too short.
-fn title_scratch(at: u64, all: &[u64], need: u64) -> Option<(u64, u64, ID3D12Resource)> {
+/// counted, when missing, unowned or misaligned. A short range is refused
+/// except for full TLAS builds, which can use private scratch (Ok(None)).
+fn title_scratch(at: u64, all: &[u64], need: u64, full_tlas: bool) -> Result<Option<(u64, u64, ID3D12Resource)>, ()> {
     if at == 0 {
         C[C_SCRATCH_NONE].fetch_add(1, Ordering::Relaxed);
-        return None;
+        return Err(());
     }
     let Some(copy) = crate::shadow::find(at, 1).filter(|c| c.owned()) else {
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -3862,14 +3956,28 @@ fn title_scratch(at: u64, all: &[u64], need: u64) -> Option<(u64, u64, ID3D12Res
             );
         });
         C[C_SCRATCH_NOT_OWNED].fetch_add(1, Ordering::Relaxed);
-        return None;
+        return Err(());
     };
     let left = copy.left(at);
     let range = scratch_range(all, at, left);
-    let (gpu, range) = checked_title_scratch(copy.gpu(at), range, need)?;
+    let gpu = copy.gpu(at);
+    if private_tlas_scratch(full_tlas, gpu, range, need) {
+        return Ok(None);
+    }
+    checked_title_scratch(gpu, range, need).ok_or(())?;
     let resource = copy.buffer.clone();
     COPIES.with(|c| c.borrow_mut().push((copy, at, range)));
-    Some((gpu, range, resource))
+    Ok(Some((gpu, range, resource)))
+}
+
+// A stale update-sized range cannot service a full build. Do not hide
+// missing or misaligned addresses, or admit short scratch on other paths.
+fn private_tlas_scratch(full_tlas: bool, gpu: u64, range: u64, need: u64) -> bool {
+    full_tlas && gpu != 0 && gpu.is_multiple_of(256) && range < need
+}
+
+fn update_scratch(full_tlas: bool, full: u64, update: u64) -> u64 {
+    if full_tlas { update.max(full) } else { update }
 }
 
 fn ordered_scratch_addresses(addresses: &[u64]) -> std::borrow::Cow<'_, [u64]> {
@@ -4868,11 +4976,17 @@ fn resolved_build_flags(
     existing: Option<(bool, bool, u32, u64)>,
     top: bool,
     geom_sig: u64,
-    keep_compaction: bool,
+    policy: &crate::vendor::HostPolicy,
 ) -> u32 {
     if flags & PERFORM_UPDATE == 0 {
         return flags;
     }
+    // Refit on Radeon can hang even with a matching TLAS source. Preserve
+    // ALLOW_UPDATE and the other flags used to size the full build.
+    if top && policy.full_tlas_builds {
+        return flags & !PERFORM_UPDATE;
+    }
+    let keep_compaction = policy.keep_blas_compaction;
     if !existing.is_some_and(|s| {
         update_compatible(s, top, flags, geom_sig) && (!keep_compaction || (s.2 ^ flags) & ALLOW_COMPACTION == 0)
     }) {
@@ -4985,12 +5099,13 @@ mod compaction_tests {
         let (compact, full) = (39_168, 62_848);
         let flags = 0x05 | ALLOW_COMPACTION;
         for top in [false, true] {
-            let resolve = |source, amd| resolved_build_flags(flags | PERFORM_UPDATE, source, top, 123, amd);
+            let resolve = |source, amd: bool| {
+                resolved_build_flags(flags | PERFORM_UPDATE, source, top, 123, &rt_policy(false, !amd))
+            };
             let matching = Some((top, true, flags, 123));
             let mismatch = Some((top, true, flags & !ALLOW_COMPACTION, 123));
-            // A matching update still fits the compacted range. NVIDIA's
-            // existing compaction workaround also keeps the refit in place.
-            for refit in [resolve(matching, true), resolve(mismatch, false)] {
+            // NVIDIA keeps a compatible refit in place at both levels.
+            for refit in [resolve(matching, false), resolve(mismatch, false)] {
                 assert_eq!(build_write_size(refit, full, Some(compact), compact), Some(compact));
                 assert_eq!(build_write_size(refit, full, Some(compact + 1), compact), None);
                 assert_eq!(build_write_size(refit, full, None, compact), None);
@@ -5008,17 +5123,30 @@ mod compaction_tests {
     }
 
     #[test]
-    fn amd_refits_keep_matching_compaction_flags_for_both_levels() {
+    fn full_tlas_scratch_preserves_larger_updates_and_falls_back_only_for_short_ranges() {
+        use super::{private_tlas_scratch, update_scratch};
+        assert_eq!(update_scratch(true, 1024, 512), 1024);
+        assert_eq!(update_scratch(true, 1024, 2048), 2048);
+        assert_eq!(update_scratch(false, 1024, 512), 512);
+        assert!(private_tlas_scratch(true, 0x1000, 512, 1024));
+        assert!(!private_tlas_scratch(false, 0x1000, 512, 1024));
+        assert!(!private_tlas_scratch(true, 0x1000, 1024, 1024));
+        assert!(!private_tlas_scratch(true, 0, 512, 1024));
+        assert!(!private_tlas_scratch(true, 0x1001, 512, 1024));
+    }
+
+    #[test]
+    fn amd_rebuilds_matching_tlas_and_preserves_blas_refits() {
         for top in [false, true] {
             let source = (top, true, 0x05 | ALLOW_COMPACTION, 123);
             let flags = source.2 | PERFORM_UPDATE;
-            let resolve = |amd| resolved_build_flags(flags, Some(source), top, 123, amd);
-            assert_eq!(resolve(true), flags);
+            let resolve = |amd: bool| resolved_build_flags(flags, Some(source), top, 123, &rt_policy(false, !amd));
+            assert_eq!(resolve(true), if top { source.2 } else { flags });
             assert_eq!(resolve(false), flags & !ALLOW_COMPACTION);
             let sized = host_inputs(top, source.2, 0, &[], 0);
             let refit = host_inputs(top, resolve(true), 0, &[], 0);
-            assert_eq!(refit.Flags.0 as u32, sized.Flags.0 as u32 | PERFORM_UPDATE);
-            // Only the AMD update queries a fresh size. A promoted build
+            assert_eq!(refit.Flags.0 as u32, sized.Flags.0 as u32 | if top { 0 } else { PERFORM_UPDATE });
+            // Only the AMD path queries a fresh size. A promoted build
             // can share its allocation in the same batch.
             let post = std::cell::OnceCell::new();
             assert_eq!(compaction_buffer(&post, resolve(false), || panic!()), None);
@@ -5034,7 +5162,8 @@ mod compaction_tests {
             for flags in [0x05, 0x05 | ALLOW_COMPACTION] {
                 let request = flags | PERFORM_UPDATE;
                 let source = (top, true, flags, 123);
-                assert_eq!(resolved_build_flags(request, Some(source), top, 123, true), request);
+                let policy = rt_policy(false, false);
+                assert_eq!(resolved_build_flags(request, Some(source), top, 123, &policy), if top { flags } else { request });
                 for incompatible in [
                     None,
                     Some((top, true, flags ^ ALLOW_COMPACTION, 123)),
@@ -5042,9 +5171,9 @@ mod compaction_tests {
                     Some((!top, true, flags, 123)),
                     Some((top, true, flags, 124)),
                 ] {
-                    assert_eq!(resolved_build_flags(request, incompatible, top, 123, true), flags);
+                    assert_eq!(resolved_build_flags(request, incompatible, top, 123, &policy), flags);
                 }
-                assert_eq!(resolved_build_flags(flags, None, top, 123, true), flags);
+                assert_eq!(resolved_build_flags(flags, None, top, 123, &policy), flags);
             }
         }
     }
@@ -5150,7 +5279,8 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             }
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
+        let flags = if h.top && ready.rt_host.full_tlas_builds { h.flags & !PERFORM_UPDATE } else { h.flags };
+        let inputs = host_inputs(h.top, flags, h.count, &geometries, instances);
         let info = prebuild::query_prebuild(ready, &inputs, &geometries, prebuild::Site::Title);
         Ok((h.top, h.top.then_some(h.count), info))
     });
@@ -5167,7 +5297,8 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             // scratch's alignment) for it.
             let result = info.ResultDataMaxSizeInBytes;
             let scratch = if result > 0 { info.ScratchDataSizeInBytes.max(256) } else { info.ScratchDataSizeInBytes };
-            Some([result, scratch, info.UpdateScratchDataSizeInBytes])
+            let update = update_scratch(top && ready.rt_host.full_tlas_builds, scratch, info.UpdateScratchDataSizeInBytes);
+            Some([result, scratch, update])
         }
         Err(r) => {
             r.zero();
@@ -5764,7 +5895,7 @@ fn record_jobs(
             false
         });
     }
-    // Snapshot only earlier BLAS commands. Defer writes to persistent instance
+    // Confirm foreign first builds at submission. Defer writes to persistent instance
     // arrays until every accepted build has scratch and a destination.
     struct InstanceTable {
         out: std::cell::Cell<Option<TransientUav>>,
@@ -5795,7 +5926,7 @@ fn record_jobs(
     // around the builds (several builds may share one block resource).
     let mut build_resources: Vec<ID3D12Resource> = Vec::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
-    // offset in it, for a rehydrate).
+    // offset in it, for a rehydrate or a short full-TLAS range).
     let mut build_memory = Vec::new();
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
@@ -5803,7 +5934,6 @@ fn record_jobs(
     // An incompatible refit can revert to a full build, so count the original
     // flags for capacity but allocate only after resolving the effective flags.
     let max_slots = jobs.iter().filter(|j| j.flags & ALLOW_COMPACTION != 0).count() as u64;
-    let keep_compaction = ready.rt_host.keep_blas_compaction;
     let post = std::cell::OnceCell::new();
     let mut slots = 0u32;
     let mut recording = Recordings::default();
@@ -5846,7 +5976,7 @@ fn record_jobs(
             let (source, was_compactable, old_lease) = previous.as_ref()
                 .map_or((None, false, None), |s| (Some(s.update_source()), s.compactable, s.lease.clone()));
             let geom_sig = job.geom_sig;
-            let mut flags = resolved_build_flags(job.flags, source, job.top, geom_sig, keep_compaction);
+            let mut flags = resolved_build_flags(job.flags, source, job.top, geom_sig, ready.rt_host);
             if !job.reuse_slab && matches!(job.placement, Placement::Slab) {
                 // A later, updatable allocation can reuse this name before
                 // the old copy list resets. A fresh lease requires a full
@@ -6059,7 +6189,7 @@ fn record_jobs(
     if descs.is_empty() {
         return finish_preparation();
     }
-    // The layer's scratch, for a rehydrate call's builds.
+    // Private scratch for rehydrates and short full-TLAS ranges.
     SCRATCH_MOST.fetch_max(scratch_len, Ordering::Relaxed);
     let scratch = if scratch_len == 0 {
         None
@@ -6081,6 +6211,10 @@ fn record_jobs(
         let (source, bias) = job.instances.unwrap();
         let array = job.array.as_ref().unwrap();
         let addresses = table.addresses;
+        if bound_table != Some(addresses) && !table.live.awaited.is_empty() && table.live.gpu.is_some() {
+            let live = table.live.clone();
+            l.defer_host(move || live.settle());
+        }
         let (first, synchronize) = instances_prepared.push(array.at, passes);
         if first {
             ready.copies.instances.bind(l);
@@ -8038,7 +8172,7 @@ pub(crate) fn report(frames: f64) {
          {:.2} (the table of the bottom levels made again {:.2} times), rehydrates {:.2}, copies {:.2}, rehydrates in the range of the structure they replace {:.2}, packed index buffers decoded {:.2}, quantised \
          (format 16) geometries decoded {:.2} with {:.0} vertices; updates without a structure (full builds) {:.2}, \
          copies without a source {:.2}; refused: {}; instances naming no host structure {:.1}; structures alive \
-         {alive} ({tops} top levels), {:.1} MB; the layer's scratch (rehydrates) at most {:.1} MB a call; frees {:.2} of a structure, {:.2} \
+         {alive} ({tops} top levels), {:.1} MB; the layer's scratch at most {:.1} MB a call; frees {:.2} of a structure, {:.2} \
          of other memory; no buffer {:.2}, not one of our lists {:.2}; rehydrated leaves' opaque bit against \
          their geometry's flag, per frame (since the start): structures read {}, leaves {}, opaque {}, differing \
          {} of which leaf opaque and geometry not {} and geometry opaque and leaf not {}, naming no geometry {}; \
@@ -9392,6 +9526,78 @@ mod prebuilt_tests {
             drop(Landed(copies));
             assert_eq!(first.build, current(NAME).unwrap().build);
             assert_eq!(memory().prebuilt_compacted, count + 1);
+        });
+    }
+
+    #[test]
+    fn unconfirmed_names_miss_without_disturbing_sorted_lookups() {
+        let mut keys = [1, 2, 3, 4, 5, 6, 7];
+        let awaited = [0, 1, 3, 4, 6].map(|entry| Awaited {
+            entry, title: keys[entry], previous: entry as u64, build: 1,
+        });
+        hide_unbuilt(&awaited, |_| false, |i, key| keys[i] = key);
+        assert_eq!(keys, [0, 0, 3, 3, 3, 6, 6]);
+        for key in 1..=7 {
+            let i = keys.partition_point(|&v| v < key);
+            assert_eq!(keys.get(i) == Some(&key), key == 3 || key == 6);
+            if key == 3 || key == 6 {
+                assert_eq!(i + 1, key as usize);
+            }
+        }
+    }
+
+    #[test]
+    fn first_blas_settles_once_and_tlas_keeps_its_backing_after_retirement() {
+        with_slabs(|device| {
+            let record = |at, list| {
+                let mut r = Recordings::default();
+                let s = source(lease(device, 1024, false));
+                r.put(map().get_or_insert_with(BTreeMap::new), at, list, s);
+                r
+            };
+            let [runs, reset, late] = [NAME, NAME + 256, NAME + 512];
+            let first = record(runs, 21);
+            let cancelled = record(reset, 22);
+            let delayed = record(late, 23);
+            let old = Arc::downgrade(first.writes[0].1.lease.as_ref().unwrap());
+            let mut words = Vec::new();
+            let cache = RwLock::new(LiveCache::new());
+            let live = live_with(24, &cache, |table, _| {
+                words.extend_from_slice(&[0, 0]);
+                words.extend_from_slice(table);
+                let slab = Arc::new(LiveSlab {
+                    resource: None, data: words.as_mut_ptr().cast(), gpu: 0x1000,
+                    cap: words.len() as u64 * 8, bytes: None,
+                });
+                Some(LiveGpu { slab, table_gpu: 0x1010, offsets_gpu: 0x1010 })
+            });
+            assert_eq!(live.list, Some(24));
+            let index = |name| 2 + 2 * live.awaited.iter().find(|a| a.title == name).unwrap().entry;
+            let (a, b, c) = (index(runs), index(reset), index(late));
+            // The TLAS owns Holds (including sparse spans) independently of
+            // the upload, its cache, and the BLAS writer's list.
+            let mut tlas = structure(&first.writes[0].1.resource, 0x8000, true);
+            tlas.holds = Some(live.holds.clone());
+            let pinned = Arc::downgrade(&live.holds);
+            first.submit();
+            drop(cancelled);
+            let replacement = record(reset, 25);
+            replacement.submit();
+            live.settle();
+            delayed.submit();
+            live.settle();
+            drop((live, cache, first, delayed, replacement));
+            assert_eq!(words[a], runs);
+            assert_eq!(words[a + 1], old.upgrade().unwrap().gpu);
+            assert_eq!(&words[b..b + 2], &[runs, 0]);
+            assert_eq!(&words[c..c + 2], &[runs, 0]);
+            for name in [runs, reset, late] {
+                let removed = gone(map().as_mut().unwrap(), name);
+                drop(removed);
+            }
+            assert!(pinned.upgrade().is_some() && old.upgrade().is_some());
+            drop(tlas);
+            assert!(pinned.upgrade().is_none() && old.upgrade().is_none());
         });
     }
 
