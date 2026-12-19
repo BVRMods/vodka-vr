@@ -60,6 +60,8 @@ const RECORD: usize = 32;
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
+    "LARP_CACHE_GC",
+    "LARP_CACHE_GC_GRACE_DAYS",
     // The view-age switch (`texevents`): whether a streamed texture's view
     // is made ahead and its slot held, or the young ones only counted. It
     // is read at record time and reaches no pipeline's description, so an
@@ -618,7 +620,17 @@ pub(super) fn waiting() -> bool {
 /// entries written, `None` without a manifest or a change. A failed write
 /// is tried again at the next save.
 pub(crate) fn flush() -> Option<io::Result<usize>> {
-    flush_loaded(active()?)
+    let loaded = active()?;
+    let drained = crate::cache_gc::ready();
+    let result = flush_loaded(loaded);
+    if drained && !matches!(result, Some(Err(_))) && !state(loaded).dirty {
+        // A no-op checkpoint can be a fully warm start. GC independently
+        // requires this exact snapshot to exist and verify on disk.
+        crate::cache_gc::schedule(&loaded.path, decode, || {
+            active().is_some() && super::blobs::gc_idle()
+        }, super::blobs::gc_removed);
+    }
+    result
 }
 
 fn flush_loaded(loaded: &Loaded) -> Option<io::Result<usize>> {
@@ -968,6 +980,68 @@ mod tests {
         bytes
     }
 
+    mod cache_gc {
+        use super::*;
+
+        #[test]
+        fn only_a_complete_live_union_authorizes_deletion() -> io::Result<()> {
+            use std::fs;
+            let dir = fixture("gc")?;
+            let root = dir.join("pipelines/blobs");
+            let bucket = root.join("01");
+            fs::create_dir_all(&bucket)?;
+            let current = manifest_path(&root, &[1; IDENTITY]);
+            let other = manifest_path(&root, &[2; IDENTITY]);
+            let blob = |n: u8| bucket.join(format!("{n:02x}").repeat(15));
+            let key = |n| { let mut key = [n; 16]; key[0] = 1; key };
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86400);
+            let make_old = |path: &Path, bytes: &[u8]| -> io::Result<()> {
+                fs::write(path, bytes)?;
+                File::options().write(true).open(path)?.set_modified(old)
+            };
+            let mut payload = b"VICBLOB1".to_vec();
+            payload.extend(1u64.to_le_bytes());
+            payload.extend([0; 17]);
+            for i in 1..=4 {
+                make_old(&blob(i), &payload)?;
+            }
+            fs::write(blob(5), &payload)?;
+            make_old(&blob(6).with_extension("tmp"), &payload)?;
+            make_old(&blob(7), b"unrelated")?;
+            make_old(&blob(8).with_extension("bin"), &payload)?;
+            let shaders = dir.join("shaders/ab");
+            fs::create_dir_all(&shaders)?;
+            let shader = |n: u8| shaders.join(format!("{n:02x}").repeat(31));
+            make_old(&shader(1), b"VSH4")?;
+            make_old(&shader(2), b"VSH5")?;
+            make_old(&shader(3), b"VSH6")?;
+            fs::write(shader(4), b"VSH4")?;
+            let run = |idle| crate::cache_gc::test_collect(&current, decode, idle);
+            let idle = || true;
+            assert_eq!(run(idle), (0, 0));
+            fs::write(&other, encode(&[2; IDENTITY], vec![(name(1), key(2))]))?;
+            assert_eq!(run(idle), (0, 0));
+            fs::write(&current, encode(&[1; IDENTITY], vec![]))?;
+            assert_eq!(run(idle), (0, 0));
+            fs::write(&current, encode(&[1; IDENTITY], vec![(name(1), key(1))]))?;
+            let valid = fs::read(&other)?;
+            let mut corrupt = valid.clone();
+            corrupt[HEADER] ^= 1;
+            fs::write(&other, corrupt)?;
+            assert_eq!(run(idle), (0, 0));
+            fs::write(&other, valid)?;
+            assert_eq!(run(|| false), (0, 0));
+            crate::cache_gc::protect_compute(key(4));
+            assert_eq!(run(idle), (2, 1));
+            assert!(blob(1).exists() && blob(2).exists() && blob(4).exists());
+            assert!(!blob(3).exists() && !blob(8).with_extension("bin").exists());
+            assert!(blob(5).exists() && blob(6).with_extension("tmp").exists() && blob(7).exists());
+            assert!(!shader(1).exists() && shader(2).exists() && shader(3).exists() && shader(4).exists());
+            assert!(current.exists() && other.exists());
+            fs::remove_dir_all(dir)
+        }
+    }
+
     #[test]
     fn checkpoint_sorts_by_the_full_key_and_preserves_key_name_pairs() {
         let identity = [7; IDENTITY];
@@ -1177,6 +1251,7 @@ mod tests {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for key in [
+            "LARP_CACHE_GC", "LARP_CACHE_GC_GRACE_DAYS",
             "LARP_INSTANCE_LIST_GUARD", "LARP_RECORD_POOL", "LARP_NR_DIRECT_LEGACY",
             "LARP_LIGHTING_SPLIT", "LARP_P11_SPLIT", "LARP_FRAME_CATCH_UP", "LARP_PSO_FIRST_BIND_LOCK",
             "LARP_PSO_ACTIVITY",
