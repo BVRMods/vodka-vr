@@ -4993,6 +4993,8 @@ struct CardConstPool<T> {
     first: Vec<T>,
     full: Vec<T>,
     bytes: u64,
+    /// Slabs returned past the cap, parked for the next taker ([`Surplus`]).
+    surplus: Surplus<T>,
     min_unused: [usize; 2],
     window_frame: u64,
     last_alloc_frame: u64,
@@ -5004,6 +5006,7 @@ impl<T> CardConstPool<T> {
             first: Vec::with_capacity((CARD_CONST_SPARE_MOST / CARD_CONST_FIRST) as usize),
             full: Vec::with_capacity((CARD_CONST_SPARE_MOST / CARD_CONST_FULL) as usize),
             bytes: 0,
+            surplus: Surplus::new(),
             min_unused: [0; 2],
             window_frame: 0,
             last_alloc_frame: 0,
@@ -5024,7 +5027,7 @@ impl<T> CardConstPool<T> {
     }
 
     /// Admits returned slabs up to [`CARD_CONST_SPARE_MOST`]. Excess slabs
-    /// remain in `slabs` so the caller drops their COM resources outside the lock.
+    /// remain in `slabs` for the caller to park ([`Surplus`]) or let go.
     fn give(&mut self, slabs: &mut Vec<(T, u64)>) {
         let kept = slabs.extract_if(.., |&mut (_, size)| {
             if !matches!(size, CARD_CONST_FIRST | CARD_CONST_FULL)
@@ -5051,9 +5054,12 @@ static CARD_CONST_SPARE: std::sync::LazyLock<Mutex<CardConstPool<ID3D12Resource>
 fn take_card_const_slab(host: &Host, size: u64) -> Option<ID3D12Resource> {
     let spare = {
         let mut pool = CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let slab = pool.take(size);
+        let mut slab = pool.take(size);
         if slab.is_none() && matches!(size, CARD_CONST_FIRST | CARD_CONST_FULL) {
+            // The pool is too small for this frame's lists: keep it from being
+            // trimmed, and take a parked slab before making one.
             pool.last_alloc_frame = crate::frame::current();
+            slab = pool.surplus.take(size);
         }
         CARD_CONST_SPARE_BYTES.store(pool.bytes, Ordering::Relaxed);
         slab
@@ -5069,17 +5075,34 @@ fn take_card_const_slab(host: &Host, size: u64) -> Option<ID3D12Resource> {
 /// Detach active slabs before taking the global pool lock or releasing COM
 /// references. This is also used by lists dropped without a final reset.
 fn return_card_constants(record: &Recording) {
-    let mut slabs = record.session().card_constants(|active| {
+    let slabs = record.session().card_constants(|active| {
         active.used = 0;
         active.readable = false;
         std::mem::take(&mut active.slabs)
     });
     if !slabs.is_empty() {
-        let mut pool = CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        pool.give(&mut slabs);
-        CARD_CONST_SPARE_BYTES.store(pool.bytes, Ordering::Relaxed);
+        return_card_const_slabs(slabs, &CARD_CONST_SPARE, crate::frame::current(), release_later);
     }
-    // Excess buffers drop here, outside both locks.
+}
+
+/// `slabs` go back to `pool`, or are parked past its cap ([`Surplus`]).
+/// `release` gets what leaves for good, with neither lock held: the slabs
+/// parked [`SURPLUS_GRACE`] frames ago and what the surplus had no room for.
+fn return_card_const_slabs<T>(
+    mut slabs: Vec<(T, u64)>, pool: &Mutex<CardConstPool<T>>, frame: u64, release: impl FnOnce(Vec<(T, u64)>),
+) {
+    let mut gone = {
+        let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let gone = pool.surplus.aged(frame, SURPLUS_GRACE);
+        pool.give(&mut slabs);
+        pool.surplus.park(&mut slabs, frame, CARD_CONST_SPARE_MOST, |size| matches!(size, CARD_CONST_FIRST | CARD_CONST_FULL));
+        CARD_CONST_SPARE_BYTES.store(pool.bytes, Ordering::Relaxed);
+        gone
+    };
+    gone.append(&mut slabs);
+    if !gone.is_empty() {
+        release(gone);
+    }
 }
 
 /// Per-list active `card_constants` slabs. Returns all slabs to
@@ -5194,6 +5217,106 @@ fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     host.upload_buffer(Pool::Bind, size)
 }
 
+/// Frames a buffer that a pool turned away stays parked for the next taker
+/// before it is released: long enough to span the gaps between the heavy
+/// frames of one scene (a capture's creations came in bursts some 0.4 to
+/// 0.6 s apart), short enough that a scene that got lighter gives the
+/// memory back within two seconds. Not measured in play.
+const SURPLUS_GRACE: u64 = 90;
+
+/// Buffers a pool turned away at its cap, kept for a while instead of
+/// released at once.
+///
+/// A pool's cap bounds what sits idle, but a frame whose lists need more
+/// than the cap gets the difference made anew by the recording threads and
+/// released again when those lists land, every such frame. A buffer's last
+/// release is the driver's destroy path (unmap, free the address, destroy
+/// the allocation), and it runs under a driver lock that every creation on
+/// any thread takes too: one capture has the landing thread blocked 64.8 ms
+/// in the kernel's destroy while all six recording threads wait 36 ms each
+/// for that lock inside `CreateCommittedResource`, a 79 ms frame. No lock of
+/// ours was held; the two calls only must not meet.
+///
+/// So what the pool turns away is parked here, at most the pool's cap
+/// again. A taker the pool has nothing for takes a parked buffer before it
+/// makes one, which ends the make-and-release cycle while the heavy frames
+/// last, and what nobody took for [`SURPLUS_GRACE`] frames is released on
+/// the release thread ([`release_later`]), never by the thread that
+/// returned it.
+struct Surplus<T> {
+    /// Oldest first: the buffer, its bytes and the frame it was parked on.
+    parked: Vec<(T, u64, u64)>,
+    bytes: u64,
+}
+
+impl<T> Surplus<T> {
+    const fn new() -> Self {
+        Surplus { parked: Vec::new(), bytes: 0 }
+    }
+
+    /// Parks, in return order, each of `turned_away` whose size `fits` the
+    /// pool while the parked bytes stay within `most`. The rest stays in
+    /// the caller's vector.
+    fn park(&mut self, turned_away: &mut Vec<(T, u64)>, frame: u64, most: u64, fits: impl Fn(u64) -> bool) {
+        let bytes = &mut self.bytes;
+        let kept = turned_away.extract_if(.., |&mut (_, size)| {
+            if !fits(size) || size > most.saturating_sub(*bytes) {
+                return false;
+            }
+            *bytes += size;
+            true
+        });
+        self.parked.extend(kept.map(|(buffer, size)| (buffer, size, frame)));
+    }
+
+    /// The buffer of `size` parked last.
+    fn take(&mut self, size: u64) -> Option<T> {
+        let at = self.parked.iter().rposition(|p| p.1 == size)?;
+        self.bytes -= size;
+        Some(self.parked.remove(at).0)
+    }
+
+    /// What was parked `grace` frames before `frame` or earlier leaves, oldest
+    /// first, for the caller to release with no lock held.
+    fn aged(&mut self, frame: u64, grace: u64) -> Vec<(T, u64)> {
+        let old = self.parked.partition_point(|p| frame.saturating_sub(p.2) >= grace);
+        let gone: Vec<_> = self.parked.drain(..old).map(|(buffer, size, _)| (buffer, size)).collect();
+        self.bytes -= gone.iter().map(|g| g.1).sum::<u64>();
+        gone
+    }
+}
+
+/// Lets `gone` go on the release thread: host objects whose last reference
+/// this may be. That release is the driver's destroy path, which can block
+/// in the kernel for tens of milliseconds ([`Surplus`]), so it belongs on
+/// no thread a frame waits for (the lander, the submitting thread, the
+/// recording threads) and under no lock of ours. Without the thread, they
+/// go here, as before; the caller holds no lock either way.
+pub(crate) fn release_later<T: Send + 'static>(gone: Vec<T>) {
+    static WORKER: OnceLock<Option<std::sync::mpsc::Sender<Box<dyn Send>>>> = OnceLock::new();
+    if gone.is_empty() {
+        return;
+    }
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn Send>>();
+        std::thread::Builder::new()
+            .name("larp-release".into())
+            .spawn(move || {
+                while let Ok(gone) = rx.recv() {
+                    drop(gone);
+                }
+            })
+            .inspect_err(|e| tracing::warn!(error = %e, "could not start the release thread"))
+            .ok()?;
+        Some(tx)
+    });
+    match worker {
+        // A failed send hands the objects back: they go here.
+        Some(worker) => drop(worker.send(Box::new(gone))),
+        None => drop(gone),
+    }
+}
+
 /// The two sizes handed out by HostList::scratch_at share one byte limit.
 /// Keep the most recently returned chunk of each size at the end of its stack.
 struct Spare<T> {
@@ -5201,6 +5324,8 @@ struct Spare<T> {
     full: Vec<T>,
     bytes: u64,
     card_bytes: u64,
+    /// Chunks returned past `cap`, parked for the next taker ([`Surplus`]).
+    surplus: Surplus<T>,
     is_card: fn(&T) -> bool,
     unused: [usize; 2],
     min_unused: [usize; 2],
@@ -5229,6 +5354,7 @@ impl<T> Spare<T> {
             full: Vec::with_capacity((cap / SCRATCH_CHUNK) as usize),
             bytes: 0,
             card_bytes: 0,
+            surplus: Surplus::new(),
             is_card,
             unused: [0; 2],
             min_unused: [0; 2],
@@ -5255,8 +5381,8 @@ impl<T> Spare<T> {
         Some(chunk)
     }
 
-    /// Admit chunks in return order. Leave the rest in the caller's vector
-    /// so their resources can be freed after unlocking the pool.
+    /// Admit chunks in return order. Leave the rest in the caller's vector,
+    /// to be parked ([`Surplus`]) or let go after unlocking the pool.
     fn give(&mut self, chunks: &mut Vec<(T, u64)>) {
         let cap = self.cap;
         let kept = chunks.extract_if(.., |&mut (_, size)| {
@@ -5443,9 +5569,12 @@ static SPARE: std::sync::LazyLock<Mutex<Spare<Chunk>>> =
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     let spare = {
         let mut pool = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let chunk = pool.take(size);
+        let mut chunk = pool.take(size);
         if chunk.is_none() && matches!(size, SCRATCH_FIRST | SCRATCH_CHUNK) {
+            // The pool is too small for this frame's lists: keep it from being
+            // trimmed, and take a parked chunk before making one.
             pool.last_alloc_frame[usize::from(size == SCRATCH_CHUNK)] = crate::frame::current();
+            chunk = pool.surplus.take(size);
         }
         SPARE_CARD_BYTES.store(pool.card_bytes, Ordering::Relaxed);
         chunk
@@ -5476,8 +5605,8 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
 }
 
 /// A list is done with `chunks` (it was reset after its submissions ran,
-/// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
-/// without the pool.
+/// or dropped): kept for the next list, parked past [`SPARE_MOST`]
+/// ([`Surplus`]), or released on the release thread.
 fn give_chunks(chunks: &mut Vec<(Chunk, u64)>) {
     if !chunks.is_empty() {
         let cap = if crate::cardmem::tight_budget() { SPARE_MOST_TIGHT } else { SPARE_MOST };
@@ -5486,29 +5615,52 @@ fn give_chunks(chunks: &mut Vec<(Chunk, u64)>) {
     }
 }
 
-fn give_chunks_to<T>(chunks: &mut Vec<(T, u64)>, pool: &Mutex<Spare<T>>, alive: &[AtomicU64; 8]) {
-    {
+fn give_chunks_to<T: Send + 'static>(chunks: &mut Vec<(T, u64)>, pool: &Mutex<Spare<T>>, alive: &[AtomicU64; 8]) {
+    give_chunks_at(chunks, pool, alive, crate::frame::current(), release_later);
+}
+
+/// [`give_chunks_to`] on `frame`. `release` gets the chunks that leave for
+/// good, after the pool is unlocked: those parked [`SURPLUS_GRACE`] frames
+/// ago, and what neither the pool nor the surplus takes (a size the pool
+/// does not hand out, or past both caps). `alive` counts a parked chunk as
+/// one no list holds, and a chunk handed to `release` as gone.
+fn give_chunks_at<T>(
+    chunks: &mut Vec<(T, u64)>, pool: &Mutex<Spare<T>>, alive: &[AtomicU64; 8], frame: u64,
+    release: impl FnOnce(Vec<(T, u64)>),
+) {
+    let mut gone = {
         let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
-        let (count, bytes) = (chunks.len(), spare.bytes);
+        let gone = spare.surplus.aged(frame, SURPLUS_GRACE);
+        if !gone.is_empty() {
+            let bytes = gone.iter().map(|g| g.1).sum::<u64>();
+            alive[3].fetch_sub(gone.len() as u64, Ordering::Relaxed);
+            alive[4].fetch_sub(bytes, Ordering::Relaxed);
+        }
+        let (count, bytes) = (chunks.len(), spare.bytes + spare.surplus.bytes);
         spare.give(chunks);
+        let cap = spare.cap;
+        spare.surplus.park(chunks, frame, cap, |size| matches!(size, SCRATCH_FIRST | SCRATCH_CHUNK));
         SPARE_CARD_BYTES.store(spare.card_bytes, Ordering::Relaxed);
         if chunks.len() != count {
             alive[3].fetch_add((count - chunks.len()) as u64, Ordering::Relaxed);
-            alive[4].fetch_add(spare.bytes - bytes, Ordering::Relaxed);
+            alive[4].fetch_add(spare.bytes + spare.surplus.bytes - bytes, Ordering::Relaxed);
         }
-    }
-    if !chunks.is_empty() {
-        alive[1].fetch_sub(chunks.len() as u64, Ordering::Relaxed);
-        // Match the atomic counter's wrapping arithmetic even for rejected sizes.
-        let released = chunks.iter().fold(0u64, |sum, c| sum.wrapping_add(c.1));
-        alive[2].fetch_sub(released, Ordering::Relaxed);
-    }
-    // Drop rejected resources outside the pool lock. Keep at most four
-    // empty slots per list (160 bytes on x64) for the next recording.
+        gone
+    };
+    // Keep at most four empty slots per list (160 bytes on x64) for the
+    // next recording.
     if chunks.capacity() > 4 {
-        *chunks = Vec::new();
+        gone.append(&mut std::mem::take(chunks));
     } else {
-        chunks.clear();
+        gone.append(chunks);
+    }
+    if !gone.is_empty() {
+        alive[1].fetch_sub(gone.len() as u64, Ordering::Relaxed);
+        // Match the atomic counter's wrapping arithmetic even for rejected sizes.
+        let released = gone.iter().fold(0u64, |sum, c| sum.wrapping_add(c.1));
+        alive[2].fetch_sub(released, Ordering::Relaxed);
+        // The pool is unlocked: the release takes no lock of ours.
+        release(gone);
     }
 }
 
@@ -5753,7 +5905,7 @@ mod scratch_pool_tests {
     }
 
     #[test]
-    fn successive_resets_reuse_slots_and_count_only_admitted_chunks() {
+    fn successive_resets_reuse_slots_and_count_admitted_and_parked_chunks() {
         let pool = Mutex::new(Spare::new());
         let alive = [const { AtomicU64::new(0) }; 8];
         let full = SPARE_MOST / SCRATCH_CHUNK;
@@ -5768,58 +5920,204 @@ mod scratch_pool_tests {
             assert_eq!(chunks.as_ptr(), slots);
         }
         // A small return rules out the next full chunk, but leaves space for another small one.
+        // The full chunk is parked: still alive, and held by no list.
         chunks.extend([(full, SCRATCH_FIRST), (full + 1, SCRATCH_CHUNK), (full + 2, SCRATCH_FIRST)]);
-        give_chunks_to(&mut chunks, &pool, &alive);
+        give_chunks_at(&mut chunks, &pool, &alive, 0, |_| panic!("nothing is old enough to leave"));
         assert!(chunks.is_empty());
         assert_eq!(chunks.as_ptr(), slots);
         let kept = SPARE_MOST - SCRATCH_CHUNK + 2 * SCRATCH_FIRST;
-        for (i, expected) in [(1, full + 1), (2, kept), (3, full + 1), (4, kept)] {
+        let alive_bytes = kept + SCRATCH_CHUNK;
+        for (i, expected) in [(1, full + 2), (2, alive_bytes), (3, full + 2), (4, alive_bytes)] {
             assert_eq!(alive[i].load(Ordering::Relaxed), expected);
         }
         let mut spare = pool.lock().unwrap();
         assert_eq!(spare.bytes, kept);
+        assert_eq!(spare.surplus.bytes, SCRATCH_CHUNK);
         assert_eq!(spare.take(SCRATCH_CHUNK), Some(full - 2));
         assert_eq!(spare.take(SCRATCH_FIRST), Some(full + 2));
         assert_eq!(spare.take(SCRATCH_FIRST), Some(full));
+        assert_eq!(spare.surplus.take(SCRATCH_FIRST), None);
+        assert_eq!(spare.surplus.take(SCRATCH_CHUNK), Some(full + 1));
+        assert_eq!(spare.surplus.bytes, 0);
+    }
+
+    /// A chunk that fails its test if it is let go while its pool is locked.
+    struct Unlocked(usize, std::sync::Weak<Mutex<Spare<Unlocked>>>);
+
+    impl Drop for Unlocked {
+        fn drop(&mut self) {
+            if let Some(pool) = self.1.upgrade() {
+                assert!(pool.try_lock().is_ok(), "chunk {} was released under the pool lock", self.0);
+            }
+        }
+    }
+
+    fn unlocked_pool(count: u64) -> (std::sync::Arc<Mutex<Spare<Unlocked>>>, [AtomicU64; 8], Vec<(Unlocked, u64)>) {
+        let pool = std::sync::Arc::new(Mutex::new(Spare::new()));
+        let alive = [const { AtomicU64::new(0) }; 8];
+        let chunks: Vec<_> =
+            (0..count).map(|i| (Unlocked(i as usize, std::sync::Arc::downgrade(&pool)), SCRATCH_CHUNK)).collect();
+        alive[1].store(count, Ordering::Relaxed);
+        alive[2].store(count * SCRATCH_CHUNK, Ordering::Relaxed);
+        (pool, alive, chunks)
     }
 
     #[test]
-    fn reset_reuses_small_slot_arrays_and_drops_rejections_after_unlocking() {
-        use std::sync::{Arc, Weak};
-
-        struct Probe(Weak<Mutex<Spare<Probe>>>);
-
-        impl Drop for Probe {
-            fn drop(&mut self) {
-                if let Some(pool) = self.0.upgrade() {
-                    assert!(pool.try_lock().is_ok());
-                }
-            }
-        }
-
-        let pool = Arc::new(Mutex::new(Spare::new()));
-        let alive = [const { AtomicU64::new(0) }; 8];
+    fn reset_reuses_small_slot_arrays_and_parks_rejections_without_releasing() {
         let full = SPARE_MOST / SCRATCH_CHUNK;
-        let mut chunks: Vec<_> = (0..=full).map(|_| (Probe(Arc::downgrade(&pool)), SCRATCH_CHUNK)).collect();
-        alive[1].store(full + 1, Ordering::Relaxed);
-        alive[2].store(SPARE_MOST + SCRATCH_CHUNK, Ordering::Relaxed);
+        let (pool, alive, mut chunks) = unlocked_pool(full + 1);
         let mut first = vec![chunks.pop().unwrap()];
-        give_chunks_to(&mut first, &pool, &alive);
+        give_chunks_at(&mut first, &pool, &alive, 0, |_| panic!("nothing leaves"));
         assert!(first.is_empty());
         assert_eq!(alive[4].load(Ordering::Relaxed), SCRATCH_CHUNK);
-        give_chunks_to(&mut chunks, &pool, &alive);
+        // One more than the pool holds: parked, not released, and the list's
+        // oversized slot array goes.
+        give_chunks_at(&mut chunks, &pool, &alive, 0, |_| panic!("nothing leaves"));
         assert_eq!(chunks.capacity(), 0);
         let mut small = Vec::with_capacity(4);
-        small.push((Probe(Arc::downgrade(&pool)), SCRATCH_FIRST));
+        small.push((Unlocked(99, std::sync::Arc::downgrade(&pool)), SCRATCH_FIRST));
         alive[1].fetch_add(1, Ordering::Relaxed);
         alive[2].fetch_add(SCRATCH_FIRST, Ordering::Relaxed);
-        give_chunks_to(&mut small, &pool, &alive);
+        give_chunks_at(&mut small, &pool, &alive, 0, |_| panic!("nothing leaves"));
         assert!(small.is_empty());
         assert_eq!(small.capacity(), 4);
-        assert_eq!(Arc::weak_count(&pool), full as usize);
-        for (i, expected) in [(1, full), (2, SPARE_MOST), (3, full), (4, SPARE_MOST)] {
+        assert_eq!(std::sync::Arc::weak_count(&pool), full as usize + 2);
+        let bytes = SPARE_MOST + SCRATCH_CHUNK + SCRATCH_FIRST;
+        for (i, expected) in [(1, full + 2), (2, bytes), (3, full + 2), (4, bytes)] {
             assert_eq!(alive[i].load(Ordering::Relaxed), expected);
         }
+        let spare = pool.lock().unwrap();
+        assert_eq!((spare.bytes, spare.surplus.bytes), (SPARE_MOST, SCRATCH_CHUNK + SCRATCH_FIRST));
+    }
+
+    #[test]
+    fn a_taker_reuses_a_parked_chunk_before_one_is_made_or_released() {
+        let full = SPARE_MOST / SCRATCH_CHUNK;
+        let (pool, alive, mut chunks) = unlocked_pool(full + 3);
+        give_chunks_at(&mut chunks, &pool, &alive, 10, |_| panic!("nothing leaves"));
+        // What the lists take, let go only once the pool is unlocked again.
+        let mut held = Vec::new();
+        let mut spare = pool.lock().unwrap();
+        assert_eq!(spare.surplus.parked.iter().map(|p| (p.0.0, p.2)).collect::<Vec<_>>(), [
+            (full as usize, 10),
+            (full as usize + 1, 10),
+            (full as usize + 2, 10),
+        ]);
+        // The heavy frame's lists take every pooled chunk, then the parked
+        // ones, newest first: none has to be made.
+        for _ in 0..full {
+            held.push(spare.take(SCRATCH_CHUNK).unwrap());
+        }
+        assert_eq!(held.iter().map(|c| c.0).collect::<Vec<_>>(), (0..full as usize).rev().collect::<Vec<_>>());
+        assert!(spare.take(SCRATCH_CHUNK).is_none());
+        assert!(spare.surplus.take(SCRATCH_FIRST).is_none());
+        held.extend(spare.surplus.take(SCRATCH_CHUNK));
+        held.extend(spare.surplus.take(SCRATCH_CHUNK));
+        assert_eq!(held[full as usize..].iter().map(|c| c.0).collect::<Vec<_>>(), [full as usize + 2, full as usize + 1]);
+        assert_eq!(spare.surplus.bytes, SCRATCH_CHUNK);
+    }
+
+    #[test]
+    fn parked_chunks_leave_after_the_grace_with_the_pool_unlocked_and_counters_exact() {
+        let full = SPARE_MOST / SCRATCH_CHUNK;
+        let (pool, alive, mut chunks) = unlocked_pool(full + 2);
+        let mut late = vec![chunks.pop().unwrap()];
+        give_chunks_at(&mut chunks, &pool, &alive, 100, |_| panic!("nothing leaves"));
+        // A list takes a pooled chunk and returns it one frame short of the
+        // grace, and another list returns one the pool has no room for: the
+        // second is parked behind the first, and nothing leaves yet.
+        let taken = pool.lock().unwrap().take(SCRATCH_CHUNK).unwrap();
+        alive[3].fetch_sub(1, Ordering::Relaxed);
+        alive[4].fetch_sub(SCRATCH_CHUNK, Ordering::Relaxed);
+        let mut back = vec![(taken, SCRATCH_CHUNK)];
+        give_chunks_at(&mut back, &pool, &alive, 100 + SURPLUS_GRACE - 1, |_| panic!("nothing leaves"));
+        give_chunks_at(&mut late, &pool, &alive, 100 + SURPLUS_GRACE - 1, |_| panic!("nothing leaves"));
+        assert_eq!(pool.lock().unwrap().surplus.parked.len(), 2);
+        // The grace has passed for the first parked chunk only. It is handed
+        // over with the pool unlocked, and stays alive until then.
+        let mut released = Vec::new();
+        give_chunks_at(&mut Vec::new(), &pool, &alive, 100 + SURPLUS_GRACE, |gone| {
+            assert!(pool.try_lock().is_ok(), "the pool is still locked at the hand-over");
+            released = gone;
+        });
+        assert_eq!(released.iter().map(|g| (g.0.0, g.1)).collect::<Vec<_>>(), [(full as usize, SCRATCH_CHUNK)]);
+        let bytes = SPARE_MOST + SCRATCH_CHUNK;
+        for (i, expected) in [(1, full + 1), (2, bytes), (3, full + 1), (4, bytes)] {
+            assert_eq!(alive[i].load(Ordering::Relaxed), expected);
+        }
+        {
+            let spare = pool.lock().unwrap();
+            assert_eq!((spare.bytes, spare.surplus.bytes), (SPARE_MOST, SCRATCH_CHUNK));
+        }
+        drop(released);
+        assert_eq!(std::sync::Arc::weak_count(&pool), full as usize + 1);
+    }
+
+    #[test]
+    fn the_surplus_is_capped_and_what_it_refuses_leaves_at_once() {
+        let pool = Mutex::new(Spare::with_budget(|_: &usize| false, true));
+        let alive = [const { AtomicU64::new(0) }; 8];
+        let most = 2 * SPARE_MOST_TIGHT / SCRATCH_CHUNK;
+        alive[1].store(most + 2, Ordering::Relaxed);
+        alive[2].store((most + 2) * SCRATCH_CHUNK, Ordering::Relaxed);
+        let mut chunks: Vec<_> = (0..most as usize + 2).map(|i| (i, SCRATCH_CHUNK)).collect();
+        let mut released = Vec::new();
+        give_chunks_at(&mut chunks, &pool, &alive, 0, |gone| released = gone);
+        // The pool's cap in the pool, the same again parked, the rest gone.
+        assert_eq!(released, [(most as usize, SCRATCH_CHUNK), (most as usize + 1, SCRATCH_CHUNK)]);
+        let spare = pool.lock().unwrap();
+        assert_eq!((spare.bytes, spare.surplus.bytes), (SPARE_MOST_TIGHT, SPARE_MOST_TIGHT));
+        for (i, expected) in [(1, most), (2, most * SCRATCH_CHUNK), (3, most), (4, most * SCRATCH_CHUNK)] {
+            assert_eq!(alive[i].load(Ordering::Relaxed), expected);
+        }
+    }
+
+    #[test]
+    fn release_later_lets_go_on_the_release_thread() {
+        use std::sync::mpsc;
+        struct Probe(mpsc::Sender<(std::thread::ThreadId, Option<String>)>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let thread = std::thread::current();
+                let _ = self.0.send((thread.id(), thread.name().map(str::to_owned)));
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        release_later(vec![Probe(tx.clone()), Probe(tx)]);
+        for _ in 0..2 {
+            let (id, name) = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert_ne!(id, std::thread::current().id());
+            assert_eq!(name.as_deref(), Some("larp-release"));
+        }
+        // Nothing to release starts nothing and blocks nothing.
+        release_later(Vec::<Probe>::new());
+    }
+
+    #[test]
+    fn card_constant_slabs_past_the_cap_are_parked_reused_and_released_unlocked() {
+        let pool = Mutex::new(CardConstPool::new());
+        let full = (CARD_CONST_SPARE_MOST / CARD_CONST_FULL) as usize;
+        let slabs: Vec<_> = (0..full + 2).map(|i| (i, CARD_CONST_FULL)).collect();
+        return_card_const_slabs(slabs, &pool, 7, |_| panic!("nothing leaves"));
+        {
+            let mut p = pool.lock().unwrap();
+            assert_eq!((p.bytes, p.surplus.bytes), (CARD_CONST_SPARE_MOST, 2 * CARD_CONST_FULL));
+            // A list the pool has nothing for takes the slab parked last.
+            for _ in 0..full {
+                p.take(CARD_CONST_FULL).unwrap();
+            }
+            assert_eq!(p.take(CARD_CONST_FULL), None);
+            assert_eq!(p.surplus.take(CARD_CONST_FULL), Some(full + 1));
+        }
+        // An unpooled size is never parked; it and the slab whose grace has
+        // passed leave together, with the pool unlocked.
+        let mut released = Vec::new();
+        return_card_const_slabs(vec![(90, 4096)], &pool, 7 + SURPLUS_GRACE, |gone| {
+            assert!(pool.try_lock().is_ok());
+            released = gone;
+        });
+        assert_eq!(released, [(full, CARD_CONST_FULL), (90, 4096)]);
+        assert_eq!(pool.lock().unwrap().surplus.bytes, 0);
     }
 }
 
@@ -7008,6 +7306,16 @@ impl Deferred {
         self.upload_bytes += size;
         self.uploads.push(buffer);
     }
+
+    /// The upload buffers held go to the caller, which releases them once
+    /// it has unlocked the list ([`release_later`]): the list alone holds
+    /// them, so letting one go destroys it.
+    fn take_uploads(&mut self) -> Vec<ID3D12Resource> {
+        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        self.upload_bytes = 0;
+        if self.uploads.is_empty() { Vec::new() } else { std::mem::take(&mut self.uploads) }
+    }
 }
 
 impl Deferred {
@@ -7146,8 +7454,7 @@ impl<K, S: Default> Reuse for std::collections::HashSet<K, S> {
 
 impl Drop for Deferred {
     fn drop(&mut self) {
-        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
-        ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        release_later(self.take_uploads());
     }
 }
 
@@ -15119,9 +15426,10 @@ impl HostList {
             self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.indirect_epoch.store(0, Ordering::Relaxed);
-        {
+        let uploads = {
             let mut deferred = self.deferred();
             let had_held = !deferred.copies_held.is_empty();
+            let uploads = deferred.take_uploads();
             deferred.clear();
             if had_held {
                 for set in &self.held_lately {
@@ -15130,7 +15438,11 @@ impl HostList {
                     }
                 }
             }
-        }
+            uploads
+        };
+        // No submission reads these buffers. Release them off the list lock
+        // and off this thread.
+        release_later(uploads);
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
@@ -15188,7 +15500,8 @@ impl HostList {
                 (scratch.current, scratch.used) = (0, 0);
                 std::mem::take(&mut scratch.chunks)
             });
-            // No submission reads these chunks. Return them off the list lock.
+            // No submission reads these chunks. Return them off the list lock;
+            // none is released on this thread.
             give_chunks(&mut chunks);
             self.record.session().scratch(|scratch| scratch.chunks = chunks);
         }

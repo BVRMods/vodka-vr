@@ -876,21 +876,75 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
 }
 
 /// Releases idle upload arenas of the feed and of its shards ([`shards`]).
+///
+/// Each arena is an upload buffer of its own, so letting one go destroys
+/// it inside the driver, which can block in the kernel for tens of
+/// milliseconds. Counting the arenas straight from each pool's `trim` let
+/// them go there, with the pool's lock still held: the feed's lock every
+/// title write of the heap takes, a shard's, or the one a submission's
+/// drain takes. Each lock is released before its arenas leave, and they
+/// leave on the release thread.
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
-    let mut released = match FEED.try_lock() {
-        Ok(mut feed) => feed.staging.trim(finished, now).len(),
-        Err(_) => return,
+    let Some(mut released) = trim_unlocked(&FEED, |feed| feed.staging.trim(finished, now)) else {
+        return;
     };
     for shard in shards() {
-        if let Ok(mut shard) = shard.try_lock() {
-            released += shard.staging.trim(finished, now).len();
+        released.extend(trim_unlocked(shard, |shard| shard.staging.trim(finished, now)).unwrap_or_default());
+    }
+    released.extend(trim_unlocked(&SUBMIT_COALESCE, |sc| sc.staging.trim(finished, now)).unwrap_or_default());
+    if !released.is_empty() {
+        tracing::debug!(arenas = released.len(), "fed graphics heap: released idle upload arenas");
+        crate::host::release_later(released);
+    }
+}
+
+/// What `trim` takes out of `pool`, if nobody holds it now: handed over
+/// with the pool unlocked again, for the caller to let go.
+fn trim_unlocked<P, B>(pool: &Mutex<P>, trim: impl FnOnce(&mut P) -> Vec<B>) -> Option<Vec<B>> {
+    let mut held = pool.try_lock().ok()?;
+    let gone = trim(&mut held);
+    drop(held);
+    Some(gone)
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::trim_unlocked;
+    use std::sync::{Arc, Mutex, Weak};
+
+    /// An arena that fails its test if it is let go while its pool is locked.
+    struct Arena(Weak<Mutex<Vec<Arena>>>);
+
+    impl Drop for Arena {
+        fn drop(&mut self) {
+            if let Some(pool) = self.0.upgrade() {
+                assert!(pool.try_lock().is_ok(), "an arena was released under its pool's lock");
+            }
         }
     }
-    if let Ok(mut sc) = SUBMIT_COALESCE.try_lock() {
-        released += sc.staging.trim(finished, now).len();
+
+    #[test]
+    fn trimmed_arenas_are_handed_over_with_their_pool_unlocked() {
+        let pool = Arc::new(Mutex::new(Vec::new()));
+        for _ in 0..3 {
+            let arena = Arena(Arc::downgrade(&pool));
+            pool.lock().unwrap().push(arena);
+        }
+        let released = trim_unlocked(&pool, |arenas| arenas.split_off(1)).unwrap();
+        assert_eq!(released.len(), 2);
+        assert!(pool.try_lock().is_ok(), "the pool is still locked after its trim");
+        // Counting them inside the lock, as before, released them there.
+        drop(released);
+        assert_eq!(pool.lock().unwrap().len(), 1);
+        assert_eq!(Arc::weak_count(&pool), 1);
     }
-    if released != 0 {
-        tracing::debug!(arenas = released, "fed graphics heap: released idle upload arenas");
+
+    #[test]
+    fn a_pool_in_use_is_left_alone() {
+        let pool = Mutex::new(vec![1, 2, 3]);
+        let held = pool.lock().unwrap();
+        assert!(trim_unlocked(&pool, |arenas: &mut Vec<i32>| std::mem::take(arenas)).is_none());
+        assert_eq!(*held, [1, 2, 3]);
     }
 }
 
