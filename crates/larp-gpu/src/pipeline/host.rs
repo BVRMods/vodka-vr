@@ -21,6 +21,8 @@ use windows::core::{Interface, PCSTR};
 use super::{Shader, Translated};
 use crate::host::host;
 
+pub(crate) use super::make::{QuadVariant, quad_variant};
+
 #[path = "compiler_guard.rs"]
 pub(crate) mod compiler_guard;
 

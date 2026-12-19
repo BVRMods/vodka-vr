@@ -969,6 +969,38 @@ pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.drawn.get().or_else(|| p.made.get()).and_then(Option::as_ref)
 }
 
+/// Where the quad mask variant of a title pipeline stands
+/// (`super::quad_pipeline`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuadVariant {
+    /// A draw asked for it and it is still being made.
+    Pending,
+    Ready,
+    /// It cannot be made, or no draw has asked for it: nothing to wait for.
+    Unavailable,
+}
+
+/// Where the quad mask variant of a title pipeline stands, without asking for
+/// it: a caller that waits for it must have asked (`super::quad_pipeline`).
+/// Every variant asked for ends ready or unavailable ([`Pending::make_with`]).
+pub(crate) fn quad_variant(this: crate::object::This) -> QuadVariant {
+    if this.is_null() {
+        return QuadVariant::Unavailable;
+    }
+    super::pipeline(this).quad.get().map_or(QuadVariant::Unavailable, |p| p.quad_variant())
+}
+
+impl Pending {
+    fn quad_variant(&self) -> QuadVariant {
+        match self.made.get() {
+            Some(Some(_)) => QuadVariant::Ready,
+            Some(None) => QuadVariant::Unavailable,
+            None if self.asked.load(Ordering::Relaxed) == u64::MAX => QuadVariant::Unavailable,
+            None => QuadVariant::Pending,
+        }
+    }
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 #[inline(always)]
@@ -4769,6 +4801,28 @@ mod tests {
         for mode in [Off, Drawn, All, Force] {
             assert_eq!(preload_floor_for(mode, TIER_PREDICTED), None);
         }
+    }
+
+    #[test]
+    fn a_quad_variant_is_pending_only_between_its_first_ask_and_its_answer() {
+        let base = Arc::new(Pending::new(
+            vec![test_shader("vertex", "00112233445566aa"), test_shader("pixel", "00112233445566bb")],
+            Some(Arc::new(GraphicsState::default())),
+        ));
+        // Queued at the start or never: no draw waits for it.
+        let quad = Pending::quad_of(&base);
+        assert_eq!(quad.quad_variant(), QuadVariant::Unavailable);
+        quad.asked.store(1951, Ordering::Relaxed);
+        assert_eq!(quad.quad_variant(), QuadVariant::Pending);
+        // The host refused it. That answer is final.
+        assert!(quad.made.set(None).is_ok());
+        assert_eq!(quad.quad_variant(), QuadVariant::Unavailable);
+        // Making it panicked: also an answer.
+        let panicked = Pending::quad_of(&base);
+        panicked.asked.store(1951, Ordering::Relaxed);
+        panicked.make_with(|_| panic!("test"));
+        assert_eq!(panicked.quad_variant(), QuadVariant::Unavailable);
+        assert_eq!(quad_variant(std::ptr::null_mut()), QuadVariant::Unavailable);
     }
 
     #[test]
