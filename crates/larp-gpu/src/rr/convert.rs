@@ -5,6 +5,7 @@
 //! - Normals + packed roughness (`RGBA16F`, `oct24` decoded + normalized, `1 - gloss`)
 //! - Optional hit distance (`R16F`, resampled from half-res reflection hit distance)
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use smallvec::SmallVec;
@@ -257,10 +258,47 @@ impl Made {
     }
 }
 
+/// Something made once on a thread of its own, for callers that must not
+/// wait for it. The conversion pass is first asked for on one of the title's
+/// threads, and the driver can take longer to make its pipeline than the
+/// title's watchdog (30 s) allows.
+struct Behind<T> {
+    asked: AtomicBool,
+    made: OnceLock<Result<T, String>>,
+}
+
+impl<T: Send + Sync + 'static> Behind<T> {
+    const fn new() -> Behind<T> {
+        Behind { asked: AtomicBool::new(false), made: OnceLock::new() }
+    }
+
+    /// What `make` made, or why it failed (a panic is a failure too); `None`
+    /// until it is done. The first call starts it, and no call waits for it.
+    fn get(&'static self, make: impl FnOnce() -> Result<T, String> + Send + 'static) -> Option<&'static Result<T, String>> {
+        if let Some(made) = self.made.get() {
+            return Some(made);
+        }
+        if !self.asked.swap(true, Ordering::Relaxed)
+            && let Err(e) = std::thread::Builder::new()
+                .name("larp-rr-convert".into())
+                .spawn(move || {
+                    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make));
+                    _ = self.made.set(made.unwrap_or_else(|_| Err("panicked while being made".to_owned())));
+                })
+        {
+            _ = self.made.set(Err(format!("no thread to make it on: {e}")));
+        }
+        None
+    }
+}
+
+/// The pass for `kinds`. An error until it is made, so DLSS SR upscales
+/// meanwhile ([`super::gather`]).
 fn made(device: &ID3D12Device, kinds: Kinds) -> Result<&'static Made, String> {
-    static MADE: OnceLock<Result<(Kinds, Made), String>> = OnceLock::new();
-    let entry = MADE.get_or_init(|| {
-        let res = Made::new(device, kinds).map(|m| (kinds, m));
+    static MADE: Behind<(Kinds, Made)> = Behind::new();
+    let device = device.clone();
+    let entry = MADE.get(move || {
+        let res = Made::new(&device, kinds).map(|m| (kinds, m));
         match &res {
             Ok(_) => tracing::info!(?kinds, "Ray Reconstruction: G-buffer conversion pass ready"),
             Err(why) => tracing::warn!("Ray Reconstruction: conversion pass failed: {why}"),
@@ -268,9 +306,10 @@ fn made(device: &ID3D12Device, kinds: Kinds) -> Result<&'static Made, String> {
         res
     });
     match entry {
-        Ok((k, m)) if *k == kinds => Ok(m),
-        Ok((k, _)) => Err(format!("compiled for {k:?}, asked for {kinds:?}")),
-        Err(why) => Err(why.clone()),
+        None => Err("G-buffer conversion pass still being made".to_owned()),
+        Some(Ok((k, m))) if *k == kinds => Ok(m),
+        Some(Ok((k, _))) => Err(format!("compiled for {k:?}, asked for {kinds:?}")),
+        Some(Err(why)) => Err(why.clone()),
     }
 }
 
@@ -652,6 +691,39 @@ pub(super) fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slow_conversion_pass_is_made_behind_and_never_waited_for() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        static SLOT: Behind<u32> = Behind::new();
+        let (release, held) = mpsc::channel::<()>();
+        let (done, finished) = mpsc::channel();
+        // A driver that answers only once the caller has gone on: a caller
+        // that waited for it would time out here.
+        let first = SLOT.get(move || {
+            done.send(held.recv_timeout(Duration::from_secs(5)).is_ok()).unwrap();
+            Ok(7)
+        });
+        assert!(first.is_none(), "nothing is made yet");
+        // Asked again meanwhile: not made twice, not waited for.
+        assert!(SLOT.get(|| panic!("made twice")).is_none());
+        release.send(()).unwrap();
+        assert!(finished.recv().unwrap(), "the first caller waited for the pass");
+        assert_eq!(SLOT.made.wait(), &Ok(7));
+        assert_eq!(SLOT.get(|| panic!("made twice")), Some(&Ok(7)));
+
+        // A failure is kept, not tried again every frame.
+        static FAILED: Behind<u32> = Behind::new();
+        assert!(FAILED.get(|| Err("refused".to_owned())).is_none());
+        assert_eq!(FAILED.made.wait(), &Err("refused".to_owned()));
+        assert_eq!(FAILED.get(|| panic!("made twice")), Some(&Err("refused".to_owned())));
+
+        // A panic is told like a failure, not left "still being made".
+        static PANICKED: Behind<u32> = Behind::new();
+        assert!(PANICKED.get(|| panic!("on purpose")).is_none());
+        assert_eq!(PANICKED.made.wait(), &Err("panicked while being made".to_owned()));
+    }
 
     #[test]
     fn convert_hlsl_compiles_for_default_kinds() {

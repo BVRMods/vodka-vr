@@ -260,16 +260,23 @@ fn parse_frame_rate_env(text: &str) -> Option<f64> {
         .map(f64::from)
 }
 
+/// LARP_UPSCALER_SCALE accepts one of the option's own values by its text
+/// (`quality`, any case) or a part of the output size as a number.
+fn parse_upscaler_scale_env(s: &Setting, text: &str) -> Option<f64> {
+    let t = text.trim();
+    s.choices
+        .iter()
+        .find(|c| c.text.eq_ignore_ascii_case(t))
+        .map(|c| c.value)
+        .or_else(|| t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
     let text = std::env::var(var).ok()?;
     let value = match s.target {
-        Target::UpscalerScale => text
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|v| (0.33..=1.0).contains(v)),
+        Target::UpscalerScale => parse_upscaler_scale_env(s, &text),
         Target::Field { .. } => parse_frame_rate_env(&text),
         // One of the option's own values, by its text, or its number; off
         // also leaves the title's upscaler unhooked
@@ -1731,6 +1738,32 @@ mod tests {
         }
         for value in ["", "1", "on", "true", "yes", "invalid"] {
             assert!(parse_hdr_refresh(value), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn upscaler_scale_env_takes_a_mode_word_or_a_number_within_bounds() {
+        let def = SETTINGS.iter().find(|d| d.target == Target::UpscalerScale).unwrap();
+        for (text, scale) in [
+            ("native", 1.0), ("ultra quality", 0.77), ("quality", 2.0 / 3.0),
+            ("balanced", 0.58), ("performance", 0.5), ("ultra performance", 1.0 / 3.0),
+            ("Quality", 2.0 / 3.0), ("PERFORMANCE", 0.5), (" balanced ", 0.58),
+            ("Ultra Performance", 1.0 / 3.0), ("\tultra quality\n", 0.77),
+        ] {
+            assert_eq!(parse_upscaler_scale_env(def, text), Some(scale), "{text}");
+        }
+        // Every word the option itself offers is taken, with its own value.
+        for choice in def.choices {
+            assert_eq!(parse_upscaler_scale_env(def, choice.text), Some(choice.value), "{}", choice.text);
+        }
+        for (text, scale) in [("0.33", 0.33), ("0.5", 0.5), (" 0.667 ", 0.667), ("0.77", 0.77), ("1", 1.0), ("1.0", 1.0)] {
+            assert_eq!(parse_upscaler_scale_env(def, text), Some(scale), "{text}");
+        }
+        for text in [
+            "", " ", "0", "0.32", "1.01", "2", "-0.5", "50%", "NaN", "inf", "default", "off", "dlss",
+            "ultra", "ultraquality", "ultra-quality", "ultra_performance", "ultra  quality", "quality mode", "high",
+        ] {
+            assert_eq!(parse_upscaler_scale_env(def, text), None, "{text:?}");
         }
     }
 
