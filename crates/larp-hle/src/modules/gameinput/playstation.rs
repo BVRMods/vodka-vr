@@ -273,7 +273,9 @@ fn parse_lightbar_color(raw: &str) -> Option<[u8; 3]> {
         return Some(title_presets::LIGHTBAR_WHITE);
     }
     let hex = s.strip_prefix('#').unwrap_or(s);
-    if hex.len() != 6 {
+    // Validate before slicing by byte. A channel must not split a UTF-8
+    // character or accept a leading sign through from_str_radix.
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -2820,8 +2822,20 @@ mod tests {
         assert_eq!(parse_lightbar_color(" OFF "), Some([0, 0, 0]));
         assert_eq!(parse_lightbar_color("blue"), Some(LIGHTBAR_DEFAULT));
         assert_eq!(parse_lightbar_color("#FF0080"), Some([0xFF, 0x00, 0x80]));
+        assert_eq!(parse_lightbar_color(" 0afF01 "), Some([0x0A, 0xFF, 0x01]));
         assert_eq!(parse_lightbar_color("red "), Some(title_presets::LIGHTBAR_RED));
         assert_eq!(parse_lightbar_color("invalid"), None);
+    }
+
+    #[test]
+    fn lightbar_color_parser_rejects_malformed_hex() {
+        // Six bytes can split a character at either channel boundary.
+        for raw in [
+            "a\u{20ac}bc", "#ab\u{20ac}d", "\u{e9}\u{e9}\u{e9}", "#+f+f+f", "ff00+1",
+            "#ff00zz", "", "#", "abcde", "abcdef0", "##123456",
+        ] {
+            assert_eq!(parse_lightbar_color(raw), None, "{raw:?}");
+        }
     }
 
     static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
