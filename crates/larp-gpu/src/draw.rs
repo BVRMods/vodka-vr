@@ -8557,13 +8557,30 @@ impl State {
         })
     }
 
-    /// A descriptor a shader reads through a table: its host slot made if
-    /// it changed, constant data copied, textures made readable.
+    /// SetDescriptorHeaps replaces the whole set. If either heap is
+    /// unavailable, keep the previous binding and retry on the next draw.
+    fn bind_heaps<T>(&mut self, mut resolve: impl FnMut(usize) -> Option<T>, bind: impl FnOnce(&[Option<T>])) -> bool {
+        if self.host_heaps == self.heaps {
+            return true;
+        }
+        let mut heaps = [None, None];
+        let mut count = 0;
+        for h in self.heaps.into_iter().filter(|&h| h != 0) {
+            let Some(heap) = resolve(h) else { return false };
+            heaps[count] = Some(heap);
+            count += 1;
+        }
+        bind(&heaps[..count]);
+        self.host_heaps = self.heaps;
+        self.host_roots = [0; 2];
+        true
+    }
+
     /// What draws and dispatches share: heaps, our root signature, the
     /// pipeline, and per stage the user data, root views and the
     /// descriptors its tables hold.
-    /// False if the draw or dispatch must not run: a root SRV it reads
-    /// could not be given a view.
+    /// False if the draw or dispatch must not run, e.g. a required heap
+    /// or root SRV could not be made.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // Only adjacent indirect binds can extend the preceding clamp.
@@ -8605,23 +8622,18 @@ impl State {
         self.watch_picks(p, compute);
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
-        if self.host_heaps != self.heaps {
-            let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
-            let mut count = 0;
-            for heap in self
-                .heaps
-                .iter()
-                .filter(|&&h| h != 0)
-                .filter_map(|&h| crate::descriptor::heap(h as This).host())
-            {
-                list.keep(&heap.heap);
-                heaps[count] = Some(heap.heap.clone());
-                count += 1;
-            }
-            // SAFETY: an open list and shader-visible heaps.
-            unsafe { l.SetDescriptorHeaps(&heaps[..count]) };
-            self.host_heaps = self.heaps;
-            self.host_roots = [0; 2];
+        if !self.bind_heaps(
+            |h| Some(crate::descriptor::heap(h as This).host()?.heap.clone()),
+            |heaps| {
+                for heap in heaps.iter().flatten() {
+                    list.keep(heap);
+                }
+                // SAFETY: an open list and all the requested shader-visible heaps.
+                unsafe { l.SetDescriptorHeaps(heaps) };
+            },
+        ) {
+            once!("draw or dispatch dropped: a requested descriptor heap is unavailable");
+            return false;
         }
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
@@ -20039,6 +20051,31 @@ mod tests {
         s.heap_pass_heap = 0x1234;
         s.begin_segment_state(std::ptr::null());
         assert_eq!((s.heap_pass_owed, s.heap_pass_heap, s.heaps), (0, 0, [0; 2]));
+    }
+
+    #[test]
+    fn incomplete_descriptor_heap_bind_is_not_cached() {
+        let mut state = State::default();
+        state.host_heaps = [1, 2];
+        state.host_roots = [3, 4];
+        state.heaps = [5, 6];
+        for missing in [5, 6] {
+            assert!(!state.bind_heaps(|h| (h != missing).then_some(h), |_| panic!("partial bind")));
+            assert_eq!(state.host_heaps, [1, 2]);
+            assert_eq!(state.host_roots, [3, 4]);
+        }
+
+        assert!(state.bind_heaps(Some, |heaps| assert_eq!(heaps, &[Some(5), Some(6)])));
+        assert_eq!(state.host_heaps, [5, 6]);
+        assert_eq!(state.host_roots, [0; 2]);
+        state.host_roots = [7, 8];
+        assert!(state.bind_heaps::<usize>(|_| panic!("already bound"), |_| panic!("redundant bind")));
+        assert_eq!(state.host_roots, [7, 8]);
+
+        state.heaps = [0, 6];
+        assert!(state.bind_heaps(Some, |heaps| assert_eq!(heaps, &[Some(6)])));
+        state.heaps = [0, 0];
+        assert!(state.bind_heaps(Some, |heaps| assert!(heaps.is_empty())));
     }
 
     #[test]
