@@ -456,6 +456,48 @@ struct Plan {
     extra: Duration,
 }
 
+/// The host uses the same frame-wait total for hitch reports and Reflex.
+/// LARP_FRAME_FLIP_CAP_ONLY=trace attributes each nonzero contribution
+/// without changing that total. With 1, only a successful blocking flip
+/// supplies evidence of a cap. Neither mode changes a wait or a token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CapEvents {
+    All,
+    Trace,
+    FlipOnly,
+}
+
+impl CapEvents {
+    fn parse(value: Option<&str>) -> Self {
+        if opt_in(value) {
+            Self::FlipOnly
+        } else if value.is_some_and(|s| s.trim().eq_ignore_ascii_case("trace")) {
+            Self::Trace
+        } else {
+            Self::All
+        }
+    }
+
+    fn current() -> Self {
+        static MODE: OnceLock<CapEvents> = OnceLock::new();
+        *MODE.get_or_init(|| {
+            let mode = Self::parse(std::env::var("LARP_FRAME_FLIP_CAP_ONLY").ok().as_deref());
+            if mode != Self::All {
+                tracing::info!(?mode, "frame pacing: native cap wait attribution");
+            }
+            mode
+        })
+    }
+
+    fn credit(self, kind: u32, plan: &Plan, native_us: u64) -> u64 {
+        if self == Self::FlipOnly && (kind != FLIP || plan.poll || plan.hr != S_OK) {
+            0
+        } else {
+            native_us
+        }
+    }
+}
+
 impl Plan {
     /// Reflex interprets this as evidence of a native cap. For an extended
     /// wait, only count blocking before the original deadline. Preemption
@@ -467,6 +509,25 @@ impl Plan {
             blocked.saturating_sub(late).saturating_sub(self.extra)
         };
         native.as_micros() as u64
+    }
+
+    fn report_cap_wait(&self, kind: u32, blocked: Duration, late: Duration) {
+        let native_us = self.cap_wait_us(blocked, late);
+        if native_us == 0 {
+            return;
+        }
+        let mode = CapEvents::current();
+        let credited_us = mode.credit(kind, self, native_us);
+        crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, credited_us);
+        if mode == CapEvents::Trace {
+            tracing::info!(
+                kind, poll = self.poll, hr = self.hr, tick = self.tick, frame_before = current(),
+                blocked_us = blocked.as_micros() as u64, late_us = late.as_micros() as u64,
+                extra_us = self.extra.as_micros() as u64, native_us,
+                flip_only_us = CapEvents::FlipOnly.credit(kind, self, native_us),
+                "frame pacing: native cap contribution"
+            );
+        }
     }
 
     // Keep the arrival/release pair private to this flip. Never wait on
@@ -616,7 +677,7 @@ pub(crate) extern "system" fn wait(
     }
     let wait_us = blocked.as_micros() as u64;
     crate::framewaits::slept(wait_us);
-    crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, plan.cap_wait_us(blocked, late));
+    plan.report_cap_wait(kind, blocked, late);
     #[cfg(feature = "diagnostics")]
     {
         use crate::copystat::{C, add};
@@ -828,6 +889,51 @@ mod tests {
         early.hold(ms(8), ms(12));
         // One millisecond of preemption leaves two of the original three to block.
         assert_eq!(early.cap_wait_us(ms(8), ms(1)), 2_000);
+    }
+
+    #[test]
+    fn flip_only_cap_attribution_is_independent_of_the_timer_and_pacer() {
+        use CapEvents::*;
+        for value in [None, Some("0"), Some("off"), Some(""), Some("unknown")] {
+            assert_eq!(CapEvents::parse(value), All);
+        }
+        assert_eq!(CapEvents::parse(Some("Trace ")), Trace);
+        assert_eq!(CapEvents::parse(Some("1")), FlipOnly);
+        let ms = Duration::from_millis;
+        for policy in [PACED, ADAPTIVE] {
+            let native = plan(ms(7), ms(10), 0, 0, ms(10), policy).unwrap();
+            let poll = plan(ms(7), ms(10), 0, 0, ms(3), policy).unwrap();
+            let timeout = plan(ms(1), ms(10), 0, 2, ms(10), policy).unwrap();
+            assert_eq!((native.hr, native.poll), (S_OK, false));
+            assert_eq!((poll.hr, poll.poll), (S_OK, true));
+            assert_eq!((timeout.hr, timeout.poll), (TIMEOUT, false));
+            for p in [&native, &poll, &timeout] {
+                let us = p.cap_wait_us(p.planned, Duration::ZERO);
+                assert!(us >= 2_000);
+                for kind in [ORIGIN, 1, FLIP, 3, u32::MAX] {
+                    assert_eq!(All.credit(kind, p, us), us);
+                    assert_eq!(Trace.credit(kind, p, us), us);
+                    let expected = if kind == FLIP && !p.poll && p.hr == S_OK { us } else { 0 };
+                    assert_eq!(FlipOnly.credit(kind, p, us), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extended_flips_can_still_contain_native_cap_time() {
+        let us = Duration::from_micros;
+        // A fast producer reaches the blocking flip 3 ms before a native
+        // tick. A longer hold does not erase that part of the wait.
+        let mut p = plan(us(5_333), us(8_333), 0, 0, us(30_000), ADAPTIVE).unwrap();
+        p.hold(us(20_000), us(30_000));
+        assert_eq!((p.planned, p.extra), (us(20_000), us(17_000)));
+        for (blocked, late, native) in [(20_500, 500, 3_000), (19_400, 400, 2_000), (16_000, 0, 0)] {
+            let measured = p.cap_wait_us(us(blocked), us(late));
+            for mode in [CapEvents::All, CapEvents::Trace, CapEvents::FlipOnly] {
+                assert_eq!(mode.credit(FLIP, &p, measured), native);
+            }
+        }
     }
 
     #[test]
