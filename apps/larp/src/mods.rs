@@ -6,11 +6,9 @@
 //! restricts loading to `LARP_MODS_DIR` alone (skipping `mods\` beside the
 //! executable).
 //!
-//! `LARP_ULTRAWIDE=1` (the launcher's Ultrawide toggle) starts the built-in
-//! VI-Ultrawide by outcome (github.com/outcome/VI-Ultrawide, crate
-//! `larp-ultrawide`), its options in `ultrawide\uw-options.ini`. Choosing 3440x1440
-//! or a 16:10 preset through `LARP_RESOLUTION` starts only the resolution,
-//! aspect and UI patches at the requested size.
+//! With Auto, `LARP_ULTRAWIDE=1` enables VI-Ultrawide by outcome
+//! (github.com/outcome/VI-Ultrawide) with options from `ultrawide\uw-options.ini`.
+//! Explicit sizes always bypass the ini and use patches only for unlisted sizes.
 //!
 //! The `.asi` files beside a plugin host ([`ASI_HOSTS`], ViceHook) are left
 //! to that host, which loads them itself once it has loaded; if it fails to
@@ -161,20 +159,36 @@ pub fn ultrawide_target() -> Option<UltrawideTarget> {
     ULTRAWIDE_TARGET.get().copied()
 }
 
-/// Starts the built-in VI-Ultrawide ([`larp_ultrawide`]) when
-/// `LARP_ULTRAWIDE=1`, its options in `ultrawide\uw-options.ini` beside the
-/// executable; or, for a Resolution the title does not list
-/// ([`unlisted_resolution`], 3440x1440 or 16:10), only its resolution, aspect and UI
-/// patches at that size, whatever the toggle says: the ini is not used
-/// then, and the back-buffer block, heaps and page pool stay this layer's
-/// (`hooks` capacities and `backbuffer_budget`, sized from that output).
-/// `game_dir` is the title's folder (its version check).
+#[derive(Debug, PartialEq, Eq)]
+enum ResolutionPath {
+    Title,
+    Hosted((u32, u32)),
+    Ini,
+}
+
+fn resolution_path(requested: Option<(u32, u32)>, toggled: bool) -> ResolutionPath {
+    match requested {
+        Some((w, h)) if larp_game::settings::title_lists(w, h) => {
+            if toggled {
+                tracing::info!("explicit {w}x{h}: Ultrawide toggle ignored");
+            }
+            ResolutionPath::Title
+        }
+        Some(size) => ResolutionPath::Hosted(size),
+        None if toggled => ResolutionPath::Ini,
+        None => ResolutionPath::Title,
+    }
+}
+
+/// Start only the patches needed by the selected output. Hosted sizes leave
+/// heap, page pool and back-buffer sizing to the runtime.
 pub fn start_ultrawide(game_dir: Option<&Path>) {
     let toggled = std::env::var("LARP_ULTRAWIDE").is_ok_and(|v| v.trim() == "1");
-    let custom = unlisted_resolution();
-    if !toggled && custom.is_none() {
-        return;
-    }
+    let custom = match resolution_path(requested_resolution(), toggled) {
+        ResolutionPath::Title => return,
+        ResolutionPath::Hosted(size) => Some(size),
+        ResolutionPath::Ini => None,
+    };
     let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("ultrawide"))) else {
         return;
     };
@@ -202,14 +216,8 @@ pub fn start_ultrawide(game_dir: Option<&Path>) {
     }
 }
 
-/// The Resolution option's size (`LARP_RESOLUTION`) when the title's own
-/// mode list lacks it (3440x1440 or a 16:10 preset). These sizes need
-/// [`larp_ultrawide`]'s any-resolution patches, which this then starts
-/// with that size whatever the Ultrawide toggle says.
-fn unlisted_resolution() -> Option<(u32, u32)> {
-    let text = std::env::var("LARP_RESOLUTION").ok()?;
-    let (w, h) = larp_game::settings::output_choice(&text)?;
-    (!larp_game::settings::title_lists(w, h)).then_some((w, h))
+fn requested_resolution() -> Option<(u32, u32)> {
+    larp_game::settings::output_choice(&std::env::var("LARP_RESOLUTION").ok()?)
 }
 
 /// Loads the `.dll` and `.asi` mods ([`mod_dirs`], [`load_folders`]), unless
@@ -254,6 +262,19 @@ pub fn load_mods() {
 mod tests {
     use super::{ModEvent, load_folders, mod_dirs_from};
     use std::path::PathBuf;
+
+    #[test]
+    fn explicit_resolution_takes_precedence_over_ultrawide_options() {
+        use super::{ResolutionPath::*, resolution_path};
+        for toggled in [false, true] {
+            assert_eq!(resolution_path(Some((2560, 1440)), toggled), Title);
+            for size in [(3440, 1440), (2560, 1080)] {
+                assert_eq!(resolution_path(Some(size), toggled), Hosted(size));
+            }
+        }
+        assert_eq!(resolution_path(None, true), Ini);
+        assert_eq!(resolution_path(None, false), Title);
+    }
 
     #[test]
     fn configured_mods_precede_executable_mods_without_duplicates() {

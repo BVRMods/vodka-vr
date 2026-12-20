@@ -582,7 +582,7 @@ fn backbuffer_budget(
     target: Option<crate::mods::UltrawideTarget>,
 ) {
     let sites = c.backbuffer_budget;
-    let early = budget_now(larp_hle::settings::output_size(), target.is_some())
+    let early = budget_now(larp_hle::settings::output_size())
         .map(|(w, h)| ((w, h), patch_backbuffer_budget(&sites, base, w, h, None)));
     // The first settings apply settles any pending resolution. Patch each
     // site once and only certify the actual output for Series S DLAA.
@@ -599,9 +599,10 @@ fn backbuffer_budget(
     });
 }
 
-/// Even a listed mode can be superseded by the Ultrawide toggle.
-fn budget_now(output: Option<(u32, u32)>, pending: bool) -> Option<(u32, u32)> {
-    output.filter(|&(w, h)| !pending && larp_game::settings::title_lists(w, h))
+/// A listed environment size always takes precedence over the Ultrawide
+/// toggle. Auto has no environment size and waits for the actual output.
+fn budget_now(output: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    output.filter(|&(w, h)| larp_game::settings::title_lists(w, h))
 }
 
 fn backbuffer_target(
@@ -3697,16 +3698,12 @@ mod backbuffer_budget_tests {
 
     #[test]
     fn only_listed_sizes_are_budgeted_before_the_title_runs() {
-        // Listed: the environment's size is the run's.
-        assert_eq!(budget_now(Some((1920, 1080)), false), Some((1920, 1080)));
-        assert_eq!(budget_now(Some((3840, 2160)), false), Some((3840, 2160)));
-        // 16:10: waits for the first settings apply, which takes 2560x1440
-        // when the any-resolution patches did not go in.
-        assert_eq!(budget_now(Some((2560, 1600)), false), None);
-        assert_eq!(budget_now(Some((3840, 2400)), false), None);
-        assert_eq!(budget_now(None, false), None);
-        assert_eq!(budget_now(Some((1920, 1080)), true), None);
-        assert_eq!(budget_now(Some((3840, 2160)), true), None);
+        for size in larp_game::settings::TITLE_SIZES {
+            assert_eq!(budget_now(Some(size)), Some(size));
+        }
+        assert_eq!(budget_now(Some((2560, 1600))), None);
+        assert_eq!(budget_now(Some((3840, 2400))), None);
+        assert_eq!(budget_now(None), None);
     }
 
     #[test]
