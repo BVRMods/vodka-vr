@@ -38,6 +38,9 @@ pub enum Target {
     /// The most Frame Warp turns a frame, in degrees
     /// (`larp_gpu::framewarp::set_reach`).
     FrameWarpReach,
+    /// Adaptive pacing of the title's blocking flips
+    /// (`larp_gpu::frame::set_frame_pacing`): 0 off, 1 on (default).
+    FramePacing,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
@@ -158,6 +161,7 @@ impl Target {
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
             Target::FrameWarpReach => Some("1.9"),
+            Target::FramePacing => Some("on"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
@@ -187,6 +191,7 @@ impl Target {
             | Target::Reflex
             | Target::FrameWarp
             | Target::FrameWarpReach
+            | Target::FramePacing
             | Target::Upscaler
             | Target::Sharpening
             | Target::Sharpener
@@ -623,6 +628,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("20", 20.0), c("30", 30.0), c("40", 40.0), c("60", 60.0), c("120", 120.0)],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
+    },
+    Setting {
+        key: "frame_pacing",
+        page: Page::Picture,
+        label: "Smooth frame pacing",
+        about: "Keeps frames evenly spaced when the game runs below the frame rate limit. May add a little input delay.",
+        target: Target::FramePacing,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_FRAME_PACING"),
     },
     Setting {
         key: "upscaler",
@@ -1340,6 +1355,17 @@ mod tests {
         assert_eq!(def.choices, SWITCH);
         assert_eq!(def.env, None, "the launcher must not lock the F10 switch");
         assert_eq!(def.target.layer_default(), Some("launcher"));
+        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+        assert!(def.label.len() < 32 && lines(def.about, 74) <= 2);
+    }
+
+    #[test]
+    fn frame_pacing_is_a_live_switch_that_defaults_to_on() {
+        let def = SETTINGS.iter().find(|s| s.key == "frame_pacing").unwrap();
+        assert_eq!((def.page, def.target, def.when), (Page::Picture, Target::FramePacing, When::Now));
+        assert_eq!(def.choices, SWITCH);
+        assert_eq!(def.env, Some("LARP_FRAME_PACING"));
+        assert_eq!(def.target.layer_default(), Some("on"));
         assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
         assert!(def.label.len() < 32 && lines(def.about, 74) <= 2);
     }

@@ -141,6 +141,11 @@ export const settingCopy: Record<string, SettingCopy> = {
     description: 'A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.',
     impact: { CPU: 2 },
   },
+  frame_pacing: {
+    label: 'Smooth frame pacing',
+    description: 'Keeps frames evenly spaced when the game runs below the frame rate limit. May add a little input delay.',
+    impact: { Latency: 1 },
+  },
   gamma: { label: 'Gamma', description: 'Adjusts mid-tone brightness in SDR. Higher values look darker.' },
   hdr: { label: 'HDR', description: 'Turn on HDR in Windows display settings first.' },
   hdr_peak_brightness: {

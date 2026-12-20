@@ -468,6 +468,46 @@ fn rain_fix_changes_live_and_reset_restores_the_launcher_default() {
 }
 
 #[test]
+fn frame_pacing_switches_live_and_reset_turns_it_back_on() {
+    if !isolated(&[]) { return }
+    let mut s = open_menu();
+    s.path = std::env::temp_dir().join(format!("larp-pacing-menu-{}.ini", std::process::id()));
+    let contents = "[picture]\nframe_pacing = off\n; keep\n";
+    std::fs::write(&s.path, contents).unwrap();
+    s.file = file::File::parse(contents);
+    s.opts = crate::settings::options(&s.path, &s.file);
+    let i = s.opts.iter().position(|o| o.def.target == OptionTarget::FramePacing).unwrap();
+
+    assert_eq!(s.opts[i].when(false), When::Now);
+    assert_eq!(s.opts[i].written(), Some(0.0));
+    for (pick, text, on) in [(Some(1), "on", true), (Some(0), "off", false), (None, "default", true)] {
+        change(&mut s, i, pick);
+        assert_eq!(larp_gpu::frame::frame_pacing(), on, "{text}");
+        let saved = std::fs::read_to_string(&s.path).unwrap();
+        assert_eq!(saved, contents.replace("off", text));
+    }
+    std::fs::remove_file(s.path).unwrap();
+}
+
+#[test]
+fn a_frame_pacing_variable_wins_over_the_file_and_locks_the_row() {
+    if !isolated(&[("LARP_FRAME_PACING", "0")]) { return }
+    let path = std::env::temp_dir().join(format!("larp-pacing-env-{}.ini", std::process::id()));
+    std::fs::write(&path, "[picture]\nframe_pacing = on\n").unwrap();
+    crate::settings::load(path.clone());
+    assert!(!larp_gpu::frame::frame_pacing());
+    let mut s = state().take().unwrap();
+    s.menu.open = true;
+    let item = Item::Option("frame_pacing");
+    select(&mut s, Tab::Graphics, item);
+    let v = s.menu.shown.as_ref().unwrap();
+    let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
+    assert_eq!(row.control, Control::Fixed("Off".into()));
+    assert_eq!(row.tag.as_ref().unwrap().text, "Environment");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn neural_rendering_round_trips_launcher_and_f10_choices() {
     if !isolated(&[]) { return }
     use crate::settings::options;

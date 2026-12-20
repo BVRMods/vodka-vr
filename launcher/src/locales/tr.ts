@@ -157,6 +157,8 @@ export default {
   "Fills 21:9 and wider displays instead of adding black bars.": "21:9 ve daha geniş ekranları siyah şeritsiz doldurur.",
   "Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.": "Ekran yırtılmasını önler ancak giriş gecikmesini artırabilir.",
   "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.": "Otomatik sınır 60 FPS’dir. Eski işlemcilerde 40 + 2x kare oluşturmayı deneyin. 120 işlemci yükünü artırır.",
+  "Smooth frame pacing": "Düzenli kare aralığı",
+  "Keeps frames evenly spaced when the game runs below the frame rate limit. May add a little input delay.": "Oyun kare hızı sınırının altında çalışırken kareler arasındaki süreyi eşit tutar. Giriş gecikmesini biraz artırabilir.",
   "Adjusts mid-tone brightness in SDR. Higher values look darker.": "SDR orta tonlarını ayarlar. Yüksek değerler daha koyudur.",
   "Turn on HDR in Windows display settings first.": "Önce ekran ayarlarında HDR'yi açın.",
   "Set to your display’s maximum brightness. Too high clips highlights to white.": "Bunu ekranınızın tepe parlaklığına ayarlayın.",

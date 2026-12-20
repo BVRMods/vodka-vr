@@ -157,6 +157,8 @@ export default {
   "Fills 21:9 and wider displays instead of adding black bars.": "填满 21:9 及更宽的屏幕，不留黑边。",
   "Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.": "可防止画面撕裂，但可能增加输入延迟。",
   "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.": "自动模式上限为 60 FPS。旧款 CPU 可尝试 40 + 2 倍帧生成。120 会增加 CPU 负载。",
+  "Smooth frame pacing": "平滑帧间隔",
+  "Keeps frames evenly spaced when the game runs below the frame rate limit. May add a little input delay.": "当游戏帧率低于上限时，让每帧的间隔保持均匀。可能会略微增加输入延迟。",
   "Adjusts mid-tone brightness in SDR. Higher values look darker.": "调整 SDR 中间调亮度。值越高，画面越暗。",
   "Turn on HDR in Windows display settings first.": "请先在显示设置中开启 HDR。",
   "Set to your display’s maximum brightness. Too high clips highlights to white.": "设为显示器的峰值亮度。",

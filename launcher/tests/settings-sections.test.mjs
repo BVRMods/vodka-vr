@@ -96,6 +96,16 @@ test('Graphics offers all three console profiles and F10 retains the live rain o
   assert.equal(regular.find(m => m[1] === 'rain_fix')[3], 'Now')
 })
 
+test('Display shows the live frame pacing switch directly below the frame rate limit', () => {
+  const { keys } = settingsSections(definitions).find(s => s.id === 'display')
+  assert.equal(keys[keys.indexOf('frame_rate') + 1], 'frame_pacing')
+  assert.equal(regular.find(m => m[1] === 'frame_pacing')[3], 'Now')
+  assert.ok(!startOnly.has('frame_pacing'))
+  // The shared picker turns this off/on pair into a switch that reads On by default.
+  assert.match(title, /Target::FramePacing => Some\("on"\)/)
+  assert.equal(segmentedTitleControls.frame_pacing, undefined)
+})
+
 const stickKeys = ['left_stick_sensitivity', 'left_stick_curve', 'right_stick_sensitivity', 'right_stick_curve']
 
 test('Controller lists each live stick setting exactly once after DualSense', () => {

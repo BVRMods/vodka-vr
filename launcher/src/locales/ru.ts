@@ -157,6 +157,8 @@ export default {
   "Fills 21:9 and wider displays instead of adding black bars.": "Заполняет экраны 21:9 и шире без чёрных полос.",
   "Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.": "Устраняет разрывы изображения, но может увеличить задержку ввода.",
   "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.": "«Авто» ограничивает частоту до 60 FPS. На старых процессорах попробуйте 40 + генерацию кадров 2x. 120 сильнее нагружает процессор.",
+  "Smooth frame pacing": "Равномерная подача кадров",
+  "Keeps frames evenly spaced when the game runs below the frame rate limit. May add a little input delay.": "Выравнивает интервалы между кадрами, когда игра не достигает предела частоты кадров. Может немного увеличить задержку ввода.",
   "Adjusts mid-tone brightness in SDR. Higher values look darker.": "Регулирует средние тона SDR. Чем выше значение, тем темнее изображение.",
   "Turn on HDR in Windows display settings first.": "Сначала включите HDR в настройках экрана.",
   "Set to your display’s maximum brightness. Too high clips highlights to white.": "Установите пиковую яркость вашего дисплея.",

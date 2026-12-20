@@ -375,6 +375,19 @@ test('Display groups the F9 size with its switch and translates both the label a
   }
 })
 
+test('frame pacing is translated and described the same way in F10 and the launcher', async () => {
+  const { label, description } = settingCopy.frame_pacing
+  assert.equal(friendlyDescriptions.frame_pacing, description)
+  const f10 = read('../../crates/larp-hle/src/settings/menu/catalog.rs')
+  const [, name, about] = f10.match(/"frame_pacing" => row\("([^"]+)",\s*"([^"]+)"\)/)
+  assert.deepEqual([name, about], [label, description])
+  for (const code of languages) {
+    await setLanguage(code, null)
+    for (const text of [label, description]) assert.notEqual(t(text), text, code)
+  }
+  await setLanguage('en', null)
+})
+
 test('All three performance alert modes and the F11 hint are localized', async () => {
   const key = 'perf_alerts'
   const about = friendlyDescriptions[key]

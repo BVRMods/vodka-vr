@@ -157,6 +157,8 @@ export default {
   "Fills 21:9 and wider displays instead of adding black bars.": "يملأ الشاشات بنسبة ‎21:9‎ أو أعرض دون أشرطة سوداء.",
   "Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.": "يمنع تمزق الصورة، لكنه قد يؤخّر الاستجابة للأوامر.",
   "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.": "يحدّ «تلقائي» السرعة إلى 60 FPS. للمعالجات القديمة جرّب 40 مع توليد الإطارات 2x. يزيد 120 حمل المعالج.",
+  "Smooth frame pacing": "انتظام عرض الإطارات",
+  "Keeps frames evenly spaced when the game runs below the frame rate limit. May add a little input delay.": "يحافظ على تباعد منتظم بين الإطارات عندما تعمل اللعبة دون الحد الأقصى لمعدل الإطارات. قد يزيد تأخر الإدخال قليلًا.",
   "Adjusts mid-tone brightness in SDR. Higher values look darker.": "يضبط سطوع الدرجات المتوسطة في SDR. القيم الأعلى أغمق.",
   "Turn on HDR in Windows display settings first.": "فعّل HDR أولًا في إعدادات العرض.",
   "Set to your display’s maximum brightness. Too high clips highlights to white.": "اضبطه على أقصى سطوع لشاشتك.",

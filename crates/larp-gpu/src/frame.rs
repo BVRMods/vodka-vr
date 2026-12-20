@@ -290,6 +290,17 @@ pub fn restore_title_fps(fps: Option<u32>) {
     clock().apply(None, fps, current());
 }
 
+/// Turn adaptive flip pacing on or off while the title runs. The next
+/// blocking flip drops the learned pace when off, and learns afresh once on.
+pub fn set_frame_pacing(on: bool) {
+    framepace::set(on);
+}
+
+/// Whether the next blocking flip may be paced adaptively.
+pub fn frame_pacing() -> bool {
+    framepace::enabled()
+}
+
 impl FrameClock {
     fn timer_at(&mut self, now: Instant) -> &mut Timer {
         self.timer.get_or_insert_with(|| Timer::new(now, SIXTIETH, 0))

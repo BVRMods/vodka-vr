@@ -12,7 +12,8 @@
 //! so timer error doesn't accumulate.
 
 use std::collections::VecDeque;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub(super) fn parse(value: Option<&str>) -> bool {
@@ -22,15 +23,20 @@ pub(super) fn parse(value: Option<&str>) -> bool {
     }
 }
 
+/// The variable decides until the settings are loaded ([`set`]), and on
+/// paths that never load them.
+static ENABLED: LazyLock<AtomicBool> =
+    LazyLock::new(|| AtomicBool::new(parse(std::env::var("LARP_FRAME_PACING").ok().as_deref())));
+
 pub(super) fn enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        let on = parse(std::env::var("LARP_FRAME_PACING").ok().as_deref());
-        if on {
-            tracing::info!("frame pacer: adaptive blocking flip enabled");
-        }
-        on
-    })
+    ENABLED.load(Ordering::Relaxed)
+}
+
+/// Read by the next flip. One already waiting keeps its own deadline and
+/// controller, so a change never has to wait for it.
+pub(super) fn set(on: bool) {
+    ENABLED.store(on, Ordering::Relaxed);
+    tracing::info!(on, "frame pacer: adaptive blocking flip");
 }
 
 // Seed with 3% slack. Subsequent increases use 2% steps.

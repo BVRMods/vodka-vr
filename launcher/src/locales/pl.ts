@@ -157,6 +157,8 @@ export default {
   "Fills 21:9 and wider displays instead of adding black bars.": "Wypełnia ekrany 21:9 i szersze bez czarnych pasów.",
   "Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.": "Zapobiega rozrywaniu obrazu, ale może zwiększyć opóźnienie sterowania.",
   "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.": "Auto ogranicza do 60 FPS. Na starszych CPU wypróbuj 40 + generowanie klatek 2x. 120 bardziej obciąża CPU.",
+  "Smooth frame pacing": "Równe tempo klatek",
+  "Keeps frames evenly spaced when the game runs below the frame rate limit. May add a little input delay.": "Utrzymuje równe odstępy między klatkami, gdy gra działa poniżej limitu FPS. Może nieco zwiększyć opóźnienie sterowania.",
   "Adjusts mid-tone brightness in SDR. Higher values look darker.": "Reguluje półtony SDR. Wyższe wartości przyciemniają obraz.",
   "Turn on HDR in Windows display settings first.": "Najpierw włącz HDR w ustawieniach ekranu.",
   "Set to your display’s maximum brightness. Too high clips highlights to white.": "Ustaw na szczytową jasność swojego ekranu.",

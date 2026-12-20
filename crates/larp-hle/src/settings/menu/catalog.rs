@@ -205,6 +205,8 @@ options! {
         "frame_warp" => row("Reflex Frame Warp",
             "Experimental. Shifts each frame to your latest aim. Needs an RTX GPU and an upscaler. Works with DLSS \
              frame generation or with frame generation off."),
+        "frame_pacing" => row("Smooth frame pacing",
+            "Keeps frames evenly spaced when the game runs below the frame rate limit. May add a little input delay."),
     }
     DETAIL("Detail") {
         "texture_detail" => row("Texture quality",

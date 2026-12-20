@@ -158,6 +158,8 @@ export default {
   "Fills 21:9 and wider displays instead of adding black bars.": "21:9以上の画面を黒帯なしで表示します。",
   "Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.": "ティアリングを防ぎますが、入力遅延が増えることがあります。",
   "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.": "「自動」は上限 60 FPS。旧型 CPU では 40 + 2 倍フレーム生成をお試しください。120 は CPU 負荷が増えます。",
+  "Smooth frame pacing": "フレーム間隔の安定化",
+  "Keeps frames evenly spaced when the game runs below the frame rate limit. May add a little input delay.": "フレームレートが上限に届かないとき、フレームの間隔を均等に保ちます。入力遅延がわずかに増えることがあります。",
   "Adjusts mid-tone brightness in SDR. Higher values look darker.": "SDRの中間調を調整します。値を上げると暗くなります。",
   "Turn on HDR in Windows display settings first.": "先にディスプレイ設定で HDR をオンにしてください。",
   "Set to your display’s maximum brightness. Too high clips highlights to white.": "ディスプレイのピーク輝度に合わせてください。",

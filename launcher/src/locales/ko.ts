@@ -157,6 +157,8 @@ export default {
   "Fills 21:9 and wider displays instead of adding black bars.": "21:9 이상의 화면을 검은 띠 없이 채웁니다.",
   "Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.": "화면 찢어짐을 방지하지만 입력 지연이 늘어날 수 있습니다.",
   "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.": "자동은 60 FPS로 제한합니다. 구형 CPU에서는 40 + 2배 프레임 생성을 권장합니다. 120은 CPU 부하가 커집니다.",
+  "Smooth frame pacing": "프레임 간격 안정화",
+  "Keeps frames evenly spaced when the game runs below the frame rate limit. May add a little input delay.": "게임이 프레임 상한보다 낮게 실행될 때 프레임 간격을 고르게 유지합니다. 입력 지연이 조금 늘어날 수 있습니다.",
   "Adjusts mid-tone brightness in SDR. Higher values look darker.": "SDR 중간톤을 조정합니다. 값이 높을수록 어둡습니다.",
   "Turn on HDR in Windows display settings first.": "먼저 디스플레이 설정에서 HDR을 켜세요.",
   "Set to your display’s maximum brightness. Too high clips highlights to white.": "디스플레이의 최대 밝기에 맞춰 설정하세요.",
