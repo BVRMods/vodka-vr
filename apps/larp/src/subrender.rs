@@ -5894,6 +5894,7 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
     let res = {
         // The scope in which `waits` skips the task's `Sleep(0)`.
         let _task = SKIP_YIELD_ARMED.load(Ordering::Relaxed).then(larp_hle::modules::waits::RecordingTask::enter);
+        let _recording = larp_gpu::list::enter_recording_task();
         exec(task, gctx, async_ctx)
     };
 
@@ -6000,12 +6001,14 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
     let want_light_boost = lighting_boost_enabled();
     let want_rt_boost = rt_phase_boost_enabled();
     let want_skip_yield = subrender_skip_yield_enabled();
+    let want_background_phase = larp_gpu::list::background_phase_requested();
     let want_exec = want_lpt
         || want_light_split
         || want_p11_split
         || want_light_boost
         || want_rt_boost
         || want_skip_yield
+        || want_background_phase
         || lighting_prof_enabled();
     if !want_exec {
         tracing::info!("subrender LPT/splits: all features disabled by environment");
@@ -6039,7 +6042,7 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
     // Every group pre-verifies all expected bytes before patching any site and
     // is placed whole or not at all (`install_sites`).
     unsafe {
-        // 1. Exec wrapper (feeds live EMA, thread priority boosts, and split TLS roles).
+        // 1. Exec wrapper (feeds live EMA, priority boosts, split TLS roles and recording activity).
         let exec_ok = match install_sites(base, &[(SITE_EXEC, call(lpt_exec_task as *const () as usize))]) {
             Ok(()) => true,
             Err(e) => {
@@ -6047,6 +6050,10 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
                 false
             }
         };
+
+        if exec_ok && want_background_phase {
+            larp_gpu::list::enable_background_phase();
+        }
 
         if exec_ok && (want_light_boost || want_rt_boost)
             && default_off(std::env::var("LARP_SUBRENDER_WAVE_BOOST").ok().as_deref())
