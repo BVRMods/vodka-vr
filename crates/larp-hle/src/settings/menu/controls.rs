@@ -101,7 +101,7 @@ fn entry(id: Id) -> (&'static str, &'static str, Field) {
         ),
         Id::AircraftBumperYaw => (
             "Aircraft bumper yaw",
-            "GTA V-style flight. Xbox LB/RB or DualSense L1/R1 yaw. Hold X or Square for the weapon wheel. A or Cross fires and confirms. Controller remapping requires Extra PC keys.",
+            "Classic PC flight layout. Xbox LB/RB or DualSense L1/R1 yaw. Hold X or Square for the weapon wheel. A or Cross fires and confirms. Controller remapping requires Extra PC keys.",
             Switch { default: false, get: mnk::aircraft_bumper_yaw_enabled, set: mnk::set_aircraft_bumper_yaw_enabled },
         ),
         Id::AircraftTenkeyless => (

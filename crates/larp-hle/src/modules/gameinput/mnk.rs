@@ -601,8 +601,8 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta { key: "Handbrake", aliases: &[], label: "Driving Handbrake (A)", about: "Land-vehicle handbrake when KeyboardDriving=1 (boats keep Space=X to jump).", default_text: "Space" },
     ControlMeta { key: "AircraftYawLeft", aliases: &["aircraft_yaw_left", "YawLeft"], label: "Aircraft Yaw Left (X)", about: "Yaw left in aircraft when KeyboardDriving=1 (Space fires RB when Q is yaw).", default_text: "Q" },
     ControlMeta { key: "AircraftYawRight", aliases: &["aircraft_yaw_right", "YawRight"], label: "Aircraft Yaw Right (B)", about: "Yaw right in aircraft when KeyboardDriving=1 (default E; Delete disables).", default_text: "E" },
-    ControlMeta { key: "AircraftPitchForward", aliases: &[], label: "Aircraft Pitch Forward", about: "Lower the nose. Bind both pitch directions to use forward/back for throttle.", default_text: "Shift" },
-    ControlMeta { key: "AircraftPitchBack", aliases: &[], label: "Aircraft Pitch Back", about: "Raise the nose. Clear either pitch direction to restore forward/back for pitch.", default_text: "Ctrl" },
+    ControlMeta { key: "AircraftPitchForward", aliases: &["AircraftPitchDown"], label: "Aircraft Pitch Forward", about: "Lower the nose. Bind both pitch directions to use forward/back for throttle.", default_text: "Shift" },
+    ControlMeta { key: "AircraftPitchBack", aliases: &["AircraftPitchUp"], label: "Aircraft Pitch Back", about: "Raise the nose. Clear either pitch direction to restore forward/back for pitch.", default_text: "Ctrl" },
     ControlMeta { key: "AircraftRollLeft", aliases: &[], label: "Aircraft Roll Left", about: "Pilot-only bank left. Bind both roll directions to replace the shared movement axis in flight.", default_text: "none" },
     ControlMeta { key: "AircraftRollRight", aliases: &[], label: "Aircraft Roll Right", about: "Pilot-only bank right. Unbound keeps the shared movement axis; walking and driving never change.", default_text: "none" },
     ControlMeta { key: "AircraftFire", aliases: &[], label: "Aircraft Fire Override", about: "Pilot-only weapon fire (RB), independent of yaw keys. None keeps the original fire mapping.", default_text: "none" },
@@ -764,7 +764,7 @@ struct Bindings {
     aircraft_fire: u8,
     flight: FlightControls,
     /// Drones keep the stock flight controls even when `flight` is customized.
-    stock_flight: Option<FlightControls>,
+    drone_flight: FlightControls,
     aircraft_tenkeyless: bool,
     tenkeyless_flight: Option<FlightControls>,
     /// Modifier held under `NativeAim = 1` to steer the analog Right Stick with the mouse
@@ -778,7 +778,7 @@ struct Bindings {
 impl Bindings {
     fn flight_for(&self, seat: Seat, overlay: bool) -> &FlightControls {
         if seat == Seat::DronePilot {
-            return self.stock_flight.as_ref().unwrap_or(&self.flight);
+            return &self.drone_flight;
         }
         if !overlay && let Some(flight) = &self.tenkeyless_flight {
             return flight;
@@ -805,11 +805,21 @@ struct FlightControls {
     caps: larp_game::prompts::KeyCapLayout,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlightLayout {
+    Drone,
+    Pilot,
+    Tenkeyless,
+}
+
 impl FlightControls {
-    fn resolve(b: &Bindings, custom: bool, tenkeyless: bool) -> Self {
-        let yaw = if custom { [b.aircraft_yaw_left, b.aircraft_yaw_right] } else { STOCK_AIRCRAFT_YAW };
-        let gear = if custom { b.aircraft_gear } else { STOCK_AIRCRAFT_GEAR };
-        let fire = if custom { b.aircraft_fire } else { 0 };
+    fn resolve(b: &Bindings, layout: FlightLayout) -> Self {
+        let drone = layout == FlightLayout::Drone;
+        let tenkeyless = layout == FlightLayout::Tenkeyless;
+        let extras = !drone && b.native_actions.aircraft_bumper_yaw;
+        let yaw = if drone { STOCK_AIRCRAFT_YAW } else { [b.aircraft_yaw_left, b.aircraft_yaw_right] };
+        let gear = if drone { STOCK_AIRCRAFT_GEAR } else { b.aircraft_gear };
+        let fire = if extras { b.aircraft_fire } else { 0 };
         let overlaps = |a, b| key_sides(a).iter().any(|side| key_sides(b).contains(side));
         let occupied = |vk, include_look| {
             // F5–F10 and the sensitivity brackets run before gameplay sampling
@@ -825,12 +835,14 @@ impl FlightControls {
         let axis_occupied = |vk| occupied(vk, !tenkeyless)
             || tenkeyless && (is_mouse_button(vk) || matches!(vk, WHEEL_UP | WHEEL_DOWN));
         // LookUp/Down and LookLeft/Right supply the alternate axes by direction.
-        let (pitch, roll): ([&[u8]; 2], [&[u8]; 2]) = if !custom {
+        let (pitch, roll): ([&[u8]; 2], [&[u8]; 2]) = if drone {
             ([&STOCK_AIRCRAFT_PITCH[..1], &STOCK_AIRCRAFT_PITCH[1..]], [&[], &[]])
         } else if tenkeyless {
             ([&b.axes[9], &b.axes[8]], [&b.axes[6], &b.axes[7]])
-        } else {
+        } else if extras {
             ([&b.axes[10], &b.axes[11]], [&b.axes[12], &b.axes[13]])
+        } else {
+            ([&b.axes[10], &b.axes[11]], [&[], &[]])
         };
         // Don't take a custom exit, camera or other button for landing gear.
         let mut flight = Self::default();
@@ -1076,6 +1088,13 @@ pub(crate) fn vk_name(vk: u8) -> String {
     }
 }
 
+fn axis_index(name: &str) -> Option<usize> {
+    AXES.iter().position(|key| key.eq_ignore_ascii_case(name)).or_else(|| {
+        let meta = CONTROLS.iter().find(|m| m.aliases.iter().any(|alias| alias.eq_ignore_ascii_case(name)))?;
+        AXES.iter().position(|&key| key == meta.key)
+    })
+}
+
 fn upsert_ini_key(text: &str, key_name: &str, aliases: &[&str], value: &str) -> String {
     let matches_target = |k: &str| {
         k.eq_ignore_ascii_case(key_name) || aliases.iter().any(|a| k.eq_ignore_ascii_case(a))
@@ -1101,10 +1120,15 @@ fn upsert_ini_key(text: &str, key_name: &str, aliases: &[&str], value: &str) -> 
         out_lines.push(format!("{key_name} = {value}"));
         // F10 shows both defaults for files predating pitch controls. Keep
         // the other displayed key when writing the first explicit direction.
-        if let Some(direction) = AXES[10..].iter().position(|key| key.eq_ignore_ascii_case(key_name)) {
-            let counterpart = AXES[11 - direction];
+        let other_pitch = match axis_index(key_name) {
+            Some(10) => Some(11),
+            Some(11) => Some(10),
+            _ => None,
+        };
+        if let Some(index) = other_pitch {
+            let counterpart = AXES[index];
             if !out_lines.iter().any(|line| {
-                line.split_once('=').is_some_and(|(lhs, _)| lhs.trim().eq_ignore_ascii_case(counterpart))
+                line.split_once('=').is_some_and(|(lhs, _)| axis_index(lhs.trim()) == Some(index))
             }) && let Some(meta) = CONTROLS.iter().find(|m| m.key == counterpart) {
                 out_lines.push(format!("{counterpart} = {}", meta.default_text));
             }
@@ -1154,6 +1178,10 @@ fn parse_bindings(file: &str, live: bool) -> Result<Bindings, String> {
 }
 
 impl Bindings {
+    fn active_axis_count(&self) -> usize {
+        if self.native_actions.aircraft_bumper_yaw { AXES.len() } else { 12 }
+    }
+
     fn same_keys(&self, stock: &Self) -> bool {
         let single = |b: &Self| [
             b.horn, b.handbrake, b.aircraft_yaw_left, b.aircraft_yaw_right, b.aircraft_gear,
@@ -1170,7 +1198,8 @@ impl Bindings {
         single(self) == single(stock)
             && unique(self.focus.iter().copied()).eq(stock.focus.iter().copied())
             && unique(self.sprint.iter().copied()).eq(stock.sprint.iter().copied())
-            && self.axes.iter().zip(&stock.axes).all(|(keys, default)| {
+            && (!self.native_actions.aircraft_bumper_yaw || self.aircraft_fire == stock.aircraft_fire)
+            && self.axes[..self.active_axis_count()].iter().zip(&stock.axes).all(|(keys, default)| {
                 unique(keys.iter().copied()).eq(default.iter().copied())
             })
             && BUTTONS.iter().all(|&(_, bit)| unique(buttons(self, bit)).eq(buttons(stock, bit)))
@@ -1220,7 +1249,7 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
         aircraft_gear: STOCK_AIRCRAFT_GEAR,
         aircraft_fire: 0,
         flight: FlightControls::default(),
-        stock_flight: None,
+        drone_flight: FlightControls::default(),
         aircraft_tenkeyless: false,
         tenkeyless_flight: None,
         right_stick_mouse: 0x12,
@@ -1382,7 +1411,7 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
         }
         let target_is_sprint = out.eq_ignore_ascii_case("Sprint");
         let target_btn = BUTTONS.iter().find(|(name, _)| name.eq_ignore_ascii_case(out)).map(|(_, bit)| *bit);
-        let target_axis = AXES.iter().position(|s| s.eq_ignore_ascii_case(out));
+        let target_axis = axis_index(out);
         if !target_is_sprint && target_btn.is_none() && target_axis.is_none() {
             tracing::warn!(line = i + 1, key = out, "bindings.ini: ignoring unknown key");
             continue;
@@ -1411,26 +1440,25 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
     b.bound_pad = b.buttons.iter().fold(0, |mask, &(_, bit)| mask | bit)
         | if b.axes[0].is_empty() { 0 } else { LT }
         | if b.axes[1].is_empty() { 0 } else { RT };
-    let custom_flight = b.native_actions.aircraft_bumper_yaw;
-    b.flight = FlightControls::resolve(&b, custom_flight, false);
-    if custom_flight {
-        b.stock_flight = Some(FlightControls::resolve(&b, false, false));
-    }
-    if custom_flight && b.aircraft_tenkeyless {
-        let alternate = FlightControls::resolve(&b, true, true);
+    b.flight = FlightControls::resolve(&b, FlightLayout::Pilot);
+    b.drone_flight = FlightControls::resolve(&b, FlightLayout::Drone);
+    if b.native_actions.aircraft_bumper_yaw && b.aircraft_tenkeyless {
+        let alternate = FlightControls::resolve(&b, FlightLayout::Tenkeyless);
         if !alternate.pitch[0].is_empty() && !alternate.roll[0].is_empty() {
             b.tenkeyless_flight = Some(alternate);
         } else {
             tracing::warn!("AircraftTenkeyless needs four compatible keyboard look directions; using the regular aircraft bindings");
         }
     }
+    let axes = &b.axes[..b.active_axis_count()];
     let occupied = |key| {
         b.buttons.iter().any(|&(vk, _)| vk == key)
-            || b.axes.iter().any(|axis| axis.contains(&key))
+            || axes.iter().any(|axis| axis.contains(&key))
+            || (b.native_actions.aircraft_bumper_yaw && b.aircraft_fire == key)
             || b.sprint.contains(&key)
             || b.focus.contains(&key)
             || [
-                b.handbrake, b.aircraft_yaw_left, b.aircraft_yaw_right, b.aircraft_gear, b.aircraft_fire, b.right_stick_mouse,
+                b.handbrake, b.aircraft_yaw_left, b.aircraft_yaw_right, b.aircraft_gear, b.right_stick_mouse,
                 b.native_actions.headlights, b.native_actions.quick_throw, b.native_actions.switch_shoulder,
                 b.native_actions.dive, b.native_actions.vehicle_aim,
             ].contains(&key)
@@ -2926,7 +2954,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     let on_foot = foot_gameplay && !any_cinematic && !minigame_override && !mode.paired();
     let mut gameplay_controls = GameplayControls::default();
     gameplay_controls.aircraft_native_yaw = b.native_actions.enabled
-        && seat.is_aircraft() && crate::native_actions::aircraft_yaw_bound();
+        && seat == Seat::AircraftPilot && crate::native_actions::aircraft_yaw_bound();
     // Menus, quick navigation, F5 and physical pads retain their own icons.
     let route_driving = in_world && driving && !radial_wheel && !quick_nav && !any_cinematic;
     let selected = if (on_foot && b.auto_pad_layout) || route_driving {
@@ -3693,6 +3721,10 @@ mod tests {
         let stock = legacy.replace("Shift, Enter", "0x10, Return").replace("Ctrl", "Control")
             .replace("MoveUp = W", "MoveUp = 0x57").replace("0.135", "0.2");
         assert!(parse(&stock).unwrap().auto_pad_layout);
+        let dormant = parse(&format!("{stock}\nAircraftRollLeft = N\nAircraftRollRight = U\nAircraftFire = O")).unwrap();
+        assert!(dormant.auto_pad_layout);
+        assert_eq!(dormant.horn, b'N');
+        assert_eq!(dormant.light_triggers, [b'U', b'O']);
         assert!(!parse(&format!("{stock}\nAutoPadLayout = 0")).unwrap().auto_pad_layout);
         for custom in [
             legacy.replace("B = R, Backspace", "B = C, Backspace"),
@@ -5626,7 +5658,7 @@ mod tests {
 
     #[test]
     fn native_aircraft_yaw_does_not_emit_phone_cancel_buttons() {
-        let b = gta5_aircraft_bindings();
+        let b = classic_aircraft_bindings();
         let controls = GameplayControls { aircraft_native_yaw: true, ..Default::default() };
         let press = |vks: &[u8], controls| {
             let keys: Vec<_> = vks.iter().copied().map(ks).collect();
@@ -5646,7 +5678,7 @@ mod tests {
 
     #[test]
     fn native_aircraft_yaw_uses_ini_keys_only_in_pilot_context() {
-        let b = gta5_aircraft_bindings();
+        let b = classic_aircraft_bindings();
         let cfg = b.native_actions;
         let pilot = pilot_native_settings(&b, cfg, Seat::AircraftPilot, |_| false);
         assert_eq!((pilot.aircraft_yaw_left, pilot.aircraft_yaw_right), (b'A', b'D'));
@@ -5660,7 +5692,7 @@ mod tests {
         }
     }
 
-    fn gta5_aircraft_ini() -> String {
+    fn classic_aircraft_ini() -> String {
         let file = DEFAULT_BINDINGS_INI
             .replace("AircraftYawLeft = Q", "AircraftYawLeft = A")
             .replace("AircraftYawRight = E", "AircraftYawRight = D")
@@ -5669,23 +5701,48 @@ mod tests {
         format!("{file}AircraftBumperYaw = 1\nAircraftRollLeft = Num4\nAircraftRollRight = Num6\nAircraftFire = Space\n")
     }
 
-    fn gta5_aircraft_bindings() -> Bindings {
-        parse(&gta5_aircraft_ini()).expect("GTA5 aircraft bindings parse")
+    fn classic_aircraft_bindings() -> Bindings {
+        parse(&classic_aircraft_ini()).expect("classic aircraft bindings parse")
     }
 
     #[test]
-    fn aircraft_option_switches_the_keyboard_profile_without_rewriting_keys() {
-        let ini = gta5_aircraft_ini().replace("AircraftGear = G", "AircraftGear = P");
+    fn aircraft_legacy_bindings_and_unbinds_survive_without_bumper_yaw() {
+        let pilot = Seat::AircraftPilot;
+        let custom = parse("MoveUp = W\nAircraftYawLeft = Z\nAircraftYawRight = T\n\
+            AircraftPitchDown = Num8\nAircraftPitchUp = Num2\nAircraftGear = P").unwrap();
+        let fly = |keys| flight_pad(&custom, keys, pilot, UiMode::None);
+        assert_eq!(fly(b"Z").buttons, X);
+        assert_eq!(fly(b"T").buttons, B);
+        assert_eq!(fly(b"P").buttons, LEFT_STICK);
+        assert_eq!(fly(b"QEG").buttons, 0);
+        assert_eq!(fly(&[0x68]).left_y, 1.0);
+        assert_eq!(fly(&[0x62]).left_y, -1.0);
+        assert_eq!(fly(b"W").right_trigger, 1.0);
+        assert_eq!(custom.flight_for(Seat::DronePilot, false).yaw, *b"QE");
+
+        let cleared = parse("MoveUp = W\nAircraftYawLeft = none\nAircraftYawRight = none\n\
+            AircraftPitchForward = none\nAircraftPitchBack = none\nAircraftGear = none").unwrap();
+        let fly = |keys| flight_pad(&cleared, keys, pilot, UiMode::None);
+        assert_eq!(fly(b"QEG").buttons, 0);
+        assert_eq!(fly(&[0xA0]).left_y, 0.0);
+        assert_eq!(fly(&[0xA2]).left_y, 0.0);
+        assert_eq!((fly(b"W").left_y, fly(b"W").right_trigger), (1.0, 0.0));
+        assert_eq!(cleared.flight.yaw, [0, 0]);
+    }
+
+    #[test]
+    fn aircraft_option_only_gates_roll_fire_and_tenkeyless() {
+        let ini = classic_aircraft_ini().replace("AircraftGear = G", "AircraftGear = P");
         let off = parse_bindings(&ini.replace("AircraftBumperYaw = 1", "AircraftBumperYaw = 0")
             .replace("AircraftTenkeyless = 0", "AircraftTenkeyless = 1"), true).unwrap();
         let on = parse_bindings(&ini, true).unwrap();
-        let stock = parse(DEFAULT_BINDINGS_INI).unwrap();
+        let legacy = parse(ini.split_once("AircraftBumperYaw").unwrap().0).unwrap();
         let pilot = Seat::AircraftPilot;
         assert_eq!(off.axes, on.axes);
         assert_eq!((off.aircraft_yaw_left, off.aircraft_yaw_right, off.aircraft_gear, off.aircraft_fire),
                    (b'A', b'D', b'P', 0x20));
         for keys in [b"AD".as_slice(), b"QE", b"WG", b"P", b"IJKL", &[0xA0], &[0xA2], &[0x64, 0x68], &[0x20]] {
-            assert_eq!(flight_pad(&off, keys, pilot, UiMode::None), flight_pad(&stock, keys, pilot, UiMode::None), "{keys:?}");
+            assert_eq!(flight_pad(&off, keys, pilot, UiMode::None), flight_pad(&legacy, keys, pilot, UiMode::None), "{keys:?}");
         }
         let enabled = flight_pad(&on, &[b'D', b'W', b'P', 0x64, 0x68], pilot, UiMode::None);
         assert_eq!(enabled.buttons, B | LEFT_STICK);
@@ -5695,13 +5752,16 @@ mod tests {
             let cfg = pilot_native_settings(b, b.native_actions, pilot, |_| false);
             [cfg.aircraft_yaw_left, cfg.aircraft_yaw_right]
         };
-        assert_eq!(native_yaw(&off), *b"QE");
+        assert_eq!(native_yaw(&off), *b"AD");
+        assert!(off.tenkeyless_flight.is_none());
+        assert_eq!(off.flight.fire, 0);
+        assert!(off.flight.roll.iter().all(Vec::is_empty));
         assert_eq!(native_yaw(&on), *b"AD");
     }
 
     #[test]
     fn drone_race_keeps_stock_controls_with_both_aircraft_options_enabled() {
-        let custom = parse(&gta5_aircraft_ini().replace("AircraftTenkeyless = 0", "AircraftTenkeyless = 1")
+        let custom = parse(&classic_aircraft_ini().replace("AircraftTenkeyless = 0", "AircraftTenkeyless = 1")
             .replace("AircraftGear = G", "AircraftGear = P")).unwrap();
         let stock = parse(DEFAULT_BINDINGS_INI).unwrap();
         let drone = Seat::DronePilot;
@@ -5723,7 +5783,7 @@ mod tests {
 
     #[test]
     fn aircraft_tenkeyless_routes_look_keys_only_during_normal_piloting() {
-        let ini = gta5_aircraft_ini();
+        let ini = classic_aircraft_ini();
         let alternate = parse(&ini.replace("AircraftTenkeyless = 0", "AircraftTenkeyless = 1")).unwrap();
         let standard = parse(&ini).unwrap();
         let sample = |b, vks: &[u8], seat, wheel, ui| {
@@ -5766,7 +5826,7 @@ mod tests {
 
     #[test]
     fn aircraft_tenkeyless_reads_custom_look_keys_and_falls_back_on_conflicts() {
-        let ini = gta5_aircraft_ini().replace("AircraftTenkeyless = 0", "AircraftTenkeyless = 1");
+        let ini = classic_aircraft_ini().replace("AircraftTenkeyless = 0", "AircraftTenkeyless = 1");
         let custom = parse(&ini.replace("LookLeft = J", "LookLeft = P")).unwrap();
         assert_eq!(flight_pad(&custom, b"P", Seat::AircraftPilot, UiMode::None).left_x, -1.0);
         for (from, to) in [
@@ -5795,8 +5855,8 @@ mod tests {
     }
 
     #[test]
-    fn gta5_aircraft_axes_fire_and_gear_are_independent() {
-        let b = gta5_aircraft_bindings();
+    fn classic_aircraft_axes_fire_and_gear_are_independent() {
+        let b = classic_aircraft_bindings();
         let fly = |vks| flight_pad(&b, vks, Seat::AircraftPilot, UiMode::None);
         let state = |p: PadState| (p.left_x, p.left_y, p.left_trigger, p.right_trigger, p.buttons);
         for (vks, expected) in [
@@ -5822,9 +5882,9 @@ mod tests {
     }
 
     #[test]
-    fn gta5_aircraft_preserves_foot_car_boat_passenger_and_menu_inputs() {
+    fn classic_aircraft_preserves_foot_car_boat_passenger_and_menu_inputs() {
         let original = parse(DEFAULT_BINDINGS_INI).unwrap();
-        let changed = gta5_aircraft_bindings();
+        let changed = classic_aircraft_bindings();
         let state = |p: PadState| (p.left_x, p.left_y, p.right_x, p.right_y, p.left_trigger, p.right_trigger, p.buttons);
         let keys = [b'W', b'S', b'A', b'D', b'Q', b'E', b'F', b'G', 0x20, 0xA0, 0xA2, 1, 2, 0x64, 0x66, 0x68, 0x65];
         for seat in [Seat::None, Seat::Driver, Seat::BoatDriver, Seat::Passenger] {
@@ -5845,8 +5905,8 @@ mod tests {
     }
 
     #[test]
-    fn gta5_aircraft_yields_fire_to_quick_navigation_and_manual_modes() {
-        let b = gta5_aircraft_bindings();
+    fn classic_aircraft_yields_fire_to_quick_navigation_and_manual_modes() {
+        let b = classic_aircraft_bindings();
         let overlay = flight_pad(&b, &[40, 0x20, b'Q', b'A', b'W', 0x66], Seat::AircraftPilot, UiMode::None);
         assert_eq!((overlay.left_x, overlay.right_trigger), (1.0, 1.0));
         assert_eq!(overlay.buttons, DOWN | X | RIGHT_SHOULDER);
@@ -5890,7 +5950,7 @@ mod tests {
     }
 
     #[test]
-    fn gta5_aircraft_rebind_round_trip_preserves_other_preferences() {
+    fn classic_aircraft_rebind_round_trip_preserves_other_preferences() {
         let file = DEFAULT_BINDINGS_INI.replace("VehicleAutoCenter = auto", "VehicleAutoCenter = off");
         let mut file = upsert_ini_key(&file, "AircraftBumperYaw", &[], "1");
         for (key, value) in [
@@ -5911,7 +5971,7 @@ mod tests {
     #[test]
     fn aircraft_follows_rebound_keys_and_only_consumes_active_sides() {
         let b = parse(
-            "AircraftBumperYaw = 1\nMoveUp = I, Z\nMoveDown = K\nLookUp = I\nLookDown = K\nA = Shift, Enter\nLS = Ctrl, Num5\n\
+            "MoveUp = I, Z\nMoveDown = K\nLookUp = I\nLookDown = K\nA = Shift, Enter\nLS = Ctrl, Num5\n\
              AircraftPitchForward = LShift, Num8\nAircraftPitchBack = Num2\nLandingGear = P\nQuickThrow = P",
         ).unwrap();
         let fly = |vks| flight_pad(&b, vks, Seat::AircraftPilot, UiMode::None);
@@ -5928,9 +5988,9 @@ mod tests {
         assert_eq!(fly(b"P").buttons, LEFT_STICK);
         assert_eq!(fly(b"G").buttons, 0);
         assert_eq!(b.flight.native(b.native_actions).quick_throw, 0);
-        let changed = parse("AircraftBumperYaw = 1\naircraft_gear = P\nMoveUp = Z\nQuickThrow = G").unwrap();
+        let changed = parse("aircraft_gear = P\nMoveUp = Z\nQuickThrow = G").unwrap();
         assert_eq!(changed.flight.native(changed.native_actions).quick_throw, b'G');
-        let unbound = parse("AircraftBumperYaw = 1\nAircraftGear = none\nLS = Ctrl\nMoveUp = W").unwrap();
+        let unbound = parse("AircraftGear = none\nLS = Ctrl\nMoveUp = W").unwrap();
         assert_eq!(unbound.flight.gear, 0);
         assert_eq!(flight_pad(&unbound, &[0xA2], Seat::AircraftPilot, UiMode::None).buttons, LEFT_STICK);
     }
@@ -5950,7 +6010,7 @@ mod tests {
             "Y = Shift", "Y = G\nLS = Ctrl",
         ] {
             let b = parse(&format!(
-                "AircraftBumperYaw = 1\nMoveUp = W\nMoveDown = S\nLookUp = I\nLookDown = K\nRT = Mouse1\nLT = Mouse2\n{config}"
+                "MoveUp = W\nMoveDown = S\nLookUp = I\nLookDown = K\nRT = Mouse1\nLT = Mouse2\n{config}"
             )).unwrap();
             let pad = flight_pad(&b, b"W", Seat::AircraftPilot, UiMode::None);
             assert_eq!((pad.right_trigger, pad.left_y), (0.0, 1.0), "{config}");
@@ -5962,7 +6022,13 @@ mod tests {
 
     #[test]
     fn aircraft_first_live_edit_preserves_the_other_pitch_direction() {
-        let legacy = "AircraftBumperYaw = 1\r\nMoveUp = W\r\nMoveDown = S\r\n# AircraftPitchBack = P\r\nLandingGear = P\r\n";
+        let aliased = "MoveUp = W\nAircraftPitchUp = none\n";
+        let edited = upsert_ini_key(aliased, "AircraftPitchForward", &[], "Num8");
+        assert!(!edited.contains("AircraftPitchBack"));
+        assert!(parse(&edited).unwrap().flight.pitch[0].is_empty());
+        let roll = upsert_ini_key(aliased, "AircraftRollLeft", &[], "Num4");
+        assert!(!roll.contains("LookUp"));
+        let legacy = "MoveUp = W\r\nMoveDown = S\r\n# AircraftPitchBack = P\r\nLandingGear = P\r\n";
         let edited = upsert_ini_key(legacy, "AircraftPitchForward", &[], "Num8");
         let parsed = parse_bindings(&edited, true).unwrap();
         assert_eq!(parsed.flight.pitch, [vec![0x68], vec![0x11]]);
@@ -5980,23 +6046,23 @@ mod tests {
         for key in ["F5", "F6", "F7", "F8", "F9", "F10", "LBracket", "RBracket"] {
             for (fwd, back) in [(key, "Num2"), ("Num8", key)] {
                 let b = parse(&format!(
-                    "AircraftBumperYaw = 1\nMoveUp = W\nAircraftPitchForward = {fwd}\nAircraftPitchBack = {back}",
+                    "MoveUp = W\nAircraftPitchForward = {fwd}\nAircraftPitchBack = {back}",
                 )).unwrap();
                 let pad = flight_pad(&b, b"W", Seat::AircraftPilot, UiMode::None);
                 assert_eq!((pad.right_trigger, pad.left_y), (0.0, 1.0), "{fwd}, {back}");
             }
-            let b = parse(&format!("AircraftBumperYaw = 1\nLS = Ctrl\nAircraftGear = {key}")).unwrap();
+            let b = parse(&format!("LS = Ctrl\nAircraftGear = {key}")).unwrap();
             assert_eq!(b.flight.gear, 0, "{key}");
             assert!(b.flight.pitch[0].is_empty(), "{key}");
         }
-        let b = parse("AircraftBumperYaw = 1\nAircraftPitchForward = F9, Num8\nAircraftPitchBack = Num2").unwrap();
+        let b = parse("AircraftPitchForward = F9, Num8\nAircraftPitchBack = Num2").unwrap();
         assert_eq!(b.flight.pitch, [vec![0x68], vec![0x62]]);
     }
 
     #[test]
     fn flight_reserves_only_assigned_wheel_directions() {
         for (key, up, down) in [("WheelUp", true, false), ("WheelDown", false, true)] {
-            let b = parse(&format!("AircraftBumperYaw = 1\nMoveUp = W\nAircraftGear = {key}")).unwrap();
+            let b = parse(&format!("MoveUp = W\nAircraftGear = {key}")).unwrap();
             let cfg = b.flight.native(b.native_actions);
             assert!(cfg.wheel_weapon_switch);
             assert_eq!((cfg.reserve_wheel_up, cfg.reserve_wheel_down), (up, down));

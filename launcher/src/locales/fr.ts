@@ -4,7 +4,7 @@ export default {
   "Aircraft Tenkeyless": "Pilotage sans pavé numérique",
   "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).": "En pilotant, utilisez les touches de caméra pour le tangage et le roulis (I/K et J/L par défaut).",
   "Aircraft Bumper Yaw": "Lacet avec les gâchettes supérieures",
-  "GTA V-style flight controls for keyboard, Xbox and DualSense. Controller remapping requires Extra PC keys.": "Commandes de vol façon GTA V pour clavier, Xbox et DualSense. Le remappage de la manette nécessite les touches PC supplémentaires.",
+  "Classic PC flight layout for keyboard, Xbox and DualSense. Controller remapping requires Extra PC keys.": "Commandes de vol classiques sur PC pour clavier, Xbox et DualSense. Le remappage de la manette nécessite les touches PC supplémentaires.",
   "Aircraft Roll Left": "Roulis à gauche",
   "Aircraft Roll Right": "Roulis à droite",
   "Aircraft Fire Override": "Tir aérien indépendant",

@@ -400,7 +400,7 @@ function renderKeybindsTab(bindingsOnly = true): string {
           <div class="flat-rows">
             ${hasAircraft ? renderBindingSwitch('aircraftBumperYaw',
               'Aircraft Bumper Yaw',
-              'GTA V-style flight controls for keyboard, Xbox and DualSense. Controller remapping requires Extra PC keys.') : ''}
+              'Classic PC flight layout for keyboard, Xbox and DualSense. Controller remapping requires Extra PC keys.') : ''}
             ${hasAircraft ? renderBindingSwitch('aircraftTenkeyless',
               'Aircraft Tenkeyless',
               'While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).') : ''}

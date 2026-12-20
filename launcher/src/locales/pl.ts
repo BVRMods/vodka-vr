@@ -2,7 +2,7 @@ export default {
   "Aircraft Tenkeyless": "Sterowanie lotem bez klawiatury numerycznej",
   "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).": "Podczas pilotowania klawisze kamery sterują pochyleniem i przechyleniem (domyślnie I/K i J/L).",
   "Aircraft Bumper Yaw": "Odchylenie samolotu przyciskami LB i RB",
-  "GTA V-style flight controls for keyboard, Xbox and DualSense. Controller remapping requires Extra PC keys.": "Sterowanie lotem w stylu GTA V dla klawiatury, Xbox i DualSense. Zmiana mapowania kontrolera wymaga dodatkowych klawiszy PC.",
+  "Classic PC flight layout for keyboard, Xbox and DualSense. Controller remapping requires Extra PC keys.": "Klasyczne sterowanie lotem na PC dla klawiatury, Xbox i DualSense. Zmiana mapowania kontrolera wymaga dodatkowych klawiszy PC.",
   "Aircraft Roll Left": "Przechylenie w lewo",
   "Aircraft Roll Right": "Przechylenie w prawo",
   "Aircraft Fire Override": "Osobny ostrzał w powietrzu",

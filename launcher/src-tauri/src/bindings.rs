@@ -420,6 +420,8 @@ const ACTION_ALIASES: &[(&str, &str)] = &[
     ("YawRight", "AircraftYawRight"),
     ("aircraft_gear", "AircraftGear"),
     ("LandingGear", "AircraftGear"),
+    ("AircraftPitchDown", "AircraftPitchForward"),
+    ("AircraftPitchUp", "AircraftPitchBack"),
     ("right_stick_mouse", "RightStickMouse"),
 ];
 
@@ -647,10 +649,13 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
     // an older bindings.ini that never specified them.
     // Existing files can already use N for a different action. Keep that
     // key and serialize Horn = none instead of masking it on the next save.
-    let horn_key_taken = b.keys.values().flatten().any(|key| key == "N" || key == "0x4E");
+    let active = |action: &str| b.aircraft_bumper_yaw
+        || !matches!(action, "AircraftRollLeft" | "AircraftRollRight" | "AircraftFire");
+    let mut active_keys = b.keys.iter().filter(|(action, _)| active(action)).flat_map(|(_, keys)| keys);
+    let horn_key_taken = active_keys.clone().any(|key| key == "N" || key == "0x4E");
     // The game reads a missing Focus line as CapsLock alone. Never add the
     // default file's Mouse4 to Focus when the file gives it to another action.
-    let focus_mouse_taken = b.keys.values().flatten().any(|key| key == "Mouse4" || key == "0x05");
+    let focus_mouse_taken = active_keys.any(|key| key == "Mouse4" || key == "0x05");
     let pitch_explicit = seen_actions.contains("AircraftPitchForward") || seen_actions.contains("AircraftPitchBack");
     for &action in BACKFILL_ACTIONS {
         if pitch_explicit && matches!(action, "AircraftPitchForward" | "AircraftPitchBack") {
@@ -673,6 +678,9 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
     // an implicit choice. A missing Focus line is CapsLock alone in game.
     if !explicit_layout && !seen_actions.is_empty() {
         b.auto_pad_layout = seen_actions.contains("Focus") && defaults.keys.iter().all(|(action, stock)| {
+            if !active(action) {
+                return true;
+            }
             let mut effective = Vec::new();
             for key in &b.keys[action] {
                 let key = stock_key_name(key);
@@ -1011,6 +1019,9 @@ mod tests {
         let stock = legacy.replace("Shift, Enter", "0x10, Return").replace("Ctrl", "Control")
             .replace("MoveUp = W", "MoveUp = 0x57").replace("0.135", "0.2");
         assert!(parse(&stock).unwrap().auto_pad_layout);
+        let dormant = parse(&format!("{stock}\nAircraftRollLeft = N\nAircraftRollRight = U\nAircraftFire = O")).unwrap();
+        assert!(dormant.auto_pad_layout);
+        assert_eq!(dormant.keys["Horn"], ["N"]);
         assert!(!parse(&format!("{stock}\nAutoPadLayout = 0")).unwrap().auto_pad_layout);
         for custom in [
             legacy.replace("B = R, Backspace", "B = C, Backspace"),
@@ -1105,6 +1116,9 @@ mod tests {
         assert_eq!(custom.keys["AircraftGear"], ["Mouse5"]);
         let saved = format_ini(&validate_and_normalize(custom.clone()).unwrap());
         assert_eq!(parse(&saved).unwrap(), custom);
+        let aliases = parse("AircraftPitchDown = Num8\nAircraftPitchUp = none").unwrap();
+        assert_eq!(aliases.keys["AircraftPitchForward"], ["Num8"]);
+        assert!(aliases.keys["AircraftPitchBack"].is_empty());
         let partial = parse("AircraftPitchForward = Num8\nAircraftGear = none").unwrap();
         assert!(partial.keys["AircraftPitchBack"].is_empty());
         assert!(partial.keys["AircraftGear"].is_empty());

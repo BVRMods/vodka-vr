@@ -4,7 +4,7 @@ export default {
   "Aircraft Tenkeyless": "テンキーなしの航空機操作",
   "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).": "操縦中はキーボードの視点操作キーでピッチとロールを操作します（既定では I/K と J/L）。",
   "Aircraft Bumper Yaw": "航空機のバンパーヨー操作",
-  "GTA V-style flight controls for keyboard, Xbox and DualSense. Controller remapping requires Extra PC keys.": "キーボード、Xbox、DualSense 向けの GTA V 風の航空機操作です。コントローラーの割り当て変更には追加の PC キーが必要です。",
+  "Classic PC flight layout for keyboard, Xbox and DualSense. Controller remapping requires Extra PC keys.": "キーボード、Xbox、DualSense 向けの 従来の PC 飛行操作レイアウトです。コントローラーの割り当て変更には追加の PC キーが必要です。",
   "Aircraft Roll Left": "航空機の左ロール",
   "Aircraft Roll Right": "航空機の右ロール",
   "Aircraft Fire Override": "航空機の発射キーを個別に設定",

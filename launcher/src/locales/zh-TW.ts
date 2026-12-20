@@ -4,7 +4,7 @@ export default {
   "Aircraft Tenkeyless": "無數字鍵盤飛行操控",
   "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).": "駕駛飛行器時，使用鍵盤視角鍵控制俯仰和橫滾（預設為 I/K 和 J/L）。",
   "Aircraft Bumper Yaw": "肩鍵控制飛行器偏航",
-  "GTA V-style flight controls for keyboard, Xbox and DualSense. Controller remapping requires Extra PC keys.": "適用於鍵盤、Xbox 和 DualSense 的 GTA V 風格飛行操控。重新配置控制器按鈕需要啟用額外的 PC 按鍵。",
+  "Classic PC flight layout for keyboard, Xbox and DualSense. Controller remapping requires Extra PC keys.": "適用於鍵盤、Xbox 和 DualSense 的 經典 PC 飛行操控配置。重新配置控制器按鈕需要啟用額外的 PC 按鍵。",
   "Aircraft Roll Left": "飛行器向左滾轉",
   "Aircraft Roll Right": "飛行器向右滾轉",
   "Aircraft Fire Override": "飛行器獨立開火",

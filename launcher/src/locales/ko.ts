@@ -4,7 +4,7 @@ export default {
   "Aircraft Tenkeyless": "항공기 텐키리스",
   "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).": "항공기 조종 중 키보드 시점 키로 피치와 롤을 조작합니다. 기본값은 I/K와 J/L입니다.",
   "Aircraft Bumper Yaw": "항공기 범퍼 요 조작",
-  "GTA V-style flight controls for keyboard, Xbox and DualSense. Controller remapping requires Extra PC keys.": "키보드, Xbox, DualSense에서 GTA V식으로 비행합니다. 패드 버튼을 바꾸려면 추가 PC 키를 켜세요.",
+  "Classic PC flight layout for keyboard, Xbox and DualSense. Controller remapping requires Extra PC keys.": "키보드, Xbox, DualSense용 클래식 PC 비행 조작 설정입니다. 패드 버튼을 바꾸려면 추가 PC 키를 켜세요.",
   "Aircraft Roll Left": "항공기 왼쪽 롤",
   "Aircraft Roll Right": "항공기 오른쪽 롤",
   "Aircraft Fire Override": "항공기 발사 별도 지정",

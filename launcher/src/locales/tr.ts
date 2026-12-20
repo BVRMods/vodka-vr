@@ -2,7 +2,7 @@ export default {
   "Aircraft Tenkeyless": "Sayısal tuş takımı olmadan uçuş",
   "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).": "Pilot koltuğundayken kamera tuşları yunuslama ve yatışı kontrol eder (varsayılan olarak I/K ve J/L).",
   "Aircraft Bumper Yaw": "Omuz düğmeleriyle sapma",
-  "GTA V-style flight controls for keyboard, Xbox and DualSense. Controller remapping requires Extra PC keys.": "Klavye, Xbox ve DualSense için GTA V tarzı uçuş kontrolleri. Oyun kumandasını yeniden eşlemek için ek PC tuşlarını açın.",
+  "Classic PC flight layout for keyboard, Xbox and DualSense. Controller remapping requires Extra PC keys.": "Klavye, Xbox ve DualSense için klasik PC uçuş düzeni. Oyun kumandasını yeniden eşlemek için ek PC tuşlarını açın.",
   "Aircraft Roll Left": "Hava aracını sola yatır",
   "Aircraft Roll Right": "Hava aracını sağa yatır",
   "Aircraft Fire Override": "Ayrı hava aracı ateşi",

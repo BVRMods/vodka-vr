@@ -2,7 +2,7 @@ export default {
   "Aircraft Tenkeyless": "Control aéreo sin teclado numérico",
   "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).": "Al pilotar, usa las teclas de cámara para controlar el cabeceo y el alabeo (I/K y J/L por defecto).",
   "Aircraft Bumper Yaw": "Guiñada con botones superiores",
-  "GTA V-style flight controls for keyboard, Xbox and DualSense. Controller remapping requires Extra PC keys.": "Controles de vuelo al estilo de GTA V para teclado, Xbox y DualSense. La reasignación del mando requiere las teclas adicionales de PC.",
+  "Classic PC flight layout for keyboard, Xbox and DualSense. Controller remapping requires Extra PC keys.": "Controles de vuelo clásicos de PC para teclado, Xbox y DualSense. La reasignación del mando requiere las teclas adicionales de PC.",
   "Aircraft Roll Left": "Alabeo a la izquierda",
   "Aircraft Roll Right": "Alabeo a la derecha",
   "Aircraft Fire Override": "Disparo de aeronave independiente",

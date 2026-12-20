@@ -2,7 +2,7 @@ export default {
   "Aircraft Tenkeyless": "تحكم الطائرة دون لوحة الأرقام",
   "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).": "أثناء قيادة الطائرة، استخدم مفاتيح النظر على لوحة المفاتيح للتحكم في الميل الطولي والجانبي (I/K وJ/L افتراضياً).",
   "Aircraft Bumper Yaw": "انعراج الطائرة بأزرار الكتف",
-  "GTA V-style flight controls for keyboard, Xbox and DualSense. Controller remapping requires Extra PC keys.": "تحكم بالطيران بأسلوب GTA V للوحة المفاتيح وXbox وDualSense. يتطلب تغيير أزرار وحدة التحكم مفاتيح الكمبيوتر الإضافية.",
+  "Classic PC flight layout for keyboard, Xbox and DualSense. Controller remapping requires Extra PC keys.": "تخطيط الطيران الكلاسيكي على الكمبيوتر للوحة المفاتيح وXbox وDualSense. يتطلب تغيير أزرار وحدة التحكم مفاتيح الكمبيوتر الإضافية.",
   "Aircraft Roll Left": "إمالة الطائرة يسارًا",
   "Aircraft Roll Right": "إمالة الطائرة يمينًا",
   "Aircraft Fire Override": "إطلاق مستقل للطائرة",
