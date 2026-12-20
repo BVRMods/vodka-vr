@@ -175,8 +175,8 @@ fn local(path: &Path) -> bool {
     matches!(unsafe { GetDriveTypeW(root.as_ptr()) }, 2 | 3 | 6)
 }
 
-// Pin every checked component against rename and reparse changes until
-// NGX has finished using the search path, including delayed feature loads.
+// Keep the checked path pinned against rename for delayed NGX loads.
+// Only directory handles share writes. The model stays read-only.
 struct LocalCopy {
     _parents: Vec<File>,
     model: File,
@@ -194,26 +194,34 @@ fn check_component(
     Ok(())
 }
 
+fn check_handle(file: &File, directory: bool) -> Result<(), &'static str> {
+    let metadata = file.metadata().map_err(|_| UNVERIFIED)?;
+    check_component(metadata.file_attributes(), metadata.is_dir(), directory)
+}
+
 fn open_component(path: &Path, directory: bool) -> Result<Option<File>, &'static str> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
     const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const BACKUP_SEMANTICS: u32 = 0x0200_0000;
     let mut options = OpenOptions::new();
     options
         .read(true)
-        .share_mode(1)
+        .share_mode(FILE_SHARE_READ)
         .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS);
     if directory {
-        // Include FILE_LIST_DIRECTORY so the read-only share is enforced
-        // even for an ancestor whose attributes alone would need no share.
-        options.access_mode(0x81); // FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY
+        // Replacing a sibling such as bindings.ini needs FILE_ADD_FILE on its
+        // parent. Keep FILE_LIST_DIRECTORY and deny delete sharing on the path.
+        options
+            .access_mode(0x81) // FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
     }
     let file = match options.open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(UNVERIFIED),
     };
-    let metadata = file.metadata().map_err(|_| UNVERIFIED)?;
-    check_component(metadata.file_attributes(), metadata.is_dir(), directory)?;
+    check_handle(&file, directory)?;
     Ok(Some(file))
 }
 
@@ -290,7 +298,7 @@ fn local_copy(dir: &Path) -> Result<Option<LocalCopy>, &'static str> {
         parents.push(handle);
     }
     let path = dir.join(RUNTIME);
-    let Some(model) = open_component(&path, false)? else {
+    let Some(model) = open_pinned_model(&path, &parents)? else {
         return Ok(None);
     };
     if !same_location(&path, &resolved_path(&model)?) {
@@ -300,6 +308,18 @@ fn local_copy(dir: &Path) -> Result<Option<LocalCopy>, &'static str> {
         _parents: parents,
         model,
     }))
+}
+
+fn open_pinned_model(path: &Path, parents: &[File]) -> Result<Option<File>, &'static str> {
+    let Some(model) = open_component(path, false)? else {
+        return Ok(None);
+    };
+    // Recheck the held directories for reparse points now that the open
+    // model keeps the path nonempty.
+    for parent in parents {
+        check_handle(parent, true)?;
+    }
+    Ok(Some(model))
 }
 
 fn verify_copy(dir: &Path) -> Result<Option<LocalCopy>, &'static str> {
@@ -1220,6 +1240,52 @@ mod tests {
                 assert!(compatibility(&link).is_err());
             }
         }
+    }
+
+    #[test]
+    fn model_pins_reject_a_file_as_a_directory_at_open_and_recheck() {
+        let exe = std::env::current_exe().unwrap();
+        assert!(matches!(open_component(&exe, true), Err(NOT_LOCAL)));
+
+        // Supply a wrong-type handle after a valid one to exercise the second
+        // check without racing a filesystem change or requiring symlink rights.
+        let parent = open_component(exe.parent().unwrap(), true)
+            .unwrap()
+            .unwrap();
+        let wrong = File::open(&exe).unwrap();
+        assert!(matches!(
+            open_pinned_model(&exe, &[parent, wrong]),
+            Err(NOT_LOCAL)
+        ));
+    }
+
+    #[test]
+    fn pinned_directory_allows_bindings_replacement_but_keeps_the_model_read_only() {
+        let root = std::env::temp_dir().join(format!("larp-nr-bindings-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let model = root.join(RUNTIME);
+        let bindings = root.join("bindings.ini");
+        let tmp = root.join("bindings.ini.new");
+        std::fs::write(&model, b"test model").unwrap();
+        std::fs::write(&bindings, b"old").unwrap();
+
+        let parent = open_component(&root, true).unwrap().unwrap();
+        let file = open_pinned_model(&model, std::slice::from_ref(&parent))
+            .unwrap()
+            .unwrap();
+        // Match the F10 save path: replace the old file while NR still holds both handles.
+        std::fs::write(&tmp, b"new").unwrap();
+        std::fs::rename(&tmp, &bindings).unwrap();
+        assert_eq!(std::fs::read(&bindings).unwrap(), b"new");
+        assert!(OpenOptions::new().write(true).open(&model).is_err());
+        assert!(std::fs::rename(&model, root.join("moved.dll")).is_err());
+        drop(file);
+        assert!(std::fs::rename(&root, root.with_extension("moved")).is_err());
+
+        drop(parent);
+        std::fs::remove_file(bindings).unwrap();
+        std::fs::remove_file(model).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]
