@@ -20,11 +20,7 @@ pub(super) fn latest_crash_record(text: &str, pid: u32, started: u64) -> Option<
         })
 }
 
-pub(super) fn crash_tail(report: &RunReport, root: &Path, data_dir: &Path) -> String {
-    // Prefer the child's own output. It survives a fault before the file was flushed.
-    if !report.diagnostics.fault.is_empty() {
-        return report.diagnostics.fault.join("\n");
-    }
+fn crash_file(report: &RunReport, root: &Path, data_dir: &Path) -> String {
     if report.pid == 0 {
         return String::new();
     }
@@ -43,6 +39,26 @@ pub(super) fn crash_tail(report: &RunReport, root: &Path, data_dir: &Path) -> St
         .unwrap_or_default()
 }
 
+fn crash_evidence(report: &RunReport, root: &Path, data_dir: &Path) -> (String, FaultStack) {
+    let diagnostics = &report.diagnostics;
+    let tail = diagnostics.fault.join("\n");
+    let stack = &diagnostics.stack;
+    // Stderr wins. A truncated stack can only be completed by the same
+    // child's record, with the same fault header and the same frame prefix.
+    if !tail.is_empty() && (!tail.starts_with("unhandled exception ") || stack.frames.len() == FaultStack::LIMIT) {
+        return (tail, stack.clone());
+    }
+    let record = crash_file(report, root, data_dir);
+    let (header, file_stack) = FaultStack::from_record(&record);
+    if tail.is_empty() {
+        (record, file_stack)
+    } else if header == tail.lines().next() && file_stack.frames.starts_with(&stack.frames) {
+        (tail, file_stack)
+    } else {
+        (tail, stack.clone())
+    }
+}
+
 pub(super) fn diagnose_exit(
     kind: Kind,
     report: &RunReport,
@@ -50,7 +66,7 @@ pub(super) fn diagnose_exit(
     data_dir: &Path,
     vendor: Option<u32>,
 ) -> (String, Option<StartupError>, Option<crash::Crash>) {
-    let tail = crash_tail(report, root, data_dir);
+    let (tail, stack) = crash_evidence(report, root, data_dir);
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::ExitStatusExt;
@@ -77,11 +93,15 @@ pub(super) fn diagnose_exit(
     }
     let code = guest_code(&tail).or_else(|| report.exit.code());
     let diagnostics = &report.diagnostics;
-    // Keep the original diagnosis in launcher.log even when the UI offers recovery.
-    let message = diagnose_run(kind, code, diagnostics.panic.as_deref(), &tail);
     let startup = diagnostics.startup_error(kind, code, &tail);
     let crash = (kind == Kind::Play && !report.exit.success())
-        .then(|| crash::classify(code, diagnostics, &tail, startup, vendor));
+        .then(|| crash::classify(code, diagnostics, &tail, &stack, startup, vendor));
+    // Use the same rule for the Play card and the launcher log, before
+    // falling back to generic access violation or paging file advice.
+    let message = match &crash {
+        Some(card) if card.id == "rtss-dlss-fg" => crash::rtss_message(),
+        _ => diagnose_run(kind, code, diagnostics.panic.as_deref(), &tail),
+    };
     (message, startup, crash)
 }
 

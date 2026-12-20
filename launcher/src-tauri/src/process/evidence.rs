@@ -97,12 +97,94 @@ impl ArchiveFailure {
     }
 }
 
+/// Loader stack locations, separate from free-form title output. The loader
+/// numbers frames consecutively from zero, including raw (unmapped) PCs.
+#[derive(Default, Clone)]
+pub(super) struct FaultStack {
+    pub(super) frames: Vec<String>,
+    collecting: bool,
+}
+
+impl FaultStack {
+    pub(super) const LIMIT: usize = 8;
+
+    pub(super) fn from_record(record: &str) -> (Option<&str>, Self) {
+        let mut stack = Self::default();
+        let mut header = None;
+        for line in record.lines() {
+            let line = line.trim();
+            let text = line.strip_prefix("larp: ").unwrap_or(line);
+            if text.starts_with("unhandled exception ") {
+                header = Some(text);
+                stack.frames.clear();
+                stack.collecting = true;
+            } else {
+                stack.observe(line);
+            }
+        }
+        (header, stack)
+    }
+
+    fn observe(&mut self, line: &str) {
+        let line = line.trim();
+        let header = line.strip_prefix("larp: ").unwrap_or(line);
+        if header.starts_with("first-chance exception ") || line.starts_with("title said:") {
+            self.collecting = false;
+        } else if self.collecting
+            && let Some(frame) = line.strip_prefix('#')
+        {
+            let Some((index, location)) = frame.split_once(' ') else {
+                return;
+            };
+            let location = location.trim_start();
+            if index.len() != 1
+                || index.parse::<usize>().ok() != Some(self.frames.len())
+                || location.len() > 120
+            {
+                return;
+            }
+            let hex = if let Some((module, offset)) = location.split_once("+0x") {
+                if module.is_empty()
+                    || !module
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                {
+                    return;
+                }
+                offset
+            } else if let Some(address) = location.strip_prefix("0x") {
+                address
+            } else {
+                return;
+            };
+            if (1..=16).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                self.frames.push(location.to_owned());
+                self.collecting = self.frames.len() < Self::LIMIT;
+            }
+        }
+    }
+
+    pub(super) fn rtss_dlss_fg(&self) -> bool {
+        self.frames.windows(3).any(|frames| {
+            frames
+                .iter()
+                .zip(["NvPresent64.dll", "RTSSHooks64.dll", "sl.dlss_g.dll"])
+                .all(|(location, dll)| {
+                    location
+                        .split_once('+')
+                        .is_some_and(|(module, _)| module.eq_ignore_ascii_case(dll))
+                })
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Diagnostics {
     /// The most recent Rust panic. Earlier panics may have been caught.
     pub(super) panic: Option<String>,
     /// The latest runtime fault header and any following title output.
     pub(super) fault: Vec<String>,
+    pub(super) stack: FaultStack,
     pub(super) terminal: Option<StartupError>,
     pub(super) image_error: Option<crash::ImageError>,
     pub(super) terminal_backtrace: bool,
@@ -166,6 +248,10 @@ impl Diagnostics {
                 _ => None,
             };
             self.fault.clear();
+            self.stack = FaultStack {
+                collecting: trimmed.starts_with("larp: unhandled exception "),
+                ..Default::default()
+            };
             // Keep log_crash headers identical on stderr and in the crash file.
             self.fault.push(if import_trap || gpu_failure {
                 line.text.clone()
@@ -182,6 +268,9 @@ impl Diagnostics {
             self.fault.push(line.text.trim().to_owned());
         }
 
+        if self.stack.collecting {
+            self.stack.observe(&line.text);
+        }
         if trimmed.is_empty() {
             return;
         }

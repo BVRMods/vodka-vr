@@ -29,6 +29,21 @@ const read = file => readFileSync(new URL(file, import.meta.url), 'utf8')
 const languages = LAUNCHER_LANGUAGES.map(([code]) => code).filter(code => !['en', 'auto'].includes(code))
 globalThis.document = { documentElement: {} }
 
+test('the RTSS crash notice uses the translated Play card text', async () => {
+  const lines = [
+    'RivaTuner Statistics Server (RTSS) hooked into DLSS Frame Generation and caused the crash.',
+    'Close RTSS or set Application detection level to None for vodka.exe, then restart the game. MSI Afterburner can stay open without its overlay.',
+    'If the game still crashes, try disabling Frame Generation.',
+  ]
+  for (const lang of languages) {
+    await setLanguage(lang, null)
+    const translated = backendText(lines.join('\n'))
+    assert.equal(translated, lines.map(line => t(line)).join('\n'), lang)
+    for (const line of lines) assert.ok(!translated.includes(line), lang)
+  }
+  await setLanguage('en', null)
+})
+
 test('Aspect controls and display hints are translated in every locale', async () => {
   const keys = [
     settingCopy.aspectRatio.label, settingCopy.ultrawide.label, settingCopy.ultrawide.description,

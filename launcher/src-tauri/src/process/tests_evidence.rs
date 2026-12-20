@@ -861,3 +861,164 @@ fn panics_are_not_reported_as_vram_problems() {
     assert!(text.contains("opt.rs:4211"));
     assert!(!text.contains("VRAM"));
 }
+
+// #4897, as emitted by the loader (the launcher adds "[stderr]" later).
+const RTSS_AV: &[&str] = &[
+    "larp: unhandled exception 0xc0000005 at 0x7ffb522b0000 (execute 0x7ffb522b0000: nothing mapped there)",
+    "  rax 0x7ffb52280180 rbx 0x0 rcx 0x269d89a5d50 rdx 0x269d21feb20 rsi 0x269d89a5d50 rdi 0x269d21feb20 rsp 0xe73fbf6338 rbp 0xe73fbf6440",
+    "  r8 0x505bc r9 0xe73fbf6490 r10 0x13 r11 0xe73fbf6290 r12 0x269c021f058",
+    "  #0  0x7ffb522b0000",
+    "  #1  NvPresent64.dll+0x3844e",
+    "  #2  NvPresent64.dll+0x388d1",
+    "  #3  RTSSHooks64.dll+0x71ffb",
+    "  #4  sl.dlss_g.dll+0x6756c",
+    "  #5  sl.dlss_g.dll+0x4fd25",
+    "  #6  sl.dlss_g.dll+0x550ab",
+    "  #7  sl.interposer.dll+0x29158",
+    "  #8  vodka.exe+0xd38bef",
+];
+
+#[test]
+fn rtss_frames_are_bounded_and_separate_from_title_output() {
+    let mut lines = RTSS_AV.to_vec();
+    lines.push("  title said: loading");
+    let d = diagnostics(&lines);
+    assert_eq!(d.stack.frames.len(), 8);
+    assert_eq!(d.stack.frames[0], "0x7ffb522b0000");
+    assert_eq!(d.stack.frames[7], "sl.interposer.dll+0x29158");
+    assert!(d.stack.rtss_dlss_fg());
+    assert_eq!(
+        d.fault,
+        [
+            RTSS_AV[0].strip_prefix("larp: ").unwrap(),
+            "title said: loading"
+        ]
+    );
+    lines.push("larp: unhandled exception 0xc0000005 at other.dll+0x12");
+    lines.push("  #0  other.dll+0x12");
+    assert_eq!(diagnostics(&lines).stack.frames, ["other.dll+0x12"]);
+}
+
+#[test]
+fn rtss_requires_a_real_unhandled_stack_in_order() {
+    let first = RTSS_AV[0].replace("unhandled", "first-chance");
+    let mut lines = RTSS_AV.to_vec();
+    lines[0] = &first;
+    assert!(diagnostics(&lines).stack.frames.is_empty());
+    lines.insert(0, RTSS_AV[0]);
+    assert!(diagnostics(&lines).stack.frames.is_empty());
+    for replacement in [
+        "  #3  other.dll+0x71ffb",
+        "  #3  FakeRTSSHooks64.dll+0x71ffb",
+        "  #3  RTSSHooks64.dll+0xNO",
+        "  #3  RTSSHooks64.dll+0x71ffb (quoted)",
+        "  #8  RTSSHooks64.dll+0x71ffb",
+        "  title said: #3  RTSSHooks64.dll+0x71ffb",
+        "INFO title: #3  RTSSHooks64.dll+0x71ffb",
+    ] {
+        let mut lines = RTSS_AV.to_vec();
+        lines[6] = replacement;
+        assert!(!diagnostics(&lines).stack.rtss_dlss_fg(), "{replacement}");
+    }
+    for module in ["sl.dlss_g.dll", "NvPresent64.dll"] {
+        let other = RTSS_AV.join("\n").replace(module, "other.dll");
+        assert!(
+            !diagnostics(&other.lines().collect::<Vec<_>>())
+                .stack
+                .rtss_dlss_fg()
+        );
+    }
+}
+
+#[cfg(windows)]
+fn rtss_report(exit: u32, lines: &[&str]) -> RunReport {
+    use std::os::windows::process::ExitStatusExt;
+    RunReport {
+        exit: ExitStatus::from_raw(exit),
+        pid: 42,
+        started: 17,
+        unknown_prepare: false,
+        compatibility_mode: false,
+        diagnostics: diagnostics(lines),
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn rtss_play_advice_preserves_unmapped_site_and_real_codes() {
+    let empty = Path::new("");
+    let mut lines = RTSS_AV.to_vec();
+    lines[6] = "  #3  rtssHOOKS64.DLL+0x71ffb";
+    lines.push("  title said: os error 1455");
+    for exit in [0xc0000005, 0xc0000409] {
+        let report = rtss_report(exit, &lines);
+        let (message, _, card) = diagnose_exit(Kind::Play, &report, empty, empty, None);
+        let card = serde_json::to_value(card.unwrap()).unwrap();
+        assert_eq!(card["id"], "rtss-dlss-fg");
+        assert_eq!(card["exitCode"], exit);
+        if exit == 0xc0000409 {
+            assert_eq!(card["exceptionCode"], 0xc0000005_u32);
+        } else {
+            assert!(card["exceptionCode"].is_null());
+        }
+        assert!(card["faultingModule"].is_null() && card["faultingOffset"].is_null());
+        assert!(message.contains("RTSS") && message.contains("vodka.exe"));
+        assert!(
+            message.contains("MSI Afterburner") && message.contains("disabling Frame Generation")
+        );
+        assert!(!message.contains("pagefile") && !message.contains("Unlock"));
+        assert_eq!(message.lines().next().unwrap(), card["likelyCause"]);
+        let (message, _, card) = diagnose_exit(Kind::Shaders, &report, empty, empty, None);
+        assert!(card.is_none() && !message.contains("RTSS"));
+    }
+    for (exit, header) in [(1, RTSS_AV[0]), (0xc0000005, BREAK)] {
+        lines[0] = header;
+        let report = rtss_report(exit, &lines);
+        let (message, _, card) = diagnose_exit(Kind::Play, &report, empty, empty, None);
+        assert_ne!(card.unwrap().id, "rtss-dlss-fg");
+        assert!(!message.contains("RTSS"));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn rtss_fallback_requires_same_child_fault_and_prefix() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("7952987A");
+    fs::create_dir(&data).unwrap();
+    let log = data.join("crashes.log");
+    let record = RTSS_AV.join("\n");
+    let classify = |lines: &[&str]| {
+        let report = rtss_report(0xc0000409, lines);
+        let (message, _, card) =
+            diagnose_exit(Kind::Play, &report, temp.path(), Path::new(""), None);
+        let matched = card.unwrap().id == "rtss-dlss-fg";
+        assert_eq!(matched, message.contains("RTSS"));
+        matched
+    };
+    fs::write(
+        &log,
+        format!("unix time 16, process 42\n{record}\nunix time 18, process 142\n{record}"),
+    )
+    .unwrap();
+    assert!(!classify(&[]));
+    assert!(!classify(&RTSS_AV[..1]));
+    fs::write(
+        &log,
+        format!("unix time 18, process 42\n{record}\nunix time 19, process 142\n{BREAK}"),
+    )
+    .unwrap();
+    assert!(classify(&[]));
+    assert!(classify(&RTSS_AV[..1]));
+    assert!(classify(&RTSS_AV[..6]));
+    assert!(!classify(&[
+        "larp: unhandled exception 0xc0000005 at other.dll+0x12"
+    ]));
+    assert!(!classify(&[RTSS_AV[0], "  #0  other.dll+0x12"]));
+    fs::write(
+        &log,
+        format!("unix time 18, process 42\n{record}\nunix time 19, process 42\n{BREAK}"),
+    )
+    .unwrap();
+    assert!(!classify(&[]));
+}
