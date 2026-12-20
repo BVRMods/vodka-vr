@@ -1714,12 +1714,17 @@ impl ResolveOnce<'_> {
     }
 
     fn scope(state: &State, list: &HostList) -> PromotedStageEpoch {
+        Self::scope_from_epochs(state, list.refresh_key(), list.indirect_epoch(), list.texture_writes())
+    }
+
+    fn scope_from_epochs(
+        state: &State, (list_id, refresh_epoch): (u64, u64), indirect_epoch: u64, texture_writes: u64,
+    ) -> PromotedStageEpoch {
         use crate::descriptor::stage;
-        let (list_id, refresh_epoch) = list.refresh_key();
         PromotedStageEpoch {
-            list_id, refresh_epoch, indirect_epoch: list.indirect_epoch(),
+            list_id, refresh_epoch, indirect_epoch,
             stage_seq: stage::seq(), stage_moved: stage::moved(), published: stage::published(),
-            texture_writes: list.texture_writes(), objects_emptied: crate::bufobj::opened(),
+            texture_writes, objects_emptied: crate::bufobj::opened(),
             live_serial: state.live.serial(), heap_key: state.heaps[0],
         }
     }
@@ -2614,6 +2619,15 @@ struct PromotedStageEpoch {
     heap_key: usize,
 }
 
+impl PromotedStageEpoch {
+    fn matches_inputs(self, state: &State, scope: Self, has_list_ctx: bool) -> bool {
+        // The cache counts clears of Seen's object bits. ResolveOnce watches
+        // actual write-lock openings, and tracks Live even without list tables.
+        let expected = Self { objects_emptied: state.seen.opened, live_serial: state.live.serial(), ..self };
+        scope == expected && (!has_list_ctx || self.live_serial == scope.live_serial)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PromotedTableSnapshot {
     slot: u8,
@@ -2700,6 +2714,7 @@ enum PromotedHit {
 struct PromotedContentProbe<'a> {
     views: &'a [ViewUse],
     layouts: [u64; PROMOTED_STAGE_MAX_TABLES],
+    input_scope: PromotedStageEpoch,
     generation: u32,
     index: usize,
 }
@@ -2709,13 +2724,19 @@ impl<'a> PromotedContentProbe<'a> {
     fn gather(
         state: &State, compute: bool, heap: &crate::descriptor::Heap, stage_ptr: usize,
         pending: &PendingStage, views: &'a [ViewUse], inputs: &mut ResolveOnce<'_>,
-        sample: impl Fn() -> PromotedStageEpoch,
+        share_inputs: bool, has_list_ctx: bool, sample: impl Fn() -> PromotedStageEpoch,
     ) -> Option<Self> {
-        // Never revive a snapshot invalidated by a conflicting list layout
-        // or relabel an earlier bind-local snapshot with a newer epoch.
-        if inputs.scope != Some(pending.epoch)
+        let input_scope = sample();
+        if !pending.epoch.matches_inputs(state, input_scope, has_list_ctx)
             || views.is_empty() || views.len() > VIEW_INPUTS || pending.table_count == 0
         {
+            return None;
+        }
+        if !share_inputs {
+            // Local to this stage, even with unified input sharing disabled.
+            inputs.scope = Some(input_scope);
+        } else if inputs.scope != Some(input_scope) {
+            // Never revive a revoked snapshot or relabel an earlier stage's inputs.
             return None;
         }
         let slots = &state.table_slots[usize::from(compute)];
@@ -2746,7 +2767,7 @@ impl<'a> PromotedContentProbe<'a> {
             hash = mix_promoted_record(hash, batch.inputs.get(view)?.0);
         }
         let index = (hash >> (64 - PROMOTED_CONTENT_SETS.trailing_zeros())) as usize;
-        Some(Self { views, layouts, generation: state.promoted_stage_cache.generation, index })
+        Some(Self { views, layouts, input_scope, generation: state.promoted_stage_cache.generation, index })
     }
 }
 
@@ -2997,7 +3018,7 @@ impl PromotedStageCache {
         // Stage + retained PSO fix the roles, shapes, byte bounds and order.
         // A hash only selects a candidate. Compare all 32 bytes of every use,
         // including repeated ordinals, and even table-only indirect epochs.
-        (self.generation == probe.generation && inputs.scope == Some(self.epoch)
+        (self.generation == probe.generation && inputs.scope == Some(probe.input_scope)
             && bound.generation == self.generation && bound.indirect_epoch == self.epoch.indirect_epoch
             && bound.stage_ptr == stage_ptr && bound.pso_raw == pso_raw && bound.compute == compute
             && entry.layouts == probe.layouts && entry.count == probe.views.len()
@@ -3064,7 +3085,7 @@ impl PromotedStageCache {
         // A reset or a revoked ResolveOnce snapshot during resolution cancels
         // the offer, even when the final numeric epochs happen to match.
         if let Some((probe, inputs)) = content
-            && probe.generation == generation && inputs.scope == Some(pending.epoch)
+            && probe.generation == generation && inputs.scope == Some(probe.input_scope)
             && args.iter().all(|a| matches!(a.kind, Arg::Srv | Arg::Table | Arg::Cbv))
             && probe.views.iter().all(|v| inputs.get(v).is_some())
         {
@@ -8515,6 +8536,18 @@ impl State {
         }
     }
 
+    fn begin_promoted_stage(
+        &mut self, (list_id, refresh_epoch): (u64, u64), indirect_epoch: u64, stage_seq: u64,
+        texture_writes: u64, list_ctx: Option<(usize, u64)>,
+    ) -> PromotedStageEpoch {
+        let (heap_key, live_serial) = list_ctx.unwrap_or((self.heaps[0], 0));
+        self.promoted_stage_cache.begin_stage(PromotedStageEpoch {
+            list_id, refresh_epoch, indirect_epoch, stage_seq, texture_writes,
+            objects_emptied: self.seen.objects_emptied, live_serial, heap_key,
+            ..Default::default()
+        })
+    }
+
     /// A descriptor a shader reads through a table: its host slot made if
     /// it changed, constant data copied, textures made readable.
     /// What draws and dispatches share: heaps, our root signature, the
@@ -8838,18 +8871,9 @@ impl State {
             if stage_cache_eligible
                 && let Some((refresh_key, indirect_epoch, stage_seq)) = hoisted_epochs
             {
-                let texture_writes = list.texture_writes();
-                let epoch = self.promoted_stage_cache.begin_stage(PromotedStageEpoch {
-                    list_id: refresh_key.0,
-                    refresh_epoch: refresh_key.1,
-                    indirect_epoch,
-                    stage_seq,
-                    texture_writes,
-                    objects_emptied: self.seen.objects_emptied,
-                    live_serial: list_ctx.map_or(0, |c| c.5),
-                    heap_key: list_ctx.map_or(self.heaps[0], |c| c.2),
-                    ..Default::default()
-                });
+                let epoch = self.begin_promoted_stage(
+                    refresh_key, indirect_epoch, stage_seq, list.texture_writes(), list_ctx.map(|c| (c.2, c.5)),
+                );
                 let roots = if compute { &self.compute } else { &self.graphics };
                 let table_slots = &self.table_slots[usize::from(compute)];
                 cached_promoted_slot = self.promoted_stage_cache.lookup(stage_ptr, pso_raw, compute, roots, table_slots)
@@ -8864,12 +8888,9 @@ impl State {
                     if let Some(views) = p.view_uses.get(stage_index).and_then(|v| v.content())
                         && let Some(heap) = input_heap
                     {
-                        if !p.share_inputs {
-                            // Local to this stage, even with unified input sharing disabled.
-                            inputs.scope = Some(epoch);
-                        }
                         if let Some(probe) = PromotedContentProbe::gather(
-                            self, compute, heap, stage_ptr, &pending, views, &mut inputs, || ResolveOnce::scope(self, list),
+                            self, compute, heap, stage_ptr, &pending, views, &mut inputs,
+                            p.share_inputs, list_ctx.is_some(), || ResolveOnce::scope(self, list),
                         ) {
                             cached_promoted_slot = self.promoted_stage_cache.lookup_content(
                                 &probe, &inputs, stage_ptr, pso_raw, compute,
@@ -20899,11 +20920,19 @@ mod promoted_stage_cache_tests {
             PendingStage::new(cache.epoch, tables, n)
         }
 
+        fn input_scope(&self) -> PromotedStageEpoch {
+            PromotedStageEpoch {
+                objects_emptied: self.state.seen.opened, live_serial: self.state.live.serial(),
+                ..self.state.promoted_stage_cache.epoch
+            }
+        }
+
         fn gather(&self) -> (PendingStage, ResolveOnce<'static>, PromotedContentProbe<'static>) {
             let pending = self.pending();
-            let mut inputs = ResolveOnce::new(Some(pending.epoch));
+            let scope = self.input_scope();
+            let mut inputs = ResolveOnce::new(Some(scope));
             let probe = PromotedContentProbe::gather(
-                &self.state, false, &self.heap, 5, &pending, &CONTENT_VIEWS, &mut inputs, || pending.epoch,
+                &self.state, false, &self.heap, 5, &pending, &CONTENT_VIEWS, &mut inputs, true, false, || scope,
             ).unwrap();
             (pending, inputs, probe)
         }
@@ -20925,6 +20954,49 @@ mod promoted_stage_cache_tests {
             let (_, inputs, probe) = self.gather();
             let cache = &self.state.promoted_stage_cache;
             cache.lookup_content(&probe, &inputs, 5, 6, false).map(|hit| cache.replay(hit))
+        }
+    }
+
+    #[test]
+    fn content_replays_with_distinct_stage_and_input_epochs_after_refill() {
+        use crate::descriptor::stage;
+        if stage::run_isolated("draw::promoted_stage_cache_tests::content_replays_with_distinct_stage_and_input_epochs_after_refill") {
+            return;
+        }
+        let mut f = ContentFixture::new();
+        f.state.heaps[0] = std::ptr::from_ref(&*f.heap) as usize;
+        f.state.live.begin();
+        f.state.seen.objects_now();
+        f.state.seen.empty_list_bits();
+        // A root-only stage has no list context even on an already live list.
+        let sample = |state: &State| ResolveOnce::scope_from_epochs(state, (10, 1), 2, 5);
+        for refill in [false, true] {
+            if refill {
+                f.state.set_table_noted(false, 0, f.heap.start + 8 * 32, Some(f.layout.as_ptr() as u64));
+            }
+            let epoch = f.state.begin_promoted_stage((10, 1), 2, stage::seq(), 5, None);
+            let scope = sample(&f.state);
+            assert_ne!(epoch.objects_emptied, scope.objects_emptied);
+            assert_eq!(epoch.live_serial, 0);
+            assert_ne!(scope.live_serial, 0);
+            assert!(f.state.promoted_stage_cache.lookup(5, 6, false, &f.state.graphics, &f.state.table_slots[0]).is_none());
+            let mut pending = f.pending();
+            assert!(!epoch.matches_inputs(&f.state, scope, true), "a list context requires matching live serials");
+            assert!(!epoch.matches_inputs(&f.state, PromotedStageEpoch { objects_emptied: scope.objects_emptied + 1, ..scope }, false));
+            let mut inputs = ResolveOnce::new(refill.then_some(scope));
+            let probe = PromotedContentProbe::gather(
+                &f.state, false, &f.heap, 5, &pending, &CONTENT_VIEWS, &mut inputs, refill, false, || sample(&f.state),
+            ).expect("compatible input snapshot");
+            let cache = &mut f.state.promoted_stage_cache;
+            let hit = cache.lookup_content(&probe, &inputs, 5, 6, false);
+            if refill {
+                assert_eq!(cache.replay(hit.expect("same records at a new address")).args[0].value, 0x1000);
+            } else {
+                assert!(hit.is_none());
+                pending.push(PromotedStageArg { value: 0x1000, kind: Arg::Srv, param: 0 }, true);
+                assert!(cache.finish(&pending, 0, 5, 6, false, epoch.texture_writes, epoch.stage_moved, Some((&probe, &inputs))));
+                assert!(cache.content.is_some());
+            }
         }
     }
 
@@ -21026,19 +21098,19 @@ mod promoted_stage_cache_tests {
     fn content_gather_rejects_cross_epoch_reads_unknown_or_persistent_tables_and_out_of_fill_views() {
         let mut f = ContentFixture::new();
         let pending = f.pending();
-        let scope = pending.epoch;
+        let scope = f.input_scope();
         let mut inputs = ResolveOnce::new(Some(scope));
         let reads = std::cell::Cell::new(0);
         assert!(PromotedContentProbe::gather(
-            &f.state, false, &f.heap, 5, &pending, &CONTENT_VIEWS, &mut inputs, || {
-                let moved = scope.stage_moved + reads.get();
-                reads.set(1);
+            &f.state, false, &f.heap, 5, &pending, &CONTENT_VIEWS, &mut inputs, true, false, || {
+                let moved = scope.stage_moved + u64::from(reads.get() >= 2);
+                reads.set(reads.get() + 1);
                 PromotedStageEpoch { stage_moved: moved, ..scope }
             },
         ).is_none());
         assert!(inputs.scope.is_none() && inputs.valid == 0);
         let rejected = |f: &ContentFixture, inputs: &mut ResolveOnce<'_>| {
-            PromotedContentProbe::gather(&f.state, false, &f.heap, 5, &pending, &CONTENT_VIEWS, inputs, || scope).is_none()
+            PromotedContentProbe::gather(&f.state, false, &f.heap, 5, &pending, &CONTENT_VIEWS, inputs, true, false, || scope).is_none()
         };
         assert!(rejected(&f, &mut inputs), "a revoked snapshot cannot be revived");
         f.layout[4] = 2;
@@ -21059,11 +21131,11 @@ mod promoted_stage_cache_tests {
             assert!(f.lookup().is_some());
             assert_eq!(f.state.promoted_stage_cache.content.as_ref().unwrap().len(), PROMOTED_CONTENT_SETS);
         }
-        let (pending, mut inputs, _) = f.gather();
+        let (_, mut inputs, _) = f.gather();
         let original = f.records[1];
         f.records[1][3] ^= 3;
         // Like the real consumers on a miss, use the already sampled ordinal.
-        let batch = inputs.gather_with(&f.state, false, &f.heap, &CONTENT_VIEWS[1..3], || pending.epoch).unwrap();
+        let batch = inputs.gather_with(&f.state, false, &f.heap, &CONTENT_VIEWS[1..3], || f.input_scope()).unwrap();
         assert_eq!(batch.inputs.get(&CONTENT_VIEWS[1]).unwrap().0, original);
         assert_eq!(batch.inputs.get(&CONTENT_VIEWS[2]).unwrap().0, original);
     }

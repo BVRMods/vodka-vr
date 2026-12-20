@@ -2358,20 +2358,22 @@ fn copy_with_header(dst: u64, src: u64, step: u64) -> [u32; 3] {
     [head[0], head[1], head[2]]
 }
 
-/// One writer per contiguous group of view slots. Keep memmove order even
+/// One writer per 256-byte group (eight views or sixteen samplers).
+/// Group by the slot's starting address, like stripe(). Keep memmove order even
 /// within a group. The callback only copies bytes and captures headers,
 /// never a striped read, wait or mirror. The guard ends before the next
 /// group and every saved header expects the same completion for its group.
 #[inline]
-fn copy_view_runs(dst: u64, count: u32, back: bool, mut copy: impl FnMut(u32, u64)) {
-    const SLOTS: u32 = 1 << COARSE_STRIPE_SHIFT;
+fn copy_stripe_runs<const STEP: u64>(dst: u64, count: u32, back: bool, mut copy: impl FnMut(u32, u64)) {
+    const { assert!(matches!(STEP, 16 | 32)) };
+    let slots = (32 << COARSE_STRIPE_SHIFT) / STEP as u32;
     debug_assert_eq!(stripe_shift(), COARSE_STRIPE_SHIFT);
     let mut left = count;
     while left != 0 {
         let first = if back { left - 1 } else { count - left };
-        let handle = dst + u64::from(first) * 32;
-        let within = (handle >> 5) as u32 & (SLOTS - 1);
-        let n = left.min(if back { within + 1 } else { SLOTS - within });
+        let handle = dst + u64::from(first) * STEP;
+        let within = (handle / STEP) as u32 & (slots - 1);
+        let n = left.min(if back { within + 1 } else { slots - within });
         let (_writing, before) = begin_write(handle);
         for k in 0..n {
             copy(if back { first - k } else { first + k }, before);
@@ -2415,8 +2417,12 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
                 unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
             }
         };
-        if kind == VIEWS_KIND && count > 1 && stripe_shift() == COARSE_STRIPE_SHIFT {
-            copy_view_runs(dst, count, back, copy);
+        if matches!(kind, VIEWS_KIND | SAMPLERS) && count > 1 && stripe_shift() == COARSE_STRIPE_SHIFT {
+            if kind == SAMPLERS {
+                copy_stripe_runs::<16>(dst, count, back, copy);
+            } else {
+                copy_stripe_runs::<32>(dst, count, back, copy);
+            }
         } else {
             for k in 0..count {
                 let i = if back { count - 1 - k } else { k };
@@ -2981,7 +2987,7 @@ mod placed_view_tests {
                 for count in 0..=33 {
                     let mut order = Vec::with_capacity(count as usize);
                     let mut hints = [0; 33];
-                    copy_view_runs(dst, count, back, |i, before| {
+                    copy_stripe_runs::<32>(dst, count, back, |i, before| {
                         let word = stripe(dst + u64::from(i) * 32);
                         assert_eq!(word.load(Acquire), before + 1);
                         assert_eq!(before & STRIPE_WRITERS, 0);
@@ -2998,6 +3004,32 @@ mod placed_view_tests {
                         assert_eq!(stripe(dst + u64::from(i) * 32).load(Acquire), hints[i as usize]);
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn coarse_sampler_copies_preserve_overlap_and_publish_once_per_group() {
+        if run_coarse("descriptor::placed_view_tests::coarse_sampler_copies_preserve_overlap_and_publish_once_per_group") {
+            return;
+        }
+        use std::sync::atomic::Ordering::Acquire;
+        #[repr(align(256))]
+        struct Slots([u8; 48 * 16]);
+        let mut data = Slots(std::array::from_fn(|i| (i ^ (i >> 8)) as u8));
+        let base = data.0.as_mut_ptr() as u64;
+        for (from, to) in [(13, 14), (14, 13), (15, 15)] {
+            // An unaligned placement crossing two 256-byte boundaries.
+            let src = from * 16 + 7;
+            let dst = to * 16 + 7;
+            let mut expected = data.0;
+            expected.copy_within(src..src + 21 * 16, dst);
+            let handle = |i: usize| base + (dst + i * 16) as u64;
+            let before: [u64; 21] = std::array::from_fn(|i| stripe(handle(i)).load(Acquire));
+            copy_simple(std::ptr::null(), 21, handle(0), base + src as u64, SAMPLERS);
+            assert_eq!(data.0, expected);
+            for (i, stamp) in before.into_iter().enumerate() {
+                assert_eq!(stripe(handle(i)).load(Acquire), stamp + STRIPE_DONE);
             }
         }
     }
@@ -3047,7 +3079,7 @@ mod placed_view_tests {
             std::thread::scope(|scope| {
                 scope.spawn(|| {
                     overlap.wait();
-                    copy_view_runs(base + 6 * 32, 4, back, |i, _| {
+                    copy_stripe_runs::<32>(base + 6 * 32, 4, back, |i, _| {
                         for word in &slots.0[6 + i as usize] {
                             word.store(2, Relaxed);
                         }
