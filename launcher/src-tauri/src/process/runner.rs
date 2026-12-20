@@ -492,6 +492,7 @@ impl Runner {
         let mut unknown_prepare = false;
         let mut diagnostics = Diagnostics::default();
         let mut guest_started = false;
+        let mut log_file: Option<PathBuf> = None;
         let mut exit = None;
         let mut disconnected = false;
         let mut exited_at = None;
@@ -528,6 +529,14 @@ impl Runner {
                 }
                 diagnostics.observe(output.status.kind, line, &lower);
                 if crate::platform::WRAPPED && output.status.kind == Kind::Shaders {
+                    if log_file.is_none()
+                        && let Some(path) = line.text.strip_prefix("VODKA log: ")
+                    {
+                        let trimmed = path.trim();
+                        if !trimmed.is_empty() {
+                            log_file = Some(PathBuf::from(trimmed));
+                        }
+                    }
                     diagnostics.preparation.combined(line);
                 }
                 unknown_prepare |= unsupported_preparation(&lower);
@@ -573,6 +582,12 @@ impl Runner {
             if disconnected && exit.is_none() {
                 thread::sleep(Duration::from_millis(60));
             }
+        }
+        if crate::platform::WRAPPED
+            && output.status.kind == Kind::Shaders
+            && let Some(path) = log_file.as_deref()
+        {
+            diagnostics.preparation.observe_log_file(path, started);
         }
         Ok(RunReport {
             exit: exit.unwrap(),
