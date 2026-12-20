@@ -6,6 +6,7 @@ import {
 import { backendText } from '../backend-text'
 import { confirmAction } from '../confirm'
 import { icons } from '../controls'
+import { flushPendingWrites } from '../flush'
 import { getLanguage, t } from '../i18n'
 import { el, formatChoiceLabel, isBusyProcess, tx } from '../render'
 import { shadersReady } from '../preparation'
@@ -62,7 +63,8 @@ const page = {
   uncapped: true,
   variants: [] as BenchmarkVariant[],
   open: undefined as number | undefined, // -1 is the current settings
-  history: { active: false, virageInstalled: false, downloading: false, virageVersion: null, runs: [] } as BenchmarkOverview,
+  historyCacheDir: '',
+  history: { active: false, cacheReady: false, virageInstalled: false, downloading: false, virageVersion: null, runs: [] } as BenchmarkOverview,
   pending: false,
   stopping: false,
   error: '',
@@ -89,7 +91,14 @@ function redraw(): void {
 
 async function refresh(): Promise<void> {
   try {
-    page.history = await benchmarkHistory()
+    const { cacheDir } = state.config.paths
+    if (page.historyCacheDir !== cacheDir) {
+      page.historyCacheDir = cacheDir
+      page.history.cacheReady = false
+    }
+    const history = await benchmarkHistory(cacheDir)
+    if (cacheDir !== state.config.paths.cacheDir) return
+    page.history = history
     if (!active()) page.stopping = false
   } catch (reason) {
     page.error = String(reason)
@@ -111,7 +120,8 @@ function blocked(): string {
   }
   if (state.process?.active && state.process.kind === 'shaders') return t('Wait for shader preparation to finish.')
   if (isBusyProcess()) return t('Close the game before starting VIrage.')
-  if (!shadersReady()) return t(SHADERS_FIRST)
+  const cached = page.history.cacheReady && page.historyCacheDir === state.config.paths.cacheDir
+  if (!shadersReady() && !cached) return t(SHADERS_FIRST)
   return ''
 }
 
@@ -248,12 +258,15 @@ function renderOptions(disabled: boolean): string {
       </div>
       ${switchRow('warmup', 'Warm-up run', page.warmup, disabled)}
       ${switchRow('uncapped', 'Uncapped frame rate', page.uncapped, disabled)}
+      <p class="setting-desc">${tx('Frame generation is always off: VIrage measures rendered frames only.')}</p>
     </div>
   </section>`
 }
 
 function renderVariants(disabled: boolean): string {
   const current = page.open === -1
+  const needsProfileHint = page.variants.some(({ profile }) =>
+    profile !== 'current' && profile !== baseline('profile') && !shadersReady(profile))
   const rows = page.variants.map((variant, index) => {
     const open = page.open === index
     return `<div class="bench-variant">
@@ -277,6 +290,7 @@ function renderVariants(disabled: boolean): string {
     </div>
     <div class="bench-body bench-variants">
       <p class="setting-desc">${tx('Each variant runs after your current settings and changes only what it names.')}</p>
+      ${needsProfileHint ? `<p class="setting-desc">${tx('A variant uses a different console profile. Prepare shaders for both profiles if needed.')}</p>` : ''}
       <div class="bench-variant">
         <div class="bench-variant-head">
           <button type="button" class="bench-toggle" id="bench-open-current" data-bench-open="-1" aria-expanded="${current}" aria-controls="bench-variant-current">
@@ -428,6 +442,8 @@ async function start(): Promise<void> {
   page.error = ''
   redraw()
   try {
+    await flushPendingWrites()
+    if (page.stopping) return
     await startBenchmark(state.config, {
       track: page.track,
       repeats: page.repeats,
@@ -610,8 +626,8 @@ export const benchmarkPage: Page = {
     const root = document.querySelector<HTMLElement>('.bench-page')
     root?.addEventListener('click', onClick)
     root?.addEventListener('change', onChange)
+    if (timer === undefined || page.historyCacheDir !== state.config.paths.cacheDir) void refresh()
     if (timer === undefined) {
-      void refresh()
       timer = window.setInterval(() => {
         if (state.tab !== 'Benchmark' && !active()) {
           window.clearInterval(timer)

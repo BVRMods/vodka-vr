@@ -13,11 +13,14 @@ function preparationInputs(): string {
     ...effects.map(key => state.values[key])])
 }
 
-let activeInputs: { paths: string; settings: string } | undefined
+let activeInputs: { paths: string; settings: string; profile: string } | undefined
+// Benchmark variants can use a different profile from the one currently selected.
+const preparedProfiles = new Map<string, string>()
 let preparedInputs: string | undefined
 let launchAfter = false
 
-function shadersReady(): boolean {
+function shadersReady(profile?: string): boolean {
+  if (profile !== undefined) return preparedProfiles.get(profile) === preparationInputs()
   return !!preparedInputs && preparedInputs === preparationInputs()
 }
 
@@ -30,7 +33,8 @@ function setPlayWhenDone(value: boolean): void {
 }
 
 function beginPreparation(): void {
-  activeInputs = { paths: preparationPaths(), settings: preparationInputs() }
+  activeInputs = { paths: preparationPaths(), settings: preparationInputs(), profile: state.config.launch.console }
+  preparedProfiles.delete(activeInputs.profile)
   preparedInputs = undefined
 }
 
@@ -47,7 +51,10 @@ function finishPreparation(): boolean {
   const { done, total } = state.shaderStats
   if (total != null && (!total || done == null || done < total)) return false
   if (inputs.paths !== preparationPaths()) return false
-  if (state.shaderStats.newlyTranslated != null) preparedInputs = inputs.settings
+  if (state.shaderStats.newlyTranslated != null) {
+    preparedInputs = inputs.settings
+    preparedProfiles.set(inputs.profile, inputs.settings)
+  }
   return requested && state.ready && !state.cacheWrite && (!state.cacheEdit || state.cacheEdit.value === state.config.paths.cacheDir)
 }
 

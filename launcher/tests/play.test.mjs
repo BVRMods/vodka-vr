@@ -13,7 +13,7 @@ const names = ['runtimeInstallStatus', 'runtimePercent', 'selectedFrameGenProvid
   'setPlayWhenDone', 'playWhenDone', 'preparationInputs', 'preparationPaths', 'shadersReady', 'isPlaying',
   'playHeading', 'statusText', 'activityText', 'updateTopbarLiveChip', 'updateActionbar', 'updateShaderDrawer', 'runtimeNote', 'dlssFgStackState',
   'requestPlayAfterFocus', 'renderFactsBarInner']
-const variables = ['TITLE_CASE', 'activeInputs', 'preparedInputs', 'launchAfter', 'focusAfterStart']
+const variables = ['TITLE_CASE', 'activeInputs', 'preparedProfiles', 'preparedInputs', 'launchAfter', 'focusAfterStart']
 const parts = statements.filter(node =>
   (ts.isFunctionDeclaration(node) && names.includes(node.name?.text)) ||
   (ts.isVariableStatement(node) && variables.includes(node.declarationList.declarations[0].name.getText())))
@@ -59,6 +59,23 @@ test('Play when done is consumed once and only a successful current run establis
   assert.equal(s.finishPreparation(), false)
   s.values.depth_of_field = 'off'
   assert.equal(s.shadersReady(), false)
+})
+
+test('Benchmark remembers successful preparation for each profile and matching inputs', () => {
+  const s = fixture()
+  s.process = { kind: 'shaders', active: false }
+  s.shaderStats.ingest('prepared 5/5 shaders (3 cached, 2 newly translated, 3 pipelines, 0 skipped)')
+  s.beginPreparation()
+  s.finishPreparation()
+  assert.equal(s.shadersReady('series-s'), true)
+  assert.equal(s.shadersReady('series-x'), false)
+  s.config.launch.console = 'series-x'
+  s.beginPreparation()
+  s.finishPreparation()
+  assert.equal(s.shadersReady('series-x'), true)
+  assert.equal(s.shadersReady('series-s'), true)
+  s.config.paths.cacheDir = 'changed'
+  assert.equal(s.shadersReady('series-s'), false)
 })
 
 test('cancelling, failure, compatibility, incomplete output and changed paths never auto-launch', () => {

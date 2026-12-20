@@ -39,6 +39,7 @@ export interface BenchmarkRun {
 
 export interface BenchmarkOverview {
   active: boolean
+  cacheReady: boolean
   virageInstalled: boolean
   downloading: boolean
   virageVersion: string | null
@@ -53,7 +54,7 @@ export interface BenchmarkRequest {
   variants: BenchmarkVariant[]
 }
 
-export const benchmarkHistory = () => invoke<BenchmarkOverview>('benchmark_history')
+export const benchmarkHistory = (cacheDir: string) => invoke<BenchmarkOverview>('benchmark_history', { cacheDir })
 export const openBenchmarkRun = (id: string) => invoke<void>('open_benchmark_run', { id })
 export const deleteBenchmarkRun = (id: string) => invoke<void>('delete_benchmark_run', { id })
 export const startBenchmark = (config: Config, request: BenchmarkRequest) =>

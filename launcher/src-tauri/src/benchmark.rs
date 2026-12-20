@@ -3,10 +3,13 @@
 use std::{
     ffi::OsStr,
     fs::{self, File},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -14,6 +17,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::{self, Config, GAME_EXE},
@@ -26,6 +30,7 @@ const PACKAGE: &str = "virage-v0.7.2-win-x64";
 const URL: &str =
     "https://github.com/VIrage-bench/VIrage/releases/download/v0.7.2/virage-v0.7.2-win-x64.zip";
 const SHA256: &str = "f460b2c2f6192d60245040e6ea99ec708b5ce478471a0e466d0d54da227108f5";
+const DISTURBED: &str = "Benchmark was disturbed by background load or window focus loss.";
 const DOWNLOAD_LIMIT: u64 = 256 * 1024 * 1024;
 pub const TRACKS: &[&str] = &[
     "virage-reference",
@@ -56,7 +61,22 @@ const SNAPSHOT: &[&str] = &[
 #[derive(Default)]
 pub struct Control {
     pub active: AtomicBool,
-    pub cancel: AtomicBool,
+    cancel: Mutex<CancellationToken>,
+}
+
+impl Control {
+    pub fn reset(&self) -> CancellationToken {
+        let token = CancellationToken::new();
+        *self.cancel.lock().unwrap_or_else(|e| e.into_inner()) = token.clone();
+        token
+    }
+
+    pub fn stop(&self) {
+        self.cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel();
+    }
 }
 
 #[derive(Deserialize)]
@@ -145,6 +165,7 @@ pub struct Entry {
 #[serde(rename_all = "camelCase")]
 pub struct Overview {
     active: bool,
+    cache_ready: bool,
     virage_installed: bool,
     downloading: bool,
     virage_version: &'static str,
@@ -184,7 +205,37 @@ fn report<T: serde::de::DeserializeOwned>(dir: &Path) -> Option<T> {
         .find_map(|path| read_json(&path.join("run.json")))
 }
 
-pub fn overview(base: &Path, control: &Control) -> Overview {
+// Translation keys and driver blob names use a two-digit hex shard.
+// This only detects existing work, not coverage for any particular settings.
+fn cache_ready(root: &Path) -> bool {
+    fn hex(name: &OsStr, len: usize) -> bool {
+        name.to_str()
+            .is_some_and(|s| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
+
+    if !root.is_absolute() {
+        return false;
+    }
+    for (folder, len) in [("shaders", 64), ("pipelines/blobs", 32)] {
+        for shard in directories(&root.join(folder)) {
+            if !shard.file_name().is_some_and(|name| hex(name, 2)) {
+                continue;
+            }
+            let Ok(files) = fs::read_dir(shard) else {
+                continue;
+            };
+            if files.flatten().any(|entry| {
+                hex(&entry.file_name(), len - 2)
+                    && entry.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn overview(base: &Path, control: &Control, cache_dir: &Path) -> Overview {
     let active = control.active.load(Ordering::Acquire);
     let mut runs: Vec<_> = directories(&base.join("benchmarks"))
         .into_iter()
@@ -215,6 +266,8 @@ pub fn overview(base: &Path, control: &Control) -> Overview {
     let virage_installed = complete(&base.join("benchmark-tools").join(PACKAGE));
     Overview {
         active,
+        // Active runs poll history. Avoid scanning the cache during measurements.
+        cache_ready: !active && cache_ready(cache_dir),
         virage_installed,
         downloading: active && !virage_installed,
         virage_version: VERSION,
@@ -261,7 +314,7 @@ fn complete(dir: &Path) -> bool {
         && dir.join("manifest.json").is_file()
 }
 
-fn install(base: &Path, control: &Control) -> Result<Option<PathBuf>> {
+fn install(base: &Path, cancel: &CancellationToken) -> Result<Option<PathBuf>> {
     let tools = base.join("benchmark-tools");
     let installed = tools.join(PACKAGE);
     if complete(&installed) {
@@ -272,66 +325,68 @@ fn install(base: &Path, control: &Control) -> Result<Option<PathBuf>> {
         "The VIrage installation is incomplete. Remove {} and try again.",
         installed.display()
     );
-    if control.cancel.load(Ordering::Acquire) {
+    if cancel.is_cancelled() {
         return Ok(None);
     }
     fs::create_dir_all(&tools)?;
     let staging = tempfile::tempdir_in(&tools)?;
-    let response = reqwest::blocking::Client::builder()
+    let client = reqwest::Client::builder()
         .https_only(true)
-        .connect_timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(900))
         .user_agent(format!(
             "VODKA-Launcher/{}",
             crate::updater::CURRENT_VERSION
         ))
-        .build()?
-        .get(URL)
-        .send()
-        .and_then(reqwest::blocking::Response::error_for_status)
-        .context("Downloading VIrage")?;
-    let Some(archive) = download(response, control, &tools)? else {
+        .build()?;
+    let Some(archive) = download(client.get(URL), cancel, &tools)? else {
         return Ok(None);
     };
     zip::ZipArchive::new(archive)?.extract(staging.path())?;
     let unpacked = staging.path().join(PACKAGE);
     ensure!(complete(&unpacked), "The VIrage archive is incomplete");
-    if control.cancel.load(Ordering::Acquire) {
+    if cancel.is_cancelled() {
         return Ok(None);
     }
     fs::rename(unpacked, &installed)?;
     Ok(Some(installed))
 }
 
-fn download(mut response: impl Read, control: &Control, tools: &Path) -> Result<Option<File>> {
-    let mut archive = tempfile::tempfile_in(tools)?;
-    let mut hash = Sha256::new();
-    let mut buffer = vec![0u8; 128 * 1024];
-    let mut bytes = 0u64;
-    loop {
-        if control.cancel.load(Ordering::Acquire) {
-            return Ok(None);
+fn download(
+    request: reqwest::RequestBuilder,
+    cancel: &CancellationToken,
+    tools: &Path,
+) -> Result<Option<File>> {
+    // As in runtime installation, dropping the transfer interrupts both a
+    // stalled send and a stalled body read, and discards the partial file.
+    let transfer = async {
+        let mut response = request.send().await?.error_for_status()?;
+        let mut archive = tempfile::tempfile_in(tools)?;
+        let mut hash = Sha256::new();
+        let mut bytes = 0u64;
+        while let Some(chunk) = response.chunk().await? {
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            bytes += chunk.len() as u64;
+            ensure!(bytes <= DOWNLOAD_LIMIT, "The VIrage archive is too large");
+            hash.update(&chunk);
+            archive.write_all(&chunk)?;
         }
-        let read = response.read(&mut buffer);
-        if control.cancel.load(Ordering::Acquire) {
-            return Ok(None);
-        }
-        let read = read.context("Downloading VIrage")?;
-        if read == 0 {
-            break;
-        }
-        bytes += read as u64;
-        ensure!(bytes <= DOWNLOAD_LIMIT, "The VIrage archive is too large");
-        hash.update(&buffer[..read]);
-        archive.write_all(&buffer[..read])?;
+        let actual = format!("{:x}", hash.finalize());
+        ensure!(
+            actual.eq_ignore_ascii_case(SHA256),
+            "SHA-256 mismatch for {PACKAGE}. Expected {SHA256}, received {actual}"
+        );
+        archive.seek(SeekFrom::Start(0))?;
+        Ok::<_, anyhow::Error>(Some(archive))
+    };
+    let result = tauri::async_runtime::block_on(cancel.run_until_cancelled(transfer));
+    if cancel.is_cancelled() {
+        return Ok(None);
     }
-    let actual = format!("{:x}", hash.finalize());
-    ensure!(
-        actual.eq_ignore_ascii_case(SHA256),
-        "SHA-256 mismatch for {PACKAGE}. Expected {SHA256}, received {actual}"
-    );
-    archive.seek(SeekFrom::Start(0))?;
-    Ok(Some(archive))
+    result.unwrap_or(Ok(None)).context("Downloading VIrage")
 }
 
 /// The run's configuration and the title settings it changes.
@@ -458,7 +513,7 @@ fn port_args(play: &Command) -> Vec<String> {
 }
 
 #[cfg(windows)]
-fn supervise(mut command: Command, control: &Control) -> Result<()> {
+fn supervise(mut command: Command, cancel: &CancellationToken) -> Result<()> {
     use std::{
         mem::size_of_val,
         os::windows::{
@@ -524,7 +579,7 @@ fn supervise(mut command: Command, control: &Control) -> Result<()> {
         std::io::Error::last_os_error()
     );
     loop {
-        if control.cancel.load(Ordering::Acquire) {
+        if cancel.is_cancelled() {
             drop(job);
             child.wait()?;
             return Ok(());
@@ -538,13 +593,18 @@ fn supervise(mut command: Command, control: &Control) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn execute_run(runner: Command, control: &Control, dir: &Path, meta: &mut Metadata) -> Result<()> {
+fn execute_run(
+    runner: Command,
+    cancel: &CancellationToken,
+    dir: &Path,
+    meta: &mut Metadata,
+) -> Result<()> {
     write_metadata(dir, meta)?;
-    let result = supervise(runner, control);
+    let result = supervise(runner, cancel);
     // Preflight failures can have a reason without complete track or pass data.
     let saved = report::<Outcome>(dir);
     meta.duration = Some(now().saturating_sub(meta.started));
-    if control.cancel.load(Ordering::Acquire) {
+    if cancel.is_cancelled() {
         meta.status = "cancelled".into();
     } else if let Err(error) = &result {
         meta.status = if saved.as_ref().is_some_and(|r| r.status == "contaminated") {
@@ -553,22 +613,29 @@ fn execute_run(runner: Command, control: &Control, dir: &Path, meta: &mut Metada
             "failed"
         }
         .into();
-        let reason = saved.and_then(|r| r.reason);
-        meta.message = Some(
-            match reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(reason) => format!("{reason} ({error:#})"),
-                None => format!("{error:#}"),
-            },
-        );
+        let reason = saved.as_ref().and_then(|r| r.reason.as_deref());
+        meta.message = match reason.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(reason) => Some(format!("{reason} ({error:#})")),
+            None if meta.status == "contaminated" => None,
+            None if saved.is_none() => Some(format!(
+                "{error:#}. Open the run folder to inspect runner-errors.log."
+            )),
+            None => Some(format!("{error:#}")),
+        };
     } else if let Some(report) = saved {
         meta.status = match report.status.as_str() {
             "complete" | "contaminated" | "cancelled" => report.status,
             _ => "failed".into(),
         };
-        meta.message = report.reason;
+        meta.message = report.reason.filter(|s| !s.trim().is_empty());
     } else {
         meta.status = "failed".into();
-        meta.message = Some("VIrage produced no report. See the run's runner-errors.log.".into());
+        meta.message = Some(
+            "VIrage produced no report. Open the run folder to inspect runner-errors.log.".into(),
+        );
+    }
+    if meta.status == "contaminated" && meta.message.is_none() {
+        meta.message = Some(DISTURBED.into());
     }
     write_metadata(dir, meta)?;
     if meta.status == "cancelled" {
@@ -581,7 +648,12 @@ fn execute_run(runner: Command, control: &Control, dir: &Path, meta: &mut Metada
 }
 
 #[cfg(windows)]
-pub fn run(base: &Path, config: &Config, request: &Request, control: &Control) -> Result<()> {
+pub fn run(
+    base: &Path,
+    config: &Config,
+    request: &Request,
+    cancel: &CancellationToken,
+) -> Result<()> {
     ensure!(
         TRACKS.contains(&request.track.as_str()),
         "Unknown VIrage track"
@@ -600,7 +672,7 @@ pub fn run(base: &Path, config: &Config, request: &Request, control: &Control) -
     let game = std::path::absolute(config.paths.game_dir.join(GAME_EXE))?;
     let data = config::data_dir(&config.paths.data_dir)?;
     let title_settings = settings::read_optional(&settings::path(&data))?;
-    let Some(package) = install(base, control)? else {
+    let Some(package) = install(base, cancel)? else {
         return Ok(());
     };
     let track = if matches!(
@@ -628,7 +700,7 @@ pub fn run(base: &Path, config: &Config, request: &Request, control: &Control) -
         .to_string_lossy()
         .into_owned();
     for (variant, (config, overrides)) in variants.into_iter().enumerate() {
-        if control.cancel.load(Ordering::Acquire) {
+        if cancel.is_cancelled() {
             break;
         }
         // The run's own copy of the title settings: the player's file is never changed.
@@ -643,7 +715,7 @@ pub fn run(base: &Path, config: &Config, request: &Request, control: &Control) -
         let mods = base.join("benchmark-mods");
         let mut warmed = false;
         for repeat in u8::from(!request.warmup)..=request.repeats {
-            if control.cancel.load(Ordering::Acquire) {
+            if cancel.is_cancelled() {
                 break;
             }
             fs::create_dir_all(&mods)?;
@@ -654,14 +726,12 @@ pub fn run(base: &Path, config: &Config, request: &Request, control: &Control) -
                 .keep();
             let mut runner = Command::new(package.join("virage.exe"));
             let snapshot = settings_for_run(&mut runner, &play, &config, &values, &overrides);
+            isolate_mods(&mut runner, &mods);
             runner
                 .current_dir(&package)
                 .stdin(Stdio::null())
                 .stdout(File::create(dir.join("runner.log"))?)
                 .stderr(File::create(dir.join("runner-errors.log"))?)
-                // VIrage puts virage.dll in this folder for the run, and the core loads it.
-                .env("LARP_MODS_DIR", &mods)
-                .env_remove("LARP_NO_MODS")
                 .env_remove("BENCHMARK_BOOT_FALLBACK")
                 .env_remove("VIRAGE_SCOUT")
                 .arg("--track")
@@ -696,7 +766,7 @@ pub fn run(base: &Path, config: &Config, request: &Request, control: &Control) -
                 virage: VERSION.to_owned(),
                 adapter: adapter.clone(),
             };
-            execute_run(runner, control, &dir, &mut meta)?;
+            execute_run(runner, cancel, &dir, &mut meta)?;
             if meta.warmup {
                 warmed = meta.status == "complete";
             }
@@ -706,13 +776,72 @@ pub fn run(base: &Path, config: &Config, request: &Request, control: &Control) -
 }
 
 #[cfg(not(windows))]
-pub fn run(_: &Path, _: &Config, _: &Request, _: &Control) -> Result<()> {
+pub fn run(_: &Path, _: &Config, _: &Request, _: &CancellationToken) -> Result<()> {
     anyhow::bail!("VIrage requires Windows");
+}
+
+// Load VIrage's DLL without inheriting the player's executable-side mods.
+fn isolate_mods(runner: &mut Command, mods: &Path) {
+    runner
+        .env("LARP_MODS_DIR", mods)
+        .env("LARP_MODS_DIR_ONLY", "1")
+        .env_remove("LARP_NO_MODS");
+}
+
+/// VIrage refuses a mods folder that still holds its DLL. The core can keep
+/// it open for a moment after the previous run's game exits, so wait for it.
+fn clear_leftover_mod(mods: &Path) -> Result<()> {
+    let dll = mods.join("virage.dll");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match fs::remove_file(&dll) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if std::time::Instant::now() >= deadline => {
+                anyhow::bail!("Cannot remove {}: {e}", dll.display())
+            }
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(500)),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runner_loads_only_the_benchmark_mods() {
+        let mut runner = Command::new("virage.exe");
+        runner
+            .env("LARP_NO_MODS", "1")
+            .env("LARP_MODS_DIR", "player");
+        isolate_mods(&mut runner, Path::new("benchmark-mods"));
+        assert_eq!(env_value(&runner, "LARP_MODS_DIR"), Some("benchmark-mods"));
+        assert_eq!(env_value(&runner, "LARP_MODS_DIR_ONLY"), Some("1"));
+        assert!(
+            runner
+                .get_envs()
+                .any(|(key, value)| key == "LARP_NO_MODS" && value.is_none())
+        );
+    }
+
+    #[test]
+    fn cache_needs_nonempty_compiled_entries() {
+        for (folder, len) in [("shaders", 62), ("pipelines/blobs", 30)] {
+            let base = tempfile::tempdir().unwrap();
+            let root = base.path().join("cache");
+            assert!(!cache_ready(&root));
+            let shard = root.join(folder).join("af");
+            fs::create_dir_all(&shard).unwrap();
+            assert!(!cache_ready(&root));
+            fs::write(shard.join("pending.tmp"), "partial").unwrap();
+            let entry = shard.join("b".repeat(len));
+            fs::write(&entry, []).unwrap();
+            assert!(!cache_ready(&root));
+            fs::write(entry, "compiled").unwrap();
+            assert!(cache_ready(&root));
+        }
+    }
 
     #[cfg(windows)]
     #[test]
@@ -720,7 +849,9 @@ mod tests {
         let control = Control::default();
         let mut command = Command::new("cmd.exe");
         command.args(["/C", "exit", "1"]);
-        let error = supervise(command, &control).unwrap_err().to_string();
+        let error = supervise(command, &control.reset())
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("1"), "{error}");
     }
 
@@ -753,23 +884,44 @@ mod tests {
                 };
                 let mut runner = Command::new("cmd.exe");
                 runner.args(["/C", "exit", "1"]);
-                execute_run(runner, &control, &dir, &mut meta)?;
+                execute_run(runner, &control.reset(), &dir, &mut meta)?;
             }
             Ok(())
         })();
         assert!(result.unwrap_err().to_string().contains("1"));
-        let history = overview(base.path(), &control);
+        let history = overview(base.path(), &control, base.path());
         assert_eq!(history.runs.len(), 1);
         let warmup = &history.runs[0].meta;
         assert!(warmup.warmup);
         assert_eq!(warmup.status, "failed");
         assert!(warmup.message.as_deref().unwrap().contains("1"));
+        assert!(
+            warmup
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("runner-errors.log")
+        );
         assert!(report::<Outcome>(&base.path().join("benchmarks/run-0")).is_none());
     }
 
     #[cfg(windows)]
     #[test]
     fn contaminated_exit_stops_the_series_and_keeps_the_reason() {
+        let error = contaminated_exit(r#""Background CPU load too high""#, 19);
+        assert!(error.contains("Background CPU load too high"), "{error}");
+        assert!(error.contains("19"), "{error}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn contaminated_exit_three_explains_a_missing_reason() {
+        assert_eq!(contaminated_exit("null", 3), DISTURBED);
+        assert_eq!(contaminated_exit(r#""   ""#, 3), DISTURBED);
+    }
+
+    #[cfg(windows)]
+    fn contaminated_exit(reason: &str, code: u8) -> String {
         let base = tempfile::tempdir().unwrap();
         let history = base.path().join("benchmarks");
         fs::create_dir(&history).unwrap();
@@ -780,10 +932,8 @@ mod tests {
                 fs::create_dir(&dir)?;
                 fs::write(
                     dir.join("runner.cmd"),
-                    concat!(
-                        "@echo off\r\nmkdir result\r\n",
-                        r#"echo {"status":"contaminated","reason":"Background CPU load too high"} >result\run.json"#,
-                        "\r\nexit /b 19\r\n",
+                    format!(
+                        "@echo off\r\nmkdir result\r\necho {{\"status\":\"contaminated\",\"reason\":{reason}}} >result\\run.json\r\nexit /b {code}\r\n"
                     ),
                 )?;
                 let mut runner = Command::new("cmd.exe");
@@ -804,20 +954,19 @@ mod tests {
                     virage: VERSION.into(),
                     adapter: None,
                 };
-                execute_run(runner, &control, &dir, &mut meta)?;
+                execute_run(runner, &control.reset(), &dir, &mut meta)?;
             }
             Ok(())
         })();
         let error = result.unwrap_err().to_string();
-        assert!(error.contains("Background CPU load too high"), "{error}");
-        assert!(error.contains("19"), "{error}");
-        let history = overview(base.path(), &control);
+        let history = overview(base.path(), &control, base.path());
         assert_eq!(history.runs.len(), 1);
         assert_eq!(history.runs[0].meta.status, "contaminated");
         assert_eq!(
             history.runs[0].meta.message.as_deref(),
             Some(error.as_str())
         );
+        error
     }
 
     #[test]
@@ -867,33 +1016,52 @@ mod tests {
         }
         let control = Control::default();
         control.active.store(true, Ordering::Release);
-        let status = overview(base.path(), &control);
+        let status = overview(base.path(), &control, base.path());
         assert!(status.virage_installed && !status.downloading);
-        assert_eq!(install(base.path(), &control).unwrap(), Some(package));
+        assert_eq!(
+            install(base.path(), &control.reset()).unwrap(),
+            Some(package)
+        );
     }
 
     #[test]
-    fn stopping_download_discards_partial_archive() {
-        struct StopAfterChunk<'a>(&'a Control);
-        impl Read for StopAfterChunk<'_> {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                assert!(!self.0.cancel.swap(true, Ordering::AcqRel));
-                buf[0] = 42;
-                Ok(1)
-            }
-        }
-        let base = tempfile::tempdir().unwrap();
-        let control = Control::default();
-        control.active.store(true, Ordering::Release);
-        assert!(overview(base.path(), &control).downloading);
-        assert!(
-            download(StopAfterChunk(&control), &control, base.path())
+    fn stop_interrupts_stalled_headers_and_partial_downloads() {
+        use std::{io::Read, net::TcpListener, sync::mpsc};
+        for partial in [false, true] {
+            let base = tempfile::tempdir().unwrap();
+            let control = Control::default();
+            let cancel = control.reset();
+            let server = TcpListener::bind("127.0.0.1:0").unwrap();
+            let request = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(10))
+                .build()
                 .unwrap()
-                .is_none()
-        );
-        assert_eq!(fs::read_dir(base.path()).unwrap().count(), 0);
-        assert!(install(base.path(), &control).unwrap().is_none());
-        assert!(!overview(base.path(), &control).virage_installed);
+                .get(format!("http://{}", server.local_addr().unwrap()));
+            let (tx, rx) = mpsc::channel();
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    tx.send(download(request, &cancel, base.path())).unwrap();
+                });
+                let (mut socket, _) = server.accept().unwrap();
+                let mut buf = [0; 1024];
+                assert!(socket.read(&mut buf).unwrap() > 0);
+                if partial {
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\nx")
+                        .unwrap();
+                }
+                control.stop();
+                assert!(
+                    rx.recv_timeout(Duration::from_secs(2))
+                        .unwrap()
+                        .unwrap()
+                        .is_none()
+                );
+            });
+            assert_eq!(fs::read_dir(base.path()).unwrap().count(), 0);
+            assert!(install(base.path(), &cancel).unwrap().is_none());
+        }
     }
 
     #[cfg(windows)]
@@ -901,7 +1069,8 @@ mod tests {
     fn explicit_cancellation_is_recorded_separately() {
         let dir = tempfile::tempdir().unwrap();
         let control = Control::default();
-        control.cancel.store(true, Ordering::Release);
+        let cancel = control.reset();
+        control.stop();
         let mut meta = Metadata {
             batch: "test".into(),
             variant: 0,
@@ -920,7 +1089,7 @@ mod tests {
         };
         let mut runner = Command::new("cmd.exe");
         runner.args(["/C", "exit", "1"]);
-        execute_run(runner, &control, dir.path(), &mut meta).unwrap();
+        execute_run(runner, &cancel, dir.path(), &mut meta).unwrap();
         let saved: Metadata = read_json(&dir.path().join("vodka.json")).unwrap();
         assert_eq!(saved.status, "cancelled");
         assert!(saved.message.is_none());
@@ -1002,22 +1171,5 @@ mod tests {
         assert_eq!(overrides.get("upscaler").map(String::as_str), Some("dlss"));
         assert!(!overrides.contains_key("upscaler_mode"));
         assert!(!overrides.contains_key("frame_rate"));
-    }
-}
-
-/// VIrage refuses a mods folder that still holds its DLL. The core can keep
-/// it open for a moment after the previous run's game exits, so wait for it.
-fn clear_leftover_mod(mods: &Path) -> Result<()> {
-    let dll = mods.join("virage.dll");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
-        match fs::remove_file(&dll) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) if std::time::Instant::now() >= deadline => {
-                anyhow::bail!("Cannot remove {}: {e}", dll.display())
-            }
-            Err(_) => std::thread::sleep(std::time::Duration::from_millis(500)),
-        }
     }
 }

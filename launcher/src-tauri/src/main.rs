@@ -997,11 +997,7 @@ fn main() {
                 api.prevent_close();
             }
             if matches!(event, WindowEvent::Destroyed) {
-                window
-                    .state::<Launcher>()
-                    .benchmark
-                    .cancel
-                    .store(true, Ordering::Release);
+                window.state::<Launcher>().benchmark.stop();
             }
             window_state::event(window, event);
         })
@@ -1111,8 +1107,8 @@ fn portable_mode_accepts_a_marker_or_an_existing_configuration() {
 }
 
 #[tauri::command]
-fn benchmark_history(state: State<'_, Launcher>) -> benchmark::Overview {
-    benchmark::overview(&state.base, &state.benchmark)
+fn benchmark_history(state: State<'_, Launcher>, cache_dir: PathBuf) -> benchmark::Overview {
+    benchmark::overview(&state.base, &state.benchmark, &cache_dir)
 }
 
 #[tauri::command]
@@ -1167,10 +1163,10 @@ async fn start_benchmark(
             return Err("Close the game before starting VIrage.".into());
         }
         // The operation lock serializes starts and run deletion.
-        state.benchmark.cancel.store(false, Ordering::Release);
+        let cancel = state.benchmark.reset();
         state.benchmark.active.store(true, Ordering::Release);
         let _active = ActiveBenchmark(&state.benchmark);
-        reply(benchmark::run(&state.base, &config, &request, &state.benchmark))
+        reply(benchmark::run(&state.base, &config, &request, &cancel))
     })
     .await
     .map_err(|error| error.to_string())?
@@ -1178,7 +1174,7 @@ async fn start_benchmark(
 
 #[tauri::command]
 fn stop_benchmark(state: State<'_, Launcher>) {
-    state.benchmark.cancel.store(true, Ordering::Release);
+    state.benchmark.stop();
 }
 
 #[tauri::command]

@@ -11,18 +11,20 @@ function load(file, bindings, result) {
   return runInNewContext(launcherScript(source + '\n;' + result), bindings)
 }
 
-function fixture() {
+function fixture(overrides = {}) {
   const calls = []
-  const idle = { active: false, downloading: false, virageInstalled: false, virageVersion: '0.7.2', runs: [] }
+  const idle = { active: false, cacheReady: false, downloading: false, virageInstalled: false, virageVersion: '0.7.2', runs: [] }
   const api = load('pages/benchmark.ts', {
     esc: String, t: String, tx: String, formatChoiceLabel: String, getLanguage: () => 'en',
     isBusyProcess: () => false, shadersReady: () => true, icons: {}, virageIcon: '',
-    config: { paths: { gameDir: 'game', larpExe: 'core', dataDir: 'data' }, launch: {} },
+    config: { paths: { gameDir: 'game', larpExe: 'core', dataDir: 'data', cacheDir: 'cache' }, launch: { console: 'series-x' } },
     values: {}, confirmAction: async () => true,
     openBenchmarkRun: async id => calls.push(['open', id]),
     deleteBenchmarkRun: async id => calls.push(['delete', id]),
-    benchmarkHistory: async () => idle,
-  }, '({ page, renderBenchmark, renderDetail, manageRun })')
+    benchmarkHistory: async () => idle, updateChrome() {}, definitions: new Map(),
+    flushPendingWrites: async () => calls.push('flush'), startBenchmark: async () => calls.push('start'),
+    ...overrides,
+  }, '({ page, renderBenchmark, renderDetail, manageRun, refresh, start })')
   api.page.history = { ...idle }
   return { ...api, calls }
 }
@@ -37,6 +39,43 @@ test('Benchmark explains the initial download and distinguishes it from running 
   assert.match(renderBenchmark(), /Running…/)
   page.stopping = true
   assert.match(renderBenchmark(), /Stopping…/)
+})
+
+test('A populated cache unlocks a restarted launcher and profile changes only add a hint', async () => {
+  const { page, renderBenchmark, refresh } = fixture({
+    shadersReady: () => false,
+    benchmarkHistory: async cacheDir => ({ active: false, cacheReady: cacheDir === 'cache', runs: [] }),
+  })
+  assert.match(renderBenchmark(), /data-bench-start disabled/)
+  await refresh()
+  assert.doesNotMatch(renderBenchmark(), /data-bench-start disabled/)
+  assert.match(renderBenchmark(), /Frame generation is always off/)
+  const variant = { profile: 'series-x', resolution: 'current', upscaler: 'current', upscalerMode: 'current', textureDetail: 'current' }
+  page.variants.push(variant)
+  assert.doesNotMatch(renderBenchmark(), /different console profile/)
+  variant.profile = 'series-s'
+  assert.match(renderBenchmark(), /different console profile/)
+  assert.doesNotMatch(renderBenchmark(), /data-bench-start disabled/)
+  const baselineOnly = fixture({ shadersReady: profile => profile !== 'series-s' })
+  baselineOnly.page.variants.push(variant)
+  assert.match(baselineOnly.renderBenchmark(), /different console profile/)
+  const fresh = fixture()
+  fresh.page.variants.push(variant)
+  assert.doesNotMatch(fresh.renderBenchmark(), /different console profile/)
+})
+
+test('Start waits for pending settings and aborts on write failure or Stop', async () => {
+  const ready = fixture()
+  await ready.start()
+  assert.deepEqual(ready.calls, ['flush', 'start'])
+  const failed = fixture({ flushPendingWrites: async () => { throw Error('write failed') } })
+  await failed.start()
+  assert.match(failed.page.error, /write failed/)
+  assert.equal(failed.page.pending, false)
+  assert.deepEqual(failed.calls, [])
+  const stopped = fixture({ flushPendingWrites: async () => { stopped.page.stopping = true } })
+  await stopped.start()
+  assert.deepEqual(stopped.calls, [])
 })
 
 test('Details show pacing, open the selected folder and drop deleted runs from comparisons', async () => {

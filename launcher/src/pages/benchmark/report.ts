@@ -20,12 +20,12 @@ const HEIGHT = 810
 const MARGIN = 52
 const SERIES = ['#60a5fa', '#c084fc']
 
-/** The launcher's current palette, so the report matches the theme in use. */
 function fpsAt(ms: number): number {
   const fps = ms > 0 ? 1000 / ms : 0
   return Number.isFinite(fps) ? fps : 0
 }
 
+/** The launcher's current palette, so the report matches the theme in use. */
 function palette() {
   const style = getComputedStyle(document.documentElement)
   const token = (name: string, fallback: string) => style.getPropertyValue(name).trim() || fallback
