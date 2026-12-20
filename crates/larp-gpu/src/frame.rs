@@ -50,7 +50,8 @@ fn opt_in(value: Option<&str>) -> bool {
 #[cfg(any(windows, test))]
 fn timer_request(coarse: Duration) -> Option<(i64, u32)> {
     let ticks = i64::try_from(coarse.as_nanos().div_ceil(100)).ok()?;
-    let timeout = u32::try_from(coarse.as_millis()).ok()?.checked_add(2)?;
+    // A hang backstop only. Coalesced kernel ticks can outlast a short guard.
+    let timeout = u32::try_from(coarse.as_millis()).ok()?.checked_add(50)?;
     (ticks != 0 && timeout != u32::MAX).then_some((-ticks, timeout))
 }
 
@@ -58,7 +59,7 @@ fn timer_request(coarse: Duration) -> Option<(i64, u32)> {
 mod waitable {
     use super::*;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{
         CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SYNCHRONIZATION_SYNCHRONIZE,
         SetWaitableTimer, TIMER_MODIFY_STATE, WaitForSingleObject,
@@ -98,27 +99,32 @@ mod waitable {
     }
 
     pub(super) fn sleep_until(wake: Instant) -> bool {
-        let ok = TIMER.try_with(|timer| {
-            let Some(timer) = timer else { return false };
+        let result = TIMER.try_with(|timer| {
+            let Some(timer) = timer else { return WAIT_FAILED };
             // Creation or preemption can use up the entire coarse wait.
             let coarse = wake.saturating_duration_since(Instant::now());
             if coarse.is_zero() {
-                return true;
+                return WAIT_OBJECT_0;
             }
-            let Some((due, timeout)) = timer_request(coarse) else { return false };
+            let Some((due, timeout)) = timer_request(coarse) else { return WAIT_FAILED };
             let handle = timer.as_raw_handle();
             // SAFETY: the timer stays live and private to this thread. The
             // kernel copies due synchronously. No callback or repeat period.
             unsafe {
-                SetWaitableTimer(handle, &due, 0, None, std::ptr::null(), 0) != 0
-                    && WaitForSingleObject(handle, timeout) == WAIT_OBJECT_0
+                if SetWaitableTimer(handle, &due, 0, None, std::ptr::null(), 0) == 0 {
+                    return WAIT_FAILED;
+                }
+                WaitForSingleObject(handle, timeout)
             }
-        }).unwrap_or(false);
-        if !ok {
+        }).unwrap_or(WAIT_FAILED);
+        if result == WAIT_TIMEOUT {
+            static TIMEOUT_WARN: std::sync::Once = std::sync::Once::new();
+            TIMEOUT_WARN.call_once(|| tracing::warn!("frame pacing: waitable timer guard timed out, using the usual wait"));
+        } else if result != WAIT_OBJECT_0 {
             static WARN: std::sync::Once = std::sync::Once::new();
             WARN.call_once(|| tracing::warn!("frame pacing: waitable timer unavailable or failed, using the usual wait"));
         }
-        ok
+        result == WAIT_OBJECT_0
     }
 
     #[test]
@@ -456,7 +462,14 @@ struct Plan {
     extra: Duration,
 }
 
-/// The host uses the same frame-wait total for hitch reports and Reflex.
+// Only flip-only mode needs a second counter. Hitch reports always keep
+// the entire native wait, also used directly by Reflex in the default mode.
+static FLIP_WAIT_US: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn take_paced_us(native_us: u64) -> u64 {
+    CapEvents::current().drain(native_us, &FLIP_WAIT_US)
+}
+
 /// LARP_FRAME_FLIP_CAP_ONLY=trace attributes each nonzero contribution
 /// without changing that total. With 1, only a successful blocking flip
 /// supplies evidence of a cap. Neither mode changes a wait or a token.
@@ -489,8 +502,20 @@ impl CapEvents {
         })
     }
 
+    fn record(self, kind: u32, plan: &Plan, native_us: u64, hitch: impl FnOnce(u64), flips: &AtomicU64) {
+        hitch(native_us);
+        if self == Self::FlipOnly && self.credit(kind, plan, native_us) != 0 {
+            flips.fetch_add(native_us, Ordering::Relaxed);
+        }
+    }
+
+    fn drain(self, native_us: u64, flips: &AtomicU64) -> u64 {
+        if self == Self::FlipOnly { flips.swap(0, Ordering::Relaxed) } else { native_us }
+    }
+
     fn credit(self, kind: u32, plan: &Plan, native_us: u64) -> u64 {
-        if self == Self::FlipOnly && (kind != FLIP || plan.poll || plan.hr != S_OK) {
+        // A short timeout marks a call as a poll even if it blocked until the flip.
+        if self == Self::FlipOnly && (kind != FLIP || plan.hr != S_OK) {
             0
         } else {
             native_us
@@ -517,8 +542,7 @@ impl Plan {
             return;
         }
         let mode = CapEvents::current();
-        let credited_us = mode.credit(kind, self, native_us);
-        crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, credited_us);
+        mode.record(kind, self, native_us, |us| crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, us), &FLIP_WAIT_US);
         if mode == CapEvents::Trace {
             tracing::info!(
                 kind, poll = self.poll, hr = self.hr, tick = self.tick, frame_before = current(),
@@ -913,10 +937,27 @@ mod tests {
                 for kind in [ORIGIN, 1, FLIP, 3, u32::MAX] {
                     assert_eq!(All.credit(kind, p, us), us);
                     assert_eq!(Trace.credit(kind, p, us), us);
-                    let expected = if kind == FLIP && !p.poll && p.hr == S_OK { us } else { 0 };
+                    let expected = if kind == FLIP && p.hr == S_OK { us } else { 0 };
                     assert_eq!(FlipOnly.credit(kind, p, us), expected);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn short_timeout_flip_counts_for_reflex_without_filtering_hitch_waits() {
+        let ms = Duration::from_millis;
+        let p = plan(ms(30), ms(33), 0, 0, ms(5), PACED).unwrap();
+        assert_eq!((p.poll, p.hr, p.planned), (true, S_OK, ms(3)));
+        for mode in [CapEvents::All, CapEvents::Trace, CapEvents::FlipOnly] {
+            let flips = AtomicU64::new(0);
+            let mut hitch = 0;
+            for kind in [ORIGIN, FLIP] {
+                mode.record(kind, &p, p.cap_wait_us(p.planned, Duration::ZERO), |us| hitch += us, &flips);
+            }
+            assert_eq!(hitch, 6_000);
+            assert_eq!(mode.drain(hitch, &flips), if mode == CapEvents::FlipOnly { 3_000 } else { 6_000 });
+            assert_eq!(mode.drain(0, &flips), 0);
         }
     }
 
@@ -1038,10 +1079,10 @@ mod tests {
         }
         assert_eq!(timer_request(Duration::ZERO), None);
         for (ns, ticks) in [(1, -1), (99, -1), (100, -1), (101, -2), (999_999, -10_000)] {
-            assert_eq!(timer_request(Duration::from_nanos(ns)), Some((ticks, 2)));
+            assert_eq!(timer_request(Duration::from_nanos(ns)), Some((ticks, 50)));
         }
-        assert_eq!(timer_request(Duration::from_micros(7_733)), Some((-77_330, 9)));
-        assert_eq!(timer_request(Duration::from_millis(u64::from(u32::MAX) - 2)), None);
+        assert_eq!(timer_request(Duration::from_micros(7_733)), Some((-77_330, 57)));
+        assert_eq!(timer_request(Duration::from_millis(u64::from(u32::MAX) - 50)), None);
         assert_eq!(timer_request(Duration::MAX), None);
     }
 

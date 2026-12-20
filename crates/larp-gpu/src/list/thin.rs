@@ -1605,6 +1605,8 @@ impl Drop for WorkerRegistration<'_> {
 struct WorkerCtrl {
     handle: usize,
     boosted: bool,
+    compiling: bool,
+    tail: Option<TailPermit>,
 }
 
 /// Per-worker priority-inheritance slot.
@@ -1625,7 +1627,7 @@ impl WorkerSlot {
         Self {
             epoch: AtomicU64::new(0),
             boosted: AtomicBool::new(false),
-            ctrl: Mutex::new(WorkerCtrl { handle: 0, boosted: false }),
+            ctrl: Mutex::new(WorkerCtrl { handle: 0, boosted: false, compiling: false, tail: None }),
         }
     }
 
@@ -1753,13 +1755,20 @@ impl WorkerSlot {
         if !restored {
             // Keep the boost recorded for a later work cycle. The idle path
             // must still park even if the OS keeps rejecting both handles.
+            let tail = ctrl.tail.is_some();
             drop(ctrl);
-            static WARNED: std::sync::Once = std::sync::Once::new();
-            WARNED.call_once(|| {
-                tracing::warn!("could not restore worker priority")
-            });
+            if tail {
+                static TAIL_WARNED: std::sync::Once = std::sync::Once::new();
+                TAIL_WARNED.call_once(|| tracing::warn!("could not lower tail priority, retaining permit until priority recovers"));
+            } else {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| tracing::warn!("could not restore worker priority"));
+            }
             return false;
         }
+        // This also releases a +2 donation on a mid-recording budget
+        // demotion or a successful retry after a failed restore.
+        ctrl.tail = None;
         ctrl.boosted = false;
         self.boosted.store(false, Release);
         true
@@ -1777,13 +1786,69 @@ static WORKER_SLOTS: [WorkerSlot; MOST_THREADS] = [const { WorkerSlot::new() }; 
 
 /// A narrower experiment than @VGLALALA's #3604: one existing demand
 /// donation may go from +1 to +2 after a full 5 ms submission timeout on
-/// the same owner. No speculative, inline, compile or always-raised worker
-/// gains a donation. The ordinary streaming budget can still demote it.
+/// the same required recording. Only translators qualify, and they
+/// relinquish +2 for inline compiles and streaming budget demotions.
 #[derive(Default)]
 struct TailBoost {
-    owner: AtomicU64,
+    owner: Arc<AtomicU64>,
     grants: AtomicU64,
     writers: AtomicUsize,
+}
+
+// Installed and released under the worker's priority lock. Keep ownership
+// through failed OS calls so a second worker can never acquire +2 as well.
+struct TailPermit(Arc<AtomicU64>);
+
+impl Drop for TailPermit {
+    fn drop(&mut self) {
+        self.0.store(0, Release);
+    }
+}
+
+struct InlineCompile<'a>(&'a WorkerSlot);
+
+impl Drop for InlineCompile<'_> {
+    fn drop(&mut self) {
+        held(&self.0.ctrl).compiling = false;
+    }
+}
+
+pub(crate) fn inline_compile() -> Option<impl Drop> {
+    let worker = WORKER_SLOTS.get(SHARD.get())?;
+    tail_boost()?;
+    worker.inline_compile_with(set_tail_priority_os, || worker.ensure_normal())
+}
+
+impl WorkerSlot {
+    fn inline_compile_with(
+        &self, set: impl FnMut(usize, bool) -> bool, normal: impl FnOnce() -> bool,
+    ) -> Option<InlineCompile<'_>> {
+        let mut ctrl = held(&self.ctrl);
+        if ctrl.compiling {
+            return None; // nested compile, still covered by the outer guard
+        }
+        ctrl.compiling = true;
+        let guard = InlineCompile(self);
+        Self::lower_tail(ctrl, set, normal);
+        Some(guard)
+    }
+
+    fn lower_tail(
+        mut ctrl: std::sync::MutexGuard<'_, WorkerCtrl>, mut set: impl FnMut(usize, bool) -> bool,
+        normal: impl FnOnce() -> bool,
+    ) {
+        if ctrl.tail.is_none() {
+            return;
+        }
+        // +2 to +1 keeps the ordinary donation and its budget accounting.
+        if set(ctrl.handle, false) || set(0, false) {
+            ctrl.tail = None;
+            return;
+        }
+        drop(ctrl);
+        // NORMAL accounts for the donation and releases the permit itself.
+        normal();
+    }
 }
 
 /// A global table rewrite may hold lanes which a translator needs at a
@@ -1832,8 +1897,8 @@ impl TailBoost {
             return false;
         }
         // Never wait for a worker to give up its priority lock on this path.
-        let Ok(ctrl) = worker.ctrl.try_lock() else { return false };
-        if !ctrl.boosted || ctrl.handle == 0 || rec.owner.load(Acquire) != token
+        let Ok(mut ctrl) = worker.ctrl.try_lock() else { return false };
+        if !ctrl.boosted || ctrl.compiling || ctrl.handle == 0 || rec.owner.load(Acquire) != token
             || rec.done() || (prefix && rec.cut.load(Acquire))
             || self.owner.compare_exchange(0, token, SeqCst, Relaxed).is_err()
         {
@@ -1846,6 +1911,7 @@ impl TailBoost {
             self.owner.store(0, Release);
             return false;
         }
+        ctrl.tail = Some(TailPermit(self.owner.clone()));
         self.grants.fetch_add(1, Relaxed);
         true
     }
@@ -1854,7 +1920,7 @@ impl TailBoost {
     /// already brought it to NORMAL there is nothing to restore. Never
     /// adjust BOOSTED_WORKERS for the +1 <-> +2 transition.
     fn finish(
-        &self, worker: &WorkerSlot, token: u64, mut set: impl FnMut(usize, bool) -> bool,
+        &self, worker: &WorkerSlot, token: u64, set: impl FnMut(usize, bool) -> bool,
         normal: impl FnOnce() -> bool,
     ) {
         if self.owner.load(SeqCst) != token {
@@ -1864,14 +1930,7 @@ impl TailBoost {
         if self.owner.load(Acquire) != token {
             return; // a failed or stale donation
         }
-        let restored = !ctrl.boosted || set(ctrl.handle, false) || set(0, false);
-        drop(ctrl);
-        // Try the ordinary NORMAL restore (including its budget accounting)
-        // if both +1 calls failed. If even that fails, leave the permit
-        // occupied: never promote a second worker on top of a stuck boost.
-        if restored || normal() {
-            self.owner.store(0, Release);
-        }
+        WorkerSlot::lower_tail(ctrl, set, normal);
     }
 }
 
@@ -2097,7 +2156,7 @@ impl Reserve {
     }
 
     // With no fixed limit and no slots withheld there are no speculative
-    // sleepers to recount. Keep S4's cheap wakes throughout a calm scene.
+    // sleepers to recount. Keep the default cheap wakes in calm scenes.
     fn constrained(&self) -> bool {
         self.max != 0 || self.adaptive.is_some_and(|shed| shed.slots() != 0)
     }
@@ -2167,14 +2226,21 @@ fn look(
     if ready.queue.is_empty() {
         return Look { taken: None, capped: false, timed: false, more: false };
     }
-    let room = reserve.room(n, pressure());
-    if reserve.max == 0 && !room.burst {
-        // Preserve the ordinary S4 pick and avoid a second queue scan in
-        // calm periods. A timed sleeper may be the first to see recovery.
-        let taken = ready.pick(submitting, by_size);
-        let more = ready.idle != 0 && !ready.queue.is_empty() && room.now > 1;
-        return Look { taken, capped: false, timed: false, more };
+    // Sampling can itself change the number of withheld slots. With none
+    // withheld, keep the default pick and streaming rules during submission.
+    let pressure = pressure();
+    if !reserve.constrained() {
+        let limit = background_limit(n, pressure);
+        let capped = !submitting && reserve.active.load(Acquire) >= limit;
+        let taken = if capped { None } else { ready.pick(submitting, by_size) };
+        // A timed sleeper can observe recovery before the frame's recount.
+        // Once that recount runs it wakes all eligible takers itself.
+        let more = !capped && ready.idle != 0 && !ready.queue.is_empty()
+            && reserve.adaptive.is_some_and(|shed| shed.recovered.load(Acquire))
+            && reserve.room(n, pressure).now > 1;
+        return Look { taken, capped, timed: capped, more };
     }
+    let room = reserve.room(n, pressure);
     // What is asked for goes first, whatever the cap: a waiting submission's
     // in the order it had before, then the oldest of the others.
     let urgent = if submitting { take_required(&mut ready.queue, by_size) } else { None };
@@ -2548,7 +2614,7 @@ impl Recording {
         }
         // Without a cap all work counts alike while a submission waits, and
         // a worker changes to its recordings instead ([`handoff`]).
-        let kept = if reserve.on() { self.planned.load(Acquire) } else { submitting() };
+        let kept = if reserve.constrained() { self.planned.load(Acquire) } else { submitting() };
         if kept {
             return false;
         }
@@ -2563,7 +2629,7 @@ impl Recording {
         // Looked at again with the queue held: whoever comes to ask for it
         // says so first and looks at the queue after, so either it is seen
         // here or the recording is found there.
-        if reserve.on() && self.demanded() {
+        if reserve.constrained() && self.demanded() {
             return false;
         }
         // A wave exit or submission may already have woken all takers
@@ -6489,6 +6555,57 @@ mod scheduler_tests {
     }
 
     #[test]
+    fn inline_compile_drops_tail_priority_and_blocks_upgrades_until_exit() {
+        let tail = TailBoost::default();
+        let slots = [WorkerSlot::new()];
+        let worker = &slots[0];
+        let (rec, token) = tail_candidate(&slots, 0);
+        let raise = || tail.timed_out(&rec, token, false, &slots, |_, up| up);
+        {
+            let _guard = worker.inline_compile_with(|_, _| unreachable!(), || unreachable!()).unwrap();
+            assert!(!raise());
+        }
+        assert!(raise());
+        {
+            let _guard = worker.inline_compile_with(|handle, up| {
+                assert_eq!((handle, up), (10, false));
+                true
+            }, || unreachable!()).unwrap();
+            assert!(worker.is_boosted());
+            assert!(!tail.writer_needs_highest());
+            assert!(worker.inline_compile_with(|_, _| unreachable!(), || unreachable!()).is_none());
+            assert!(!raise());
+        }
+        assert!(raise());
+        worker.end_recording();
+        tail.finish(worker, token, |_, up| !up, || unreachable!());
+        assert!(!tail.writer_needs_highest());
+    }
+
+    #[test]
+    fn budget_demotion_releases_tail_permit_before_recording_ends() {
+        let tail = TailBoost::default();
+        let slots = [WorkerSlot::new(), WorkerSlot::new()];
+        let (rec, token) = tail_candidate(&slots, 0);
+        let (next, other) = tail_candidate(&slots, 1);
+        let count = AtomicUsize::new(2);
+        assert!(tail.timed_out(&rec, token, false, &slots, |_, up| up));
+        slots[0].demote_excess(&count, 1, |_, _, _| false);
+        assert!(tail.writer_needs_highest());
+        assert_eq!(count.load(Acquire), 2);
+        slots[0].demote_excess(&count, 1, |_, _, above| !above);
+        assert!(!tail.writer_needs_highest());
+        assert_eq!(count.load(Acquire), 1);
+        assert!(!slots[0].is_boosted());
+        assert!(tail.timed_out(&next, other, false, &slots, |_, up| up));
+        slots[0].end_recording();
+        tail.finish(&slots[0], token, |_, _| unreachable!(), || unreachable!());
+        assert_eq!(tail.owner.load(Acquire), other);
+        slots[1].end_recording();
+        tail.finish(&slots[1], other, |_, up| !up, || unreachable!());
+    }
+
+    #[test]
     fn finishing_waits_out_an_in_progress_tail_raise_and_reports_failed_restores() {
         use std::sync::mpsc;
         use std::time::Duration;
@@ -6525,6 +6642,14 @@ mod scheduler_tests {
             assert_eq!(tail.owner.load(Acquire), if succeeds && !restored { token } else { 0 });
             assert_eq!(tail.grants.load(Relaxed), u64::from(succeeds));
             assert_eq!(slots[0].is_boosted(), !restored);
+            if succeeds && !restored {
+                // A later work cycle has a different epoch, but this slot
+                // still owns the failed restore.
+                slots[0].begin_recording();
+                assert!(slots[0].ensure_normal_with(|_, _, above| !above));
+                assert!(!tail.writer_needs_highest());
+                slots[0].end_recording();
+            }
         }
     }
 
@@ -7070,6 +7195,29 @@ mod reserve_tests {
         assert!(job(2).yields_excess(&mut worker, &queue, cap, 6, || true, || Pressure::Calm));
         assert_eq!(cap.active.load(Acquire), 4);
         assert_eq!(held(&queue).queue.len(), 1);
+    }
+
+    #[test]
+    fn calm_adaptive_shed_preserves_default_wakes_and_submission_under_stream_pressure() {
+        let shed = Box::leak(Box::new(AdaptiveShed::default()));
+        let cap = Reserve { adaptive: Some(shed), ..reserve(0, 0, 6) };
+        let mut ready = ReadyQueue { idle: 3, ..ReadyQueue::new() };
+        ready.queue.extend((0..5).map(|_| job(1)));
+        let pick = |ready: &mut ReadyQueue| look(ready, cap, 6, false, true, || Pressure::Calm);
+        assert!(!pick(&mut ready).more);
+        shed.recovered.store(true, Release);
+        assert!(pick(&mut ready).more);
+        shed.wake_recovered(|| {});
+        assert!(!pick(&mut ready).more);
+
+        cap.active.store(3, Release);
+        assert!(look(&mut ready, cap, 6, false, true, || Pressure::Active).capped);
+        let found = look(&mut ready, cap, 6, true, true, || Pressure::Active);
+        assert!(found.taken.is_some() && !found.more);
+        let mut worker = ActiveWorker::admit_to(0, cap.active);
+        let queue = Mutex::new(ready);
+        assert!(!job(2).yields_excess(&mut worker, &queue, cap, 6, || true, || Pressure::Active));
+        assert!(job(2).yields_excess(&mut worker, &queue, cap, 6, || false, || Pressure::Active));
     }
 
     #[test]
