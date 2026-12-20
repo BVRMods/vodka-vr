@@ -167,8 +167,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
 #if SPECULAR == 2
     float3 x2 = specular * specular;
-    // Match the title's F0 decode in f0c91b4d2578f5bf (#4265).
-    specular = x2 * (2.0 - specular);
+    // Match the title's material mask F0 decode: x^2 * (2 - x^2).
+    specular = x2 * (2.0 - x2);
 #endif
     float n_dot_v = nov;
     if (camera != 0) {
@@ -728,7 +728,12 @@ mod tests {
             assert_eq!(constants([1280, 720], None, false, true, masks)[15], flags);
             assert_eq!(constants([1280, 720], None, true, false, masks)[15], 1);
         }
-        assert!(SOURCE.contains("specular = x2 * (2.0 - specular);"));
+    }
+
+    #[test]
+    fn specular_decode_matches_material_masks() {
+        assert!(SOURCE.contains("float3 x2 = specular * specular;"));
+        assert!(SOURCE.contains("specular = x2 * (2.0 - x2);"));
     }
 
     #[test]
