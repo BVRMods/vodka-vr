@@ -454,6 +454,7 @@ test('profile operations refresh fit and drop Trim Undo even for identical setti
     const values = { ...app.values }
     const calls = []
     Object.assign(app, {
+      dropdownTarget: field => field,
       boot: {}, settingsRequest: 7, settingsLoaded: false,
       updateChrome() {}, el() {}, document: { querySelectorAll: () => [] },
       flushPendingWrites: async () => { calls.push('flush') },
