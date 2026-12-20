@@ -26,6 +26,7 @@ fn opt_fence_wait_enabled() -> bool {
 pub fn fence_wait(blake3_hex: &str, base: usize) {
     // The title's recursive locks also wait when GPU fence detours are off.
     watchdog_lock::install(blake3_hex, base);
+    watchdog_table::install(blake3_hex, base);
     // Cache the switch before title threads run, even with the detour off.
     #[cfg(feature = "diagnostics")]
     larp_gpu::fence::waits::enabled();
@@ -54,6 +55,10 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
     }
 }
 
+const WATCHDOG_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+mod watchdog_table;
+
 /// #1889: the worker at +0x27efac enters the title's recursive lock. Its
 /// contended path at +0xa7c3ee loops immediately when +0x6180 cannot retain
 /// a semaphore slot. A failed compare normally updates the caller's snapshot
@@ -66,7 +71,6 @@ mod watchdog_lock {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
     const CALL: usize = 0xA7_C3EE;
     const WAIT: usize = 0x6180;
     const ORIGINAL: [u8; 5] = [0xE8, 0x8D, 0x9D, 0x58, 0xFF];
@@ -77,7 +81,7 @@ mod watchdog_lock {
         if !std::env::var("LARP_TITLE_WATCHDOG").is_ok_and(|s| s.trim() == "lock-retry") {
             return;
         }
-        if !BUILD.eq_ignore_ascii_case(hash) {
+        if !super::WATCHDOG_BUILD.eq_ignore_ascii_case(hash) {
             tracing::warn!("hook: lock retry unavailable for this build");
             return;
         }
