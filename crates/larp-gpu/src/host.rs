@@ -20970,6 +20970,7 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        let paced_us = crate::frame::take_paced_us(h_us[HITCH_FRAME_WAIT]);
         #[cfg(feature = "diagnostics")]
         let fence_waits = crate::fence::waits::drain();
         let drawn_now = crate::draw::drawn();
@@ -20989,7 +20990,7 @@ impl Meter {
             crate::reflex::frame_load(crate::reflex::Load {
                 gpu_wait_us: h_us[HITCH_GPU_WAIT],
                 present_us: h_us[HITCH_PRESENT],
-                paced_us: h_us[HITCH_FRAME_WAIT],
+                paced_us,
             });
             if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
                 // Samples overlap across workers and nested waits. They

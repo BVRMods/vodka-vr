@@ -35,6 +35,111 @@ const SIXTIETH: Duration = Duration::from_micros(16_667);
 /// Windows `sleep()` timer overshoot (~0.5-1.5 ms) for smooth 30/40/60/120 FPS
 /// cap frame pacing.
 const SPIN_MARGIN: Duration = Duration::from_micros(1500);
+/// Experimental final spin when reusing a Windows high-resolution timer.
+const TIMER_MARGIN: Duration = Duration::from_micros(600);
+
+fn opt_in(value: Option<&str>) -> bool {
+    value.is_some_and(|s| {
+        let s = s.trim();
+        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// Relative due time in negative 100 ns units and a finite timeout in ms.
+/// Never pass a zero (absolute) due time or INFINITE to the OS.
+#[cfg(any(windows, test))]
+fn timer_request(coarse: Duration) -> Option<(i64, u32)> {
+    let ticks = i64::try_from(coarse.as_nanos().div_ceil(100)).ok()?;
+    // A hang backstop only. Coalesced kernel ticks can outlast a short guard.
+    let timeout = u32::try_from(coarse.as_millis()).ok()?.checked_add(50)?;
+    (ticks != 0 && timeout != u32::MAX).then_some((-ticks, timeout))
+}
+
+#[cfg(windows)]
+mod waitable {
+    use super::*;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SYNCHRONIZATION_SYNCHRONIZE,
+        SetWaitableTimer, TIMER_MODIFY_STATE, WaitForSingleObject,
+    };
+
+    // The standard library already tries a high-resolution timer on
+    // Windows. Here each caller reuses its own handle and a shorter tail.
+    // A shared timer could reset another thread's pending frame event.
+    thread_local! {
+        static TIMER: Option<OwnedHandle> = open();
+    }
+
+    pub(super) fn enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            let enabled = opt_in(std::env::var("LARP_FRAME_WAITABLE_TIMER").ok().as_deref());
+            if enabled {
+                tracing::info!(spin_us = TIMER_MARGIN.as_micros() as u64, "frame pacing: trying per-thread waitable timers");
+            }
+            enabled
+        })
+    }
+
+    fn open() -> Option<OwnedHandle> {
+        // SAFETY: unnamed, auto-reset timer with default security attributes.
+        let raw = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(), std::ptr::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
+            )
+        };
+        if raw.is_null() {
+            return None;
+        }
+        // SAFETY: this fresh handle has a single owner and closes at TLS teardown.
+        Some(unsafe { OwnedHandle::from_raw_handle(raw) })
+    }
+
+    pub(super) fn sleep_until(wake: Instant) -> bool {
+        let result = TIMER.try_with(|timer| {
+            let Some(timer) = timer else { return WAIT_FAILED };
+            // Creation or preemption can use up the entire coarse wait.
+            let coarse = wake.saturating_duration_since(Instant::now());
+            if coarse.is_zero() {
+                return WAIT_OBJECT_0;
+            }
+            let Some((due, timeout)) = timer_request(coarse) else { return WAIT_FAILED };
+            let handle = timer.as_raw_handle();
+            // SAFETY: the timer stays live and private to this thread. The
+            // kernel copies due synchronously. No callback or repeat period.
+            unsafe {
+                if SetWaitableTimer(handle, &due, 0, None, std::ptr::null(), 0) == 0 {
+                    return WAIT_FAILED;
+                }
+                WaitForSingleObject(handle, timeout)
+            }
+        }).unwrap_or(WAIT_FAILED);
+        if result == WAIT_TIMEOUT {
+            static TIMEOUT_WARN: std::sync::Once = std::sync::Once::new();
+            TIMEOUT_WARN.call_once(|| tracing::warn!("frame pacing: waitable timer guard timed out, using the usual wait"));
+        } else if result != WAIT_OBJECT_0 {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| tracing::warn!("frame pacing: waitable timer unavailable or failed, using the usual wait"));
+        }
+        result == WAIT_OBJECT_0
+    }
+
+    #[test]
+    fn timers_are_reused_but_never_shared_between_callers() {
+        fn id() -> Option<usize> {
+            TIMER.with(|t| t.as_ref().map(|h| h.as_raw_handle() as usize))
+        }
+        let first = id();
+        assert_eq!(first, id());
+        let other = std::thread::spawn(id).join().unwrap();
+        if let (Some(first), Some(other)) = (first, other) {
+            assert_ne!(first, other);
+        }
+    }
+}
 
 /// Splits a wait duration into `(coarse_sleep, spin_tail)`: sleeps up to
 /// [`SPIN_MARGIN`] before the deadline and spins the remaining tail.
@@ -50,11 +155,31 @@ fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
 }
 
 /// Measure actual blocking against the original target, including coarse overshoot.
-fn wait_until(deadline: Instant, mut now: impl FnMut() -> Instant, sleep: impl FnOnce(Duration)) -> (Duration, Duration) {
+fn wait_until(deadline: Instant, now: impl FnMut() -> Instant, sleep: impl FnOnce(Duration)) -> (Duration, Duration) {
+    wait_with_timer(deadline, now, sleep, None::<fn(Instant) -> bool>)
+}
+
+fn wait_with_timer(
+    deadline: Instant, mut now: impl FnMut() -> Instant, sleep: impl FnOnce(Duration),
+    timer: Option<impl FnOnce(Instant) -> bool>,
+) -> (Duration, Duration) {
     let began = now();
-    let (coarse, _) = sleep_spin_split(deadline.saturating_duration_since(began));
-    if !coarse.is_zero() {
-        sleep(coarse);
+    let fallback = match timer {
+        None => Some(began),
+        Some(wait) => {
+            if deadline.saturating_duration_since(began) <= TIMER_MARGIN || wait(deadline - TIMER_MARGIN) {
+                None
+            } else {
+                // Never restart a relative sleep after a failed arm or wait.
+                Some(now())
+            }
+        }
+    };
+    if let Some(start) = fallback {
+        let (coarse, _) = sleep_spin_split(deadline.saturating_duration_since(start));
+        if !coarse.is_zero() {
+            sleep(coarse);
+        }
     }
     let mut end = began;
     if end < deadline {
@@ -65,6 +190,14 @@ fn wait_until(deadline: Instant, mut now: impl FnMut() -> Instant, sleep: impl F
         }
     }
     (end.saturating_duration_since(began), end.saturating_duration_since(deadline))
+}
+
+fn wait_for_deadline(deadline: Instant) -> (Duration, Duration) {
+    #[cfg(windows)]
+    if waitable::enabled() {
+        return wait_with_timer(deadline, Instant::now, std::thread::sleep, Some(waitable::sleep_until));
+    }
+    wait_until(deadline, Instant::now, std::thread::sleep)
 }
 
 #[derive(Clone, Copy)]
@@ -329,6 +462,67 @@ struct Plan {
     extra: Duration,
 }
 
+// Only flip-only mode needs a second counter. Hitch reports always keep
+// the entire native wait, also used directly by Reflex in the default mode.
+static FLIP_WAIT_US: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn take_paced_us(native_us: u64) -> u64 {
+    CapEvents::current().drain(native_us, &FLIP_WAIT_US)
+}
+
+/// LARP_FRAME_FLIP_CAP_ONLY=trace attributes each nonzero contribution
+/// without changing that total. With 1, only a successful blocking flip
+/// supplies evidence of a cap. Neither mode changes a wait or a token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CapEvents {
+    All,
+    Trace,
+    FlipOnly,
+}
+
+impl CapEvents {
+    fn parse(value: Option<&str>) -> Self {
+        if opt_in(value) {
+            Self::FlipOnly
+        } else if value.is_some_and(|s| s.trim().eq_ignore_ascii_case("trace")) {
+            Self::Trace
+        } else {
+            Self::All
+        }
+    }
+
+    fn current() -> Self {
+        static MODE: OnceLock<CapEvents> = OnceLock::new();
+        *MODE.get_or_init(|| {
+            let mode = Self::parse(std::env::var("LARP_FRAME_FLIP_CAP_ONLY").ok().as_deref());
+            if mode != Self::All {
+                tracing::info!(?mode, "frame pacing: native cap wait attribution");
+            }
+            mode
+        })
+    }
+
+    fn record(self, kind: u32, plan: &Plan, native_us: u64, hitch: impl FnOnce(u64), flips: &AtomicU64) {
+        hitch(native_us);
+        if self == Self::FlipOnly && self.credit(kind, plan, native_us) != 0 {
+            flips.fetch_add(native_us, Ordering::Relaxed);
+        }
+    }
+
+    fn drain(self, native_us: u64, flips: &AtomicU64) -> u64 {
+        if self == Self::FlipOnly { flips.swap(0, Ordering::Relaxed) } else { native_us }
+    }
+
+    fn credit(self, kind: u32, plan: &Plan, native_us: u64) -> u64 {
+        // A short timeout marks a call as a poll even if it blocked until the flip.
+        if self == Self::FlipOnly && (kind != FLIP || plan.hr != S_OK) {
+            0
+        } else {
+            native_us
+        }
+    }
+}
+
 impl Plan {
     /// Reflex interprets this as evidence of a native cap. For an extended
     /// wait, only count blocking before the original deadline. Preemption
@@ -340,6 +534,24 @@ impl Plan {
             blocked.saturating_sub(late).saturating_sub(self.extra)
         };
         native.as_micros() as u64
+    }
+
+    fn report_cap_wait(&self, kind: u32, blocked: Duration, late: Duration) {
+        let native_us = self.cap_wait_us(blocked, late);
+        if native_us == 0 {
+            return;
+        }
+        let mode = CapEvents::current();
+        mode.record(kind, self, native_us, |us| crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, us), &FLIP_WAIT_US);
+        if mode == CapEvents::Trace {
+            tracing::info!(
+                kind, poll = self.poll, hr = self.hr, tick = self.tick, frame_before = current(),
+                blocked_us = blocked.as_micros() as u64, late_us = late.as_micros() as u64,
+                extra_us = self.extra.as_micros() as u64, native_us,
+                flip_only_us = CapEvents::FlipOnly.credit(kind, self, native_us),
+                "frame pacing: native cap contribution"
+            );
+        }
     }
 
     // Keep the arrival/release pair private to this flip. Never wait on
@@ -476,7 +688,7 @@ pub(crate) extern "system" fn wait(
         if kind != ORIGIN && !poll {
             crate::reflex::submit_end_before_pace();
         }
-        wait_until(deadline, Instant::now, std::thread::sleep)
+        wait_for_deadline(deadline)
     } else {
         hr = TIMEOUT;
         (Duration::ZERO, Duration::ZERO)
@@ -489,7 +701,7 @@ pub(crate) extern "system" fn wait(
     }
     let wait_us = blocked.as_micros() as u64;
     crate::framewaits::slept(wait_us);
-    crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, plan.cap_wait_us(blocked, late));
+    plan.report_cap_wait(kind, blocked, late);
     #[cfg(feature = "diagnostics")]
     {
         use crate::copystat::{C, add};
@@ -571,7 +783,7 @@ mod tests {
     fn disabled_pacing_matches_the_original_event_clock() {
         let ms = Duration::from_millis;
         let start = Instant::now();
-        for value in [None, Some("0"), Some("off"), Some("invalid")] {
+        for value in [Some("0"), Some("off"), Some("False"), Some(" no ")] {
             for rebase in [true, false] {
                 let mut timer = Timer::new(start, SIXTIETH, 0);
                 let mut original = timer.clocks[FLIP as usize];
@@ -704,6 +916,68 @@ mod tests {
     }
 
     #[test]
+    fn flip_only_cap_attribution_is_independent_of_the_timer_and_pacer() {
+        use CapEvents::*;
+        for value in [None, Some("0"), Some("off"), Some(""), Some("unknown")] {
+            assert_eq!(CapEvents::parse(value), All);
+        }
+        assert_eq!(CapEvents::parse(Some("Trace ")), Trace);
+        assert_eq!(CapEvents::parse(Some("1")), FlipOnly);
+        let ms = Duration::from_millis;
+        for policy in [PACED, ADAPTIVE] {
+            let native = plan(ms(7), ms(10), 0, 0, ms(10), policy).unwrap();
+            let poll = plan(ms(7), ms(10), 0, 0, ms(3), policy).unwrap();
+            let timeout = plan(ms(1), ms(10), 0, 2, ms(10), policy).unwrap();
+            assert_eq!((native.hr, native.poll), (S_OK, false));
+            assert_eq!((poll.hr, poll.poll), (S_OK, true));
+            assert_eq!((timeout.hr, timeout.poll), (TIMEOUT, false));
+            for p in [&native, &poll, &timeout] {
+                let us = p.cap_wait_us(p.planned, Duration::ZERO);
+                assert!(us >= 2_000);
+                for kind in [ORIGIN, 1, FLIP, 3, u32::MAX] {
+                    assert_eq!(All.credit(kind, p, us), us);
+                    assert_eq!(Trace.credit(kind, p, us), us);
+                    let expected = if kind == FLIP && p.hr == S_OK { us } else { 0 };
+                    assert_eq!(FlipOnly.credit(kind, p, us), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_timeout_flip_counts_for_reflex_without_filtering_hitch_waits() {
+        let ms = Duration::from_millis;
+        let p = plan(ms(30), ms(33), 0, 0, ms(5), PACED).unwrap();
+        assert_eq!((p.poll, p.hr, p.planned), (true, S_OK, ms(3)));
+        for mode in [CapEvents::All, CapEvents::Trace, CapEvents::FlipOnly] {
+            let flips = AtomicU64::new(0);
+            let mut hitch = 0;
+            for kind in [ORIGIN, FLIP] {
+                mode.record(kind, &p, p.cap_wait_us(p.planned, Duration::ZERO), |us| hitch += us, &flips);
+            }
+            assert_eq!(hitch, 6_000);
+            assert_eq!(mode.drain(hitch, &flips), if mode == CapEvents::FlipOnly { 3_000 } else { 6_000 });
+            assert_eq!(mode.drain(0, &flips), 0);
+        }
+    }
+
+    #[test]
+    fn extended_flips_can_still_contain_native_cap_time() {
+        let us = Duration::from_micros;
+        // A fast producer reaches the blocking flip 3 ms before a native
+        // tick. A longer hold does not erase that part of the wait.
+        let mut p = plan(us(5_333), us(8_333), 0, 0, us(30_000), ADAPTIVE).unwrap();
+        p.hold(us(20_000), us(30_000));
+        assert_eq!((p.planned, p.extra), (us(20_000), us(17_000)));
+        for (blocked, late, native) in [(20_500, 500, 3_000), (19_400, 400, 2_000), (16_000, 0, 0)] {
+            let measured = p.cap_wait_us(us(blocked), us(late));
+            for mode in [CapEvents::All, CapEvents::Trace, CapEvents::FlipOnly] {
+                assert_eq!(mode.credit(FLIP, &p, measured), native);
+            }
+        }
+    }
+
+    #[test]
     fn in_flight_flip_cannot_publish_across_a_cap_restart() {
         let ms = Duration::from_millis;
         let index = FLIP as usize;
@@ -792,6 +1066,90 @@ mod tests {
             let worst = *steps.last().unwrap();
             assert!(worst < 10_000, "worst step {worst} us");
             println!("synthetic 18/36 ms, mean {mean} us, step p95 {p95} us, max {worst} us");
+        }
+    }
+
+    #[test]
+    fn timer_opt_in_and_relative_deadlines_are_bounded() {
+        for value in [None, Some(""), Some("0"), Some("off"), Some("2"), Some("invalid")] {
+            assert!(!opt_in(value));
+        }
+        for value in ["1", " ON ", "TrUe", "yes"] {
+            assert!(opt_in(Some(value)));
+        }
+        assert_eq!(timer_request(Duration::ZERO), None);
+        for (ns, ticks) in [(1, -1), (99, -1), (100, -1), (101, -2), (999_999, -10_000)] {
+            assert_eq!(timer_request(Duration::from_nanos(ns)), Some((ticks, 50)));
+        }
+        assert_eq!(timer_request(Duration::from_micros(7_733)), Some((-77_330, 57)));
+        assert_eq!(timer_request(Duration::from_millis(u64::from(u32::MAX) - 50)), None);
+        assert_eq!(timer_request(Duration::MAX), None);
+    }
+
+    #[test]
+    fn a_waitable_timer_uses_the_original_deadline_and_measures_overshoot() {
+        let epoch = Instant::now();
+        let us = Duration::from_micros;
+        let deadline = epoch + us(8_333);
+        for (jitter, late) in [(0, 0), (300, 0), (600, 0), (850, 250)] {
+            let time = std::cell::Cell::new(epoch);
+            let now = || {
+                let t = time.get();
+                time.set(t + us(1));
+                t
+            };
+            let precise = |wake: Instant| {
+                assert_eq!(wake, deadline - TIMER_MARGIN);
+                time.set(wake + us(jitter));
+                true
+            };
+            let actual = wait_with_timer(deadline, now, |_| unreachable!(), Some(precise));
+            assert_eq!(actual, (us(8_333 + late), us(late)));
+        }
+    }
+
+    #[test]
+    fn failed_or_unavailable_timer_only_sleeps_for_the_remaining_slack() {
+        let epoch = Instant::now();
+        let us = Duration::from_micros;
+        let deadline = epoch + us(8_000);
+        for (spent, fallback) in [(0, 6_500), (2_000, 4_500), (6_500, 0), (7_900, 0), (8_700, 0)] {
+            let time = std::cell::Cell::new(epoch);
+            let now = || {
+                let t = time.get();
+                if t < deadline {
+                    time.set(t + us(1));
+                }
+                t
+            };
+            let failed = |_: Instant| {
+                time.set(epoch + us(spent));
+                false
+            };
+            let mut slept = None;
+            let sleep = |d: Duration| {
+                slept = Some(d);
+                time.set(time.get() + d);
+            };
+            let actual = wait_with_timer(deadline, now, sleep, Some(failed));
+            assert_eq!(slept, (fallback != 0).then_some(us(fallback)));
+            assert_eq!(actual, (us(spent.max(8_000)), us(spent.saturating_sub(8_000))));
+        }
+    }
+
+    #[test]
+    fn short_or_expired_waits_never_open_or_arm_a_timer() {
+        let epoch = Instant::now();
+        let us = Duration::from_micros;
+        for offset in [0, 1, 600, 900] {
+            let mut t = epoch + us(offset);
+            let now = || {
+                let instant = t;
+                t += us(1);
+                instant
+            };
+            let actual = wait_with_timer(epoch + TIMER_MARGIN, now, |_| unreachable!(), Some(|_| unreachable!()));
+            assert_eq!(actual, (TIMER_MARGIN.saturating_sub(us(offset)), us(offset).saturating_sub(TIMER_MARGIN)));
         }
     }
 

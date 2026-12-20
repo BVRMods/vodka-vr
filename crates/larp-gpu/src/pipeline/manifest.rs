@@ -122,9 +122,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_THIN_PREFIX_FLUSH",
     // Who translates lists when, never what is translated.
     "LARP_THIN_PRIORITY_HOLD",
+    "LARP_THIN_TAIL_BOOST",
     "LARP_THIN_SPIN_US",
     "LARP_THIN_BACKGROUND_MAX",
     "LARP_THIN_BACKGROUND_PHASE",
+    "LARP_THIN_ADAPTIVE_SHED",
     "LARP_THIN_EARLY_LARGE",
     "LARP_STAGE_QUICK_META",
     "LARP_COPY_SIMPLE_FAST_WRITE",
@@ -149,6 +151,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_THIN_PRIORITY",
     "LARP_THIN_CORES",
     "LARP_THIN_THREADS",
+    "LARP_THIN_CAP_16T",
     "LARP_THIN_EARLY_PRIORITY",
     "LARP_THIN_LARGEST_FIRST",
     "LARP_THIN_STREAM_YIELD",
@@ -254,6 +257,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // Frame pacing and memory reporting do not change pipeline descriptions.
     "LARP_FRAME_RATE",
     "LARP_FRAME_PACING",
+    "LARP_FRAME_WAITABLE_TIMER",
+    "LARP_FRAME_FLIP_CAP_ONLY",
     "LARP_FRAME_CATCH_UP",
     "LARP_FLIP_REBASE",
     "LARP_PRESENT_MAX_INFLIGHT",
@@ -1338,6 +1343,8 @@ mod tests {
             "LARP_INSTANCE_LIST_GUARD", "LARP_WINDOW_FENCE", "LARP_RECORD_POOL", "LARP_NR_DIRECT_LEGACY",
             "LARP_LIGHTING_SPLIT", "LARP_P11_SPLIT", "LARP_FRAME_CATCH_UP", "LARP_PSO_FIRST_BIND_LOCK",
             "LARP_FRAME_PACING", "LARP_PSO_ACTIVITY",
+            "LARP_FRAME_WAITABLE_TIMER",
+            "LARP_FRAME_FLIP_CAP_ONLY",
             "LARP_SAFECOPY_COMPACT",
             "LARP_DESCRIPTOR_SINGLE_PASS",
             "LARP_SUBRENDER_WAVE_BOOST",
@@ -1363,6 +1370,9 @@ mod tests {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for key in [
+            "LARP_THIN_CAP_16T",
+            "LARP_THIN_ADAPTIVE_SHED",
+            "LARP_THIN_TAIL_BOOST",
             "LARP_THIN_PRIORITY_HOLD", "LARP_THIN_SPIN_US", "LARP_THIN_BACKGROUND_MAX",
             "LARP_THIN_BACKGROUND_PHASE", "LARP_THIN_EARLY_LARGE", "LARP_SUBMIT_AHEAD_TRANSLATE",
         ] {

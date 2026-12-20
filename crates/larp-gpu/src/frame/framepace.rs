@@ -1,5 +1,5 @@
 //! Adaptive blocking-flip controller adapted from @MiB119's VODKA PR #2566
-//! (a310a04f, GPL-3.0-or-later). Enabled only by `LARP_FRAME_PACING`.
+//! (a310a04f, GPL-3.0-or-later). Enabled unless `LARP_FRAME_PACING` opts out.
 //!
 //! Until the median gap between releases outgrows the title's interval, leave
 //! the clock alone. Then start at the observed mean plus 3% and estimate spare
@@ -524,8 +524,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_explicit_opt_in_enables_pacing() {
-        for text in ["on", " ON ", "1", "true", "TrUe", ""] {
+    fn pacing_defaults_on_unless_explicitly_disabled() {
+        for text in ["on", " ON ", "1", "true", "TrUe", "", "invalid"] {
             assert!(parse(Some(text)), "{text}");
         }
         assert!(parse(None));
