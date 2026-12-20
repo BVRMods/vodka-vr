@@ -2368,8 +2368,8 @@ impl HostHeap {
     /// shadow stale: every future copy_slot or copy_bundle source needs
     /// write_shadow. Without keep_in_slot the list must already hold the
     /// buffer through GPU completion, including on cache hits. Returns
-    /// whether the view was made: a refused one leaves the slot showing
-    /// what it showed, so the slot must not be found again as this view.
+    /// whether the view was made. A refusal binds a null raw view for
+    /// this draw and must not be cached as the requested view.
     pub(crate) fn raw_at_fast(
         &self,
         index: u32,
@@ -2402,7 +2402,11 @@ impl HostHeap {
             self.shadow.as_ref().filter(|_| write_shadow).map(|s| s.at(index)),
             |at| crate::byteviews::srv(&host.device, buffer, &desc, 4, at),
             publish_view_descriptor,
+            || self.null_raw_at(index),
         );
+        if !made {
+            return false;
+        }
         self.set_shift(index, 0);
         self.set_slot_shape(index, 11);
         if keep_in_slot {
@@ -2411,7 +2415,7 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             crate::host::shown_after_let_go(buffer, index, "kept by list state");
         }
-        made
+        true
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -3835,19 +3839,23 @@ impl StagedTarget<'_> {
     }
 }
 
-/// Returns what `create` says: whether the view was made.
+/// On refusal, replace the recycled slot before any stale shadow can be published.
 #[inline]
 fn write_raw_srv(
     visible: D3D12_CPU_DESCRIPTOR_HANDLE,
     shadow: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
     create: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE) -> bool,
     publish: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE),
+    null_raw: impl FnOnce(),
 ) -> bool {
-    let made = create(shadow.unwrap_or(visible));
+    if !create(shadow.unwrap_or(visible)) {
+        null_raw();
+        return false;
+    }
     if let Some(src) = shadow {
         publish(visible, src);
     }
-    made
+    true
 }
 
 /// Copies one CBV/SRV/UAV descriptor from a CPU-only shadow heap to a
@@ -4459,7 +4467,9 @@ fn buffer_srv_on(
         () if stride > 0 => u64::from(stride),
         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
     };
-    crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
+    if !crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at) {
+        return None;
+    }
     #[cfg(feature = "diagnostics")]
     made_how(
         false,
@@ -6045,19 +6055,35 @@ mod tests {
             slots[at.ptr].set(value);
             true
         };
-        assert!(write_raw_srv(visible, None, |at| set(at, 1), |_, _| panic!("unexpected copy")));
+        let no_null = || panic!("unexpected null");
+        assert!(write_raw_srv(visible, None, |at| set(at, 1), |_, _| panic!("unexpected copy"), no_null));
         assert_eq!((slots[0].get(), slots[1].get()), (1, 0));
         let copy = |dst: D3D12_CPU_DESCRIPTOR_HANDLE, src: D3D12_CPU_DESCRIPTOR_HANDLE| {
             assert_eq!((dst.ptr, src.ptr), (visible.ptr, shadow.ptr));
             slots[dst.ptr].set(slots[src.ptr].get());
         };
-        assert!(write_raw_srv(visible, Some(shadow), |at| set(at, 2), copy));
+        assert!(write_raw_srv(visible, Some(shadow), |at| set(at, 2), copy, no_null));
         assert_eq!((slots[0].get(), slots[1].get()), (2, 2));
-        // A view the runtime refused: the slots are as they were, and the
-        // caller is told, on either path.
-        assert!(!write_raw_srv(visible, None, |_| false, |_, _| panic!("unexpected copy")));
-        assert!(!write_raw_srv(visible, Some(shadow), |_| false, copy));
-        assert_eq!((slots[0].get(), slots[1].get()), (2, 2));
+    }
+
+    #[test]
+    fn refused_raw_srv_nulls_recycled_direct_and_shadow_slots() {
+        use std::cell::Cell;
+        let visible = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 };
+        let shadow = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 1 };
+        for source in [None, Some(shadow)] {
+            // Stale visible and shadow descriptors need not match after a direct write.
+            let slots = Cell::new((1, 2));
+            let made = write_raw_srv(
+                visible,
+                source,
+                |_| false,
+                |_, _| panic!("published a refused shadow"),
+                || slots.set((0, 0)),
+            );
+            assert!(!made);
+            assert_eq!(slots.get(), (0, 0));
+        }
     }
 
     #[cfg(windows)]

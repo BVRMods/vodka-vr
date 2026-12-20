@@ -443,10 +443,8 @@ enum RawSlot {
     Found(u32),
     /// The view was made at this slot now.
     Made(u32),
-    /// The runtime refused the view: the slot shows what it showed before.
-    /// It is handed on for the bind that asked, as it always was, and kept
-    /// by nothing that would find it again: not under the view's key and
-    /// not in a cache of the caller's.
+    /// The runtime refused the view. Bind a null raw view for this draw
+    /// and leave it out of all caches so the next request retries.
     Refused(u32),
 }
 
@@ -11116,9 +11114,8 @@ impl State {
         direct_lease.map_or_else(|| buffer.as_raw() as usize, |lease| Arc::as_ptr(lease) as usize)
     }
 
-    /// Returns whether the view was made: the runtime can refuse one, and
-    /// the slot then shows what it showed before
-    /// (`crate::descriptor::host::HostHeap::raw_at_fast`).
+    /// Returns false when the runtime refused the view and the host
+    /// wrote a null raw view instead.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn write_raw_srv(
@@ -11176,7 +11173,7 @@ impl State {
     /// The slot of the host list's own for the view `key`: the one found by
     /// the key, else what `make` gives (a slot, and whether the view was
     /// made at it). A slot whose view the runtime refused is never kept
-    /// under the key: it shows something else, and the next entry has to
+    /// under the key: it reads zeros, and the next entry has to
     /// try again ([`RawSlot::Refused`]).
     #[inline]
     fn host_view_slot(
@@ -11251,8 +11248,7 @@ impl State {
     /// `view`, a single slot taken for the raw view of scratch chunk
     /// `chunk`, is the chunk's (`list_views`) if the view was `made`. If
     /// the runtime refused it the slot goes back and the chunk has no view,
-    /// as with no slot free: a stage would read its tables' lists through
-    /// whatever the slot showed.
+    /// as with no slot free. A null view cannot supply the chunk's tables.
     #[inline]
     fn keep_list_view(&mut self, heap_key: usize, chunk: usize, view: u32, made: bool) -> Option<()> {
         if !made {
@@ -17670,10 +17666,8 @@ mod tests {
         }
     }
 
-    /// The runtime can refuse a raw view (`crate::byteviews::srv`), and its
-    /// slot then shows what it showed before. Found again by the key of the
-    /// view that was asked for, it would show the wrong bytes to every
-    /// later entry of the host list.
+    /// A refused raw view reads zeros for this bind. A later entry must
+    /// retry creation even if it asks for the same key.
     #[test]
     fn a_view_the_runtime_refused_is_never_found_by_its_key() {
         let mut state = State::default();
@@ -17715,8 +17709,8 @@ mod tests {
 
     /// The callers of a raw view keep its slot too, each under a key of the
     /// title's side or of the list's scratch memory. A slot whose view the
-    /// runtime refused must be in none of them: found there, the stale
-    /// slot would be bound again with no further try.
+    /// runtime refused must be in none of them, or the null view would
+    /// be bound again without retrying.
     #[test]
     fn a_refused_view_is_kept_by_no_cache_of_its_callers() {
         let mut state = State::default();
