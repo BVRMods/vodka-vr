@@ -279,7 +279,7 @@ impl<T: Send + Sync + 'static> Behind<T> {
             return Some(made);
         }
         if !self.asked.swap(true, Ordering::Relaxed)
-            && let Err(e) = std::thread::Builder::new()
+            && let Err(e) = crate::pipeline::worker_builder()
                 .name("larp-rr-convert".into())
                 .spawn(move || {
                     let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make));

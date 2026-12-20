@@ -2923,7 +2923,7 @@ fn read_own(at: usize, end: usize) -> Option<&'static OwnSlot> {
 /// looks at the count: `None`, the slot emptied again, if a change is
 /// registered.
 fn publish_own(slot: &'static OwnSlot, at: usize, end: usize) -> Option<&'static OwnSlot> {
-    slot.at.store(at, Ordering::Relaxed);
+    slot.at.store(at, Ordering::Release);
     slot.end.store(end, Ordering::SeqCst);
     if CHANGES_LIVE.load(Ordering::SeqCst) == 0 {
         #[cfg(test)]
@@ -2960,7 +2960,7 @@ fn own_reads_meet(at: usize, end: usize) -> bool {
         let e = s.end.load(Ordering::SeqCst);
         // The start was stored before the end: read after it, it is this
         // read's start or a later read's (when this one has ended).
-        e != 0 && meet(s.at.load(Ordering::Relaxed), e, at, end)
+        e != 0 && meet(s.at.load(Ordering::Acquire), e, at, end)
     })
 }
 
