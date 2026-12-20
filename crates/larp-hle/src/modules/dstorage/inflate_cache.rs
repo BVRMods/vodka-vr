@@ -4,7 +4,7 @@
 use super::{HRESULT, MEMORY_SOURCE, Request, Scratch, SourceBytes, ZLIB};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 const SHARDS: usize = 16;
@@ -91,6 +91,19 @@ struct Spares {
 /// Times the decoded blocks were given back under pressure. Buffers that
 /// were in use before the last one are freed, not kept.
 static RELEASES: AtomicU64 = AtomicU64::new(0);
+
+// Only the opt-in scheduler callback changes this flag. Shard and spare
+// locks order any insertion racing the worker's sweep.
+static UNDER_PRESSURE: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn under_pressure() -> bool {
+    UNDER_PRESSURE.load(Relaxed)
+}
+
+pub(super) fn set_pressure(low: bool) {
+    UNDER_PRESSURE.store(low, Relaxed);
+}
+
 /// Every worker's buffers, so that pressure also reaches those of a worker
 /// that is parked. A worker that ended takes its own along.
 static WORKER_SPARES: Mutex<Vec<Weak<Mutex<Spares>>>> = Mutex::new(Vec::new());
@@ -155,7 +168,7 @@ fn take_spare(size: usize, limit: usize) -> Option<Vec<u8>> {
 fn keep_spares(releases: u64, buffers: impl Iterator<Item = Vec<u8>>) {
     SPARES.with(|spares| {
         let mut spares = lock_spares(spares);
-        if RELEASES.load(Relaxed) == releases {
+        if RELEASES.load(Relaxed) == releases && !under_pressure() {
             buffers.for_each(|data| spares.put(data));
         }
     });
@@ -172,7 +185,11 @@ fn insert_and_collect(
 ) {
     debug_assert!(retired.is_empty());
     let _ = retired.try_reserve_exact(MAX_ENTRIES);
-    bucket.lock().unwrap_or_else(|e| e.into_inner()).insert(key, decoded.clone(), limit, retired);
+    let mut shard = bucket.lock().unwrap_or_else(|e| e.into_inner());
+    // A miss may have begun before pressure and completed after the sweep.
+    if !under_pressure() {
+        shard.insert(key, decoded.clone(), limit, retired);
+    }
 }
 
 fn allocate_output(
@@ -345,7 +362,7 @@ pub(super) struct Miss(Option<(Key, usize)>);
 /// handle. A new open always receives a fresh generation, even at the same
 /// path and object address. Memory sources can be overwritten between reads.
 pub(super) fn lookup(request: &Request) -> Lookup {
-    lookup_with_limit(request, budget())
+    lookup_with_limit(request, if under_pressure() { 0 } else { budget() })
 }
 
 fn lookup_with_limit(request: &Request, limit: usize) -> Lookup {
@@ -391,7 +408,7 @@ impl Miss {
     pub(super) fn remember_stored(self, bytes: &[u8]) {
         let Some((key, limit)) = self.0 else { return };
         let size = key.size as usize;
-        if bytes.len() > size {
+        if bytes.len() > size || under_pressure() {
             return;
         }
         let mut data = take_spare(size, limit).unwrap_or_default();
@@ -1248,6 +1265,77 @@ pub(super) mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         false
+    }
+
+    #[test]
+    fn reclaim_defaults_off_and_preserves_cache_hits_and_spares() {
+        if !alone("LARP_TEST_ZLIB_RECLAIM_OFF") {
+            return;
+        }
+        let src = compressed(4096);
+        let (req, _) = memory_request(&src, 4096);
+        LIMIT.set(Some(MIB));
+        let active = decode(&src, 4096, MIB);
+        keep_spares(RELEASES.load(Relaxed), std::iter::once(vec![0; 4096]));
+        for value in [None, Some("0"), Some("off"), Some("invalid")] {
+            let policy = super::super::Scheduling::from_env(|name| {
+                value.filter(|_| name == "LARP_DSTORAGE_ZLIB_RECLAIM").map(str::to_owned)
+            });
+            assert!(policy.ram_pressure_handler().is_none());
+            assert!(matches!(lookup(&req), Lookup::Hit(hit) if Arc::ptr_eq(&active, &hit)));
+            assert_eq!(spare_bytes(), (1, 4096));
+        }
+    }
+
+    #[test]
+    fn pressure_wakes_a_worker_and_blocks_readmission_until_recovery() {
+        if !alone("LARP_TEST_ZLIB_RECLAIM_ON") {
+            return;
+        }
+        let policy = super::super::Scheduling::from_env(|name| {
+            (name == "LARP_DSTORAGE_ZLIB_RECLAIM").then(|| "1".to_owned())
+        });
+        let report = policy.ram_pressure_handler().unwrap();
+        let scheduler = super::super::scheduler().unwrap();
+        let src = compressed(4096);
+        let (req, key) = memory_request(&src, 4096);
+        LIMIT.set(Some(MIB));
+        let active = decode(&src, 4096, MIB);
+        let idle = Arc::downgrade(&Miss::remember(self::key(2), MIB, vec![1; 8]));
+        keep_spares(RELEASES.load(Relaxed), std::iter::once(vec![0; 4096]));
+        let before = RELEASES.load(Relaxed);
+
+        // Contention must neither block the present thread nor lose the retry.
+        let lanes = scheduler.lock();
+        report(true);
+        assert!(!under_pressure());
+        drop(lanes);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while idle.upgrade().is_some() || Arc::strong_count(&active) != 1 {
+            assert!(std::time::Instant::now() < deadline, "worker did not reclaim decoded blocks");
+            report(true);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(RELEASES.load(Relaxed), before + 1);
+        assert_eq!(spare_bytes(), (0, 0));
+        assert_eq!(active.as_slice(), &[0x33; 4096]);
+        assert!(matches!(lookup(&req), Lookup::Miss(Miss(None))));
+        let mut out = vec![0; 4096];
+        let req = Request { destination: out.as_mut_ptr().cast(), ..req };
+        execute(&req, Some(&Destination::Title)).unwrap();
+        assert_eq!(out, active.as_slice());
+
+        // Both a disk promotion and a decode started before the sweep can
+        // arrive late. Neither may refill a shard or the worker spare pool.
+        Miss(Some((key, MIB))).remember_stored(&active);
+        let _ = Miss::remember(key, MIB, vec![0; 4096]);
+        keep_spares(RELEASES.load(Relaxed), std::iter::once(vec![0; 4096]));
+        assert_eq!(spare_bytes(), (0, 0));
+        assert!(shard(&key).lock().unwrap().data.is_empty());
+        report(false);
+        assert!(matches!(lookup(&req), Lookup::Miss(Miss(Some(_)))));
+        execute(&req, Some(&Destination::Title)).unwrap();
+        assert!(matches!(lookup(&req), Lookup::Hit(hit) if hit.as_slice() == active.as_slice()));
     }
 
     #[test]

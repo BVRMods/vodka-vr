@@ -591,6 +591,7 @@ struct Scheduling {
     barrier_prio: bool,
     land_protect: bool,
     topology_v2: bool,
+    zlib_reclaim: bool,
 }
 
 fn storage_opt_in(value: Option<&str>) -> bool {
@@ -602,11 +603,20 @@ fn storage_default_on(value: Option<&str>) -> bool {
 }
 
 impl Scheduling {
+    fn ram_pressure_handler(&self) -> Option<fn(bool)> {
+        self.zlib_reclaim.then_some(|low| {
+            if let Some(scheduler) = SCHEDULER.get() {
+                scheduler.ram_pressure(low);
+            }
+        })
+    }
+
     fn from_env(get: impl Fn(&str) -> Option<String>) -> Self {
         Self {
             barrier_prio: storage_default_on(get("LARP_DSTORAGE_BARRIER_PRIO").as_deref()),
             land_protect: storage_default_on(get("LARP_DSTORAGE_LAND_PROTECT").as_deref()),
             topology_v2: storage_opt_in(get("LARP_DSTORAGE_TOPOLOGY_V2").as_deref()),
+            zlib_reclaim: storage_opt_in(get("LARP_DSTORAGE_ZLIB_RECLAIM").as_deref()),
         }
     }
 }
@@ -617,6 +627,8 @@ fn scheduling() -> &'static Scheduling {
 }
 
 struct Lanes {
+    /// Set and consumed under the same lock as the worker sleep predicate.
+    reclaim_zlib: bool,
     barrier_prio: bool,
     barrier_overrides: u8,
     lanes: HashMap<u64, Lane>,
@@ -797,16 +809,18 @@ fn spawn_workers(
     (started != 0).then_some((started.min(primary), started.saturating_sub(primary)))
 }
 
+static SCHEDULER: OnceLock<Scheduler> = OnceLock::new();
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
-    static SCHEDULER: OnceLock<Scheduler> = OnceLock::new();
     static STARTED: OnceLock<Option<&'static Scheduler>> = OnceLock::new();
     *STARTED.get_or_init(|| {
         let ram_gib = total_ram_gib();
         let policy = scheduling();
         let scheduler = SCHEDULER.get_or_init(|| Scheduler {
             lanes: Mutex::new(Lanes {
+                reclaim_zlib: false,
                 barrier_prio: policy.barrier_prio,
                 barrier_overrides: 0,
                 lanes: HashMap::new(),
@@ -873,6 +887,9 @@ fn scheduler() -> Option<&'static Scheduler> {
         );
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
+        if let Some(report) = policy.ram_pressure_handler() {
+            larp_gpu::on_ram_pressure(report);
+        }
         Some(scheduler)
     })
 }
@@ -880,6 +897,21 @@ fn scheduler() -> Option<&'static Scheduler> {
 impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // Never wait on the present thread. A busy scheduler gets another
+    // sample next second. Queue just one sweep per low-memory interval.
+    fn ram_pressure(&self, low: bool) {
+        if low == inflate_cache::under_pressure() {
+            return;
+        }
+        if !low {
+            inflate_cache::set_pressure(false);
+        } else if let Ok(mut lanes) = self.lanes.try_lock() {
+            inflate_cache::set_pressure(true);
+            lanes.reclaim_zlib = true;
+            self.work.notify_one();
+        }
     }
 
     fn set_staging(&self, size: u64) {
@@ -1039,6 +1071,15 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
     let _ = set_worker_priority(base, burst);
     let mut lanes = scheduler.lock();
     loop {
+        if lanes.reclaim_zlib {
+            lanes.reclaim_zlib = false;
+            drop(lanes);
+            if inflate_cache::under_pressure() {
+                inflate_cache::release_decoded();
+            }
+            lanes = scheduler.lock();
+            continue;
+        }
         let mut job = match lanes.start_for(burst, guard, &scheduler.work) {
             Some(job) => job,
             None => {
@@ -1054,6 +1095,9 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
                     }
                     // Avoid spinning when the OS rejects demotion; retry on the
                     // next wake/job while keeping `current` accurate.
+                    if lanes.reclaim_zlib {
+                        continue;
+                    }
                     if let Some(next) = lanes.start_for(burst, guard, &scheduler.work) {
                         next
                     } else {
@@ -2562,6 +2606,7 @@ mod queue_tests {
 
     fn test_lanes(staging: u64) -> Lanes {
         Lanes {
+            reclaim_zlib: false,
             barrier_prio: false,
             barrier_overrides: 0,
             lanes: HashMap::new(),
