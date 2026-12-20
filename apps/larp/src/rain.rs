@@ -419,10 +419,15 @@ impl Types {
         let Some(base) = rainy_base_for(kind, tag) else {
             return Some((rain, None));
         };
-        let ours = old
-            .iter()
-            .flatten()
-            .find(|p| p.index == index && p.kind == kind && p.replacement == current);
+        // The game can restore just the preset mid-blend. Keep the original
+        // atmosphere while our rainy one is still in the record.
+        let ours = old.iter().flatten().find(|p| {
+            p.index == index
+                && p.kind == kind
+                && (p.replacement == current
+                    || (p.original == current
+                        && self.atmosphere(index) == Some(p.replacement_atmosphere)))
+        });
         let original = ours.map_or(current, |p| p.original);
         let original_rain = if original == current {
             rain
@@ -1211,6 +1216,29 @@ mod tests {
         assert_eq!(world.intensity(), 0.5);
         state.update(Some(types), None, &world.fx);
         assert_eq!(atmosphere_of(types, 17), OWN_ATMOS);
+    }
+
+    #[test]
+    fn wet_blend_keeps_the_rainy_atmosphere_when_the_game_restores_only_the_preset() {
+        let world = World::new();
+        let types = world.init();
+        let dry = world.dry.as_ptr() as usize;
+        set_word(types, 17, TYPE_ATMOSPHERE, OWN_ATMOS);
+        let mut state = State::default();
+        state.update(Some(types), Some(WET), &world.fx);
+        assert_eq!(types.preset(17), types.preset(8));
+        assert_eq!(atmosphere_of(types, 17), 0);
+
+        types.slot(17).unwrap().store(dry, Ordering::Relaxed);
+        state.update(Some(types), Some(WET), &world.fx);
+        assert_eq!(types.preset(17), types.preset(8));
+        assert_eq!(atmosphere_of(types, 17), 0);
+        assert_eq!(world.intensity(), 0.75);
+
+        state.update(Some(types), Some(DRY), &world.fx);
+        assert_eq!(types.preset(17), Some(dry));
+        assert_eq!(atmosphere_of(types, 17), OWN_ATMOS);
+        assert_eq!(world.intensity(), -1.0);
     }
 
     #[test]

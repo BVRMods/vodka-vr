@@ -937,7 +937,7 @@ mod tests {
             "Ada",
             "RTX 40",
             "RTX 4000",
-            "GeForce RTX 40Ã©",
+            "GeForce RTX 40é",
             "GeForce RTX 4090fake",
             "RTX A4000 Ada",
             "RTX 5000 AdaFake",
