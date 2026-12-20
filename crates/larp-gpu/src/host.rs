@@ -16275,6 +16275,12 @@ impl Host {
         crate::cardzones::behind(crate::queues::COMPUTE, crate::cardzones::WAIT_FETCH);
     }
 
+    /// The device removal sentinel (u64::MAX) is not a completed flight.
+    pub(crate) fn completed_fence(&self, queue: usize) -> u64 {
+        // SAFETY: the host owns both queue fences for its lifetime.
+        unsafe { self.fences[queue].GetCompletedValue() }
+    }
+
     /// A queue's submission with [`late`]: the host lists `lists`, taken
     /// from the title's, go to the card in `order` on host queue `queue`
     /// (`crate::queues`), behind the flights whose fence values `after`
