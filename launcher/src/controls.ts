@@ -167,6 +167,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'noLetterbox',
+    label: 'Remove letterboxing',
+    description: '',
+    control: 'toggle',
+  },
+  {
     key: 'allowTearing',
     label: 'Allow tearing',
     description: 'Lower input lag. Turn off if the screen tears.',
@@ -480,6 +486,7 @@ export const graphicsTabFields: string[] = [
   'hdr_paper_white',
   'resolution',
   'ultrawide',
+  'noLetterbox',
   'allowTearing',
   'vsync',
   'frame_rate',

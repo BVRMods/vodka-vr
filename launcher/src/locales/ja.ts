@@ -155,6 +155,8 @@ export default {
   "AI-enhanced lighting for RTX GPUs. Uses a lot of performance and VRAM.": "RTX 向けの試験的な AI ライティング強化。FPS が大幅に下がり、VRAM を多く消費します。",
   "Lower values raise the frame rate, with softer lighting detail.": "値を下げると FPS が上がり、AI による照明が柔らかくなります。",
   "Alt+Enter switches between them in game.": "Alt+Enter でウィンドウとボーダーレスを切り替えます。",
+  "Remove letterboxing": "黒帯を除去",
+  "Removes the black bars at the top and bottom of cutscenes and the idle camera.": "カットシーンと放置時カメラの上下の黒帯を除去します。",
   "Fills 21:9 and wider displays instead of adding black bars.": "21:9以上の画面を黒帯なしで表示します。",
   "Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.": "ティアリングを防ぎますが、入力遅延が増えることがあります。",
   "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.": "「自動」は上限 60 FPS。旧型 CPU では 40 + 2 倍フレーム生成をお試しください。120 は CPU 負荷が増えます。",

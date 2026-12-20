@@ -154,6 +154,8 @@ export default {
   "AI-enhanced lighting for RTX GPUs. Uses a lot of performance and VRAM.": "إضاءة تجريبية بالذكاء الاصطناعي لبطاقات RTX. تستهلك الكثير من VRAM وتخفض معدل الإطارات بشدة.",
   "Lower values raise the frame rate, with softer lighting detail.": "القيم الأقل ترفع معدل الإطارات وتنعّم إضاءة الذكاء الاصطناعي.",
   "Alt+Enter switches between them in game.": "اضغط Alt+Enter للتبديل بين وضع النافذة والوضع بلا حدود.",
+  "Remove letterboxing": "إزالة الأشرطة السينمائية",
+  "Removes the black bars at the top and bottom of cutscenes and the idle camera.": "يزيل الأشرطة السوداء أعلى وأسفل المشاهد السينمائية وكاميرا الخمول.",
   "Fills 21:9 and wider displays instead of adding black bars.": "يملأ الشاشات بنسبة ‎21:9‎ أو أعرض دون أشرطة سوداء.",
   "Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.": "يمنع تمزق الصورة، لكنه قد يؤخّر الاستجابة للأوامر.",
   "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.": "يحدّ «تلقائي» السرعة إلى 60 FPS. للمعالجات القديمة جرّب 40 مع توليد الإطارات 2x. يزيد 120 حمل المعالج.",

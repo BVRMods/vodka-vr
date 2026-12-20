@@ -154,6 +154,8 @@ export default {
   "AI-enhanced lighting for RTX GPUs. Uses a lot of performance and VRAM.": "Illuminazione sperimentale con IA per RTX. Consuma molta VRAM e riduce sensibilmente gli FPS.",
   "Lower values raise the frame rate, with softer lighting detail.": "Valori inferiori aumentano gli FPS e ammorbidiscono l’illuminazione IA.",
   "Alt+Enter switches between them in game.": "Premi Alt+Enter per passare dalla modalità in finestra a quella senza bordi e viceversa.",
+  "Remove letterboxing": "Rimuovi bande nere",
+  "Removes the black bars at the top and bottom of cutscenes and the idle camera.": "Rimuove le bande nere in alto e in basso nelle scene d’intermezzo e nella telecamera di inattività.",
   "Fills 21:9 and wider displays instead of adding black bars.": "Riempie schermi da 21:9 in su senza bande nere.",
   "Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.": "Evita il tearing dello schermo, ma può aumentare il ritardo dei comandi.",
   "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.": "Auto limita a 60 FPS. Su CPU meno recenti prova 40 + generazione fotogrammi 2x. 120 impegna di più la CPU.",

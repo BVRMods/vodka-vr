@@ -154,6 +154,8 @@ export default {
   "AI-enhanced lighting for RTX GPUs. Uses a lot of performance and VRAM.": "RTX için deneysel yapay zekâ aydınlatması. FPS’yi ciddi ölçüde düşürür, çok VRAM kullanır.",
   "Lower values raise the frame rate, with softer lighting detail.": "Düşük değerler FPS’yi artırır ve yapay zekâ aydınlatmasını yumuşatır.",
   "Alt+Enter switches between them in game.": "Pencereli ve kenarlıksız mod arasında geçiş yapmak için Alt+Enter'a basın.",
+  "Remove letterboxing": "Siyah şeritleri kaldır",
+  "Removes the black bars at the top and bottom of cutscenes and the idle camera.": "Ara sahnelerde ve boşta kalma kamerasında üstteki ve alttaki siyah şeritleri kaldırır.",
   "Fills 21:9 and wider displays instead of adding black bars.": "21:9 ve daha geniş ekranları siyah şeritsiz doldurur.",
   "Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.": "Ekran yırtılmasını önler ancak giriş gecikmesini artırabilir.",
   "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.": "Otomatik sınır 60 FPS’dir. Eski işlemcilerde 40 + 2x kare oluşturmayı deneyin. 120 işlemci yükünü artırır.",

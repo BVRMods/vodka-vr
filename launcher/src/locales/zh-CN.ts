@@ -154,6 +154,8 @@ export default {
   "AI-enhanced lighting for RTX GPUs. Uses a lot of performance and VRAM.": "适用于 RTX 的实验性 AI 光照增强。会大幅降低 FPS，并占用大量显存（VRAM）。",
   "Lower values raise the frame rate, with softer lighting detail.": "调低可提升 FPS，让 AI 光照更柔和。",
   "Alt+Enter switches between them in game.": "按 Alt+Enter 在窗口和无边框模式之间切换。",
+  "Remove letterboxing": "移除电影黑边",
+  "Removes the black bars at the top and bottom of cutscenes and the idle camera.": "移除过场动画和闲置镜头画面上下的黑边。",
   "Fills 21:9 and wider displays instead of adding black bars.": "填满 21:9 及更宽的屏幕，不留黑边。",
   "Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.": "可防止画面撕裂，但可能增加输入延迟。",
   "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.": "自动模式上限为 60 FPS。旧款 CPU 可尝试 40 + 2 倍帧生成。120 会增加 CPU 负载。",

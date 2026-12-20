@@ -154,6 +154,8 @@ export default {
   "AI-enhanced lighting for RTX GPUs. Uses a lot of performance and VRAM.": "Eksperymentalne oświetlenie SI dla RTX. Mocno obniża FPS i zużywa dużo VRAM.",
   "Lower values raise the frame rate, with softer lighting detail.": "Niższe wartości zwiększają FPS i zmiękczają oświetlenie SI.",
   "Alt+Enter switches between them in game.": "Naciśnij Alt+Enter, by przełączyć się między oknem a trybem bez ramek.",
+  "Remove letterboxing": "Usuń czarne pasy",
+  "Removes the black bars at the top and bottom of cutscenes and the idle camera.": "Usuwa czarne pasy u góry i u dołu w przerywnikach filmowych i w kamerze bezczynności.",
   "Fills 21:9 and wider displays instead of adding black bars.": "Wypełnia ekrany 21:9 i szersze bez czarnych pasów.",
   "Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.": "Zapobiega rozrywaniu obrazu, ale może zwiększyć opóźnienie sterowania.",
   "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.": "Auto ogranicza do 60 FPS. Na starszych CPU wypróbuj 40 + generowanie klatek 2x. 120 bardziej obciąża CPU.",

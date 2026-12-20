@@ -102,6 +102,8 @@ pub struct LaunchOptions {
     pub game_language: String,
     pub ultrawide: bool,
     pub disable_native_mods: bool,
+    /// `LARP_NO_LETTERBOX`: the cinematic bars of cutscenes and the idle camera removed.
+    pub no_letterbox: bool,
     pub allow_tearing: bool,
     pub vsync: bool,
     pub async_compute: bool,
@@ -182,6 +184,7 @@ impl Default for LaunchOptions {
             game_language: "auto".into(),
             ultrawide: false,
             disable_native_mods: false,
+            no_letterbox: false,
             allow_tearing: true,
             vsync: false,
             async_compute: true,

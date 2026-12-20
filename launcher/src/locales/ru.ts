@@ -154,6 +154,8 @@ export default {
   "AI-enhanced lighting for RTX GPUs. Uses a lot of performance and VRAM.": "Экспериментальное освещение с ИИ для RTX. Сильно снижает FPS и требует много VRAM.",
   "Lower values raise the frame rate, with softer lighting detail.": "Меньшие значения повышают FPS и смягчают освещение с ИИ.",
   "Alt+Enter switches between them in game.": "Нажмите Alt+Enter для переключения между оконным режимом и режимом без рамки.",
+  "Remove letterboxing": "Убрать чёрные полосы",
+  "Removes the black bars at the top and bottom of cutscenes and the idle camera.": "Убирает чёрные полосы сверху и снизу в кат-сценах и при камере бездействия.",
   "Fills 21:9 and wider displays instead of adding black bars.": "Заполняет экраны 21:9 и шире без чёрных полос.",
   "Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.": "Устраняет разрывы изображения, но может увеличить задержку ввода.",
   "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.": "«Авто» ограничивает частоту до 60 FPS. На старых процессорах попробуйте 40 + генерацию кадров 2x. 120 сильнее нагружает процессор.",

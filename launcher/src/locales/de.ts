@@ -154,6 +154,8 @@ export default {
   "AI-enhanced lighting for RTX GPUs. Uses a lot of performance and VRAM.": "Experimentelle KI-Beleuchtung für RTX. Kostet viele FPS und viel VRAM.",
   "Lower values raise the frame rate, with softer lighting detail.": "Niedrigere Werte erhöhen die FPS und machen die KI-Beleuchtung weicher.",
   "Alt+Enter switches between them in game.": "Mit Alt+Enter wechselst du zwischen Fenstermodus und randlosem Fenster.",
+  "Remove letterboxing": "Kinobalken entfernen",
+  "Removes the black bars at the top and bottom of cutscenes and the idle camera.": "Entfernt die schwarzen Balken oben und unten in Zwischensequenzen und bei der Leerlaufkamera.",
   "Fills 21:9 and wider displays instead of adding black bars.": "Füllt Bildschirme ab 21:9 ohne schwarze Balken.",
   "Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.": "Verhindert Bildrisse, kann aber die Eingabe verzögern.",
   "A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.": "Auto begrenzt auf 60 FPS. Bei älteren CPUs 40 + 2x Frame Generation probieren. 120 belastet die CPU stärker.",

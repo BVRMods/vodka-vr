@@ -2941,6 +2941,57 @@ pub fn aim_vignette(blake3_hex: &str, base: usize) {
     }
 }
 
+const LETTERBOX_SITE: usize = 0x191_4942;
+/// The bytes before, at and after the letterbox height instruction on game build 1.0.2.1.
+const LETTERBOX_GUARDS: [(usize, &[u8]); 3] = [
+    (0x191_4932, &[0xC5, 0xFB, 0x10, 0x15, 0x92, 0xCD, 0xFA, 0x07]),
+    (LETTERBOX_SITE, &[0xC5, 0xE8, 0x59, 0xC0]),
+    (0x191_4946, &[0xC5, 0xF8, 0x13, 0x05, 0x8A, 0xCD, 0xFA, 0x07]),
+];
+
+/// The first guard whose bytes differ: its rva, the bytes found and the bytes expected.
+fn letterbox_mismatch<'a>(read: impl Fn(usize, usize) -> &'a [u8]) -> Option<(usize, &'a [u8], &'static [u8])> {
+    LETTERBOX_GUARDS.iter().find_map(|&(rva, bytes)| {
+        let found = read(rva, bytes.len());
+        (found != bytes).then_some((rva, found, bytes))
+    })
+}
+
+fn letterbox_supported(hash: &str, image_size: usize) -> bool {
+    larp_game::identify(hash).is_some()
+        && LETTERBOX_GUARDS.iter().all(|(rva, bytes)| rva + bytes.len() <= image_size)
+}
+
+/// Removes cinematic bars at startup only. The instruction that makes the letterbox height,
+/// `vmulps xmm0, xmm2, xmm0` (`c5 e8 59 c0`) at title+0x1914942, becomes
+/// `vxorps xmm0, xmm2, xmm2` (`c5 e8 57 c2`), so the height is 0. The bytes before and after it
+/// are compared first, so another build (or another mod's patch there) is left alone. Call before
+/// the title runs.
+///
+/// Found by DriveLab (codefloe.com/eswrg1243124srg/DriveLab, MIT,
+/// `src/helpers/test_letterbox_code.py`), for game build 1.0.2.1.
+pub fn letterbox(hash: &str, base: usize, image_size: usize) {
+    if !std::env::var("LARP_NO_LETTERBOX").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    if !letterbox_supported(hash, image_size) {
+        tracing::warn!("hook: letterbox height left unchanged for an unrecognized or truncated image");
+        return;
+    }
+    // SAFETY: reads of the image's code, mapped at `base`, before the title runs.
+    let read = |rva: usize, len: usize| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) };
+    if let Some((rva, found, bytes)) = letterbox_mismatch(read) {
+        tracing::warn!("hook: letterbox height not patched: title+{rva:#x} is {found:02x?}, expected {bytes:02x?} (another build?)");
+        return;
+    }
+    // SAFETY: the bytes around and at the site compared above, no title code runs yet; the
+    // write keeps the instruction's length (4 bytes, the last two changed).
+    match unsafe { larp_loader::patch(base + LETTERBOX_SITE + 2, &[0x59, 0xC0], &[0x57, 0xC2]) } {
+        Ok(()) => tracing::info!("hook: letterbox height made 0 at title+{LETTERBOX_SITE:#x} (vmulps -> vxorps; found by DriveLab)"),
+        Err(e) => tracing::warn!("hook: letterbox height not patched: {e}"),
+    }
+}
+
 /// The title's camera selector as it was, the accessor of the object that
 /// holds the view mode, and the mode's offset in it
 /// (`larp_game::hooks::FirstPerson`).
@@ -3718,5 +3769,59 @@ mod backbuffer_budget_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod letterbox_tests {
+    use super::{letterbox_mismatch, LETTERBOX_GUARDS, LETTERBOX_SITE};
+
+    /// A stand-in image covering the guarded range, filled with the expected bytes.
+    fn image() -> (usize, Vec<u8>) {
+        let start = LETTERBOX_GUARDS.iter().map(|g| g.0).min().unwrap();
+        let end = LETTERBOX_GUARDS.iter().map(|(rva, b)| rva + b.len()).max().unwrap();
+        let mut code = vec![0xCC; end - start];
+        for (rva, bytes) in LETTERBOX_GUARDS {
+            code[rva - start..rva - start + bytes.len()].copy_from_slice(bytes);
+        }
+        (start, code)
+    }
+
+    #[test]
+    fn unknown_and_truncated_images_are_rejected_before_reading_code() {
+        let hash = larp_game::KNOWN_BUILDS[0].blake3;
+        let (start, code) = image();
+        let end = start + code.len();
+        assert!(super::letterbox_supported(hash, end));
+        assert!(!super::letterbox_supported(hash, end - 1));
+        assert!(!super::letterbox_supported(&hash[..63], end));
+    }
+
+    #[test]
+    fn the_shipping_bytes_match() {
+        let (start, code) = image();
+        assert!(letterbox_mismatch(|rva, len| &code[rva - start..rva - start + len]).is_none());
+    }
+
+    #[test]
+    fn any_changed_guard_byte_leaves_the_title_alone() {
+        let (start, clean) = image();
+        for (rva, bytes) in LETTERBOX_GUARDS {
+            for i in 0..bytes.len() {
+                let mut code = clean.clone();
+                code[rva - start + i] ^= 0xFF;
+                let found = letterbox_mismatch(|r, len| &code[r - start..r - start + len]);
+                assert_eq!(found.map(|f| f.0), Some(rva), "title+{:#x} changed", rva + i);
+            }
+        }
+    }
+
+    #[test]
+    fn an_already_patched_site_is_not_patched_twice() {
+        let (start, mut code) = image();
+        let at = LETTERBOX_SITE - start;
+        code[at + 2..at + 4].copy_from_slice(&[0x57, 0xC2]);
+        let found = letterbox_mismatch(|r, len| &code[r - start..r - start + len]);
+        assert_eq!(found.map(|f| f.0), Some(LETTERBOX_SITE));
     }
 }

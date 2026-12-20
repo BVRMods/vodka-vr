@@ -919,6 +919,7 @@ fn every_key_prepare_command_sets_is_managed() {
     launch.dlss_int8 = "m-int8".into();
     launch.ultimate_edition = true;
     launch.allow_tearing = false;
+    launch.no_letterbox = true;
     launch.ds_input = PlayStationInput::Native;
     launch.ds_triggers = false;
     launch.ds_haptics = false;
@@ -938,6 +939,7 @@ fn every_key_prepare_command_sets_is_managed() {
     for key in [
         "LARP_RESOLUTION",
         "LARP_NO_TEARING",
+        "LARP_NO_LETTERBOX",
         "LARP_MIP_BIAS",
         "LARP_KEPT_MIPS_MB",
         "LARP_DSTORAGE_CACHE_GB",
