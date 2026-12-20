@@ -890,6 +890,14 @@ const seriesSNative = new Set(['1280x720', '1280x800', '1664x936', '1680x1050', 
 type Display = Pick<Hardware, 'displayWidth' | 'displayHeight'>
 
 export const resolutionChoices = [
+  '5120x2160', '5120x1440', '3840x2400', '3840x2160', '3840x1600', '3840x1080',
+  '3440x1440', '2880x1920', '2880x1800', '2560x1600', '2560x1440', '2560x1080',
+  '2160x1440', '1920x1200', '1920x1080', '1680x1050', '1664x936', '1600x1200',
+  '1600x900', '1440x1080', '1440x900', '1280x960', '1280x800', '1280x720',
+]
+
+// Keep new presets manual-only, matching AUTO_SIZES in hardware.rs.
+const autoSizes = [
   '3840x2400', '3840x2160', '3440x1440', '2560x1600', '2560x1440', '1920x1200',
   '1920x1080', '1680x1050', '1664x936', '1280x800', '1280x720',
 ]
@@ -904,7 +912,7 @@ export function outputSize(profile: string, resolution: string, display?: Displa
   if (ultrawide && width >= 640 && width <= 7680 && height >= 360 && height <= 4320) return `${width}x${height}`
   const cap = x ? 3840 * 2400 : 2560 * 1440
   let largest: string | undefined
-  for (const size of resolutionChoices) {
+  for (const size of autoSizes) {
     const [w, h] = size.split('x').map(Number)
     if (w > width || h > height || w * h > cap) continue
     if (w * height === h * width) return size

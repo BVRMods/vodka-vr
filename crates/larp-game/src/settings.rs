@@ -276,6 +276,51 @@ pub fn title_lists(width: u32, height: u32) -> bool {
     TITLE_SIZES.contains(&(width, height))
 }
 
+/// Display families used to group output presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Aspect {
+    R16_9,
+    R16_10,
+    R21_9,
+    R32_9,
+    R3_2,
+    R4_3,
+}
+
+impl Aspect {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::R16_9 => "16:9",
+            Self::R16_10 => "16:10",
+            Self::R21_9 => "21:9",
+            Self::R32_9 => "32:9",
+            Self::R3_2 => "3:2",
+            Self::R4_3 => "4:3",
+        }
+    }
+}
+
+/// Match within a factor of 1.03 in either direction. The bands do not
+/// overlap, including the common 64:27 through 12:5 ultrawide formats.
+pub fn aspect_group(w: u32, h: u32) -> Option<Aspect> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    [
+        (Aspect::R16_9, 16, 9),
+        (Aspect::R16_10, 16, 10),
+        (Aspect::R21_9, 21, 9),
+        (Aspect::R32_9, 32, 9),
+        (Aspect::R3_2, 3, 2),
+        (Aspect::R4_3, 4, 3),
+    ]
+    .into_iter()
+    .find_map(|(group, x, y)| {
+        let (a, b) = (u64::from(w) * y, u64::from(h) * x);
+        (a.max(b) * 100 <= a.min(b) * 103).then_some(group)
+    })
+}
+
 /// The largest the title's UI plane (its second set of back buffers) gets
 /// for a `width` x `height` output, for the back-buffer budget: 3840x2160
 /// for the sizes it lists; for any other, the size `larp-ultrawide` lays
@@ -530,21 +575,34 @@ pub const SETTINGS: &[Setting] = &[
         // becomes a listed one there, while the frame resets take the
         // setting as it is). rdev_init makes the window and the back
         // buffers at the config's size, once; nothing makes the back
-        // buffers again for a changed size. For unlisted sizes (16:10
-        // and 3440x1440), `apps/larp` starts `larp-ultrawide`'s any-resolution
+        // buffers again for a changed size. For unlisted sizes,
+        // `apps/larp` starts `larp-ultrawide`'s any-resolution
         // patches for them, which put the size in the list and give the
         // camera, the UI and the render pools its aspect.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
+            c("5120x2160", size(5120, 2160)),
+            c("5120x1440", size(5120, 1440)),
             c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
+            c("3840x1600", size(3840, 1600)),
+            c("3840x1080", size(3840, 1080)),
             c("3440x1440", size(3440, 1440)),
+            c("2880x1920", size(2880, 1920)),
+            c("2880x1800", size(2880, 1800)),
             c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
+            c("2560x1080", size(2560, 1080)),
+            c("2160x1440", size(2160, 1440)),
             c("1920x1200", size(1920, 1200)),
             c("1920x1080", size(1920, 1080)),
             c("1680x1050", size(1680, 1050)),
             c("1664x936", size(1664, 936)),
+            c("1600x1200", size(1600, 1200)),
+            c("1600x900", size(1600, 900)),
+            c("1440x1080", size(1440, 1080)),
+            c("1440x900", size(1440, 900)),
+            c("1280x960", size(1280, 960)),
             c("1280x800", size(1280, 800)),
             c("1280x720", size(1280, 720)),
         ],
@@ -1281,9 +1339,30 @@ mod tests {
     }
 
     #[test]
+    fn aspect_groups_include_common_display_variants() {
+        for (w, h, label) in [
+            (1366, 768, "16:9"),
+            (2880, 1800, "16:10"),
+            (2560, 1080, "21:9"),
+            (3440, 1440, "21:9"),
+            (3840, 1600, "21:9"),
+            (5120, 2160, "21:9"),
+            (5120, 1440, "32:9"),
+            (2160, 1440, "3:2"),
+            (1440, 1080, "4:3"),
+        ] {
+            assert_eq!(aspect_group(w, h).map(Aspect::as_str), Some(label));
+        }
+        for (w, h) in [(0, 0), (100, 0), (1920, 1920), (1920, 1080 * 2)] {
+            assert_eq!(aspect_group(w, h), None);
+        }
+    }
+
+    #[test]
     fn resolution_offers_listed_and_patched_sizes_in_descending_order() {
         let def = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
         let sizes: Vec<(u32, u32)> = def.choices.iter().map(|c| size_of(c.value)).collect();
+        assert_eq!(sizes.len(), 24);
         assert!(sizes.windows(2).all(|pair| pair[0] > pair[1]));
         for (w, h) in TITLE_SIZES {
             assert!(sizes.contains(&(w, h)), "{w}x{h}");
@@ -1295,7 +1374,7 @@ mod tests {
             assert_eq!(output_choice(&c.text.to_uppercase()), Some((w, h)));
             // Only offer unlisted sizes covered by the hosted patches.
             if !title_lists(w, h) {
-                assert!(w * 10 == h * 16 || (w, h) == (3440, 1440), "{w}x{h}");
+                assert!(aspect_group(w, h).is_some(), "{w}x{h}");
                 assert!((640..=7680).contains(&w) && (360..=4320).contains(&h));
             }
         }

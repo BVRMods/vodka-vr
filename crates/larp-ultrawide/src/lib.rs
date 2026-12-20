@@ -102,6 +102,11 @@ pub fn settle() -> bool {
     patches::GATE.settle()
 }
 
+/// Whether the host can cover an explicit output with default patch options.
+pub fn host_covers_size(res: (u32, u32)) -> bool {
+    patches::host_covers(&options::Options { res: Some(res), ..Default::default() })
+}
+
 /// The size the UI is laid out at for a `res` output with the default
 /// `hud_scale`, including the pause map adjustment, which the Series S
 /// UI plane's target is sized to:

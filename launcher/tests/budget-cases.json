@@ -1,5 +1,21 @@
 [
   {
+    "name": "Series X explicit 5120x2160",
+    "gpu": "GeForce RTX 4090", "arch": "ada", "gb": 24,
+    "launch": {"console":"series-x","resolution":"5120x2160"},
+    "settings": {},
+    "estimate": 8622, "budget": 22976, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "Series X explicit 5120x1440",
+    "gpu": "GeForce RTX 4090", "arch": "ada", "gb": 24,
+    "launch": {"console":"series-x","resolution":"5120x1440"},
+    "settings": {},
+    "estimate": 7996, "budget": 22976, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
     "name": "8 GiB keeps a saved 3x request at one neural pass",
     "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
     "launch": {"resolution":"1920x1080"}, "settings": {"neural_rendering":"on","neural_rendering_passes":"3x"},
