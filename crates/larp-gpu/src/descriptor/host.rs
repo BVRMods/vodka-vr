@@ -830,29 +830,7 @@ impl HostHeap {
             // title's hold a plain sampler.
             let size = count.max(SAMPLERS);
             match make(size) {
-                Ok(heap) => {
-                    // SAFETY: a live heap; slots inside it.
-                    unsafe {
-                        let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-                        let step = host.device.GetDescriptorHandleIncrementSize(kind) as usize;
-                        let plain = D3D12_SAMPLER_DESC {
-                            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
-                            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-                            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-                            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-                            MaxLOD: f32::MAX,
-                            MaxAnisotropy: 1,
-                            ..Default::default()
-                        };
-                        for i in count..size {
-                            host.device.CreateSampler(
-                                &plain,
-                                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i as usize * step },
-                            );
-                        }
-                    }
-                    (heap, count, size)
-                }
+                Ok(heap) => (heap, count, size),
                 Err(e) => {
                     tracing::warn!(error = %e, count, sampler, "host descriptor heap: not made");
                     return None;
@@ -1006,10 +984,17 @@ impl HostHeap {
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
-        // used-resource entry names) read a wild address. Every slot starts
-        // null instead.
+        // used-resource entry names) read a wild address. Initialize every
+        // view slot and only the title slots of a sampler heap, preserving
+        // the linear fallbacks in count..size.
         let started = std::time::Instant::now();
-        if let Err(e) = h.fill_null(kind, size) {
+        let initialized = initialize_slots(
+            sampler, count, size,
+            // SAFETY: a live sampler heap, indices in count..size.
+            |i, desc| unsafe { host.device.CreateSampler(desc, h.cpu(i)) },
+            |total| h.fill_null(kind, total),
+        );
+        if let Err(e) = initialized {
             tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
@@ -1027,14 +1012,17 @@ impl HostHeap {
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
     /// doubled by copies to a block, the block copied over the heap.
     fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
-        const BLOCK: u32 = 1 << 16;
+        let block_size = null_fill_block_size(total);
+        if block_size == 0 {
+            return Ok(());
+        }
         let Some(host) = host() else { return Ok(()) };
         // SAFETY: plain heap creation and copies inside live heaps.
         unsafe {
             let block: ID3D12DescriptorHeap =
                 host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
-                    NumDescriptors: BLOCK,
+                    NumDescriptors: block_size,
                     ..Default::default()
                 })?;
             let start = block.GetCPUDescriptorHandleForHeapStart();
@@ -1047,20 +1035,16 @@ impl HostHeap {
                 null_view(start);
             }
             let mut filled = 1;
-            while filled < BLOCK {
-                let n = filled.min(BLOCK - filled);
+            while filled < block_size {
+                let n = filled.min(block_size - filled);
                 host.device.CopyDescriptorsSimple(n, at(filled), start, kind);
                 filled += n;
             }
-            let mut done = 0;
-            while done < total {
-                let n = BLOCK.min(total - done);
-                host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
-                if let Some(shadow) = &self.shadow {
-                    host.device.CopyDescriptorsSimple(n, shadow.at(done), start, kind);
-                }
-                done += n;
-            }
+            copy_null_blocks(
+                total, block_size, self.shadow.as_ref(),
+                |i, n| host.device.CopyDescriptorsSimple(n, self.cpu(i), start, kind),
+                |shadow, i, n| host.device.CopyDescriptorsSimple(n, shadow.at(i), start, kind),
+            );
         }
         Ok(())
     }
@@ -1072,10 +1056,70 @@ impl HostHeap {
     }
 }
 
+fn initialize_slots(
+    sampler: bool,
+    count: u32,
+    size: u32,
+    mut write_sampler: impl FnMut(u32, &D3D12_SAMPLER_DESC),
+    fill_null: impl FnOnce(u32) -> windows::core::Result<()>,
+) -> windows::core::Result<()> {
+    if sampler {
+        let desc = fallback_sampler();
+        for i in count..size {
+            write_sampler(i, &desc);
+        }
+        fill_null(count)
+    } else {
+        fill_null(size)
+    }
+}
+
+fn copy_null_blocks<S>(
+    total: u32,
+    block_size: u32,
+    shadow: Option<&S>,
+    mut copy_visible: impl FnMut(u32, u32),
+    mut copy_shadow: impl FnMut(&S, u32, u32),
+) {
+    debug_assert!(block_size > 0);
+    let mut done = 0;
+    while done < total {
+        let n = block_size.min(total - done);
+        copy_visible(done, n);
+        if let Some(shadow) = shadow {
+            copy_shadow(shadow, done, n);
+        }
+        done += n;
+    }
+}
+
+fn null_fill_block_size(total: u32) -> u32 {
+    total.min(1 << 16)
+}
+
+/// Linear clamp for computed indices past the title's sampler slots.
+fn fallback_sampler() -> D3D12_SAMPLER_DESC {
+    D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MaxLOD: f32::MAX,
+        MaxAnisotropy: 1,
+        ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+        ..Default::default()
+    }
+}
+
 /// A plain point sampler at `at`.
 fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
-    let desc = D3D12_SAMPLER_DESC {
+    // SAFETY: a slot of a sampler heap of ours.
+    unsafe { host.device.CreateSampler(&point_sampler(), at) };
+}
+
+fn point_sampler() -> D3D12_SAMPLER_DESC {
+    D3D12_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
         AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
         AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -1083,9 +1127,7 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         MaxAnisotropy: 1,
         ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
         ..Default::default()
-    };
-    // SAFETY: a slot of a sampler heap of ours.
-    unsafe { host.device.CreateSampler(&desc, at) };
+    }
 }
 
 /// Diagnostics: what recording a draw's table entries costs, per frame
@@ -6236,6 +6278,59 @@ mod tests {
                 assert_eq!(reset_slot(key, key, true, expired, over), expected);
             }
         }
+    }
+
+    #[test]
+    fn sampler_initialization_preserves_linear_clamp_after_the_last_title_slot() {
+        use std::cell::Cell;
+        for count in [0, 1, 127, 128, SAMPLERS - 1, SAMPLERS] {
+            let slots = vec![Cell::new(None); SAMPLERS as usize];
+            initialize_slots(
+                true, count, SAMPLERS,
+                |i, desc| slots[i as usize].set(Some(*desc)),
+                |total| {
+                    assert_eq!(null_fill_block_size(total), count);
+                    for slot in &slots[..total as usize] {
+                        slot.set(Some(point_sampler()));
+                    }
+                    Ok(())
+                },
+            ).unwrap();
+            for (i, slot) in slots.iter().enumerate() {
+                let desc = slot.get().unwrap();
+                if i < count as usize {
+                    assert_eq!(desc.Filter, D3D12_FILTER_MIN_MAG_MIP_POINT);
+                } else {
+                    assert_eq!(desc.Filter, D3D12_FILTER_MIN_MAG_MIP_LINEAR);
+                    assert_eq!((desc.MinLOD, desc.MaxLOD), (0.0, f32::MAX));
+                }
+                for mode in [desc.AddressU, desc.AddressV, desc.AddressW] {
+                    assert_eq!(mode, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
+                }
+                assert_eq!(desc.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
+                assert_eq!(desc.MaxAnisotropy, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn view_initialization_copies_the_last_partial_block_to_both_heaps() {
+        let mut visible = Vec::new();
+        let mut shadow = Vec::new();
+        initialize_slots(
+            false, 1024, 131_073,
+            |_, _| panic!("sampler in view heap"),
+            |total| {
+                copy_null_blocks(
+                    total, null_fill_block_size(total), Some(&()),
+                    |i, n| visible.push((i, n)),
+                    |_, i, n| shadow.push((i, n)),
+                );
+                Ok(())
+            },
+        ).unwrap();
+        assert_eq!(visible, [(0, 65536), (65536, 65536), (131072, 1)]);
+        assert_eq!(shadow, visible);
     }
 
     #[test]
