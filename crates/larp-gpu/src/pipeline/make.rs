@@ -1446,6 +1446,10 @@ fn tell_episode() {
     );
 }
 
+fn cache_needs_watchdog(warming: bool, probing: bool) -> bool {
+    warming || probing
+}
+
 /// Starts, once, the thread that feeds the title's watchdog twice a second
 /// while pipelines are queued or being made ([`WAITING`]) or a title thread
 /// waits for one, or all the time ([`feeds_always`]) (its heartbeat changes,
@@ -1474,7 +1478,7 @@ fn feeder() {
                     && (WAITING.load(Ordering::Relaxed) != 0
                         || IN_WAIT.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
-                        || WARMING_CACHE.load(Ordering::Relaxed)
+                        || cache_needs_watchdog(WARMING_CACHE.load(Ordering::Relaxed), drivercache::is_probing())
                         || feeds_always())
                 {
                     // SAFETY: the heartbeat of this build of the title
@@ -4251,6 +4255,14 @@ fn say_drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watchdog_covers_both_the_scan_and_a_live_driver_probe() {
+        assert!(!cache_needs_watchdog(false, false));
+        assert!(cache_needs_watchdog(true, false));
+        assert!(cache_needs_watchdog(false, true));
+        assert!(cache_needs_watchdog(true, true));
+    }
 
     impl Queue {
         /// [`Queue::pause_for_memory`] with no trim in between.
