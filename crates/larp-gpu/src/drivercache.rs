@@ -420,7 +420,29 @@ struct TrimState {
 
 static STATE: Mutex<TrimState> = Mutex::new(TrimState { done: Vec::new(), allow_inline: false });
 
+#[derive(Debug, PartialEq, Eq)]
+enum WarmAction {
+    Skip,
+    Probe,
+    Trim,
+}
+
 impl TrimState {
+    fn begin_warm(&mut self, mode: WarmMode, views: &[CacheView], has_headroom: impl FnOnce() -> bool) -> WarmAction {
+        // Only a new probe needs RAM for the driver's CRC walk. Off still
+        // permits trimming existing views, but never enables inline compiles.
+        self.allow_inline = false;
+        match mode {
+            WarmMode::On => WarmAction::Probe,
+            _ if !needs_probe(views) => {
+                self.allow_inline = mode == WarmMode::Auto;
+                WarmAction::Trim
+            }
+            WarmMode::Auto if has_headroom() => WarmAction::Probe,
+            _ => WarmAction::Skip,
+        }
+    }
+
     fn publish_warm(&self) -> bool {
         let mapped = self.allow_inline && !is_probing() && !needs_probe(&self.done);
         WARM_MAPPED.store(mapped, Ordering::Release);
@@ -566,9 +588,10 @@ pub(crate) fn warm_at_startup() {
     let mode = WarmMode::parse(std::env::var("LARP_DRIVER_CACHE_WARM").ok().as_deref());
     if mode == WarmMode::Off {
         tracing::info!(status = "disabled", "driver shader cache: startup warm-map disabled");
-        return;
     }
-    if mode == WarmMode::Auto {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views = find();
+    let action = state.begin_warm(mode, &views, || {
         let cache = cache_dir().and_then(|dir| cache_bytes(&dir));
         let available = crate::host::available_physical_ram();
         if !fits_in_ram(available, cache) {
@@ -578,12 +601,14 @@ pub(crate) fn warm_at_startup() {
                 margin_mb = RAM_MARGIN >> 20,
                 "driver shader cache: insufficient or unknown RAM headroom, keeping compiles on workers"
             );
-            return;
+            return false;
         }
+        true
+    });
+    if action == WarmAction::Skip {
+        return;
     }
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut views = find();
-    let forced = mode == WarmMode::On || needs_probe(&views);
+    let forced = action == WarmAction::Probe;
     let status = if forced {
         let guard = ProbeGuard::begin(&PROBING);
         drop(state);
@@ -593,7 +618,6 @@ pub(crate) fn warm_at_startup() {
         state.allow_inline = result.is_ok();
         result.err().unwrap_or("compiled")
     } else {
-        state.allow_inline = true;
         "already mapped"
     };
     let done = &mut state.done;
@@ -667,7 +691,10 @@ fn run(schedule: Schedule, mut adaptive: bool) {
         let pass = Pass::begin(bulk_building());
         let take_out = |view: &CacheView| take_out(view, || pass.follow(bulk_building()));
         let t0 = Instant::now();
-        let Some(mut state) = lock_for_trim() else { return false };
+        let Some(mut state) = lock_for_trim() else {
+            tracing::debug!(look, "driver shader cache: skipping trim while startup probe is active");
+            return false;
+        };
         let retrim = take_retrim(look) | take_critical(&CRITICAL, look, ram_low);
         let done = &mut state.done;
         let views = find();
@@ -1106,6 +1133,22 @@ mod tests {
         for value in [None, Some("auto"), Some(""), Some("2"), Some("invalid")] {
             assert_eq!(WarmMode::parse(value), WarmMode::Auto);
         }
+    }
+
+    #[test]
+    fn auto_trims_mapped_cache_and_allows_inline_without_checking_ram() {
+        let mut state = TrimState { done: Vec::new(), allow_inline: false };
+        let views = [cache_view(1 << 30)];
+        let no_check = || panic!("unexpected RAM check");
+        assert_eq!(state.begin_warm(WarmMode::Auto, &views, no_check), WarmAction::Trim);
+        assert!(state.allow_inline);
+        assert_eq!(state.begin_warm(WarmMode::Off, &views, no_check), WarmAction::Trim);
+        assert!(!state.allow_inline);
+        assert_eq!(state.begin_warm(WarmMode::Off, &[], no_check), WarmAction::Skip);
+        assert_eq!(state.begin_warm(WarmMode::On, &views, no_check), WarmAction::Probe);
+        assert_eq!(state.begin_warm(WarmMode::Auto, &[], || false), WarmAction::Skip);
+        assert!(!state.allow_inline);
+        assert_eq!(state.begin_warm(WarmMode::Auto, &[], || true), WarmAction::Probe);
     }
 
     #[test]
