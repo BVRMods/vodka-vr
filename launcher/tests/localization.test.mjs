@@ -29,6 +29,20 @@ const read = file => readFileSync(new URL(file, import.meta.url), 'utf8')
 const languages = LAUNCHER_LANGUAGES.map(([code]) => code).filter(code => !['en', 'auto'].includes(code))
 globalThis.document = { documentElement: {} }
 
+test('Benchmark failures keep the exit status and log name in every language', async () => {
+  const disturbed = 'Benchmark was disturbed by background load or window focus loss.'
+  const guidance = '. Open the run folder to inspect runner-errors.log.'
+  for (const lang of languages) {
+    await setLanguage(lang, null)
+    assert.notEqual(backendText(disturbed), disturbed, lang)
+    const error = backendText('VIrage failed (exit code: 1)' + guidance)
+    assert.ok(error.includes('exit code: 1') && error.includes('runner-errors.log'), lang)
+    assert.doesNotMatch(error, /VIrage failed|Open the run folder/, lang)
+    assert.doesNotMatch(backendText('VIrage produced no report' + guidance), /produced no report|Open the run folder/, lang)
+  }
+  await setLanguage('en', null)
+})
+
 test('native shader warnings keep the affected paths and point to the localized controls', async () => {
   const missing = 'Incomplete bundled shader pack (16 missing) in F:/old (backup)/shader-replace. This is the shader-replace folder next to the selected vodka.exe: restore it from the matching VODKA release, or select the vodka.exe of the new release in Settings → Launcher → Folders → VODKA core. Missing files: test.dxil'
   const foreign = 'Warning: found 2 foreign file(s) in shader-replace. Foreign shader packs can cause missing pipelines or a black 3D world. Open System → Health → Remove foreign shaders to clean it.'

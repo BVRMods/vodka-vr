@@ -2,7 +2,9 @@
 //! `vodka.exe` (and in `LARP_MODS_DIR`, when set) is loaded before the title
 //! starts. Ported from LarpCity's `apps/larp/src/mods.rs` (the `mods\`
 //! loader; its MFG Unlocker, `winmm.dll` and host-name parts are not part of
-//! this port). `LARP_NO_MODS=1` turns it off.
+//! this port). `LARP_NO_MODS=1` turns it off, and `LARP_MODS_DIR_ONLY=1`
+//! restricts loading to `LARP_MODS_DIR` alone (skipping `mods\` beside the
+//! executable).
 //!
 //! `LARP_ULTRAWIDE=1` (the launcher's Ultrawide toggle) starts the built-in
 //! VI-Ultrawide by outcome (github.com/outcome/VI-Ultrawide, crate
@@ -118,14 +120,25 @@ fn load_folders(folders: Vec<Vec<PathBuf>>, mut load: impl FnMut(&Path) -> Resul
     }
 }
 
-/// The folders mods are read from, in order: `LARP_MODS_DIR` when set, then
-/// `mods` beside the executable.
 fn mod_dirs() -> Vec<PathBuf> {
+    mod_dirs_from(
+        std::env::var_os("LARP_MODS_DIR").map(PathBuf::from),
+        std::env::var("LARP_MODS_DIR_ONLY").is_ok_and(|v| v.trim() == "1"),
+        std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("mods"))),
+    )
+}
+
+/// Search the configured folder first. Exclusive mode needs a nonempty
+/// override, otherwise keep loading mods beside the executable.
+fn mod_dirs_from(env_dir: Option<PathBuf>, only: bool, exe_mods: Option<PathBuf>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(dir) = std::env::var_os("LARP_MODS_DIR").filter(|v| !v.is_empty()) {
-        dirs.push(PathBuf::from(dir));
+    if let Some(dir) = env_dir.filter(|dir| !dir.as_os_str().is_empty()) {
+        dirs.push(dir);
+        if only {
+            return dirs;
+        }
     }
-    if let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("mods"))) {
+    if let Some(dir) = exe_mods {
         if !dirs.contains(&dir) {
             dirs.push(dir);
         }
@@ -239,8 +252,28 @@ pub fn load_mods() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ModEvent, load_folders};
+    use super::{ModEvent, load_folders, mod_dirs_from};
     use std::path::PathBuf;
+
+    #[test]
+    fn configured_mods_precede_executable_mods_without_duplicates() {
+        let dirs = |dir: &str| mod_dirs_from(Some(dir.into()), false, Some("mods".into()));
+        assert_eq!(dirs("custom"), [PathBuf::from("custom"), PathBuf::from("mods")]);
+        assert_eq!(dirs("mods"), [PathBuf::from("mods")]);
+    }
+
+    #[test]
+    fn exclusive_mods_skip_executable_mods() {
+        assert_eq!(mod_dirs_from(Some("custom".into()), true, Some("mods".into())), [PathBuf::from("custom")]);
+    }
+
+    #[test]
+    fn exclusive_mods_need_a_nonempty_override() {
+        for dir in [None, Some(PathBuf::new())] {
+            assert_eq!(mod_dirs_from(dir, true, Some("mods".into())), [PathBuf::from("mods")]);
+        }
+        assert!(mod_dirs_from(None, true, None).is_empty());
+    }
 
     fn run(folders: Vec<Vec<&str>>, fail: &[&str]) -> Vec<ModEvent> {
         let folders = folders.into_iter().map(|f| f.into_iter().map(PathBuf::from).collect()).collect();

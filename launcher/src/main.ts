@@ -529,6 +529,8 @@ function handleProcessStatus(payload: DiagnosticStatus): void {
     if (state.process.kind === 'shaders') beginPreparation()
   }
   const autoPlay = wasActive && !state.process.active && state.process.kind === 'shaders' && finishPreparation()
+  // After finishPreparation, so the page sees whether shaders are now ready.
+  if (state.tab === 'Benchmark' && wasActive !== state.process.active) renderPane()
   if (!state.process.active) {
     state.stopping = false
     // Run an automatic runtime install that waited for the game to exit.

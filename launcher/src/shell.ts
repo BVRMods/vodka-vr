@@ -11,6 +11,7 @@ import { setLanguage, t } from './i18n'
 import { updateCrashCard } from './pages/crash-card'
 import { refreshBindings } from './pages/keybinds'
 import { logsPage, renderLogActions, runLogAction } from './pages/logs'
+import { benchmarkPage } from './pages/benchmark'
 import { modsPage, refreshMods, runModAction } from './pages/mods'
 import { launchNotices, playHeading, playPage, updateFactsBar, updateQuickGraphics, updateShaderDrawer } from './pages/play'
 import { refreshSaveSources, runSaveAction, savesPage } from './pages/saves'
@@ -70,6 +71,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 const pages: Record<Tab, { label: string; icon: string; page: Page }> = {
   Play: { label: 'Play', icon: icons.play, page: playPage },
   Settings: { label: 'Settings', icon: icons.settings, page: settingsPage },
+  Benchmark: { label: 'Benchmark', icon: icons.benchmark, page: benchmarkPage },
   Saves: { label: 'Saves', icon: icons.folder, page: savesPage },
   Mods: { label: 'Mods', icon: icons.mods, page: modsPage },
   System: { label: 'System', icon: icons.setup, page: systemPage },
@@ -151,6 +153,8 @@ function getTopbarSubtitle(): string {
         ? t('For troubleshooting and testing. The defaults are best for most players.') : ''
     case 'Mods':
       return t('Changes apply the next time you play.')
+    case 'Benchmark':
+      return t('Measure frame rates with VIrage and compare runs.')
     case 'Saves':
       return t('VODKA backs up your saves before every import or update.')
     case 'Logs':
@@ -245,7 +249,7 @@ function updateChrome(): void {
     const kind = btn.dataset.process as ProcessKind
     const valid = pathsReady(kind, state.pathStates) && (kind === 'profile' || !requiredSetupFailure())
     const installing = !!state.runtimeAuto?.active
-    btn.disabled = state.editingProfile || !!state.process?.active || state.runtimeBusy ||
+    btn.disabled = state.editingProfile || !!state.process?.active || state.benchmarkActive || state.runtimeBusy ||
       (kind === 'play' ? state.starting && (!installing || !!state.runtimeAuto?.canceling) : state.starting || installing) ||
       !!state.setupBusy || state.updateInstalling || !valid
     if (kind === 'shaders') {
@@ -404,11 +408,15 @@ function applyTokenColorChange(tokenKey: string, hexValue: string, fromCoreAccen
 
 const primary: Tab[] = ['Settings', 'Saves', 'Mods', 'System']
 const subTabs: Partial<Record<Tab, string[]>> = {
-  System: ['Health', 'Runtimes', 'Logs'],
+  get System() {
+    return state.boot?.platform.actions.includes('benchmark')
+      ? ['Health', 'Runtimes', 'Benchmark', 'Logs']
+      : ['Health', 'Runtimes', 'Logs']
+  },
 }
 
 function primaryTab(): Tab {
-  return state.tab === 'Logs' ? 'System' : state.tab === 'Play' ? 'Settings' : state.tab
+  return state.tab === 'Logs' || state.tab === 'Benchmark' ? 'System' : state.tab === 'Play' ? 'Settings' : state.tab
 }
 
 function sectionTabs(): string {
@@ -603,6 +611,7 @@ function normalizeTab(value: string): Tab {
     case 'Setup':
     case 'Runtimes': return 'System'
     case 'Console': return 'Logs'
+    case 'Benchmark': return subTabs.System?.includes(value) ? value : 'System'
     case 'Play':
     case 'Settings':
     case 'Saves':
@@ -616,7 +625,9 @@ function normalizeTab(value: string): Tab {
 function selectTab(destination: string, focus = false): void {
   const next = destination === 'Play' && !state.firstRunPending ? 'Settings' : normalizeTab(destination)
   const sub = destination === 'Runtimes' ? 'Runtimes' : destination === 'Setup' ? 'Health'
-    : next === state.tab ? state.subTab : next === 'Logs' ? 'Logs' : subTabs[next]?.[0] ?? ''
+    : next === 'Logs' || next === 'Benchmark' ? next
+    : destination === 'Benchmark' ? 'Health'
+    : next === state.tab ? state.subTab : subTabs[next]?.[0] ?? ''
   if (state.tab !== next || sub !== state.subTab) {
     state.subTab = sub
     state.tab = next
