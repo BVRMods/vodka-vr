@@ -486,6 +486,52 @@ pub(crate) fn export(config: Config, path: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    // On Linux, loading fills paths the player left empty and records them as
+    // automatic. Compare what would be stored, as `Config::save` does.
+    fn stored(config: Config) -> Config {
+        #[cfg(target_os = "linux")]
+        return crate::platform::for_storage(&config);
+        #[cfg(not(target_os = "linux"))]
+        config
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn explicit_cache_override_survives_automatic_path_population() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let mut initial = Config::default();
+        initial.paths.cache_dir.clear();
+        initial.save(base).unwrap();
+
+        let mut loaded = Config::load(base).unwrap();
+        assert_eq!(
+            loaded.linux.automatic.get("cacheDir"),
+            Some(&loaded.paths.cache_dir)
+        );
+        assert!(
+            stored(loaded.clone())
+                .paths
+                .cache_dir
+                .as_os_str()
+                .is_empty()
+        );
+
+        let chosen = base.canonicalize().unwrap().join("custom cache");
+        std::fs::create_dir(&chosen).unwrap();
+        assert_ne!(loaded.paths.cache_dir, chosen);
+        loaded.paths.cache_dir = chosen.clone();
+        loaded.save(base).unwrap();
+
+        assert_eq!(
+            Config::read_saved(base).unwrap().unwrap().paths.cache_dir,
+            chosen
+        );
+        let reloaded = Config::load(base).unwrap();
+        assert_eq!(reloaded.paths.cache_dir, chosen);
+        assert!(!reloaded.linux.automatic.contains_key("cacheDir"));
+    }
+
     #[test]
     fn switches_and_saves_profiles_without_touching_unmanaged_settings() {
         let root = tempfile::tempdir().unwrap();
@@ -587,7 +633,7 @@ mod tests {
         assert!(values.is_empty());
         assert_eq!(config.profiles["Profile 2"].settings["frame_rate"], "40");
         assert!(!config.profiles.contains_key("Default"));
-        assert_eq!(Config::load(base).unwrap(), config);
+        assert_eq!(stored(Config::load(base).unwrap()), config);
         let (config, values) = edit(base, config, Action::Select("Profile 2".into())).unwrap();
         assert_eq!(values["frame_rate"], "40");
 
@@ -741,7 +787,7 @@ mod tests {
         assert!(loaded.launch.vsync);
         assert_eq!(values["frame_rate"], "60");
         assert!(loaded.profiles.contains_key("Quality"));
-        assert_eq!(Config::load(base).unwrap(), loaded);
+        assert_eq!(stored(Config::load(base).unwrap()), loaded);
 
         let renamed = base.join("Performance.json");
         export(loaded.clone(), &renamed).unwrap();
@@ -755,7 +801,7 @@ mod tests {
         )
         .unwrap();
         assert!(edit(base, loaded.clone(), Action::Import(invalid)).is_err());
-        assert_eq!(Config::load(base).unwrap(), loaded);
+        assert_eq!(stored(Config::load(base).unwrap()), loaded);
         assert_eq!(
             settings::load(&loaded.paths.data_dir).unwrap()["frame_rate"],
             "60"
@@ -863,7 +909,7 @@ mod tests {
         let (config, _) = edit(base, config, Action::Create("Fast".into())).unwrap();
         assert!(edit(base, config.clone(), Action::Rename("éCO".into())).is_err());
         assert!(edit(base, config.clone(), Action::Select("Missing".into())).is_err());
-        assert_eq!(Config::load(base).unwrap(), config);
+        assert_eq!(stored(Config::load(base).unwrap()), config);
         assert!(export(config, &base.join("launcher-config.json")).is_err());
     }
 
@@ -948,7 +994,7 @@ mod tests {
                 "profiles":{"Old":{"launch":{"cardBudget":511,"streamBudget":16,"keptMipsMb":1},"settings":{}}}}"#,
         ).unwrap();
         let loaded = Config::load(base).unwrap();
-        assert_eq!(Config::read_saved(base).unwrap().unwrap(), loaded);
+        assert_eq!(Config::read_saved(base).unwrap().unwrap(), stored(loaded.clone()));
         let (old, _) = edit(base, loaded, Action::Select("Old".into())).unwrap();
         assert_eq!(old.launch.card_budget, None);
         assert_eq!(old.launch.stream_budget, None);

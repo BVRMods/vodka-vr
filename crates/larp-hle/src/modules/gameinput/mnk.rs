@@ -271,7 +271,9 @@ impl Wheel {
                 return Some(key);
             }
             self.now = None;
-            self.free_at = until + WHEEL_GAP_MS;
+            // A late poll sees the release itself: the next notch waits for
+            // a later poll, or it would merge into this press.
+            self.free_at = (until + WHEEL_GAP_MS).max(ms + 1);
         }
         if ms >= self.free_at
             && let Some(key) = self.queue.pop_front()
@@ -962,6 +964,10 @@ fn key(name: &str) -> Option<u8> {
         return Some(name.as_bytes()[0]);
     }
     if let Some(hex) = name.strip_prefix("0X") {
+        // `from_str_radix` takes a leading sign, so `0x+41` would read as 0x41.
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         return u8::from_str_radix(hex, 16).ok().filter(|v| *v > 0 && *v < 255);
     }
     Some(match name.as_str() {
@@ -3667,6 +3673,17 @@ mod tests {
         w.scroll(WHEEL_DELTA);
         w.scroll(WHEEL_DELTA);
         assert_eq!(presses(&mut w), [WHEEL_UP, WHEEL_UP]);
+    }
+
+    #[test]
+    fn hex_key_code_takes_digits_only() {
+        assert_eq!(key("0x41"), Some(0x41));
+        assert_eq!(key(" 0XfE "), Some(0xFE));
+        // `from_str_radix` accepts a leading sign: `0x+41` must not be key A.
+        assert_eq!(key("0x+41"), None);
+        assert_eq!(key("0x+1"), None);
+        assert_eq!(key("0x"), None);
+        assert!(parse_bindings("Handbrake = 0x+20\n", false).is_err());
     }
 
     #[test]
@@ -6412,5 +6429,32 @@ mod tests {
             wm::DestroyWindow(parent_hwnd);
             MENU_CHILD.set(std::ptr::null_mut());
         }
+    }
+
+    #[test]
+    fn a_late_poll_keeps_two_wheel_notches_apart() {
+        let mut w = Wheel::default();
+        w.scroll(2 * WHEEL_DELTA);
+        assert_eq!(w.poll(0), Some(WHEEL_UP));
+        // The poll thread stalls past both the press and its gap.
+        let late = WHEEL_PULSE_MS + WHEEL_GAP_MS;
+        assert_eq!(w.poll(late), None);
+        assert_eq!(w.poll(late + 1), Some(WHEEL_UP));
+        assert_eq!(w.poll(late + 1 + WHEEL_PULSE_MS), None);
+    }
+
+    #[test]
+    fn a_repeated_late_poll_still_shows_release_before_the_next_notch() {
+        let mut w = Wheel::default();
+        w.scroll(2 * WHEEL_DELTA);
+        assert_eq!(w.poll(0), Some(WHEEL_UP));
+        let late = WHEEL_PULSE_MS + WHEEL_GAP_MS;
+        // Two reads at the same late stamp both see the release.
+        assert_eq!(w.poll(late), None);
+        assert_eq!(w.poll(late), None);
+        // One millisecond on, exactly one queued notch appears.
+        assert_eq!(w.poll(late + 1), Some(WHEEL_UP));
+        assert_eq!(w.poll(late + 1 + WHEEL_PULSE_MS), None);
+        assert_eq!(w.poll(late + 1 + WHEEL_PULSE_MS + WHEEL_GAP_MS + 1), None);
     }
 }

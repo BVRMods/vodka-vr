@@ -174,6 +174,12 @@ pub(super) fn classify(
     }
 }
 
+/// The card for an exit code alone, for other modules' tests.
+#[cfg(test)]
+pub(crate) fn for_exit(code: u32) -> Crash {
+    classify(Some(code as i32), &Diagnostics::default(), "", None, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,9 +278,9 @@ mod tests {
             None,
         );
         let mut history = crate::diagnostics::History::default();
-        history.record(&[], Some(&crash));
-        history.record(&[], None);
-        let value = serde_json::to_value(history.last_crash()).unwrap();
+        history.record(0, &[], Some(&crash));
+        history.record(0, &[], None);
+        let value = serde_json::to_value(history.last_crash().map(|(_, c)| c)).unwrap();
         assert_eq!(value["exitCode"], ACCESS);
         assert_eq!(value["faultingModule"], "other.dll");
         assert_eq!(value["confidence"], "unknown");
