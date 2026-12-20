@@ -421,6 +421,14 @@ pub fn generated_each() -> u32 {
     GENERATED_EACH.load(Relaxed)
 }
 
+// GENERATED_EACH is the configured count, published before creation can
+// fail. Publish headroom only after FSR generation or Streamline enable.
+static RESERVED_EACH: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn reserved_generated_each() -> u32 {
+    RESERVED_EACH.load(Relaxed)
+}
+
 /// The generator that generates now.
 pub fn running() -> Option<Generator> {
     Generator::BOTH.into_iter().find(|g| g.index() as u32 + 1 == RUNNING.load(Relaxed))
@@ -1791,6 +1799,9 @@ pub(crate) type Over<'a> = (&'a crate::resource::HostTexture, DXGI_FORMAT);
 /// off: what failed would fail again.
 fn give_up(generator: Generator, why: std::fmt::Arguments) {
     if GAVE_UP[generator.index()].set(why.to_string()).is_ok() {
+        if running() == Some(generator) {
+            RESERVED_EACH.store(0, Relaxed);
+        }
         let after = if ASKED_GENERATOR.load(Relaxed) == 0 {
             "the other generator takes over where it can"
         } else {
@@ -1900,6 +1911,7 @@ fn switch(
             // Show the last frame's own picture before the caller presents this one.
             p.catch_up(host);
         }
+        RESERVED_EACH.store(0, Relaxed);
         GENERATED_EACH.store(0, Relaxed);
         RUNNING.store(0, Relaxed);
         OBSERVED.clear();
@@ -2080,6 +2092,7 @@ pub(crate) fn present(
         flags: crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format),
     };
     if p.refused == Some(wanted) {
+        RESERVED_EACH.store(0, Relaxed);
         return aside(p, failed);
     }
     let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
@@ -2184,6 +2197,7 @@ pub(crate) fn present(
         return aside(p, failed);
     }
     if feature.is_none() || failure.is_some() {
+        RESERVED_EACH.store(0, Relaxed);
         failed.fetch_add(1, Relaxed);
         if let Some(why) = failure {
             static SAID: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
@@ -2201,6 +2215,7 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         return p.real_only(host, "generation failed");
     }
+    RESERVED_EACH.store(each, Relaxed);
     p.failures = 0;
     p.anew = false;
     p.earlier = Some(view);
@@ -2273,6 +2288,7 @@ fn note_streamline(active: u32, continuous: bool, state: Option<(u32, u32, u32)>
 /// Streamline shows no generated frames from here: off, paused, failed,
 /// set anew or resized.
 fn forget_streamline() {
+    RESERVED_EACH.store(0, Relaxed);
     SL_PRESENTS.store(0, Relaxed);
     OBSERVED.clear();
 }
@@ -2529,16 +2545,8 @@ fn streamline_frame(
                     // After the first warp explicitly write a zero field on
                     // still frames. Never recycle the preceding rotation.
                     if path == Some(crate::framewarp::WarpPath::RotationField) && (target.is_some() || field.is_some()) {
-                        // Keep the old identity alive across replacement so its
-                        // address cannot be recycled by the new allocation.
-                        let old = field.as_ref().map(|f| f.texture.clone());
                         match crate::framewarp::field::Field::ensure(&mut field, &host.device, window) {
                             Ok(()) => {
-                                crate::framewarp::tag_new(old.as_ref(), field.as_ref().map(|f| &f.texture), |texture| {
-                                    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                                    crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, texture);
-                                });
-                                drop(old);
                                 field_recorded = field.as_ref().is_some_and(|f| {
                                     f.record(list, &view, &target.unwrap_or(view), constants.mvec_scale)
                                 });
@@ -2655,6 +2663,7 @@ fn streamline_frame(
         };
         active
     };
+    RESERVED_EACH.store(active_count, Relaxed);
     SL_WAS_ON.store(true, Relaxed);
     if active_count != count {
         SL_EACH.store(active_count, Relaxed);
@@ -3338,6 +3347,8 @@ mod tests {
         let generate = || note_streamline(3, true, Some((0, 4, 3)));
         // 4x is asked for throughout, as it is during a pause.
         GENERATED_EACH.store(3, Relaxed);
+        super::RESERVED_EACH.store(3, Relaxed);
+        assert_eq!(super::reserved_generated_each(), 3);
         assert_eq!(running(), None, "asked for is not generating");
         generate();
         assert_eq!(running(), Some((Backend::Dlss, 4)));
@@ -3356,6 +3367,7 @@ mod tests {
         }
         generate();
         forget_streamline();
+        assert_eq!(super::reserved_generated_each(), 0);
         assert_eq!(running(), None, "paused for a frame without inputs");
         for backend in Backend::ALL {
             OBSERVED.shown(backend, 2);

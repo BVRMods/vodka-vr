@@ -183,6 +183,16 @@ pub(crate) fn on() -> bool {
     asked() > 0
 }
 
+// A request survives a failed swap-chain creation. Only the owner
+// published by activate can reserve space, at the SDK-clamped count.
+fn reserved_frames(state: Startup, requested: u32, offered: u32) -> u32 {
+    if state == Startup::Active { requested.min(offered).saturating_sub(1) } else { 0 }
+}
+
+pub(crate) fn reserved_generated_each() -> u32 {
+    reserved_frames(startup(), asked(), most())
+}
+
 /// Intel's swap chain presents in this run (made at the swap chain's creation). Read without [`RUNNING`]'s lock: the
 /// presenting thread holds it through XeLL's wait ([`sleep`]), and other threads ask this each frame.
 pub(crate) fn presents() -> bool {
@@ -822,6 +832,24 @@ mod tests {
             assert!(claim_sleep(&mut slept, id));
             assert!(!claim_sleep(&mut slept, id));
         }
+    }
+
+    #[test]
+    fn failed_swap_chain_releases_headroom_even_with_a_saved_request() {
+        let state = AtomicU8::new(Startup::Pending as u8);
+        let most = AtomicU32::new(4);
+        let shown = AtomicU32::new(3);
+        let mut owner = None;
+        assert_eq!(reserved_frames(Startup::Pending, 4, 4), 0);
+        let chain = activate::<(), ()>(4, &state, &most, &shown, &mut owner, || Err("refused".into()));
+        assert!(chain.is_none() && owner.is_none());
+        let phase = phase(true, state.load(Acquire));
+        assert_eq!(phase, Startup::PlainFallback);
+        assert_eq!(reserved_frames(phase, 4, most.load(Relaxed)), 0);
+        assert_eq!(reserved_frames(phase, 4, 4), 0);
+        assert_eq!(reserved_frames(Startup::Disabled, 4, 4), 0);
+        assert_eq!(reserved_frames(Startup::Active, 4, 2), 1);
+        assert_eq!(reserved_frames(Startup::Active, 3, 4), 2);
     }
 
     #[test]
