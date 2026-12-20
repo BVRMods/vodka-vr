@@ -245,6 +245,13 @@ impl Wheel {
         if delta != 0 && self.rest != 0 && (delta < 0) != (self.rest < 0) {
             self.rest = 0;
         }
+        // Reversing also drops the presses of the direction just left.
+        if delta != 0 {
+            let dir = if delta > 0 { WHEEL_UP } else { WHEEL_DOWN };
+            if self.queue.front().is_some_and(|&queued| queued != dir) {
+                self.queue.clear();
+            }
+        }
         self.rest = self.rest.saturating_add(delta);
         let key = if self.rest > 0 { WHEEL_UP } else { WHEEL_DOWN };
         let n = (self.rest / WHEEL_DELTA).unsigned_abs() as usize;
@@ -278,6 +285,11 @@ impl Wheel {
 fn wheel() -> MutexGuard<'static, Wheel> {
     static WHEEL: OnceLock<Mutex<Wheel>> = OnceLock::new();
     WHEEL.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn clear_wheel_inputs() {
+    *wheel() = Wheel::default();
+    crate::native_actions::clear_wheel();
 }
 
 /// A `WM_MOUSEWHEEL` delta from the window procedure: counted while mouse
@@ -2591,8 +2603,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
             super::menumouse::cancel();
         }
         *m = Mouse::default();
-        *wheel() = Wheel::default();
-        crate::native_actions::clear_wheel();
+        clear_wheel_inputs();
         forget_buttons();
         return Some(Sample { pad: PadState::default(), retain_taps: false });
     }
@@ -2607,8 +2618,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     let was_ui = UI_WAS_ON.swap(ui != UiMode::None, Relaxed);
     if ui != UiMode::None && !was_ui {
         forget_buttons();
-        *wheel() = Wheel::default();
-        crate::native_actions::clear_wheel();
+        clear_wheel_inputs();
     } else if ui == UiMode::None && was_ui {
         SWALLOWED.store(held_buttons, Relaxed);
         forget_buttons();
@@ -3278,7 +3288,7 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
         super::menumouse::cancel();
         LATCHED.lose_focus();
         crate::mouselook::clear_motion();
-        crate::native_actions::clear_wheel();
+        clear_wheel_inputs();
     }
     if message == wm::WM_MOUSEACTIVATE && menu_open() {
         pointer::cancel();
@@ -3425,6 +3435,34 @@ mod tests {
                 assert_eq!(buttons.poll_pad(0, TAP_KEEP_US + 3), 0);
             }
         }
+    }
+
+    /// Every key `poll` starts pressing, in order, over a monotonic clock.
+    fn presses(w: &mut Wheel) -> Vec<u8> {
+        let mut keys = Vec::new();
+        let mut held = None;
+        for ms in (0..1000).step_by(10) {
+            let next = w.poll(ms);
+            if let Some(key) = next.filter(|&key| held != Some(key)) {
+                keys.push(key);
+            }
+            held = next;
+        }
+        keys
+    }
+
+    #[test]
+    fn reversing_drops_queued_presses_from_the_previous_direction() {
+        let mut w = Wheel::default();
+        w.scroll(3 * WHEEL_DELTA);
+        w.scroll(-WHEEL_DELTA);
+        let keys = presses(&mut w);
+        assert_eq!(keys, [WHEEL_DOWN]);
+
+        let mut w = Wheel::default();
+        w.scroll(WHEEL_DELTA);
+        w.scroll(WHEEL_DELTA);
+        assert_eq!(presses(&mut w), [WHEEL_UP, WHEEL_UP]);
     }
 
     #[test]
