@@ -8149,6 +8149,35 @@ mod scratch_pool_tests {
     }
 }
 
+/// A standalone compare runs on the submission's queue, unlike the sync
+/// and fetch lists which always run on graphics. Keep its allocator with it.
+struct CardChecks {
+    direct: Vec<Prelude>,
+    compute: Vec<Prelude>,
+}
+
+impl CardChecks {
+    fn pool(&mut self, kind: D3D12_COMMAND_LIST_TYPE) -> &mut Vec<Prelude> {
+        match kind {
+            D3D12_COMMAND_LIST_TYPE_DIRECT => &mut self.direct,
+            D3D12_COMMAND_LIST_TYPE_COMPUTE => &mut self.compute,
+            _ => unreachable!("card compare on a non-rendering queue"),
+        }
+    }
+
+    fn take(&mut self, device: &ID3D12Device, queue: usize, compute_type: D3D12_COMMAND_LIST_TYPE) -> Prelude {
+        let kind = if queue == crate::queues::COMPUTE { compute_type } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
+        self.pool(kind).pop().or_else(|| Host::own_pair_for(device, kind)).unwrap_or_else(|| {
+            fail(format_args!("no host list for the compare of host copies in the card's memory"))
+        })
+    }
+
+    fn push(&mut self, pair: Prelude) {
+        // SAFETY: the completed list is still held by the pair.
+        self.pool(unsafe { pair.1.GetType() }).push(pair);
+    }
+}
+
 /// What the host keeps for copies in the card's own memory
 /// ([`crate::shadow::cards`]): three lists of ours and the compare.
 struct CardWork {
@@ -8159,7 +8188,7 @@ struct CardWork {
     sync: Vec<Prelude>,
     /// After them, in the same submission: the compare of the declared
     /// ranges with their bytes from before. As `sync`.
-    check: Vec<Prelude>,
+    check: CardChecks,
     /// After it ran: the pieces that differ come down.
     fetch: Prelude,
     root: ID3D12RootSignature,
@@ -12969,15 +12998,17 @@ impl Host {
     /// of their own, they keep their allocators.
     #[track_caller]
     fn own_pair(&self) -> Option<Prelude> {
+        Self::own_pair_for(&self.device, D3D12_COMMAND_LIST_TYPE_DIRECT)
+    }
+
+    #[track_caller]
+    fn own_pair_for(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) -> Option<Prelude> {
         crate::made::at("allocator and list", 0);
         // SAFETY: plain object creation.
         let made: windows::core::Result<Prelude> = unsafe {
             (|| {
-                let allocator: ID3D12CommandAllocator =
-                    self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                let list: ID3D12GraphicsCommandList =
-                    self.device
-                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind)?;
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None)?;
                 list.Close()?;
                 Ok((allocator, list))
             })()
@@ -14642,7 +14673,7 @@ impl Host {
             })?;
             Ok(CardWork {
                 sync: vec![list()?],
-                check: vec![list()?],
+                check: CardChecks { direct: vec![list()?], compute: Vec::new() },
                 fetch: list()?,
                 root,
                 pso,
@@ -14773,6 +14804,7 @@ impl Host {
     fn card_before(
         &self,
         submitted: &mut SubmissionGuard<'_>,
+        queue: usize,
         back: &[Declared],
         copies: Vec<CardCopy>,
         flown: bool,
@@ -15079,9 +15111,7 @@ impl Host {
         work.taken = compares.next;
         if !compares.runs.is_empty() {
             let check = new_tail_list_if_needed(tail.is_some(), || {
-                work.check.pop().or_else(|| self.own_pair()).unwrap_or_else(|| {
-                    fail(format_args!("no host list for the compare of host copies in the card's memory"))
-                })
+                work.check.take(&self.device, queue, crate::queues::compute_type())
             });
             let list = tail.map(SubmissionTail::list).or_else(|| check.as_ref().map(|(_, list)| list))
                 .expect("an existing or new tail list");
@@ -17093,7 +17123,9 @@ impl Host {
         let back = declared_writes(runs, &copies.writes);
         copies.reset();
         SUBMIT_COPIES.set(copies);
-        let card = self.card_before(&mut submitted, &back, card_copies, flown, tail.as_ref(), prelude_sends.as_mut());
+        let card = self.card_before(
+            &mut submitted, queue, &back, card_copies, flown, tail.as_ref(), prelude_sends.as_mut(),
+        );
         if let Some(tail) = tail {
             tail.close(this_submission, &mut lists);
         }
@@ -24960,6 +24992,50 @@ mod target_views_and_card_before_tests {
     use super::{
         RTV_CACHE_SLOTS, RTV_PIN_WINDOW, ViewSlotCache, dsv_desc_key, rtv_desc_key, shadow_sets_disjoint,
     };
+
+    #[test]
+    fn standalone_card_checks_reuse_lists_of_the_submitting_queue_type() {
+        use super::{CardChecks, Host};
+        use crate::queues::{COMPUTE, GRAPHICS};
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+
+        let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        let compute = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        // SAFETY: local WARP objects only. No list is ever submitted to a queue.
+        unsafe {
+            let Ok(adapter) = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) else {
+                eprintln!("no WARP adapter: skipped");
+                return;
+            };
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                eprintln!("no WARP device: skipped");
+                return;
+            }
+            let device = device.unwrap();
+            let seed = Host::own_pair_for(&device, direct).unwrap();
+            let graphics_list = seed.1.clone();
+            let mut pool = CardChecks { direct: vec![seed], compute: Vec::new() };
+            // A compute submission without a tail must bypass the seeded direct pair.
+            let pair = pool.take(&device, COMPUTE, compute);
+            assert_eq!(pair.1.GetType(), compute);
+            let compute_list = pair.1.clone();
+            pool.push(pair);
+            for (queue, compute_type, expected) in [
+                (GRAPHICS, compute, &graphics_list),
+                (COMPUTE, direct, &graphics_list),
+                (COMPUTE, compute, &compute_list),
+            ] {
+                let pair = pool.take(&device, queue, compute_type);
+                assert_eq!(&pair.1, expected);
+                pair.0.Reset().unwrap();
+                pair.1.Reset(&pair.0, None).unwrap();
+                pair.1.Close().unwrap();
+                pool.push(pair);
+            }
+        }
+    }
 
     #[test]
     fn retirement_only_invalidates_target_capable_resources() {
