@@ -2,7 +2,9 @@
 //! `vodka.exe` (and in `LARP_MODS_DIR`, when set) is loaded before the title
 //! starts. Ported from LarpCity's `apps/larp/src/mods.rs` (the `mods\`
 //! loader; its MFG Unlocker, `winmm.dll` and host-name parts are not part of
-//! this port). `LARP_NO_MODS=1` turns it off.
+//! this port). `LARP_NO_MODS=1` turns it off, and `LARP_MODS_DIR_ONLY=1`
+//! restricts loading to `LARP_MODS_DIR` alone (skipping `mods\` beside the
+//! executable).
 //!
 //! `LARP_ULTRAWIDE=1` (the launcher's Ultrawide toggle) starts the built-in
 //! VI-Ultrawide by outcome (github.com/outcome/VI-Ultrawide, crate

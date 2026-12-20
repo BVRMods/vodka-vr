@@ -439,6 +439,7 @@ function renderBenchmark(): string {
 async function start(): Promise<void> {
   if (active() || blocked()) return
   page.pending = true
+  page.stopping = false
   page.error = ''
   redraw()
   try {
