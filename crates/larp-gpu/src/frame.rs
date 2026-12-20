@@ -740,6 +740,9 @@ pub(crate) extern "system" fn wait(
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
         crate::resource::reap_evicted_held_tick();
+        if crate::resource::idle_low() {
+            crate::resource::residency_tick();
+        }
         crate::cardmem::pressure_tick(frame);
         mip_limits::frame();
         crate::stall::start();

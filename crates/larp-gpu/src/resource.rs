@@ -18,7 +18,10 @@ use crate::object::{
     guid,
 };
 
+mod idle;
 mod texture_at_cache;
+
+pub(crate) use idle::{idle_low, priority_counts, residency_tick};
 
 /// The interfaces every device child also answers for.
 pub(crate) const PAGEABLE_IIDS: [Iid; 3] = [
@@ -744,7 +747,7 @@ mod twin_tests {
     fn depth_plane_is_absent_until_first_request_and_then_shared() {
         for (format, split) in [(55, false), (40, false), (118, true), (45, true)] {
             let desc = depth(format);
-            let (texture, _) = host_texture(&desc, 0, std::ptr::null(), Some(&[]), 0, None).unwrap();
+            let (texture, _, _) = host_texture(&desc, 0, std::ptr::null(), Some(&[]), 0, None).unwrap();
             let twin = twin_texture(&desc, &texture).unwrap();
             assert_eq!(twin.has_plane(), split);
             assert!(twin.plane_if_made().is_none());
@@ -1297,6 +1300,11 @@ struct Resource {
 /// lists that name it).
 pub(crate) struct HostTexture {
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    // Only committed read-only title textures may receive a priority hint.
+    idle_ok: bool,
+    drawn: std::sync::atomic::AtomicU64,
+    noted: AtomicBool,
+    low: AtomicBool,
     /// For a title texture's host copy: the layout the title's barriers in
     /// the lists submitted so far left each subresource in, as the host
     /// has it (`crate::barriers`; applied as each list is submitted,
@@ -1905,7 +1913,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
         _ => 0,
     };
-    let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, None) else {
+    let Some((texture, casts, committed)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, None) else {
         r.host.refused.store(true, Relaxed);
         return None;
     };
@@ -1933,7 +1941,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             "depth textures: one with unordered access made"
         );
     }
-    let mut host = HostTexture::new(texture, layout);
+    let mut host = HostTexture::new(texture, layout, committed && !r.host.placed.load(Relaxed), None);
     host.filled = fills(&r.desc);
     if !casts.is_empty() {
         use crate::formatviews::{N, add};
@@ -2215,7 +2223,12 @@ fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -
 
 impl HostTexture {
     /// The host copy of a title texture, made in host layout `layout`.
-    fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
+    fn new(
+        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        layout: u32,
+        committed: bool,
+        rest: Option<u32>,
+    ) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         // SAFETY: a plain query on a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -2234,16 +2247,18 @@ impl HostTexture {
             list_wrote: std::sync::atomic::AtomicBool::new(false),
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
-            rest: None,
+            idle_ok: idle::eligible(committed, desc.Flags.0 as u32, rest),
+            drawn: std::sync::atomic::AtomicU64::new(0),
+            noted: AtomicBool::new(false),
+            low: AtomicBool::new(false),
+            rest,
         }
     }
 
     /// A texture of the layer's own that rests in legacy state `rest`
     /// ([`HostTexture::rest`]).
     pub(crate) fn own(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
-        let mut own = HostTexture::new(texture, crate::barriers::LAYOUT_COMMON);
-        own.rest = Some(rest);
-        own
+        HostTexture::new(texture, crate::barriers::LAYOUT_COMMON, false, Some(rest))
     }
 
     /// The host copy of a resource object at a loaded handle
@@ -2569,7 +2584,7 @@ fn host_texture(
     title: Option<&[u32]>,
     at: usize,
     placed_bytes: Option<&mut u64>,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>, bool)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
     if desc.dimension == BUFFER {
@@ -2625,7 +2640,7 @@ fn host_texture(
         if let Some(out) = placed_bytes {
             *out = bytes;
         }
-        return Some((texture, Box::default()));
+        return Some((texture, Box::default(), false));
     };
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
@@ -2781,12 +2796,15 @@ fn host_texture(
     match made {
         Ok(Some(t)) => {
             // (One placed in the alias pool's heap is counted with the heap.)
-            if !pooled.get() {
+            // Only CreateCommittedResource3 gives this resource its own
+            // pageable allocation. Placed and tiled resources share a heap.
+            let committed = !pooled.get();
+            if committed {
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
-            Some((t, casts.into_boxed_slice()))
+            Some((t, casts.into_boxed_slice(), committed))
         }
         made => {
             tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");
@@ -3469,7 +3487,7 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<(windows::Win32::G
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let mut bytes = 0;
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, Some(&mut bytes)).map(|(t, _)| (t, bytes))
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, Some(&mut bytes)).map(|(t, _, _)| (t, bytes))
 }
 
 /// Textures the title placed in its own memory and views without a
@@ -4108,7 +4126,7 @@ pub(crate) mod placed_unmap_tests {
         batch.take_batch(&[(address, 1)]);
     }
 
-    fn anchor(at: u64) -> Held {
+    pub(super) fn anchor(at: u64) -> Held {
         // SAFETY: DESC is a complete texture description.
         let desc = unsafe { DESC.as_ptr().cast::<ResourceDesc>().read_unaligned() };
         let mut out = std::ptr::null();
