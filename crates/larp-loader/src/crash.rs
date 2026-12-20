@@ -547,7 +547,7 @@ fn diagnostic_read(address: usize, bytes: &mut [u8]) -> bool {
     ok != 0 && copied == bytes.len()
 }
 
-fn diagnostic_bytes<const N: usize>(address: usize) -> Option<[u8; N]> {
+pub(crate) fn diagnostic_bytes<const N: usize>(address: usize) -> Option<[u8; N]> {
     let mut bytes = [0; N];
     diagnostic_read(address, &mut bytes).then_some(bytes)
 }
