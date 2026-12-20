@@ -861,4 +861,51 @@ mod tests {
         preserve_zero_title_data(&f.0, ID);
         assert_eq!(f.read("7952987A/saves/user/slot"), "progress");
     }
+
+    #[test]
+    fn recovery_remaps_zero_scid_containers_from_legacy_and_already_copied_trees() {
+        let f = Fixture::new();
+        f.write(
+            "00000000/saves/0009000000000001/00000000-0000-0000-0000-000000000000/SARC0001/v1/0",
+            "story-slot",
+        );
+        preserve_zero_title_data(&f.0, ID);
+        assert_eq!(
+            f.read(
+                "7952987A/saves/0009000000000001/00000000-0000-0000-0000-00007952987a/SARC0001/v1/0"
+            ),
+            "story-slot"
+        );
+        assert!(
+            !f.0.join("7952987A/saves/0009000000000001/00000000-0000-0000-0000-000000000000")
+                .exists()
+        );
+
+        let manual = Fixture::new();
+        manual.write(
+            "7952987A/saves/0009000000000001/00000000-0000-0000-0000-000000000000/SARC0002/v1/0",
+            "manual-copy",
+        );
+        preserve_zero_title_data(&manual.0, ID);
+        assert_eq!(
+            manual.read(
+                "7952987A/saves/0009000000000001/00000000-0000-0000-0000-00007952987a/SARC0002/v1/0"
+            ),
+            "manual-copy"
+        );
+        // Never overwrite an already populated target SCID.
+        manual.write(
+            "7952987A/saves/0009000000000001/00000000-0000-0000-0000-000000000000/SARC0003/v1/0",
+            "extra",
+        );
+        preserve_zero_title_data(&manual.0, ID);
+        assert!(
+            !manual
+                .0
+                .join(
+                    "7952987A/saves/0009000000000001/00000000-0000-0000-0000-00007952987a/SARC0003/v1/0"
+                )
+                .exists()
+        );
+    }
 }

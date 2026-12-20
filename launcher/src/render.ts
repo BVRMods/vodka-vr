@@ -451,12 +451,18 @@ function formatSliderReadout(
 
 function defaultResolutionLabel(): string {
   const { console: profile, ultrawide } = state.config.launch
+  const { displayWidth: width, displayHeight: height } = state.hardware ?? {}
+  if (ultrawide && width && height && (width < 640 || width > 7680 || height < 360 || height > 4320)) {
+    return t('Auto ({0})', 'uw-options.ini')
+  }
   return t('Auto ({0})', formatChoiceLabel(outputSize(profile, 'default', state.hardware, ultrawide)))
 }
 
 function renderAspectRatioRow(): string {
   const { console: profile, resolution, ultrawide } = state.config.launch
-  const aspect = state.hardware?.displayWidth && state.hardware.displayHeight
+  const { displayWidth: width, displayHeight: height } = state.hardware ?? {}
+  const iniAuto = ultrawide && !!width && !!height && (width < 640 || width > 7680 || height < 360 || height > 4320)
+  const aspect = !iniAuto && width && height
     ? resolutionAspect(outputSize(profile, 'default', state.hardware, ultrawide)) : undefined
   const current = resolutionAspect(resolution) ?? 'default'
   const auto = aspect ? t('Auto ({0})', aspect) : t('Auto')
@@ -483,6 +489,7 @@ function resolutionHints(size: string): string {
   const { displayWidth: width, displayHeight: height } = state.hardware ?? {}
   if (!width || !height) return ''
   const { console: profile, ultrawide } = state.config.launch
+  if (size === 'default' && ultrawide && (width < 640 || width > 7680 || height < 360 || height > 4320)) return ''
   const output = outputSize(profile, size, state.hardware, ultrawide)
   const [w, h] = output.split('x').map(Number)
   const picture = resolutionAspect(output)
