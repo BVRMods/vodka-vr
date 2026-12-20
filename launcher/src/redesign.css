@@ -1169,6 +1169,14 @@
 }
 #row-reset {
   margin-top: 10px;
+  max-width: 100%;
+  height: auto;
+  min-height: 32px;
+  padding-block: 6px;
+  white-space: normal;
+  text-align: start;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
 }
 #inspector-notes {
   display: flex;
