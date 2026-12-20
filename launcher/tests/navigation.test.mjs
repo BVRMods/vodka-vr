@@ -27,7 +27,7 @@ test('launcher modules have no import cycles and pages never import the shell', 
   for (const name of graph.keys()) visit(name, [])
 })
 
-const names = ['getTopbarSubtitle', 'primaryTab', 'sectionTabs', 'selectSub', 'selectTab', 'normalizeTab', 'runAction', 'renderPane', 'applySetupFix', 'selectSettingsSection', 'resetActiveSettingsTab', 'updateSystemBadge']
+const names = ['gameFileWarning', 'getTopbarSubtitle', 'primaryTab', 'sectionTabs', 'selectSub', 'selectTab', 'normalizeTab', 'runAction', 'renderPane', 'applySetupFix', 'selectSettingsSection', 'resetActiveSettingsTab', 'updateSystemBadge']
 const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name.text))
 assert.equal(handlers.length, names.length)
 const registry = statements.find(node => ts.isVariableStatement(node) &&
@@ -186,4 +186,15 @@ test('Manage profiles opens Settings, focuses the selector and removes the bar w
   assert.deepEqual(s.calls, ['focus settings-profile'])
   s.selectTab('Saves')
   assert.equal(s.pane.innerHTML, 'saves')
+})
+
+test('the idle game file warning opens System Health even from a different System subtab', async () => {
+  const s = fixture()
+  s.tab = 'System'
+  s.subTab = 'Runtimes'
+  s.setupChecks = [{ id: 'gamefiles', status: 'bad' }]
+  await s.runAction('rail-status')
+  assert.equal(s.tab, 'System')
+  assert.equal(s.subTab, 'Health')
+  assert.ok(s.calls.includes('checks'))
 })

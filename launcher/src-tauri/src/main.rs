@@ -976,6 +976,8 @@ fn main() {
         eprintln!("{error}");
         std::process::exit(1);
     }
+    #[cfg(all(target_os = "linux", not(test)))]
+    platform::prefer_software_webview();
     // Keep the release identity in stripped ELF binaries under linker GC.
     #[cfg(target_os = "linux")]
     std::hint::black_box(concat!(

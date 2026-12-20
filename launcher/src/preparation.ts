@@ -7,9 +7,11 @@ function preparationPaths(): string {
   return JSON.stringify([gameDir, larpExe, dataDir, cacheDir, shaderReplace])
 }
 
-function preparationInputs(): string {
+function preparationInputs(profile = state.config.launch.console): string {
   const effects = ['depth_of_field', 'vignette', 'aim_vignette', 'dark_edges', 'heat_haze']
-  return JSON.stringify([preparationPaths(), state.config.launch.prepareMode,
+  const { launch } = state.config
+  // Balanced and Full prepare pipelines for one console (`--console`). Fast has none.
+  return JSON.stringify([preparationPaths(), launch.prepareMode, launch.prepareMode === 'fast' ? null : profile,
     ...effects.map(key => state.values[key])])
 }
 
@@ -20,7 +22,7 @@ let preparedInputs: string | undefined
 let launchAfter = false
 
 function shadersReady(profile?: string): boolean {
-  if (profile !== undefined) return preparedProfiles.get(profile) === preparationInputs()
+  if (profile !== undefined) return preparedProfiles.get(profile) === preparationInputs(profile)
   return !!preparedInputs && preparedInputs === preparationInputs()
 }
 

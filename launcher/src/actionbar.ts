@@ -1,5 +1,5 @@
 import { graphicsPresets, matchesPreset } from './graphics-presets'
-import { graphicsSummary } from './pages/play'
+import { gameFileWarning, graphicsSummary } from './pages/play'
 import { icons, pathsReady } from './controls'
 import { firstRunPlayHint, firstRunReady } from './pages/first-run'
 import { listSeparator, t } from './i18n'
@@ -48,6 +48,8 @@ function statusText(): [string, string] {
   const activity = activityText()
   if (activity) return [activity, '']
   if (!firstRunReady()) return [firstRunPlayHint(), '']
+  const warning = gameFileWarning()
+  if (warning) return [warning, [t('System'), t('Health')].join(' → ')]
   const preset = graphicsPresets().find(matchesPreset)
   return [t('Ready to play'), [preset ? t(preset.label) : t('Custom'), graphicsSummary()].join(listSeparator())]
 }
