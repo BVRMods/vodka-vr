@@ -13,7 +13,7 @@ import { refreshBindings } from './pages/keybinds'
 import { logsPage, renderLogActions, runLogAction } from './pages/logs'
 import { benchmarkPage } from './pages/benchmark'
 import { modsPage, refreshMods, runModAction } from './pages/mods'
-import { launchNotices, playHeading, playPage, updateFactsBar, updateQuickGraphics, updateShaderDrawer } from './pages/play'
+import { gameFileWarning, launchNotices, playHeading, playPage, updateFactsBar, updateQuickGraphics, updateShaderDrawer } from './pages/play'
 import { refreshSaveSources, runSaveAction, savesPage } from './pages/saves'
 import {
   drawSettingsTabContent,
@@ -775,6 +775,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
         const row = (id && el('progress-' + id)?.closest('.runtime-row')) || el('runtime-section')
         row?.scrollIntoView({ block: 'center' })
       } else if (state.process?.active || state.process?.failed) selectTab('Logs')
+      else if (!state.firstRunPending && gameFileWarning()) selectTab('Setup', true)
       else selectTab(state.firstRunPending ? 'Play' : 'Settings')
       break
     case 'open-palette':
