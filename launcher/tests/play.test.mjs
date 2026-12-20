@@ -78,6 +78,44 @@ test('Benchmark remembers successful preparation for each profile and matching i
   assert.equal(s.shadersReady('series-s'), false)
 })
 
+test('readiness belongs to the console that Balanced and Full prepared pipelines for', () => {
+  const prepare = (s, change = () => {}) => {
+    s.beginPreparation()
+    change(s)
+    s.process = { kind: 'shaders', active: false }
+    s.shaderStats.ingest('prepared 5/5 shaders (3 cached, 2 newly translated, 3 pipelines, 0 skipped)')
+    s.finishPreparation()
+    return s
+  }
+  for (const mode of ['full', 'balanced']) {
+    const s = fixture()
+    s.config.launch.prepareMode = mode
+    prepare(s)
+    assert.equal(s.shadersReady(), true, mode)
+    s.config.launch.console = 'series-x'
+    assert.equal(s.shadersReady(), false, mode)
+    assert.equal(s.shadersReady('series-s'), true, mode)
+    assert.equal(s.shadersReady('series-x'), false, mode)
+    assert.match(s.renderFactsBarInner(), /Not checked/)
+    s.config.launch.console = 'series-s'
+    assert.equal(s.shadersReady(), true, mode)
+
+    // A change while preparing leaves the result with the console it was started for.
+    const changed = fixture()
+    changed.config.launch.prepareMode = mode
+    prepare(changed, s => { s.config.launch.console = 'series-x' })
+    assert.equal(changed.shadersReady(), false, mode)
+    changed.config.launch.console = 'series-s'
+    assert.equal(changed.shadersReady(), true, mode)
+  }
+  // Fast translates shaders without pipelines, the same for every console.
+  const fast = fixture()
+  fast.config.launch.prepareMode = 'fast'
+  prepare(fast)
+  fast.config.launch.console = 'series-x'
+  assert.equal(fast.shadersReady(), true)
+})
+
 test('cancelling, failure, compatibility, incomplete output and changed paths never auto-launch', () => {
   for (const change of [
     s => { s.process.cancelled = true }, s => { s.process.failed = true }, s => { s.stopping = true },
