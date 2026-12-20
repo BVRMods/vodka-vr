@@ -1063,6 +1063,8 @@ pub(crate) struct State {
 struct DrawFlags {
     carry_stream_isolate: bool,
     transient_keep_on_stream: bool,
+    #[cfg(target_arch = "x86_64")]
+    stand_prefetch: bool,
     promoted_stage_cache: bool,
     bundle_record_cache: bool,
     bundle_runs: bool,
@@ -1079,6 +1081,8 @@ impl Default for DrawFlags {
     fn default() -> Self {
         static ISOLATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static KEEP_ON_STREAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        #[cfg(target_arch = "x86_64")]
+        static PREFETCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static SUBRANGES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static ARRAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1087,6 +1091,8 @@ impl Default for DrawFlags {
             transient_keep_on_stream: *KEEP_ON_STREAM.get_or_init(|| {
                 std::env::var("LARP_TRANSIENT_KEEP_ON_STREAM").is_ok_and(|s| s.trim() == "1")
             }),
+            #[cfg(target_arch = "x86_64")]
+            stand_prefetch: *PREFETCH.get_or_init(|| std::env::var("LARP_STAND_PREFETCH").is_ok_and(|s| s.trim() == "1")),
             promoted_stage_cache: promoted_stage_cache_enabled(),
             bundle_record_cache: bundle_record_cache_enabled(),
             bundle_runs: *RUNS.get_or_init(|| opt_flag("LARP_BUNDLE_RUNS")),
@@ -4551,6 +4557,22 @@ impl StagedMemo {
     #[inline]
     fn index(key: u64) -> usize {
         (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - STAGED_MEMO_SETS.ilog2())) as usize
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn prefetch_ahead(&self, records: &[[u64; 4]], i: usize) {
+        use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        // Only look at the coherent CPU snapshot. Do not read a title slot
+        // again, decode a resource, or mark a memo entry ready on a hint.
+        let Some(&words) = i.checked_add(3).and_then(|j| records.get(j)) else { return };
+        let Some(DecodedRecord::Staged(r)) = crate::descriptor::record_from_words(words) else { return };
+        if self.enabled {
+            let set = &self.data.entries[Self::index(Self::key(&r))];
+            // SAFETY: the addressed set is inside the memo owned by this state.
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(set).cast()) };
+        }
+        crate::descriptor::stage::prefetch_entry(&r);
     }
 
     #[inline]
@@ -13626,7 +13648,13 @@ impl State {
                     ordinal[view.entry as usize] = view.input;
                 }
             }
+            #[cfg(target_arch = "x86_64")]
+            let prefetch = self.flags.stand_prefetch && staged_here.is_some();
             for i in 0..built.entries.len() {
+                #[cfg(target_arch = "x86_64")]
+                if prefetch {
+                    self.staged_memo.prefetch_ahead(&snapshot.entries, i);
+                }
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let title = title(k);
@@ -17201,6 +17229,37 @@ mod tests {
         assert_eq!(state.staged_memo.enabled, opt_flag("LARP_STAGED_MEMO"));
         assert_eq!(state.flags.transient_keep_on_stream,
             std::env::var("LARP_TRANSIENT_KEEP_ON_STREAM").is_ok_and(|s| s.trim() == "1"));
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(state.flags.stand_prefetch, std::env::var("LARP_STAND_PREFETCH").is_ok_and(|s| s.trim() == "1"));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn stand_prefetch_leaves_snapshot_and_memo_untouched_at_the_tail() {
+        use crate::descriptor::stage;
+        if stage::run_isolated("draw::tests::stand_prefetch_leaves_snapshot_and_memo_untouched_at_the_tail") {
+            return;
+        }
+        let words = stage::indexed_test_record(10);
+        let Some(DecodedRecord::Staged(r)) = crate::descriptor::record_from_words(words) else { panic!() };
+        let records = [[0; 4], [0; 4], [0; 4], words, [u64::MAX; 4]];
+        let mut memo = StagedMemo { enabled: true, ..Default::default() };
+        memo.insert(&r, 10, false, 0, 0);
+        let before = (memo.epoch, memo.first_valid, memo.mru);
+        for enabled in [true, false] {
+            memo.enabled = enabled;
+            for len in 0..=records.len() {
+                for i in 0..=len {
+                    memo.prefetch_ahead(&records[..len], i);
+                }
+            }
+            memo.prefetch_ahead(&records, usize::MAX);
+            assert_eq!((memo.epoch, memo.first_valid, memo.mru), before);
+        }
+        memo.enabled = true;
+        let mut seen = Seen::default();
+        seen.named.set(0);
+        assert_eq!(memo.repeat(&r, (10, 2), &mut seen, false, None, |_, _, _| None).unwrap().0.slot, 10);
     }
 
     #[test]
