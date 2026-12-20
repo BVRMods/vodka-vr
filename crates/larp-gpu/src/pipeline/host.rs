@@ -1117,6 +1117,8 @@ pub(crate) struct BuiltPipeline {
 /// data volatility depending on the other stage.
 pub(crate) struct HostPipeline {
     built: BuiltPipeline,
+    /// Record-time decisions for the final selection of stages and translations.
+    pub(crate) indirect: crate::indirect::PipelineFlags,
     /// Whether any thread has finished binding the PSO yet ([`FirstBind`]).
     pub(crate) first_bind: FirstBind,
     pub(crate) static_data_params: u64,
@@ -1451,7 +1453,8 @@ impl HostPipeline {
         } else {
             Box::default()
         };
-        Some(HostPipeline { built, first_bind: FirstBind::default(), static_data_params, rtas_params, view_uses })
+        let indirect = crate::indirect::PipelineFlags::new(&built.stages);
+        Some(HostPipeline { built, indirect, first_bind: FirstBind::default(), static_data_params, rtas_params, view_uses })
     }
 }
 
@@ -2861,6 +2864,17 @@ pub(super) mod tests {
         })
     }
 
+    impl Stage {
+        pub(crate) fn test_stage(kind: &'static str, hash: &str, threads: Option<[u32; 3]>) -> Self {
+            let mut stage = binding_stage(false);
+            let shader = Arc::get_mut(&mut stage.shader).unwrap();
+            shader.stage = kind;
+            shader.hash = hash.to_owned();
+            shader.translated.get_mut().unwrap().as_mut().unwrap().threads = threads;
+            stage
+        }
+    }
+
     pub(in crate::pipeline) fn binding_stage(stores: bool) -> Stage {
         use larp_shader::emit::{SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, sites::SLOT_RTAS};
         let shader = guard_shader("pixel", "0000000000000000");
@@ -2923,6 +2937,20 @@ pub(super) mod tests {
             lean: false,
             plan,
         }
+    }
+
+    #[test]
+    fn indirect_buffer_writes_include_replacements_and_later_stages() {
+        use crate::indirect::PipelineFlags;
+        let mut stages = [binding_stage(false), binding_stage(false)];
+        assert!(!PipelineFlags::new(&stages).writes_buffers);
+        stages[1] = binding_stage(true);
+        assert!(PipelineFlags::new(&stages).writes_buffers);
+        let shader = Arc::get_mut(&mut stages[1].shader).unwrap();
+        let t = shader.translated.get_mut().unwrap().as_mut().unwrap();
+        t.stores = false;
+        t.replaced = true;
+        assert!(PipelineFlags::new(&stages).writes_buffers);
     }
 
     #[test]

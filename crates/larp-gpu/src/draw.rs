@@ -10876,13 +10876,13 @@ impl State {
         if !crate::rr::ready() {
             return;
         }
-        if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
+        if p.indirect.rr_view {
             let words = self.probe_view_words(true, 1, 152, 0, 120);
             if !words.is_empty() {
                 crate::rr::note_view(&words);
             }
         }
-        if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
+        if p.indirect.rr_hit_distance
             && let Some(resource) = self.resolve_table_resource(true, 1, 56)
         {
             crate::rr::note_hit_distance(resource);
@@ -15279,14 +15279,10 @@ impl State {
         } else {
             None
         };
-        let hash = based.and(p.stages.first()).map(|stage| stage.shader.hash.as_str());
-        let mut exempt = hash.and_then(crate::indirect::bounded)
+        let mut exempt = based.and(p.indirect.bound)
             .filter(|_| !water.as_ref().is_some_and(|r| r.needs_split));
-        let active_parts = if let Some(hash) = hash && exempt.is_none() && water.is_none() {
-            crate::indirect::active_parts(
-                crate::indirect::adaptive_split_enabled(), hash, p.stages[0].translated().threads,
-                |layout| self.split_groups(p, layout),
-            )
+        let active_parts = if based.is_some() && exempt.is_none() && water.is_none() {
+            p.indirect.active_parts(crate::indirect::adaptive_split_enabled(), |layout| self.split_groups(p, layout))
         } else {
             crate::indirect::SPLIT
         };
@@ -15296,23 +15292,17 @@ impl State {
         }
         let parts = based
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
-        let writes_buffers = p.stages.iter().any(|s| {
-            let t = s.translated();
-            t.stores || t.replaced
-        });
+        let writes_buffers = p.indirect.writes_buffers;
         let guard = parts.is_none() && kind == DISPATCH && max != 0
             && crate::indirect::guard_enabled()
-            && p.stages.first().is_some_and(|s| crate::indirect::guarded(s.shader.hash.as_str()));
+            && p.indirect.guarded;
         let hoist = (parts.is_some() || guard) && crate::indirect::hoist_enabled()
             && max == 1 && count.is_none()
             && (parts.is_some() || stride == crate::indirect::PART_BYTES as u32);
         // Ahead of the refresh, any rectangle expansion and the fetch. It
         // advances `indirect_epoch`, so nothing cached of these arguments or
         // the shaders' inputs from before it is reused.
-        if needs_window_mask_wait(
-            p.stages.iter().map(|s| (s.shader.stage, s.shader.hash.as_str())),
-            window_fence_enabled,
-        ) {
+        if p.indirect.needs_window_mask_wait(window_fence_enabled) {
             crate::barriers::wait(list, crate::barriers::Wait::WindowMask);
         }
         let mut run = self.clamp_run.take();
@@ -15369,7 +15359,7 @@ impl State {
                 }
             } else if hoist
                 && let Some((buffer, at, recorded)) = crate::indirect::bound_run(
-                    list, (&args.buffer, offset), args.id(), parts.map(|_| hash.unwrap_or_default()),
+                    list, (&args.buffer, offset), args.id(), parts.map(|_| p.indirect.split_flags),
                     !writes_buffers, &mut run,
                 )
             {
@@ -15380,7 +15370,7 @@ impl State {
                 Some((Some(buffer), at, kind, stride))
             } else if parts.is_some() {
                 ran_compute = true;
-                crate::indirect::bound_split(list, (&args.buffer, offset), hash.unwrap_or_default())
+                crate::indirect::bound_split(list, (&args.buffer, offset), p.indirect.split_flags)
                     .map(|(b, o)| (Some(b), o, kind, stride))
             } else if guard {
                 // Bound RT lighting records before ExecuteIndirect. Rebind the
@@ -15406,9 +15396,8 @@ impl State {
             // bound asks more than the host runs.
             #[cfg(feature = "diagnostics")]
             let checked = exempt.is_some() && {
-                let tag = p.stages.first().and_then(|s| u32::from_str_radix(s.shader.hash.get(..8)?, 16).ok());
                 let bounded_ref = clamped.as_ref().unwrap_or(&args.buffer);
-                crate::indirect::record_check(list, (bounded_ref, at), tag.unwrap_or(u32::MAX))
+                crate::indirect::record_check(list, (bounded_ref, at), p.indirect.check_tag)
             };
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;
@@ -15554,22 +15543,6 @@ impl State {
     }
 }
 
-/// `PS_DistantWindowEmissivesDeferred`: its indirect draws read arguments
-/// and instances the distant window culling dispatch wrote (#3340).
-const WINDOW_MASK_PIXEL: &str = "a09dcf112c9345a7";
-
-/// Whether an indirect draw by `stages` (stage, title hash) needs
-/// [`crate::barriers::Wait::WindowMask`] ahead of it. The switch is asked
-/// only for the one program: every other execution compares and goes on.
-/// From #4360 by @BUZZARDGTA, the barrier's design by @Obuk0.
-#[inline]
-fn needs_window_mask_wait<'a>(
-    mut stages: impl Iterator<Item = (&'a str, &'a str)>,
-    enabled: impl FnOnce() -> bool,
-) -> bool {
-    stages.any(|(stage, hash)| stage == "pixel" && hash == WINDOW_MASK_PIXEL) && enabled()
-}
-
 fn window_fence_setting(value: Option<&str>) -> bool {
     value.map(str::trim) != Some("0")
 }
@@ -15655,7 +15628,7 @@ fn groups_of(p: &HostPipeline, threads: [u32; 3]) -> [u32; 3] {
 static BASED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 #[cfg(feature = "diagnostics")]
 #[repr(align(64))]
-struct SplitCounts(std::sync::Mutex<Option<crate::host::FastMap<String, u64>>>);
+struct SplitCounts(std::sync::Mutex<Option<crate::host::FastMap<usize, (Arc<crate::pipeline::Shader>, u64)>>>);
 #[cfg(feature = "diagnostics")]
 static SPLIT_BY: [SplitCounts; crate::list::RECORDING_SHARDS] =
     [const { SplitCounts(std::sync::Mutex::new(None)) }; crate::list::RECORDING_SHARDS];
@@ -15668,16 +15641,12 @@ fn note_based(exempt: Option<crate::indirect::Bound>, split: Option<&crate::pipe
     if let Some(b) = exempt {
         BASED[b as usize].fetch_add(1, Ordering::Relaxed);
     }
-    if let Some(p) = split {
-        let hash = p.stages.first().map_or("?", |s| s.shader.hash.as_str());
+    if let Some(first) = split.and_then(|p| p.stages.first()) {
+        // Count by stable identity here. Merge by display hash only at report time.
+        let shader = &first.shader;
         let mut by = SPLIT_BY[crate::list::recording_shard()].0.lock().unwrap_or_else(|e| e.into_inner());
         let by = by.get_or_insert_with(Default::default);
-        match by.get_mut(hash) {
-            Some(n) => *n += 1,
-            None => {
-                by.insert(hash.to_owned(), 1);
-            }
-        }
+        by.entry(Arc::as_ptr(shader) as usize).or_insert_with(|| (shader.clone(), 0)).1 += 1;
     }
 }
 
@@ -15690,8 +15659,8 @@ fn split_report(frames: f64) {
     let mut all = crate::host::FastMap::default();
     for shard in &SPLIT_BY {
         let by = shard.0.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-        for (hash, n) in by {
-            *all.entry(hash).or_default() += n;
+        for (shader, n) in by.into_values() {
+            *all.entry(shader.hash.clone()).or_default() += n;
         }
     }
     let mut by: Vec<(String, u64)> = all.into_iter().collect();
@@ -16989,10 +16958,16 @@ mod tests {
 
     #[test]
     fn window_mask_wait_is_only_for_the_distant_window_pixel_shader() {
+        let flags = |stages: &[(&'static str, &str)]| {
+            let stages: Vec<_> = stages.iter()
+                .map(|&(kind, hash)| crate::pipeline::host::Stage::test_stage(kind, hash, None))
+                .collect();
+            crate::indirect::PipelineFlags::new(&stages)
+        };
         for geometry in ["vertex", "mesh"] {
             let target = [(geometry, "1111111111111111"), ("pixel", "a09dcf112c9345a7")];
-            assert!(needs_window_mask_wait(target.into_iter(), || true));
-            assert!(!needs_window_mask_wait(target.into_iter(), || false));
+            assert!(flags(&target).needs_window_mask_wait(|| true));
+            assert!(!flags(&target).needs_window_mask_wait(|| false));
         }
         // Nothing else gets a barrier, or as much as asks the switch.
         let others: [&[(&str, &str)]; 6] = [
@@ -17004,7 +16979,7 @@ mod tests {
             &[("vertex", "a09dcf112c9345a7")],
         ];
         for stages in others {
-            let wait = needs_window_mask_wait(stages.iter().copied(), || panic!("switch asked for {stages:?}"));
+            let wait = flags(stages).needs_window_mask_wait(|| panic!("switch asked for {stages:?}"));
             assert!(!wait, "{stages:?}");
         }
     }
