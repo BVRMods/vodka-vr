@@ -762,6 +762,7 @@ test('sliders keep pointer capture during input and restore focus when dependent
     let current = initial
     const host = { contains: node => node === current, replaceChildren() { current = slider() } }
     const s = {
+      closeDropdown() {}, syncDropdowns() {}, dropdownTarget: field => field,
       tab: 'Settings', changedOnly: true, CSS: { escape: String }, HTMLElement: Object,
       document: { querySelector: () => current, activeElement: initial },
       el: id => id === current.id ? current : null, settingValue: () => 'default',

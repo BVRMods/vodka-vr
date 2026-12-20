@@ -1,3 +1,4 @@
+import { closeDropdown, dropdownTarget, syncDropdowns } from './dropdown'
 import { backendText } from './backend-text'
 import {
   allowsNative,
@@ -804,13 +805,15 @@ function replaceContent(host: HTMLElement, html: string | DocumentFragment): voi
   const active = document.activeElement
   const previous = active instanceof HTMLElement && host.contains(active) ? active : null
   const rowKey = previous?.dataset.revertKey ?? previous?.dataset.clearPath
+  closeDropdown(host)
   if (typeof html === 'string') host.innerHTML = html
   else host.replaceChildren(html)
+  syncDropdowns(host)
   if (!previous) return
   const next = rowKey
     ? el('path-' + rowKey) ?? host.querySelector<HTMLElement>(`[data-row-key="${CSS.escape(rowKey)}"] :is(input, select, [role="radio"][tabindex="0"])`)
     : previous.id ? el(previous.id) : null
-  next?.focus({ preventScroll: true })
+  dropdownTarget(next)?.focus({ preventScroll: true })
 }
 
 // Opening links and removing files require an explicit click on their own row.
