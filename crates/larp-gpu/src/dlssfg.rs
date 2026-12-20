@@ -422,7 +422,7 @@ pub fn generated_each() -> u32 {
 }
 
 // GENERATED_EACH is the configured count, published before creation can
-// fail. Publish headroom only after FSR generation or Streamline enable.
+// fail. Publish headroom only after FSR generation or a healthy DLSS-G status.
 static RESERVED_EACH: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn reserved_generated_each() -> u32 {
@@ -2275,10 +2275,17 @@ fn recent_presents(previous: u64, continuous: bool, state: Option<(u32, u32, u32
     }
 }
 
+// A reset can discard the preceding present without invalidating the
+// enabled feature. Only the SDK status determines its reserve.
+fn streamline_reserve(active: u32, state: Option<(u32, u32, u32)>) -> u32 {
+    if matches!(state, Some((0, _, _))) { active } else { 0 }
+}
+
 /// Takes in `state`, what Streamline says of the preceding present, with
 /// `active` frames asked for to each of the title's. Only a `continuous`
 /// reading that shows generated frames counts as generating.
 fn note_streamline(active: u32, continuous: bool, state: Option<(u32, u32, u32)>) {
+    RESERVED_EACH.store(streamline_reserve(active, state), Relaxed);
     let history = recent_presents(SL_PRESENTS.load(Relaxed), continuous, state);
     SL_PRESENTS.store(history, Relaxed);
     let presented = (history & 0xff) as u32;
@@ -2663,7 +2670,6 @@ fn streamline_frame(
         };
         active
     };
-    RESERVED_EACH.store(active_count, Relaxed);
     SL_WAS_ON.store(true, Relaxed);
     if active_count != count {
         SL_EACH.store(active_count, Relaxed);
@@ -3339,6 +3345,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn dlssg_failed_query_or_bad_status_releases_reserve() {
+        for active in 1..=3 {
+            assert_eq!(super::streamline_reserve(active, Some((0, 1, 3))), active);
+            assert_eq!(super::streamline_reserve(active, None), 0);
+            assert_eq!(super::streamline_reserve(active, Some((2, 4, 3))), 0);
+        }
+    }
+
     /// The only test here that writes the shared observation.
     #[test]
     fn f10_sees_generation_only_while_streamline_shows_generated_frames() {
@@ -3347,10 +3362,9 @@ mod tests {
         let generate = || note_streamline(3, true, Some((0, 4, 3)));
         // 4x is asked for throughout, as it is during a pause.
         GENERATED_EACH.store(3, Relaxed);
-        super::RESERVED_EACH.store(3, Relaxed);
-        assert_eq!(super::reserved_generated_each(), 3);
         assert_eq!(running(), None, "asked for is not generating");
         generate();
+        assert_eq!(super::reserved_generated_each(), 3);
         assert_eq!(running(), Some((Backend::Dlss, 4)));
         // A late count never passes the rate asked for.
         note_streamline(1, true, Some((0, 4, 3)));
@@ -3358,12 +3372,17 @@ mod tests {
 
         // A failed or single present, an error, no reading, and a reading
         // across a pause or a camera cut.
-        for (continuous, state) in [
-            (true, Some((0, 1, 3))), (true, Some((0, 0, 3))), (true, Some((2, 4, 3))), (true, None), (false, Some((0, 4, 3))),
+        for (continuous, state, reserved) in [
+            (true, Some((0, 1, 3)), 3),
+            (true, Some((0, 0, 3)), 3),
+            (true, Some((2, 4, 3)), 0),
+            (true, None, 0),
+            (false, Some((0, 4, 3)), 3),
         ] {
             generate();
             note_streamline(3, continuous, state);
             assert_eq!(running(), None, "{continuous} {state:?}");
+            assert_eq!(super::reserved_generated_each(), reserved, "{continuous} {state:?}");
         }
         generate();
         forget_streamline();

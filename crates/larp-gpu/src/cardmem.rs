@@ -758,15 +758,15 @@ impl Look {
             std::env::var("LARP_COPY_ADMIT_RESERVE_MB").ok()?.trim().parse::<u64>().ok()
                 .map(|mib| mib.saturating_mul(1 << 20))
         });
-        // Only read published state under LOOK. Configured counts can outlive
-        // a failed feature creation. Keep explicit overrides on the legacy path.
+        // Keep the configured floor through loading and pauses. Only stack
+        // reserves for live features, reading published state under LOOK.
         let cap = if RESERVE.is_some() {
             copy_placement_cap(f.budget, upscaler_on(), 0, *RESERVE)
         } else {
             let rr = crate::dlss::rr_resident();
             let fg = crate::dlssfg::reserved_generated_each().max(crate::xefg::reserved_generated_each());
             let features = feature_reserve_bytes(rr, crate::dlss::nr::reserve_active(), fg, crate::framewarp::reserve_active());
-            copy_placement_cap(f.budget, rr || fg != 0, features, None)
+            copy_placement_cap(f.budget, upscaler_on() || crate::xefg::presents(), features, None)
         };
         let slabs = crate::ownedslab::reserved().saturating_sub(self.slabs);
         cap.saturating_sub(f.used).saturating_sub(self.placed).saturating_sub(slabs)
@@ -1169,6 +1169,14 @@ mod tests {
             }
         }
         assert_eq!(copy_placement_cap(GIB, true, 0, None), GIB / 2);
+    }
+
+    #[test]
+    fn eight_gb_copy_floor_survives_loading_before_rr_or_fg_initializes() {
+        let base = EIGHT_GB_BUDGET / 10 * 8;
+        let idle = feature_reserve_bytes(false, false, 0, false);
+        assert_eq!(copy_placement_cap(EIGHT_GB_BUDGET, true, idle, None), base - (768 << 20));
+        assert_eq!(copy_placement_cap(EIGHT_GB_BUDGET, false, idle, None), base - (512 << 20));
     }
 
     #[test]
