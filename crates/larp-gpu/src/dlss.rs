@@ -1662,7 +1662,13 @@ impl SrBackoff {
     /// Return the next hold only if this sample warrants releasing SR.
     fn next_hold(&self, now: Instant, memory: SrMemory) -> Option<Duration> {
         let figures = memory.valid();
-        if memory.pressure >= crate::cardmem::MOST_PRESSURE || figures.is_some_and(|m| m.used > m.target()) {
+        let over_target = figures.is_some_and(|m| m.used > m.target());
+        // A title-pool refusal alone can raise pressure to level 4 even
+        // when the card has ample room for the resident fallback.
+        if !over_target && figures.is_some_and(|m| keep_sr_room(m.budget, m.used)) {
+            return None;
+        }
+        if over_target || memory.pressure >= crate::cardmem::MOST_PRESSURE {
             // Protect quick recreations through brief fades. A pressure-driven
             // eviction must not lengthen the next hold.
             if let Self::Held { since, .. } = *self
@@ -1673,10 +1679,7 @@ impl SrBackoff {
             return Some(SR_HOLD_LEAST);
         }
         // Without a usable budget, wait for the next sample.
-        let m = figures?;
-        if keep_sr_room(m.budget, m.used) {
-            return None;
-        }
+        figures?;
         match *self {
             Self::Held { since, hold } => {
                 (now.saturating_duration_since(since) >= hold).then_some((hold * 2).min(SR_HOLD_MOST))
@@ -2946,7 +2949,9 @@ mod tests {
         for memory in [
             sr_memory(budget, target + 1, 2),
             sr_memory(budget, target + 1, 0),
-            sr_memory(budget, 10 << 30, 4),
+            sr_memory(budget, target + 1, 4),
+            sr_memory(40 << 30, 39 << 30, 4), // Over target with a full GiB free.
+            sr_memory(budget, (14 << 30) + 1, 4), // Below target, but less than 1 GiB free.
             SrMemory { figures: None, pressure: 4 },
             sr_memory(0, 0, 4),
         ] {
@@ -2962,6 +2967,30 @@ mod tests {
             assert!(matches!(state, SrBackoff::Released { hold: super::SR_HOLD_LEAST, .. }));
             state.created(earliest + Duration::from_secs(1));
             assert!(matches!(state, SrBackoff::Held { hold: super::SR_HOLD_LEAST, .. }));
+        }
+    }
+
+    #[test]
+    fn sr_pool_pressure_respects_card_headroom_and_the_normal_hold() {
+        let since = Instant::now();
+        let held = SrBackoff::Held { since, hold: SR_HOLD_MOST };
+        let roomy = sr_memory(15 << 30, 10 << 30, 4);
+        assert_eq!(SrBackoff::Armed.next_hold(since, roomy), None);
+        assert_eq!(held.next_hold(since + SR_HOLD_MOST, roomy), None);
+
+        // Level 3 below target cannot shorten a hold even with little room.
+        let tight = sr_memory(15 << 30, (14 << 30) + 1, 3);
+        assert_eq!(held.next_hold(since + SrBackoff::RECREATE_WINDOW, tight), None);
+        assert_eq!(held.next_hold(since + SR_HOLD_MOST, tight), Some(SR_HOLD_MOST));
+    }
+
+    #[test]
+    fn sr_pressure_resets_the_next_hold_outside_a_quick_recreation() {
+        let now = Instant::now();
+        let tight = sr_memory(15 << 30, (14 << 30) + 1, 4);
+        let released = SrBackoff::Released { at: now, hold: SR_HOLD_MOST };
+        for state in [SrBackoff::Armed, released] {
+            assert_eq!(state.next_hold(now, tight), Some(super::SR_HOLD_LEAST));
         }
     }
 

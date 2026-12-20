@@ -91,7 +91,7 @@ pub(crate) struct HostHeap {
     pub(super) radeon_descriptor_holds: bool,
     cbv_stride_word: bool,
     /// View heaps: the title memory the raw view at the first dynamic slot
-    /// shows, its first address and its end (both 0: no view), and under
+    /// shows, its first address and its end (0, 0: pending, MAX, 0: refused), and under
     /// the lock whether its making was tried ([`HostHeap::heap_view`]).
     heap_view: ([std::sync::atomic::AtomicU64; 2], Mutex<bool>),
     /// The record (view index and generation) each slot was last made from
@@ -1744,7 +1744,7 @@ impl HostHeap {
     /// nor has any memory before the card buffer is made, when the heap is
     /// not fed, or when the slot is not the one shaders know.
     pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
-        use std::sync::atomic::Ordering::{Acquire, Release};
+        use std::sync::atomic::Ordering::Acquire;
         let (range, tried) = &self.heap_view;
         let within = |start: u64, end: u64| {
             (address >= start && address + u64::from(size) <= end && (address - start).is_multiple_of(16))
@@ -1789,15 +1789,14 @@ impl HostHeap {
         };
         *tried = true;
         let len = len.min(larp_shader::emit::CONSTANTS_REACH);
-        self.raw_at(self.dynamic_base, &buffer, 0, len);
+        let made = self.raw_at(self.dynamic_base, &buffer, 0, len);
+        let end = publish_heap_view(range, from, len, made)?;
         tracing::debug!(
             "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
              view heap slot {}; tables' constants there are read through it by offset",
             self.dynamic_base
         );
-        range[0].store(from, Release);
-        range[1].store(from + len, Release);
-        within(from, from + len)
+        within(from, end)
     }
 
     /// The null slot that ends the title's slots in a view heap, what a
@@ -2359,9 +2358,9 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
-    /// the host placed after the buffer.
-    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
-        self.raw_at_fast(index, buffer, offset, len, true, true);
+    /// the host placed after the buffer. Returns false on refusal.
+    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) -> bool {
+        self.raw_at_fast(index, buffer, offset, len, true, true)
     }
 
     /// For a freshly allocated dynamic view slot. A direct write leaves the
@@ -3837,6 +3836,20 @@ impl StagedTarget<'_> {
         publish_view_descriptor(self.visible, self.shadow.at(self.index));
         write_slot_shape(self.shifts, self.index, shape);
     }
+}
+
+/// Called once under the heap view lock. A null slot must never advertise
+/// usable offsets. Publish the end last so readers also see the start.
+fn publish_heap_view(range: &[std::sync::atomic::AtomicU64; 2], from: u64, len: u64, made: bool) -> Option<u64> {
+    use std::sync::atomic::Ordering::Release;
+    if !made {
+        range[0].store(u64::MAX, Release);
+        return None;
+    }
+    let end = from + len;
+    range[0].store(from, Release);
+    range[1].store(end, Release);
+    Some(end)
 }
 
 /// On refusal, replace the recycled slot before any stale shadow can be published.
@@ -6046,6 +6059,20 @@ mod tests {
     }
 
     #[test]
+    fn refused_heap_view_marks_the_attempt_without_publishing_offsets() {
+        use std::sync::atomic::Ordering::Acquire;
+        let refused = Default::default();
+        assert_eq!(publish_heap_view(&refused, 0x1000, 0x200, false), None);
+        assert_eq!(refused[0].load(Acquire), u64::MAX);
+        assert_eq!(refused[1].load(Acquire), 0);
+
+        let made = Default::default();
+        assert_eq!(publish_heap_view(&made, 0x1000, 0x200, true), Some(0x1200));
+        assert_eq!(made[0].load(Acquire), 0x1000);
+        assert_eq!(made[1].load(Acquire), 0x1200);
+    }
+
+    #[test]
     fn raw_srv_writes_visible_directly_or_publishes_from_shadow() {
         use std::cell::Cell;
         let visible = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 };
@@ -6104,7 +6131,7 @@ mod tests {
         };
         host.raw_at_fast(first, buffer, 0, 16, false, false);
         host.raw_at_fast(first + 1, buffer, 16, 16, true, false);
-        host.raw_at(first + 2, buffer, 32, 16);
+        assert!(host.raw_at(first + 2, buffer, 32, 16));
         assert!(!held(first) && !held(first + 1) && held(first + 2));
         host.copy_bundle(first + 3, &[first + 1, first + 2]);
         for index in first..first + 5 {
