@@ -1,6 +1,17 @@
 // Full Japanese (ja) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Aircraft Tenkeyless": "テンキーなしの航空機操作",
+  "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).": "操縦中はキーボードの視点操作キーでピッチとロールを操作します（既定では I/K と J/L）。",
+  "Aircraft Bumper Yaw": "航空機のバンパーヨー操作",
+  "Classic PC flight layout for keyboard, Xbox and DualSense. Controller remapping requires Extra PC keys.": "キーボード、Xbox、DualSense 向けの 従来の PC 飛行操作レイアウトです。コントローラーの割り当て変更には追加の PC キーが必要です。",
+  "Aircraft Roll Left": "航空機の左ロール",
+  "Aircraft Roll Right": "航空機の右ロール",
+  "Aircraft Fire Override": "航空機の発射キーを個別に設定",
+  "Air RB": "飛行中の RB",
+  "Pilot-only bank left. Bind both roll directions to replace the shared movement axis in flight.": "操縦中に機体を左に傾けます。両方向のロールにキーを割り当てると、飛行中は共通の移動軸の代わりに使われます。",
+  "Pilot-only bank right. Unbound keeps the shared movement axis; walking and driving never change.": "操縦中に機体を右に傾けます。未割り当ての場合は共通の移動軸を使います。徒歩や地上車両の操作は変わりません。",
+  "Pilot-only weapon fire (RB), independent of yaw keys. None keeps the original fire mapping.": "操縦中にヨー操作とは別のキーで武器を発射します（RB）。未割り当ての場合は従来の発射キーを使います。",
   "Launcher and core builds differ. Shader preparation may fail.": "ランチャーとコアのビルドが異なります。シェーダーの準備に失敗する可能性があります。",
   "No matching bundled vodka.exe found.": "一致する同梱の vodka.exe が見つかりません。",
   "Use bundled vodka.exe": "同梱の vodka.exe を使う",

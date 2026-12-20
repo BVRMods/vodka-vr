@@ -79,6 +79,7 @@ const CONTROLS: &[Group] = &[
         Item::Control(Id::PromptStyle),
     ]),
     group("Driving", &[Item::Control(Id::KeyboardDriving), Item::Control(Id::VehicleAutoCenter)]),
+    group("Aircraft", &[Item::Control(Id::AircraftBumperYaw), Item::Control(Id::AircraftTenkeyless)]),
     CONTROLLER,
 ];
 
@@ -115,7 +116,8 @@ const BINDINGS: &[Group] = &[
     ]),
     group("Aircraft", &[
         bind("AircraftYawLeft"), bind("AircraftYawRight"), bind("AircraftPitchForward"),
-        bind("AircraftPitchBack"), bind("AircraftGear"),
+        bind("AircraftPitchBack"), bind("AircraftGear"), bind("AircraftRollLeft"),
+        bind("AircraftRollRight"), bind("AircraftFire"),
     ]),
     group("Phone and menus", &[
         bind("DpadRight"), bind("DpadUp"), bind("View"), bind("Menu"), bind("DpadDown"), bind("DpadLeft"),
@@ -567,7 +569,8 @@ mod tests {
             .collect();
         expected.extend([
             Id::AimSensitivity, Id::StickSensitivity, Id::InvertY, Id::SprintMode, Id::KeyboardDriving,
-            Id::VehicleAutoCenter, Id::NativeActions, Id::WheelWeaponSwitch, Id::AutoPadLayout,
+            Id::VehicleAutoCenter, Id::NativeActions, Id::AircraftBumperYaw, Id::AircraftTenkeyless,
+            Id::WheelWeaponSwitch, Id::AutoPadLayout,
             Id::PromptStyle, Id::ResetDefaults,
         ].map(Item::Control));
         expected.extend((0..mnk::CONTROLS.len()).map(|i| Item::Control(Id::Bind(i))));

@@ -1,5 +1,16 @@
 // Simplified Chinese launcher translations — originally contributed by @megumiss (PR #137).
 export default {
+  "Aircraft Tenkeyless": "无数字键盘飞行操控",
+  "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).": "驾驶飞行器时，使用键盘视角键控制俯仰和横滚（默认为 I/K 和 J/L）。",
+  "Aircraft Bumper Yaw": "肩键控制飞行器偏航",
+  "Classic PC flight layout for keyboard, Xbox and DualSense. Controller remapping requires Extra PC keys.": "适用于键盘、Xbox 和 DualSense 的 经典 PC 飞行操控布局。重新映射手柄按键需要启用额外 PC 按键。",
+  "Aircraft Roll Left": "飞行器向左滚转",
+  "Aircraft Roll Right": "飞行器向右滚转",
+  "Aircraft Fire Override": "飞行器独立开火",
+  "Pilot-only bank left. Bind both roll directions to replace the shared movement axis in flight.": "仅在驾驶飞行器时向左倾斜。绑定两个滚转方向后，飞行中将替代共用移动轴。",
+  "Pilot-only bank right. Unbound keeps the shared movement axis; walking and driving never change.": "仅在驾驶飞行器时向右倾斜。未绑定时保留共用移动轴；步行和驾车操作不变。",
+  "Pilot-only weapon fire (RB), independent of yaw keys. None keeps the original fire mapping.": "仅在驾驶飞行器时开火（RB），独立于偏航按键。未绑定时保留原有开火映射。",
+  "Air RB": "飞行 RB",
   "Launcher and core builds differ. Shader preparation may fail.": "启动器与核心的构建版本不同，着色器准备可能失败。",
   "No matching bundled vodka.exe found.": "未找到匹配的随附 vodka.exe。",
   "Use bundled vodka.exe": "使用随附的 vodka.exe",

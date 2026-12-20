@@ -1,6 +1,17 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Aircraft Tenkeyless": "Pilotage sans pavé numérique",
+  "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).": "En pilotant, utilisez les touches de caméra pour le tangage et le roulis (I/K et J/L par défaut).",
+  "Aircraft Bumper Yaw": "Lacet avec les gâchettes supérieures",
+  "Classic PC flight layout for keyboard, Xbox and DualSense. Controller remapping requires Extra PC keys.": "Commandes de vol classiques sur PC pour clavier, Xbox et DualSense. Le remappage de la manette nécessite les touches PC supplémentaires.",
+  "Aircraft Roll Left": "Roulis à gauche",
+  "Aircraft Roll Right": "Roulis à droite",
+  "Aircraft Fire Override": "Tir aérien indépendant",
+  "Pilot-only bank left. Bind both roll directions to replace the shared movement axis in flight.": "Incline à gauche uniquement en pilotant. Assignez les deux directions de roulis pour remplacer l’axe de déplacement commun en vol.",
+  "Pilot-only bank right. Unbound keeps the shared movement axis; walking and driving never change.": "Incline à droite uniquement en pilotant. Sans affectation, l’axe de déplacement commun est conservé ; la marche et la conduite restent inchangées.",
+  "Pilot-only weapon fire (RB), independent of yaw keys. None keeps the original fire mapping.": "Tir (RB) uniquement en pilotant, indépendant des touches de lacet. Sans affectation, le tir conserve sa commande d’origine.",
+  "Air RB": "Air : RB",
   "Launcher and core builds differ. Shader preparation may fail.": "Le lanceur et le cœur proviennent de versions différentes. La préparation des shaders risque d’échouer.",
   "No matching bundled vodka.exe found.": "Aucun fichier vodka.exe fourni ne correspond au lanceur.",
   "Use bundled vodka.exe": "Utiliser le vodka.exe fourni",
