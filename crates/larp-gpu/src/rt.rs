@@ -1363,6 +1363,20 @@ impl ListAccess {
         Some(a.reuse_slab())
     }
 
+    fn claim_jobs(&mut self, jobs: &mut Vec<Job>) {
+        let mut active = COPY_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
+        let rejected: Vec<_> = jobs.extract_if(.., |j| {
+            // No compaction can start after this check until we release the
+            // writer. A copy that won the race sends this build elsewhere.
+            let Some(reuse) = self.claim_build(&mut active, j.dest) else { return true };
+            j.reuse_slab = reuse;
+            false
+        }).collect();
+        drop(active);
+        // Rejected jobs can own the last placement or scratch reference.
+        drop(rejected);
+    }
+
     fn compact(&mut self, access: &mut BTreeMap<u64, CopyAccess>, name: u64) -> bool {
         if !access.entry(name).or_default().compact() {
             return false;
@@ -5804,16 +5818,7 @@ fn record_jobs(
     // Claim the writes before preparing instance arrays. An outstanding
     // cross-list copy must still see its exact source on every execution.
     let mut access = ListAccess::new(l.id());
-    {
-        let mut active = COPY_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
-        jobs.retain_mut(|j| {
-            // No compaction can start after this check until we release the
-            // writer. A copy that won the race sends this build elsewhere.
-            let Some(reuse) = access.claim_build(&mut active, j.dest) else { return false };
-            j.reuse_slab = reuse;
-            true
-        });
-    }
+    access.claim_jobs(&mut jobs);
     if jobs.is_empty() {
         return false;
     }
@@ -9055,6 +9060,29 @@ mod prebuilt_tests {
         assert_eq!(COPY_ACCESS.lock().unwrap()[&name].compacting, 1);
         drop(copy);
         assert!(!COPY_ACCESS.lock().unwrap().contains_key(&name));
+    }
+
+    #[test]
+    fn mixed_build_claims_preserve_job_order_and_each_repeated_write() {
+        let [pinned, compacting, free, copy] = [NAME + 11, NAME + 12, NAME + 13, NAME + 14];
+        let (v, _) = submitted();
+        let mut reader = ListAccess::new(2);
+        assert!(reader.copy(pinned, &v, copy));
+        assert!(reader.compact(&mut COPY_ACCESS.lock().unwrap(), compacting));
+        let header = [0u32; 6];
+        let mut jobs: Vec<_> = [pinned, free, compacting, pinned, free]
+            .into_iter()
+            .map(|at| job(at, header.as_ptr() as u64).unwrap())
+            .collect();
+        let mut writer = ListAccess::new(3);
+        writer.claim_jobs(&mut jobs);
+        assert_eq!(writer.writes, [free, compacting, free]);
+        let kept: Vec<_> = jobs.iter().map(|j| (j.dest, j.reuse_slab)).collect();
+        assert_eq!(kept, [(free, true), (compacting, false), (free, true)]);
+        drop(writer);
+        drop(reader);
+        let active = COPY_ACCESS.lock().unwrap();
+        assert!([pinned, compacting, free, copy].iter().all(|k| !active.contains_key(k)));
     }
 
     #[test]

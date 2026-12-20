@@ -573,21 +573,29 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     calls::covering(&ahead.ranges, ranges);
 }
 
-fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(usize, usize)> {
-    let mut pieces: Vec<(usize, usize)> = ranges
-        .iter()
-        .filter(|r| r.0 < r.1)
-        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
-        .collect();
-    // Known views would fail the asking of every run they are in: left to
-    // `writes`, which guards them.
-    {
-        let before = pieces.len();
-        pieces.retain(|p| !known_view(p.0 * PAGE));
-        for _ in pieces.len()..before {
+// Physical views fall back to guarded reads. Filter them before allocating
+// page intervals, retaining duplicates for the batch and retry logic.
+fn watchable_pages(
+    ranges: &[(usize, usize)],
+    mut is_view: impl FnMut(usize) -> bool,
+) -> Vec<(usize, usize)> {
+    let mut pieces = Vec::new();
+    for &(start, end) in ranges {
+        if start >= end {
+            continue;
+        }
+        let first = start / PAGE;
+        if is_view(first * PAGE) {
             crate::vmcalls::spared();
+        } else {
+            pieces.push((first, end.div_ceil(PAGE)));
         }
     }
+    pieces
+}
+
+fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(usize, usize)> {
+    let mut pieces = watchable_pages(ranges, known_view);
     if pieces.is_empty() || (!allow_singletons && pieces.len() < 2) {
         return Vec::new();
     }
@@ -3772,6 +3780,21 @@ mod watch_tests {
             vec![(first, 12, 11, u16::MAX), (first + 1, 14, 13, u16::MAX)]
         );
         journal_clear_range(first, last);
+    }
+
+    #[test]
+    fn watchable_pages_filters_before_allocating_and_preserves_retries() {
+        let views = [(1, PAGE + 1); 256];
+        assert_eq!(watchable_pages(&views, |_| true).capacity(), 0);
+        let ranges = [(0, 0), (3, 1), (1, PAGE), (PAGE + 1, 2 * PAGE + 1), (2, PAGE)];
+        let mut queries = Vec::new();
+        let pages = watchable_pages(&ranges, |at| {
+            queries.push(at);
+            at == PAGE
+        });
+        assert_eq!(queries, [0, PAGE, 0]);
+        assert_eq!(pages, [(0, 1), (0, 1)]);
+        assert_eq!(watchable_pages(&ranges, |_| false), [(0, 1), (1, 3), (0, 1)]);
     }
 
     #[test]

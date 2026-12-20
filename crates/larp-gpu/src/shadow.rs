@@ -608,18 +608,14 @@ fn card_sweep_due(any_dirty: &AtomicBool, active_sent: &AtomicUsize) -> bool {
     true
 }
 
-pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+pub(crate) fn card_dirty(sent_as: u64, skipped: &mut Vec<Arc<Shadow>>) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     if !card_sweep_due(&CARD_ANY_DIRTY, &CARD_ACTIVE_SENT) {
         return Vec::new();
     }
-    let mut out = Vec::new();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
-    carded.retain(|weak| {
-        let Some(shadow) = weak.upgrade() else {
-            return false;
-        };
-        let ranges = shadow
+    collect_card_dirty(&mut carded, skipped, |shadow| {
+        shadow
             .card
             .as_ref()
             .map(|c| {
@@ -633,8 +629,26 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
                     sent_as,
                 )
             })
-            .unwrap_or_default();
-        if !ranges.is_empty() {
+            .unwrap_or_default()
+    })
+}
+
+/// An upgrade can be the last strong reference. Leave even clean cards
+/// with the caller until it unlocks CARDED, queue order and submission.
+fn collect_card_dirty<T>(
+    carded: &mut Vec<std::sync::Weak<T>>,
+    skipped: &mut Vec<Arc<T>>,
+    mut take: impl FnMut(&T) -> Vec<(usize, usize)>,
+) -> Vec<(Arc<T>, Vec<(usize, usize)>)> {
+    let mut out = Vec::new();
+    carded.retain(|weak| {
+        let Some(shadow) = weak.upgrade() else {
+            return false;
+        };
+        let ranges = take(&shadow);
+        if ranges.is_empty() {
+            skipped.push(shadow);
+        } else {
             out.push((shadow, joined(ranges)));
         }
         true
@@ -8184,18 +8198,35 @@ mod card_dirty_tests {
 
     fn card_dirty_from<T>(
         carded: &Mutex<Vec<std::sync::Weak<T>>>,
-        mut take: impl FnMut(&T) -> Vec<(usize, usize)>,
+        take: impl FnMut(&T) -> Vec<(usize, usize)>,
     ) -> Vec<(Arc<T>, Vec<(usize, usize)>)> {
-        let carded = carded.lock().unwrap_or_else(|e| e.into_inner());
-        carded
-            .iter()
-            .filter_map(|weak| weak.upgrade())
-            .map(|shadow| {
-                let ranges = take(&shadow);
-                (shadow, ranges)
-            })
-            .filter(|(_, ranges)| !ranges.is_empty())
-            .collect()
+        let mut skipped = Vec::new();
+        let mut carded = carded.lock().unwrap_or_else(|e| e.into_inner());
+        collect_card_dirty(&mut carded, &mut skipped, take)
+    }
+
+    #[test]
+    fn sweep_keeps_the_last_clean_reference_until_unlock_and_prunes_dead_cards() {
+        let mut clean = Some(Arc::new(1));
+        let dirty = Arc::new(2);
+        let weak = Arc::downgrade(clean.as_ref().unwrap());
+        let carded = Mutex::new(vec![weak.clone(), std::sync::Weak::new(), Arc::downgrade(&dirty)]);
+        let mut skipped = Vec::new();
+        let mut locked = carded.lock().unwrap();
+        let taken = collect_card_dirty(&mut locked, &mut skipped, |&id| {
+            if id == 1 {
+                drop(clean.take());
+                Vec::new()
+            } else {
+                vec![(4, 8), (0, 4)]
+            }
+        });
+        assert_eq!(locked.len(), 2);
+        assert_eq!(taken, [(dirty, vec![(0, 8)])]);
+        assert_eq!(weak.strong_count(), 1);
+        drop(locked);
+        drop(skipped);
+        assert_eq!(weak.strong_count(), 0);
     }
 
     #[test]
