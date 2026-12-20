@@ -122,6 +122,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_THIN_PREFIX_FLUSH",
     // Who translates lists when, never what is translated.
     "LARP_THIN_PRIORITY_HOLD",
+    "LARP_THIN_TAIL_BOOST",
     "LARP_THIN_SPIN_US",
     "LARP_THIN_BACKGROUND_MAX",
     "LARP_THIN_BACKGROUND_PHASE",
@@ -1367,6 +1368,7 @@ mod tests {
         for key in [
             "LARP_THIN_CAP_16T",
             "LARP_THIN_ADAPTIVE_SHED",
+            "LARP_THIN_TAIL_BOOST",
             "LARP_THIN_PRIORITY_HOLD", "LARP_THIN_SPIN_US", "LARP_THIN_BACKGROUND_MAX",
             "LARP_THIN_BACKGROUND_PHASE", "LARP_THIN_EARLY_LARGE", "LARP_SUBMIT_AHEAD_TRANSLATE",
         ] {

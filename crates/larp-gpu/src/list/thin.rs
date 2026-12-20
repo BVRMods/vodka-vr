@@ -1022,7 +1022,7 @@ fn spin_until(us: u32, came: impl Fn() -> bool) -> bool {
 static SPINS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Times a translator went to sleep.
 static PARKS: AtomicU64 = AtomicU64::new(0);
-/// Translator priority calls into the OS: to above normal, and back.
+/// Translator priority calls into the OS: raises and drops.
 static PRIORITY_CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Every 5 s, what the translators' sleeps and priority changes were a frame.
@@ -1037,6 +1037,9 @@ fn scheduling_line(now: std::time::Instant) {
     let frames = *frames as f64;
     *since = None;
     drop(since);
+    if let Some(tail) = tail_boost() {
+        tracing::debug!(boosts = tail.grants.swap(0, Relaxed), "deferred lists: timed-out submission boosts");
+    }
     let per = |n: &AtomicU64| n.swap(0, Relaxed) as f64 / frames;
     tracing::debug!(
         "deferred lists, a frame: translators slept {:.1} times, priority raised {:.1} and dropped {:.1} times; \
@@ -1544,10 +1547,28 @@ fn duplicate_current_thread_handle() -> usize {
 
 #[cfg(windows)]
 fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> bool {
+    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL};
+    let level = if above_normal { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+    set_thread_level_os(handle, is_self, level, above_normal)
+}
+
+#[cfg(windows)]
+fn set_tail_priority_os(handle: usize, raise: bool) -> bool {
+    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST};
+    let level = if raise { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_ABOVE_NORMAL };
+    // The submitter raises a live duplicate. Only the worker restores itself.
+    set_thread_level_os(handle, !raise, level, raise)
+}
+
+#[cfg(not(windows))]
+fn set_tail_priority_os(_handle: usize, _raise: bool) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn set_thread_level_os(handle: usize, is_self: bool, level: i32, raise: bool) -> bool {
     use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
-    };
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
     let target: HANDLE = if handle != 0 {
         handle as HANDLE
     } else if is_self {
@@ -1556,8 +1577,7 @@ fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> b
     } else {
         return false;
     };
-    PRIORITY_CALLS[usize::from(!above_normal)].fetch_add(1, Relaxed);
-    let level = if above_normal { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+    PRIORITY_CALLS[usize::from(!raise)].fetch_add(1, Relaxed);
     // SAFETY: `target` is either this thread's pseudo-handle or a live worker handle.
     unsafe { SetThreadPriority(target, level) != 0 }
 }
@@ -1755,6 +1775,106 @@ fn may_spin(worker: &WorkerSlot, spinning: usize) -> bool {
 
 static WORKER_SLOTS: [WorkerSlot; MOST_THREADS] = [const { WorkerSlot::new() }; MOST_THREADS];
 
+/// A narrower experiment than @VGLALALA's #3604: one existing demand
+/// donation may go from +1 to +2 after a full 5 ms submission timeout on
+/// the same owner. No speculative, inline, compile or always-raised worker
+/// gains a donation. The ordinary streaming budget can still demote it.
+#[derive(Default)]
+struct TailBoost {
+    owner: AtomicU64,
+    grants: AtomicU64,
+    writers: AtomicUsize,
+}
+
+/// A global table rewrite may hold lanes which a translator needs at a
+/// draw. Exclude new upgrades until the writer has released those lanes.
+struct TailWriter<'a>(&'a TailBoost);
+
+impl Drop for TailWriter<'_> {
+    fn drop(&mut self) {
+        self.0.writers.fetch_sub(1, Release);
+    }
+}
+
+fn tail_boost() -> Option<&'static TailBoost> {
+    static TAIL: OnceLock<Option<TailBoost>> = OnceLock::new();
+    TAIL.get_or_init(|| {
+        let asked = std::env::var("LARP_THIN_TAIL_BOOST").ok();
+        TailBoost::requested(asked.as_deref(), priority_mode()).then(TailBoost::default)
+    }).as_ref()
+}
+
+impl TailBoost {
+    fn requested(asked: Option<&str>, mode: PriorityMode) -> bool {
+        mode == PriorityMode::Demand && opt_in_flag(asked)
+    }
+
+    fn writer(&self) -> TailWriter<'_> {
+        self.writers.fetch_add(1, SeqCst);
+        TailWriter(self)
+    }
+
+    // Paired with the upgrade's publication and writer check below. A
+    // rewrite either prevents the +2 or matches it before taking any lane.
+    fn writer_needs_highest(&self) -> bool {
+        self.owner.load(SeqCst) != 0
+    }
+
+    fn timed_out(
+        &self, rec: &Recording, token: u64, prefix: bool, slots: &[WorkerSlot],
+        set: impl FnOnce(usize, bool) -> bool,
+    ) -> bool {
+        let Some((slot, epoch)) = unpack_owner(token) else { return false };
+        let Some(worker) = slots.get(slot) else { return false };
+        if epoch & 1 == 0 || self.owner.load(Relaxed) != 0 || self.writers.load(Relaxed) != 0
+            || !rec.required.load(Acquire)
+        {
+            return false;
+        }
+        // Never wait for a worker to give up its priority lock on this path.
+        let Ok(ctrl) = worker.ctrl.try_lock() else { return false };
+        if !ctrl.boosted || ctrl.handle == 0 || rec.owner.load(Acquire) != token
+            || rec.done() || (prefix && rec.cut.load(Acquire))
+            || self.owner.compare_exchange(0, token, SeqCst, Relaxed).is_err()
+        {
+            return false;
+        }
+        // As in boost_if_epoch_with: publish before the epoch check. Either
+        // the owner has already ended or its finish sees us and takes ctrl
+        // before it can start a successor, hand off, or park at +1.
+        if worker.epoch.load(SeqCst) != epoch || self.writers.load(SeqCst) != 0 || !set(ctrl.handle, true) {
+            self.owner.store(0, Release);
+            return false;
+        }
+        self.grants.fetch_add(1, Relaxed);
+        true
+    }
+
+    /// Called after end_recording on the worker. If the streaming budget
+    /// already brought it to NORMAL there is nothing to restore. Never
+    /// adjust BOOSTED_WORKERS for the +1 <-> +2 transition.
+    fn finish(
+        &self, worker: &WorkerSlot, token: u64, mut set: impl FnMut(usize, bool) -> bool,
+        normal: impl FnOnce() -> bool,
+    ) {
+        if self.owner.load(SeqCst) != token {
+            return;
+        }
+        let ctrl = held(&worker.ctrl);
+        if self.owner.load(Acquire) != token {
+            return; // a failed or stale donation
+        }
+        let restored = !ctrl.boosted || set(ctrl.handle, false) || set(0, false);
+        drop(ctrl);
+        // Try the ordinary NORMAL restore (including its budget accounting)
+        // if both +1 calls failed. If even that fails, leave the permit
+        // occupied: never promote a second worker on top of a stuck boost.
+        if restored || normal() {
+            self.owner.store(0, Release);
+        }
+    }
+}
+
 struct OwnerGuard<'a> {
     owner: &'a AtomicU64,
     worker: &'a WorkerSlot,
@@ -1766,6 +1886,9 @@ impl Drop for OwnerGuard<'_> {
         // Handoff or rescheduling can publish a successor before we unwind.
         let _ = self.owner.compare_exchange(self.token, 0, Release, Relaxed);
         self.worker.end_recording();
+        if let Some(tail) = tail_boost() {
+            tail.finish(self.worker, self.token, set_tail_priority_os, || self.worker.ensure_normal());
+        }
     }
 }
 
@@ -3104,6 +3227,7 @@ fn start() {
         early_large,
         priority = prio_mode.label(),
         priority_hold = priority_hold(),
+        tail_boost = tail_boost().is_some(),
         spin_us = spin_us(),
         background_max = reserve.max,
         background_phase = reserve.phase.is_some(),
@@ -3884,6 +4008,7 @@ impl Batch {
         let mut sleep_us = 0u64;
         let mut inline_lists = 0usize;
         let mut waits = 0usize;
+        let mut tail_boosts = 0usize;
         let incomplete = pending.len();
         if !pending.is_empty() || !placed.waits.is_empty() {
             // Immediately elevate any worker already translating an in-flight
@@ -4006,14 +4131,20 @@ impl Batch {
                 }
                 let inner = held(&target.inner);
                 if !target.done() && !(gap.is_some() && target.cut.load(Acquire)) {
+                    let candidate = tail_boost().map(|tail| (tail, target.owner.load(Acquire)));
                     let start = (threshold != 0).then(std::time::Instant::now);
                     let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
-                    if !notified {
-                        check_ready = steal;
-                    }
                     if let Some(start) = start {
                         sleep_us += start.elapsed().as_micros() as u64;
                         waits += 1;
+                    }
+                    if !notified {
+                        check_ready = steal;
+                        if let Some((tail, token)) = candidate
+                            && tail.timed_out(target, token, gap.is_some(), &WORKER_SLOTS, set_tail_priority_os)
+                        {
+                            tail_boosts += 1;
+                        }
                     }
                 }
             }
@@ -4048,6 +4179,7 @@ impl Batch {
                 total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,
                 lists,
                 other_us = total_us.saturating_sub(closed_us + inline_us + sleep_us),
+                tail_boosts = (tail_boosts != 0).then_some(tail_boosts),
                 "deferred lists: submission time on the calling thread"
             );
             if let Some(t) = last_done {
@@ -4108,12 +4240,16 @@ thread_local! {
 
 /// A rewrite of a global table under way on this thread (not `Send`: the locks
 /// it takes are the thread's).
-pub(crate) struct Rewriting(std::marker::PhantomData<*const ()>);
+pub(crate) struct Rewriting {
+    _thread: std::marker::PhantomData<*const ()>,
+    // Dropped after Rewriting::drop releases every lane and restores priority.
+    _tail: Option<TailWriter<'static>>,
+}
 
 impl Rewriting {
     fn begin() -> Self {
         REWRITING.set(true);
-        Rewriting(std::marker::PhantomData)
+        Rewriting { _thread: std::marker::PhantomData, _tail: tail_boost().map(TailBoost::writer) }
     }
 }
 
@@ -4140,10 +4276,17 @@ fn set_rewrite_priority(level: i32) -> bool {
 
 #[cfg(windows)]
 fn elevate_writer() {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
+    };
+    let level = if tail_boost().is_some_and(TailBoost::writer_needs_highest) {
+        THREAD_PRIORITY_HIGHEST
+    } else {
+        THREAD_PRIORITY_ABOVE_NORMAL
+    };
     // SAFETY: synchronous query on this thread. The error sentinel is i32::MAX.
     let before = unsafe { GetThreadPriority(GetCurrentThread()) };
-    if before < THREAD_PRIORITY_ABOVE_NORMAL && set_rewrite_priority(THREAD_PRIORITY_ABOVE_NORMAL) {
+    if before < level && set_rewrite_priority(level) {
         REWRITE_PREV_PRIO.set(Some(before));
     }
 }
@@ -6202,6 +6345,187 @@ mod scheduler_tests {
         drop(incoming);
         assert_eq!(owner.load(Acquire), 0);
         assert_eq!(next.epoch.load(Acquire), 2);
+    }
+
+    #[test]
+    fn only_demand_mode_can_opt_into_a_tail_boost() {
+        for mode in [PriorityMode::Normal, PriorityMode::NormalUnthrottled, PriorityMode::AboveNormal, PriorityMode::Demand] {
+            for value in [None, Some(""), Some("0"), Some("2"), Some("off"), Some("invalid")] {
+                assert!(!TailBoost::requested(value, mode));
+            }
+            for value in ["1", " on ", "True"] {
+                assert_eq!(TailBoost::requested(Some(value), mode), mode == PriorityMode::Demand);
+            }
+        }
+        let value = std::env::var("LARP_THIN_TAIL_BOOST").ok();
+        assert_eq!(tail_boost().is_some(), TailBoost::requested(value.as_deref(), priority_mode()));
+    }
+
+    fn tail_candidate(slots: &[WorkerSlot], index: usize) -> (Recording, u64) {
+        let worker = &slots[index];
+        held(&worker.ctrl).handle = 10 + index;
+        let epoch = worker.begin_recording();
+        assert!(worker.boost_if_epoch_with(epoch, false, |_, _, _| true));
+        let rec = Recording::new(0);
+        let token = pack_owner(index, epoch);
+        rec.required.store(true, Release);
+        rec.owner.store(token, Release);
+        (rec, token)
+    }
+
+    #[test]
+    fn a_timeout_needs_the_same_live_donated_worker_and_an_unfinished_gap() {
+        let tail = TailBoost::default();
+        let slots = [WorkerSlot::new()];
+        let worker = &slots[0];
+        let (rec, token) = tail_candidate(&slots, 0);
+        let reject = |t| tail.timed_out(&rec, t, true, &slots, |_, _| unreachable!());
+        reject(0);
+        reject(pack_owner(0, 2));
+        reject(pack_owner(1, 1));
+        rec.required.store(false, Release);
+        reject(token);
+        rec.required.store(true, Release);
+        rec.owner.store(0, Release);
+        reject(token);
+        rec.owner.store(token, Release);
+        rec.done.store(true, Release);
+        reject(token);
+        rec.done.store(false, Release);
+        rec.cut.store(true, Release);
+        reject(token);
+        rec.cut.store(false, Release);
+        held(&worker.ctrl).handle = 0;
+        reject(token);
+        held(&worker.ctrl).handle = 10;
+        {
+            let _busy = held(&worker.ctrl);
+            reject(token);
+        }
+        tail.timed_out(&rec, token, false, &slots, |_, _| false);
+        assert_eq!(tail.owner.load(Acquire), 0);
+        assert_eq!(tail.grants.load(Relaxed), 0);
+        worker.end_recording();
+        let next = worker.begin_recording();
+        reject(token); // the old recording still names it
+        assert_eq!(tail.owner.load(Acquire), 0);
+        assert!(worker.ensure_normal_with(|_, _, _| true));
+        let new_token = pack_owner(0, next);
+        rec.owner.store(new_token, Release);
+        reject(new_token); // no existing donation to upgrade
+        worker.end_recording();
+    }
+
+    #[test]
+    fn a_table_rewrite_blocks_new_upgrades_and_matches_an_existing_one() {
+        let tail = TailBoost::default();
+        let slots = [WorkerSlot::new()];
+        let (rec, token) = tail_candidate(&slots, 0);
+        let reject = || tail.timed_out(&rec, token, false, &slots, |_, _| unreachable!());
+        let writer = tail.writer();
+        assert!(!tail.writer_needs_highest());
+        assert!(!reject());
+        assert_eq!(tail.owner.load(Acquire), 0);
+        drop(writer);
+        assert!(tail.timed_out(&rec, token, false, &slots, |_, up| up));
+        assert_eq!(tail.grants.load(Relaxed), 1);
+        let writer = tail.writer();
+        assert!(tail.writer_needs_highest());
+        slots[0].end_recording();
+        tail.finish(&slots[0], token, |_, up| !up, || unreachable!());
+        assert!(!tail.writer_needs_highest());
+        let next = pack_owner(0, slots[0].begin_recording());
+        rec.owner.store(next, Release);
+        tail.timed_out(&rec, next, false, &slots, |_, _| unreachable!());
+        drop(writer);
+        assert_eq!(tail.writers.load(Acquire), 0);
+        assert_eq!(tail.owner.load(Acquire), 0);
+        slots[0].end_recording();
+    }
+
+    #[test]
+    fn tail_boost_is_exclusive_and_does_not_follow_a_successor_or_undo_a_budget_demotion() {
+        let tail = TailBoost::default();
+        let slots = [WorkerSlot::new(), WorkerSlot::new()];
+        let candidates = [tail_candidate(&slots, 0), tail_candidate(&slots, 1)];
+        let gate = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let (gate, tail, workers) = (&gate, &tail, &slots[..]);
+            for (rec, token) in &candidates {
+                scope.spawn(move || {
+                    gate.wait();
+                    tail.timed_out(rec, *token, false, workers, |handle, raise| {
+                        assert!(raise);
+                        assert_eq!(handle, 10 + unpack_owner(*token).unwrap().0);
+                        true
+                    });
+                });
+            }
+        });
+        let winner = tail.owner.load(Acquire);
+        let (index, _) = unpack_owner(winner).unwrap();
+        let other = 1 - index;
+        assert_eq!(tail.grants.load(Relaxed), 1);
+        tail.timed_out(&candidates[index].0, winner, false, &slots, |_, _| unreachable!());
+        slots[index].end_recording();
+        let mut attempts = Vec::new();
+        tail.finish(&slots[index], winner, |handle, raise| {
+            assert!(!raise);
+            attempts.push(handle);
+            handle == 0
+        }, || unreachable!());
+        assert_eq!(attempts, [10 + index, 0]);
+        assert!(slots[index].is_boosted(), "retain the ordinary +1 donation");
+        assert_eq!(tail.owner.load(Acquire), 0);
+        let (rec, token) = &candidates[other];
+        tail.timed_out(rec, *token, false, &slots, |_, raise| raise);
+        assert_eq!(tail.owner.load(Acquire), *token);
+        tail.finish(&slots[index], winner, |_, _| unreachable!(), || unreachable!());
+        assert!(slots[other].ensure_normal_with(|_, _, above| !above));
+        slots[other].end_recording();
+        tail.finish(&slots[other], *token, |_, _| unreachable!(), || unreachable!());
+        assert_eq!(tail.owner.load(Acquire), 0);
+        assert!(!slots[other].is_boosted());
+    }
+
+    #[test]
+    fn finishing_waits_out_an_in_progress_tail_raise_and_reports_failed_restores() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        for (succeeds, restored) in [(true, true), (true, false), (false, false)] {
+            let tail = TailBoost::default();
+            let slots = [WorkerSlot::new()];
+            let (rec, token) = tail_candidate(&slots, 0);
+            let (entered, started) = mpsc::channel();
+            let (resume, paused) = mpsc::channel();
+            let limit = Duration::from_secs(5);
+            std::thread::scope(|scope| {
+                let raise = move |handle, up| {
+                    assert_eq!((handle, up), (10, true));
+                    entered.send(()).unwrap();
+                    paused.recv_timeout(limit).unwrap();
+                    succeeds
+                };
+                let request = scope.spawn(|| tail.timed_out(&rec, token, false, &slots, raise));
+                started.recv_timeout(limit).unwrap();
+                let writer = tail.writer();
+                assert!(tail.writer_needs_highest(), "a raise in the OS already counts");
+                slots[0].end_recording();
+                let finish = scope.spawn(|| {
+                    tail.finish(&slots[0], token, |_, _| false, || {
+                        assert!(succeeds);
+                        slots[0].ensure_normal_with(|_, _, _| restored)
+                    });
+                });
+                resume.send(()).unwrap();
+                assert_eq!(request.join().unwrap(), succeeds);
+                finish.join().unwrap();
+                drop(writer);
+            });
+            assert_eq!(tail.owner.load(Acquire), if succeeds && !restored { token } else { 0 });
+            assert_eq!(tail.grants.load(Relaxed), u64::from(succeeds));
+            assert_eq!(slots[0].is_boosted(), !restored);
+        }
     }
 
     #[test]
