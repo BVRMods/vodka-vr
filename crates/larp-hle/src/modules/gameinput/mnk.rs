@@ -1952,18 +1952,31 @@ pub(crate) fn format_binding(control_key: &str) -> String {
     "(unknown)".to_owned()
 }
 
+fn save_binding(key: &str, aliases: &[&str], value: &str) -> Result<PathBuf, String> {
+    save_edit(|text| {
+        let auto = parse_bindings(text, true)?.auto_pad_layout;
+        let edited = upsert_ini_key(text, key, aliases, value);
+        // Legacy files infer the layout from the entire key map. Record the
+        // current mode only if changing one key would flip that inference.
+        if parse_bindings(&edited, true)?.auto_pad_layout != auto {
+            return Ok(upsert_ini_key(&edited, "AutoPadLayout", &[], if auto { "1" } else { "0" }));
+        }
+        Ok(edited)
+    })
+}
+
 pub(crate) fn set_binding(control_key: &str, vk: Option<u8>) -> Result<PathBuf, String> {
     let aliases = CONTROLS
         .iter()
         .find(|m| m.key.eq_ignore_ascii_case(control_key))
         .map_or(&[][..], |m| m.aliases);
     let val = vk.map_or_else(|| "none".to_owned(), vk_name);
-    mutate_key(control_key, aliases, &val)
+    save_binding(control_key, aliases, &val)
 }
 
 /// Puts one control back to its default keys, which may be several.
 pub(crate) fn reset_binding(meta: &ControlMeta) -> Result<PathBuf, String> {
-    mutate_key(meta.key, meta.aliases, meta.default_text)
+    save_binding(meta.key, meta.aliases, meta.default_text)
 }
 
 pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
@@ -3584,6 +3597,55 @@ mod tests {
         assert_eq!(aim_sensitivity(), 0.0014);
         assert_eq!(crate::mouselook::sensitivity(), 0.0014);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+
+        check_legacy_rebind(&path);
+    }
+
+    fn check_legacy_rebind(path: &Path) {
+        // A single F10 edit must not change how a legacy file routes unrelated keys.
+        let legacy = DEFAULT_BINDINGS_INI.replace("AutoPadLayout = 1\n", "");
+        let horn = CONTROLS.iter().find(|m| m.key == "Horn").unwrap();
+        save_atomic(path, &legacy).unwrap();
+        set_binding(horn.key, Some(b'M')).unwrap();
+        let b = load_bindings().unwrap();
+        assert_eq!(b.horn, b'M');
+        let standard = PadLayout::with_routes(&[(6, 10), (10, 5), (7, 6), (5, 7)]);
+        let layout = on_foot_layout(&b, standard);
+        let press = |vk| {
+            let keys = [ks(vk)];
+            eval_pad(
+                &b, |vk| key_held(&keys, vk), &keys, Seat::None, false, false,
+                UiMode::None, PadState::default(), 0, [0.0; 2], GameplayControls { layout, ..Default::default() },
+            ).buttons
+        };
+        assert_eq!(press(0xa0), LEFT_STICK); // Shift still sprints.
+        assert_eq!(press(0x20), A); // Space still jumps.
+        assert_eq!(foot_caps(layout).foot_label(10), Some(6));
+        assert_eq!(foot_caps(layout).foot_label(6), Some(7));
+        assert!(parse(&std::fs::read_to_string(path).unwrap()).unwrap().auto_pad_layout);
+
+        // Resetting the last custom key must not turn automatic routing back on.
+        save_atomic(path, &legacy.replace("Horn = N", "Horn = M")).unwrap();
+        reset_binding(horn).unwrap();
+        assert_eq!(load_bindings().unwrap().horn, b'N');
+        assert!(!auto_pad_layout_enabled());
+        assert!(!parse(&std::fs::read_to_string(path).unwrap()).unwrap().auto_pad_layout);
+
+        // A custom map stays custom. Leave an absent setting absent and an
+        // explicit alias intact, even when it overrides the inferred mode.
+        for (setting, auto) in [("", false), ("auto_pad_layout = 1\r\n", true)] {
+            save_atomic(path, &format!("{setting}MoveUp = W\r\n")).unwrap();
+            set_binding("MoveUp", Some(b'Z')).unwrap();
+            assert_eq!(auto_pad_layout_enabled(), auto);
+            assert_eq!(std::fs::read_to_string(path).unwrap(), format!("{setting}MoveUp = Z\r\n"));
+        }
+
+        // Replacing a malformed assignment must not hide an incomplete external edit.
+        let invalid = "MoveUp = bogus\n";
+        save_atomic(path, invalid).unwrap();
+        assert!(set_binding("MoveUp", Some(b'W')).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), invalid);
+        assert_eq!(load_bindings().unwrap().axes[5], [b'Z']);
     }
 
     fn ks(vk: u8) -> KeyState {
