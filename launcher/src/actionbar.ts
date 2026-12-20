@@ -100,7 +100,7 @@ function updateActionbar(): void {
   // The Play handler joins an automatic download. Manual installs own the files exclusively.
   const joining = state.starting && !!state.runtimeAuto?.active && !state.runtimeAuto.canceling
   const blocked = state.editingProfile || state.stopping || (!joining && (state.starting || state.runtimeBusy)) ||
-    state.updateInstalling || !!state.setupBusy
+    state.updateInstalling || !!state.setupBusy || !!state.benchmarkActive
   const label = active
     ? state.stopping ? (playing ? t('Stopping…') : t('Canceling…')) : playing ? t('Stop game') : t('Cancel')
     : joining ? t('Play now') : state.starting ? t('Starting…') : t('Play')

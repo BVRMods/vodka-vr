@@ -165,7 +165,7 @@ function larpRootDir(): string {
 }
 
 function isBusyProcess(): boolean {
-  return state.starting || !!state.process?.active
+  return state.starting || !!state.process?.active || !!state.benchmarkActive
 }
 
 function profileEditBlocked(): boolean {
