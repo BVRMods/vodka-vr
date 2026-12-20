@@ -1623,6 +1623,9 @@ impl Bytes {
     }
 }
 
+// Initialized with the reader pool, never from inside an event lock.
+static REPORT_READ_WAITS: OnceLock<bool> = OnceLock::new();
+
 impl Late {
     fn new(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64, read_by: ReadBy) -> Arc<Late> {
         Arc::new(Late {
@@ -1654,6 +1657,28 @@ impl Late {
         }
     }
 
+    // One warning per long drain wait, even on spurious wakes. Reporting
+    // takes no event lock. A timeout is never permission to consume bytes:
+    // only the reader may leave Reading/Cancelled, including during logging.
+    #[cold]
+    fn wait_for_worker<'a>(
+        &'a self,
+        state: std::sync::MutexGuard<'a, Bytes>,
+        after: std::time::Duration,
+        warn: impl FnOnce(bool),
+    ) -> std::sync::MutexGuard<'a, Bytes> {
+        let busy = |s: &mut Bytes| matches!(s, Bytes::Reading | Bytes::Cancelled);
+        let (state, timeout) = self.settled.wait_timeout_while(state, after, busy)
+            .unwrap_or_else(|e| e.into_inner());
+        if !timeout.timed_out() || !matches!(*state, Bytes::Reading | Bytes::Cancelled) {
+            return state;
+        }
+        let cancelled = matches!(*state, Bytes::Cancelled);
+        drop(state);
+        warn(cancelled);
+        self.settled.wait_while(self.state(), busy).unwrap_or_else(|e| e.into_inner())
+    }
+
     // Both queues follow registry order per address. False leaves just
     // this address to the drain. A blocking reader waits with only the
     // event mutex, never the shard, registry or upload queue.
@@ -1671,7 +1696,18 @@ impl Late {
                     self.defer(shard);
                     return false;
                 }
-                state = self.settled.wait(state).unwrap_or_else(|e| e.into_inner());
+                state = if by_drain && REPORT_READ_WAITS.get() == Some(&true) {
+                    self.wait_for_worker(state, std::time::Duration::from_secs(2), |cancelled| {
+                        tracing::warn!(
+                            address = format_args!("{:#x}", self.address),
+                            level = self.shape.base,
+                            cancelled,
+                            "texture events: drain still waiting for a texture worker after 2 s"
+                        );
+                    })
+                } else {
+                    self.settled.wait(state).unwrap_or_else(|e| e.into_inner())
+                };
             }
             if !matches!(*state, Bytes::Waiting) {
                 return true;
@@ -1973,6 +2009,9 @@ fn texture_shards() -> &'static [Arc<Shard>] {
         static DEFER: OnceLock<bool> = OnceLock::new();
         let defer_blocked = crate::perf_flags::env_opt_in(
             &DEFER, "LARP_TEXEVENTS_DEFER_BLOCKED", "defer blocked texture addresses independently",
+        );
+        crate::perf_flags::env_opt_in(
+            &REPORT_READ_WAITS, "LARP_TEXEVENTS_WAIT_LOG", "report long texture drain waits",
         );
         let mut shards = Vec::with_capacity(count);
         for i in 0..count {
@@ -7201,6 +7240,51 @@ mod registry_tests {
         let key = [3, 0, 0, 0, 64, 0, 64, 0x70001, 28, 1, 0, 1, 0, 0];
         let shape = Arc::new(make_shape(&key, level, true).unwrap());
         Late::new(hosted.clone(), shape, address, read_by)
+    }
+
+    #[test]
+    fn drain_timeout_reports_once_off_lock_and_still_requires_reader_completion() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        const LIMIT: Duration = Duration::from_secs(5);
+        for cancelled in [false, true] {
+            let late = queued_texture(&Hosted::for_compaction_test(0), 1, 0, ReadBy::Either);
+            *late.state() = if cancelled { Bytes::Cancelled } else { Bytes::Reading };
+            let worker = late.clone();
+            let (tx, rx) = mpsc::channel();
+            let (done, finished) = mpsc::channel();
+            let waiter = std::thread::spawn(move || {
+                let state = worker.wait_for_worker(worker.state(), Duration::ZERO, |flag| {
+                    assert!(worker.state.try_lock().is_ok());
+                    tx.send(flag).unwrap();
+                });
+                done.send(matches!(*state, Bytes::Dropped)).unwrap();
+            });
+            assert_eq!(rx.recv_timeout(LIMIT).unwrap(), cancelled);
+            assert!(finished.try_recv().is_err());
+            let mut state = late.state();
+            assert!(matches!(*state, Bytes::Reading | Bytes::Cancelled));
+            *state = Bytes::Dropped;
+            drop(state);
+            late.settled.notify_all();
+            assert!(finished.recv_timeout(LIMIT).unwrap());
+            waiter.join().unwrap();
+            assert!(rx.try_recv().is_err());
+            let state = late.wait_for_worker(late.state(), Duration::ZERO, |_| unreachable!());
+            assert!(matches!(*state, Bytes::Dropped));
+        }
+    }
+
+    #[test]
+    fn drain_observes_completion_during_wait_reporting_without_another_wake() {
+        let late = queued_texture(&Hosted::for_compaction_test(0), 1, 0, ReadBy::Either);
+        *late.state() = Bytes::Reading;
+        let state = late.wait_for_worker(late.state(), std::time::Duration::ZERO, |_| {
+            *late.state() = Bytes::Read(None, 0);
+            late.settled.notify_all();
+        });
+        assert!(matches!(*state, Bytes::Read(..)));
     }
 
     #[test]
