@@ -5033,6 +5033,9 @@ pub(crate) struct HostList {
     /// memory (barriers, dispatches, copies, clears, foreign passes); scopes
     /// `draw::State`'s cached zero-GS indirect argument expansion.
     indirect_epoch: std::sync::atomic::AtomicU64,
+    /// Title dispatches recorded since the list opened or since the last
+    /// barrier of [`crate::barriers::before_dispatch`].
+    pub(crate) compute_run: std::sync::atomic::AtomicU32,
     /// Whether at least one GPU-observable command (draw, dispatch, indirect,
     /// barrier, copy, clear, resolve, occlusion query, or foreign pass) was
     /// recorded since the list opened. Empty / state-only lists are skipped
@@ -13012,6 +13015,7 @@ impl Host {
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
+                compute_run: std::sync::atomic::AtomicU32::new(0),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
                 synced_twin: Mutex::new(TwinSyncTracker::default()),
                 barrier_batches: Mutex::default(),
@@ -18145,6 +18149,7 @@ impl HostList {
             self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.indirect_epoch.store(0, Ordering::Relaxed);
+        self.compute_run.store(0, Ordering::Relaxed);
         clear_deferred(&self.record, &self.held_lately);
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
@@ -25966,6 +25971,7 @@ mod removal_report_tests {
         list.note_gpu_work();
         list.bump_indirect_epoch();
         let epoch = list.indirect_epoch();
+        list.compute_run.store(3, Ordering::Relaxed);
         list.deferred().budget_zeroed = true;
         // Not left open by a title close: nothing to take.
         assert!(!list.tail_open() && !list.claim_tail());
@@ -25975,6 +25981,7 @@ mod removal_report_tests {
         assert!(list.carries_on() && !list.deferred().budget_zeroed);
         list.begin_segment();
         assert_eq!((list.id(), list.indirect_epoch(), list.segments()), (id, epoch, 2));
+        assert_eq!(list.compute_run.load(Ordering::Relaxed), 3);
         assert!(list.has_gpu_work());
         // The last recording closes it, as a title close does.
         list.close_title();
@@ -25985,6 +25992,7 @@ mod removal_report_tests {
         // its close gave the buffer back, so the recording that takes the
         // list zeroes it again.
         list.open();
+        assert_eq!(list.compute_run.load(Ordering::Relaxed), 0);
         list.note_gpu_work();
         assert!(list.budget_with_notes(false).is_some() && list.deferred().budget_zeroed);
         assert!(!list.shares_budget());
