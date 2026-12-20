@@ -1743,7 +1743,7 @@ fn background_max_from(asked: Option<&str>, early_priority: bool) -> usize {
 }
 
 /// With LARP_THIN_BACKGROUND_PHASE the cap only protects active title
-/// recording work. Without the execution hook the count stays zero.
+/// recording work. Keep the fixed cap until the execution hook is installed.
 struct Phase {
     recording: AtomicUsize,
     submitting: &'static AtomicUsize,
@@ -1775,12 +1775,20 @@ impl<F: Fn()> Drop for RecordingTask<'_, F> {
     }
 }
 
+static BACKGROUND_PHASE: OnceLock<Phase> = OnceLock::new();
+
+/// Whether the speculative cap needs the title recording hook.
+pub fn background_phase_requested() -> bool {
+    background_max() != 0 && opt_in_flag(std::env::var("LARP_THIN_BACKGROUND_PHASE").ok().as_deref())
+}
+
+/// Called only after placing the recording hook, before the title or translators run.
+pub fn enable_background_phase() {
+    BACKGROUND_PHASE.get_or_init(|| Phase { recording: AtomicUsize::new(0), submitting: &SUBMITTING });
+}
+
 fn background_phase() -> Option<&'static Phase> {
-    static PHASE: OnceLock<Option<Phase>> = OnceLock::new();
-    PHASE.get_or_init(|| {
-        (background_max() != 0 && opt_in_flag(std::env::var("LARP_THIN_BACKGROUND_PHASE").ok().as_deref()))
-            .then(|| Phase { recording: AtomicUsize::new(0), submitting: &SUBMITTING })
-    }).as_ref()
+    BACKGROUND_PHASE.get()
 }
 
 /// Hold for the duration of a title recording task, irrespective of yield
@@ -2811,6 +2819,13 @@ fn start() {
         held(&READY).early_large = EarlyLarge::Scan;
     }
     let reserve = Reserve::ours();
+    // Pool startup runs once and covers even builds that skip the scheduler entirely.
+    if reserve.phase.is_none() && background_phase_requested() {
+        tracing::warn!(
+            background_max = reserve.max,
+            "LARP_THIN_BACKGROUND_PHASE inactive: lpt_exec_task hook not installed, using fixed LARP_THIN_BACKGROUND_MAX"
+        );
+    }
     if !reserve.on() && background_max_from(std::env::var("LARP_THIN_BACKGROUND_MAX").ok().as_deref(), true) != 0 {
         tracing::warn!(
             "LARP_THIN_BACKGROUND_MAX needs the early priority (LARP_THIN_EARLY_PRIORITY): no cap for this run"
@@ -6419,6 +6434,35 @@ mod reserve_tests {
         assert_eq!(reserve(4, 0, 6).limit(background_limit(6, Active)), 3);
         assert_eq!(reserve(2, 0, 6).limit(background_limit(6, Active)), 2);
         assert_eq!(reserve(4, 0, 6).limit(background_limit(6, Calm)), 4);
+    }
+
+    #[test]
+    fn phase_request_keeps_the_fixed_cap_until_the_recording_hook_is_installed() {
+        // Isolate the cached settings and one-time hook registration from other tests.
+        const CHILD: &str = "TEST_THIN_BACKGROUND_PHASE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env("LARP_THIN_EARLY_PRIORITY", "1")
+                .env("LARP_THIN_BACKGROUND_MAX", "2")
+                .env("LARP_THIN_BACKGROUND_PHASE", "1")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let live = leaked(5);
+        let limit = || Reserve { live, ..Reserve::ours() }.limit(6);
+        assert!(background_phase_requested());
+        assert!(enter_recording_task().is_none());
+        assert_eq!(limit(), 2);
+
+        enable_background_phase();
+        assert_eq!(limit(), 5);
+        let recording = enter_recording_task().unwrap();
+        assert_eq!(limit(), 2);
+        drop(recording);
+        assert_eq!(limit(), 5);
     }
 
     #[test]
