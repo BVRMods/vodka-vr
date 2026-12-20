@@ -10,18 +10,23 @@
 //! the clock to presentation if a title paces by them.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
+mod framepace;
 pub mod mip_limits;
 
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
 const ORIGIN: u32 = 0;
+/// Only this event is the blocking flip before Present. Later kinds
+/// share its clock slot but must never feed the adaptive controller.
+const FLIP: u32 = 2;
+const EVENT_KINDS: usize = 3;
 /// Make the frame's token even if the wait times out (the title starts the
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
@@ -71,13 +76,30 @@ struct Clock {
 
 /// Mip streaming samples the shared cap. Each event tracks its own phase.
 struct Timer {
+    generation: u64,
     interval: Duration,
-    clocks: [Clock; LAST.len()],
+    clocks: [Clock; EVENT_KINDS],
+    // A restart drops the old history. A flip still waiting on that cap
+    // can finish without publishing its release into the new controller.
+    pacer: Option<Arc<Mutex<framepace::Pacer>>>,
 }
 
 impl Timer {
     fn new(start: Instant, interval: Duration, first: u64) -> Self {
-        Self { interval, clocks: [Clock { start, first }; LAST.len()] }
+        Self { generation: 0, interval, clocks: [Clock { start, first }; EVENT_KINDS], pacer: None }
+    }
+
+    fn flip_pacer(
+        &mut self, kind: u32, plan: &Plan, pacing: Pacing,
+    ) -> Option<Arc<Mutex<framepace::Pacer>>> {
+        if kind != FLIP || plan.poll || plan.hr != S_OK {
+            return None;
+        }
+        if !pacing.adaptive || pacing.replay {
+            self.pacer = None;
+            return None;
+        }
+        Some(Arc::clone(self.pacer.get_or_insert_with(Default::default)))
     }
 }
 
@@ -97,6 +119,8 @@ struct Live {
 #[derive(Default)]
 struct FrameClock {
     timer: Option<Timer>,
+    /// The last completed tick per event, serialized with cap changes by CLOCK.
+    last: [u64; EVENT_KINDS],
     configured_fps: Option<u32>,
     live: Option<Live>,
     mip_sample: Option<mip_limits::Sample>,
@@ -104,6 +128,7 @@ struct FrameClock {
 
 static CLOCK: Mutex<FrameClock> = Mutex::new(FrameClock {
     timer: None,
+    last: [0; EVENT_KINDS],
     configured_fps: None,
     live: None,
     mip_sample: None,
@@ -154,8 +179,19 @@ impl FrameClock {
 
     fn restart(&mut self, interval: Duration) {
         // A new interval starts from now, after the last tick handed out.
-        let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
-        self.timer = Some(Timer::new(Instant::now(), interval, first));
+        let first = self.last.iter().copied().max().unwrap_or(0);
+        let mut timer = Timer::new(Instant::now(), interval, first);
+        timer.generation = self.timer.as_ref().map_or(0, |old| old.generation.wrapping_add(1));
+        self.timer = Some(timer);
+    }
+
+    fn complete(&mut self, index: usize, generation: u64, plan: &Plan, arrival: Instant) {
+        let Some(timer) = &mut self.timer else { return };
+        if timer.generation != generation {
+            return;
+        }
+        timer.clocks[index].finish_hold(plan, arrival);
+        self.last[index] = self.last[index].max(plan.tick);
     }
 
     fn apply_title_interval(&mut self, asked_us: u32, frame: u64) -> Duration {
@@ -247,10 +283,6 @@ pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
-/// Per event kind (origin, vblank, flip and later kinds): the last tick a
-/// wait for it ended on.
-static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-
 fn parse_flip_rebase(value: Option<&str>) -> bool {
     !value.is_some_and(|v| {
         let v = v.trim();
@@ -283,6 +315,7 @@ struct Pacing {
     replay: bool,
     rebase: bool,
     catch_up: bool,
+    adaptive: bool,
 }
 
 #[derive(Debug)]
@@ -292,6 +325,46 @@ struct Plan {
     hr: HRESULT,
     target: Duration,
     planned: Duration,
+    /// Portion of the planned wait added by the adaptive pacer.
+    extra: Duration,
+}
+
+impl Plan {
+    /// Reflex interprets this as evidence of a native cap. For an extended
+    /// wait, only count blocking before the original deadline. Preemption
+    /// can consume that entire wait, and oversleep belongs to the hold.
+    fn cap_wait_us(&self, blocked: Duration, late: Duration) -> u64 {
+        let native = if self.extra.is_zero() {
+            blocked
+        } else {
+            blocked.saturating_sub(late).saturating_sub(self.extra)
+        };
+        native.as_micros() as u64
+    }
+
+    // Keep the arrival/release pair private to this flip. Never wait on
+    // another caller or hold CLOCK over a sleep, Reflex call or log.
+    fn sample<'a>(
+        &mut self, pacer: Option<&'a Mutex<framepace::Pacer>>, now: Instant, interval_us: u32, limit: Duration,
+    ) -> Option<std::sync::MutexGuard<'a, framepace::Pacer>> {
+        let mut pacer = pacer?.try_lock().ok()?;
+        if let Some(hold) = pacer.arrived(now, interval_us) {
+            self.hold(hold, limit);
+        }
+        Some(pacer)
+    }
+
+    /// The clock has already chosen the tick, HRESULT and any rebase.
+    /// Only extend a successful wait, up to the caller's original deadline.
+    /// Keep the target relative to the clock start captured *before* rebase.
+    fn hold(&mut self, requested: Duration, limit: Duration) {
+        let extra = requested.min(limit).saturating_sub(self.planned);
+        if let Some(target) = self.target.checked_add(extra) {
+            self.target = target;
+            self.planned += extra;
+            self.extra += extra;
+        }
+    }
 }
 
 fn plan(elapsed: Duration, interval: Duration, first: u64, last: u64, limit: Duration, pacing: Pacing) -> Option<Plan> {
@@ -312,10 +385,20 @@ fn plan(elapsed: Duration, interval: Duration, first: u64, last: u64, limit: Dur
     } else {
         (next, S_OK, Duration::from_nanos(u64::try_from(remaining).ok()?))
     };
-    Some(Plan { tick, poll, hr, target: elapsed.checked_add(planned)?, planned })
+    Some(Plan { tick, poll, hr, target: elapsed.checked_add(planned)?, planned, extra: Duration::ZERO })
 }
 
 impl Clock {
+    /// Move only this wait's rebase to the held deadline. A concurrent
+    /// wait may already have rebased the same event again.
+    fn finish_hold(&mut self, plan: &Plan, arrival: Instant) {
+        if !plan.extra.is_zero() && self.first == plan.tick && self.start == arrival
+            && let Some(release) = arrival.checked_add(plan.extra)
+        {
+            self.start = release;
+        }
+    }
+
     /// Adapted from `recompdev/tequila` cbae3eddce (GPL-3.0). A late frame
     /// returns immediately, then the next tick is a full interval away.
     fn plan_with_rebase(
@@ -323,7 +406,10 @@ impl Clock {
     ) -> Plan {
         let elapsed = now.saturating_duration_since(self.start);
         let Some(p) = plan(elapsed, interval, self.first, last, limit, pacing) else {
-            return Plan { tick: last, poll: limit < interval, hr: TIMEOUT, target: elapsed, planned: Duration::ZERO };
+            return Plan {
+                tick: last, poll: limit < interval, hr: TIMEOUT, target: elapsed,
+                planned: Duration::ZERO, extra: Duration::ZERO,
+            };
         };
         // Outside unpaced replay, only the missed-tick branch succeeds with zero wait.
         if pacing.rebase && !pacing.replay && !p.poll && p.hr == S_OK && p.planned.is_zero() {
@@ -356,25 +442,35 @@ pub(crate) extern "system" fn wait(
     let replay = unpaced();
     #[cfg(not(feature = "replay"))]
     let replay = false;
-    let pacing = Pacing { replay, rebase: flip_rebase(), catch_up: catch_up() };
-    let index = (kind as usize).min(LAST.len() - 1);
-    let (start, interval, plan) = {
+    let pacing = Pacing {
+        replay,
+        rebase: flip_rebase(),
+        catch_up: catch_up(),
+        adaptive: kind == FLIP && !replay && framepace::enabled(),
+    };
+    let index = (kind as usize).min(EVENT_KINDS - 1);
+    let (start, interval, generation, mut plan, now, pacer) = {
         let mut clock = clock();
         let now = Instant::now();
+        let previous = clock.last[index];
         let timer = clock.timer_at(now);
         let interval = timer.interval;
         let c = &mut timer.clocks[index];
-        let previous = LAST[index].load(Ordering::Relaxed);
-        (c.start, interval, c.plan_with_rebase(now, interval, previous, limit, pacing))
+        let start = c.start;
+        let plan = c.plan_with_rebase(now, interval, previous, limit, pacing);
+        let pacer = timer.flip_pacer(kind, &plan, pacing);
+        (start, interval, timer.generation, plan, now, pacer)
     };
-    INTERVAL_US.store(interval.as_micros().min(u128::from(u32::MAX)) as u32, Ordering::Relaxed);
-    let Plan { tick, poll, mut hr, target, planned } = plan;
+    let interval_us = interval.as_micros().min(u128::from(u32::MAX)) as u32;
+    INTERVAL_US.store(interval_us, Ordering::Relaxed);
+    let sample = plan.sample(pacer.as_deref(), now, interval_us, limit);
+    let Plan { poll, mut hr, target, planned, .. } = plan;
     let _timed = crate::framewaits::call(if poll {
         crate::framewaits::Call::EventPoll
     } else {
         crate::framewaits::Call::EventWait
     });
-    let (blocked, _late) = if planned.is_zero() {
+    let (blocked, late) = if planned.is_zero() {
         (Duration::ZERO, Duration::ZERO)
     } else if let Some(deadline) = start.checked_add(target) {
         if kind != ORIGIN && !poll {
@@ -386,11 +482,14 @@ pub(crate) extern "system" fn wait(
         (Duration::ZERO, Duration::ZERO)
     };
     if hr == S_OK {
-        LAST[index].fetch_max(tick, Ordering::Relaxed);
+        if let Some(mut pacer) = sample {
+            pacer.released(Instant::now());
+        }
+        clock().complete(index, generation, &plan, now);
     }
     let wait_us = blocked.as_micros() as u64;
     crate::framewaits::slept(wait_us);
-    crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
+    crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, plan.cap_wait_us(blocked, late));
     #[cfg(feature = "diagnostics")]
     {
         use crate::copystat::{C, add};
@@ -419,10 +518,10 @@ pub(crate) extern "system" fn wait(
         timeout_ms,
         flags,
         hr,
-        tick,
+        tick = plan.tick,
         planned_us = planned.as_micros() as u64,
         blocked_us = wait_us,
-        late_us = _late.as_micros() as u64,
+        late_us = late.as_micros() as u64,
         frame = current(),
         "frame wait: returned"
     );
@@ -448,7 +547,253 @@ pub(crate) extern "system" fn statistics(
 mod tests {
     use super::*;
 
-    const PACED: Pacing = Pacing { replay: false, rebase: true, catch_up: false };
+    const PACED: Pacing = Pacing { replay: false, rebase: true, catch_up: false, adaptive: false };
+    const ADAPTIVE: Pacing = Pacing { adaptive: true, ..PACED };
+
+    /// Complete a flip at its planned deadline without changing global clocks.
+    fn flip(timer: &mut Timer, now: Instant, last: u64, limit: Duration, pacing: Pacing) -> Plan {
+        let c = &mut timer.clocks[FLIP as usize];
+        let start = c.start;
+        let mut p = c.plan_with_rebase(now, timer.interval, last, limit, pacing);
+        let pacer = timer.flip_pacer(FLIP, &p, pacing);
+        let interval_us = timer.interval.as_micros() as u32;
+        if let Some(mut sample) = p.sample(pacer.as_deref(), now, interval_us, limit) {
+            let release = start + p.target;
+            assert_eq!(release, now + p.planned);
+            assert!(release <= now + limit);
+            sample.released(release);
+        }
+        timer.clocks[FLIP as usize].finish_hold(&p, now);
+        p
+    }
+
+    #[test]
+    fn disabled_pacing_matches_the_original_event_clock() {
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        for value in [None, Some("0"), Some("off"), Some("invalid")] {
+            for rebase in [true, false] {
+                let mut timer = Timer::new(start, SIXTIETH, 0);
+                let mut original = timer.clocks[FLIP as usize];
+                let mut last = 0;
+                for i in 1..=200 {
+                    let now = start + ms(i * 27 + (i % 2) * 9);
+                    let limit = ms([0, 5, 17, 100][i as usize % 4]);
+                    let base = Pacing { rebase, catch_up: i % 3 == 0, ..PACED };
+                    let pacing = Pacing { adaptive: framepace::parse(value), ..base };
+                    let p = flip(&mut timer, now, last, limit, pacing);
+                    let expected = original.plan_with_rebase(now, SIXTIETH, last, limit, base);
+                    assert_eq!((p.tick, p.poll, p.hr, p.target, p.planned),
+                        (expected.tick, expected.poll, expected.hr, expected.target, expected.planned));
+                    let c = timer.clocks[FLIP as usize];
+                    assert_eq!((c.start, c.first), (original.start, original.first));
+                    assert!(timer.pacer.is_none());
+                    if p.hr == S_OK {
+                        last = p.tick;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_successful_blocking_flips_sample_the_pacer() {
+        let ms = Duration::from_millis;
+        let mut timer = Timer::new(Instant::now(), ms(10), 0);
+        for (kind, elapsed, last, limit, pacing) in [
+            (ORIGIN, 1, 0, 10, ADAPTIVE),
+            (1, 19, 0, 10, ADAPTIVE), // vblank
+            (3, 19, 0, 10, ADAPTIVE), // shares the flip slot
+            (FLIP, 19, 0, 0, Pacing { catch_up: true, ..ADAPTIVE }),
+            (FLIP, 19, 0, 1, ADAPTIVE), // successful short poll
+            (FLIP, 1, 2, 10, ADAPTIVE), // blocking time-out
+            (FLIP, 1, 0, 10, Pacing { replay: true, ..ADAPTIVE }),
+            (FLIP, 19, 0, 10, Pacing { replay: true, ..ADAPTIVE }),
+        ] {
+            let p = plan(ms(elapsed), timer.interval, 0, last, ms(limit), pacing).unwrap();
+            assert!(timer.flip_pacer(kind, &p, pacing).is_none());
+            assert!(timer.pacer.is_none());
+        }
+        for t in [1, 19] {
+            let p = plan(ms(t), timer.interval, 0, 0, ms(10), ADAPTIVE).unwrap();
+            assert!(timer.flip_pacer(FLIP, &p, ADAPTIVE).is_some());
+        }
+    }
+
+    /// Adapted from #2566's live switch test. A disabled policy drops the
+    /// history even when a caller still owns the previous flip.
+    #[test]
+    fn disabling_and_reenabling_starts_unheld() {
+        let mut now = Instant::now();
+        let mut timer = Timer::new(now, SIXTIETH, 0);
+        let mut last = 0;
+        let mut frames = |timer: &mut Timer, pacing, count| {
+            let mut wait = Duration::ZERO;
+            for _ in 0..count {
+                now += Duration::from_millis(31);
+                let p = flip(timer, now, last, Duration::from_millis(50), pacing);
+                last = p.tick;
+                wait = p.planned;
+                now += wait;
+            }
+            wait
+        };
+        assert_eq!(frames(&mut timer, ADAPTIVE, 20), Duration::ZERO);
+        assert_eq!(frames(&mut timer, ADAPTIVE, 20), Duration::from_micros(930));
+        let old = timer.pacer.clone().unwrap();
+        let mut old_sample = old.lock().unwrap();
+        // A second caller cannot disturb the in-flight sample or wait on
+        // its lock. The native clock still serves the event.
+        assert_eq!(frames(&mut timer, ADAPTIVE, 1), Duration::ZERO);
+        assert_eq!(frames(&mut timer, PACED, 1), Duration::ZERO);
+        assert!(timer.pacer.is_none());
+        assert_eq!(frames(&mut timer, ADAPTIVE, 20), Duration::ZERO);
+        assert!(!Arc::ptr_eq(&old, timer.pacer.as_ref().unwrap()));
+        old_sample.released(timer.clocks[FLIP as usize].start);
+        assert_eq!(frames(&mut timer, ADAPTIVE, 20), Duration::from_micros(930));
+    }
+
+    #[test]
+    fn only_an_effective_cap_change_discards_the_flip_history() {
+        let start = Instant::now();
+        let mut clock = FrameClock::default();
+        let timer = clock.timer_at(start);
+        let mut now = start;
+        let mut tick = 0;
+        for _ in 0..40 {
+            now += Duration::from_millis(31);
+            let p = flip(timer, now, tick, SIXTIETH, ADAPTIVE);
+            tick = p.tick;
+            now += p.planned;
+        }
+        let old = timer.pacer.clone().unwrap();
+        let mut pending = old.lock().unwrap();
+        assert!(pending.arrived(now + SIXTIETH, 16_667).unwrap() > Duration::ZERO);
+        assert_eq!(clock.apply_title_interval(16_667, 40), SIXTIETH);
+        assert!(Arc::ptr_eq(&old, clock.timer.as_ref().unwrap().pacer.as_ref().unwrap()));
+        for (frame, cap) in [(41, 33_333), (42, 16_667)] {
+            clock.apply_title_interval(cap, frame);
+            assert!(clock.timer.as_ref().unwrap().pacer.is_none());
+        }
+        let timer = clock.timer_at(now);
+        let c = timer.clocks[FLIP as usize];
+        let resumed = c.start + Duration::from_millis(18);
+        let p = flip(timer, resumed, c.first, SIXTIETH, ADAPTIVE);
+        assert_eq!(p.planned, Duration::ZERO);
+        pending.released(now + Duration::from_millis(32));
+        let p = flip(timer, resumed + Duration::from_millis(18), p.tick, SIXTIETH, ADAPTIVE);
+        assert_eq!(p.planned, Duration::ZERO);
+        clock.apply(Some(40), None, 43);
+        assert!(clock.timer.as_ref().unwrap().pacer.is_none());
+    }
+
+    #[test]
+    fn adaptive_hold_does_not_count_as_a_native_cap_wait_for_reflex() {
+        let ms = Duration::from_millis;
+        let mut missed = plan(ms(29), ms(10), 0, 0, ms(12), ADAPTIVE).unwrap();
+        assert_eq!((missed.hr, missed.planned), (S_OK, Duration::ZERO));
+        missed.hold(ms(4), ms(12));
+        // Even a hold above both Reflex cap thresholds, with oversleep, is uncapped.
+        assert_eq!(missed.planned, ms(4));
+        assert_eq!(missed.cap_wait_us(ms(5), ms(1)), 0);
+        let mut early = plan(ms(7), ms(10), 0, 0, ms(12), ADAPTIVE).unwrap();
+        assert_eq!(early.cap_wait_us(ms(4), ms(1)), 4_000);
+        early.hold(ms(8), ms(12));
+        // One millisecond of preemption leaves two of the original three to block.
+        assert_eq!(early.cap_wait_us(ms(8), ms(1)), 2_000);
+    }
+
+    #[test]
+    fn in_flight_flip_cannot_publish_across_a_cap_restart() {
+        let ms = Duration::from_millis;
+        let index = FLIP as usize;
+        let mut clock = FrameClock::default();
+        let start = Instant::now();
+        let timer = clock.timer_at(start);
+        let generation = timer.generation;
+        let now = start + ms(91);
+        let mut pending = timer.clocks[index].plan_with_rebase(now, SIXTIETH, 0, ms(20), ADAPTIVE);
+        pending.hold(ms(5), ms(20));
+        assert_eq!(pending.tick, 5);
+        clock.restart(ms(10));
+        let timer = clock.timer.as_mut().unwrap();
+        let current = timer.generation;
+        let arrival = timer.clocks[index].start + ms(1);
+        let next = timer.clocks[index].plan_with_rebase(arrival, ms(10), 0, ms(10), PACED);
+        clock.complete(index, current, &next, arrival);
+        assert_eq!(clock.last[index], 1);
+        clock.complete(index, generation, &pending, now);
+        assert_eq!(clock.last[index], 1);
+    }
+
+    #[test]
+    fn a_hold_respects_the_original_timeout_tick_and_rebase() {
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        for rebase in [true, false] {
+            let mut clock = FrameClock { timer: Some(Timer::new(start, ms(10), 0)), ..Default::default() };
+            let index = FLIP as usize;
+            let c = &mut clock.timer_at(start).clocks[index];
+            let now = start + ms(29);
+            let mut p = c.plan_with_rebase(now, ms(10), 0, ms(12), Pacing { rebase, ..ADAPTIVE });
+            assert_eq!(p.planned, Duration::ZERO);
+            p.hold(ms(40), ms(12));
+            assert_eq!((p.tick, p.hr, p.planned, start + p.target), (2, S_OK, ms(12), now + ms(12)));
+            let release = now + p.planned;
+            clock.complete(index, 0, &p, now);
+            let c = &mut clock.timer_at(release).clocks[index];
+            assert_eq!((c.first, c.start), if rebase { (2, release) } else { (0, start) });
+            if rebase {
+                let next = c.plan_with_rebase(release + ms(2), ms(10), p.tick, ms(10), PACED);
+                assert_eq!((next.tick, next.planned, c.start + next.target), (3, ms(8), release + ms(10)));
+            }
+            // A caller preempted between planning and sleeping has only
+            // three milliseconds left, including the spin tail.
+            let time = std::cell::Cell::new(now + ms(9));
+            let (blocked, late) = wait_until(start + p.target, || {
+                let t = time.get();
+                time.set(t + Duration::from_micros(1));
+                t
+            }, |d| time.set(time.get() + d));
+            assert_eq!((blocked, late), (ms(3), Duration::ZERO));
+        }
+        let mut p = plan(ms(1), ms(10), 0, 0, ms(10), ADAPTIVE).unwrap();
+        p.hold(ms(2), ms(10)); // never shorten the title's own wait
+        assert_eq!((p.planned, p.target), (ms(9), ms(10)));
+    }
+
+    #[test]
+    fn alternating_producer_times_converge_without_drift() {
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        let mut timer = Timer::new(start, SIXTIETH, 0);
+        let (mut took, mut released, mut last) = (start, start, 0);
+        let mut gaps = Vec::new();
+        // The next frame is produced while submit processes this one. An
+        // 18/36 ms producer averages 27 ms, with 12 ms of submit work.
+        for i in 0..2_400 {
+            took = released.max(took + ms([18, 36][i % 2]));
+            let now = took + ms(12);
+            let p = flip(&mut timer, now, last, ms(100), ADAPTIVE);
+            assert_eq!(p.hr, S_OK);
+            last = p.tick;
+            let next = now + p.planned;
+            gaps.push((next - released).as_micros() as u32);
+            released = next;
+        }
+        assert_eq!(&gaps[1..5], &[36_000, 18_000, 36_000, 18_000]);
+        for window in gaps[300..].chunks_exact(300) {
+            let mean = window.iter().sum::<u32>() / window.len() as u32;
+            let mut steps: Vec<_> = window.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
+            steps.sort_unstable();
+            let p95 = steps[steps.len() * 95 / 100];
+            assert!((27_000..28_350).contains(&mean), "mean {mean} us");
+            assert!(p95 < 4_000, "p95 {p95} us");
+            let worst = *steps.last().unwrap();
+            assert!(worst < 10_000, "worst step {worst} us");
+            println!("synthetic 18/36 ms, mean {mean} us, step p95 {p95} us, max {worst} us");
+        }
+    }
 
     #[test]
     fn deadlines_survive_preemption_and_coarse_overshoot() {
