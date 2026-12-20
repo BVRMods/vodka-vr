@@ -337,7 +337,7 @@ fn end() {
     let wine = larp_gpu::runs_under_wine();
     // Even without generated frames, Streamline may own the swap chain.
     let streamline = larp_gpu::streamline::active();
-    let frame_generation = larp_gpu::dlssfg::running().is_some();
+    let frame_generation = larp_gpu::dlssfg::running().is_some() || larp_gpu::dlssfg::xess_presents();
     let clean = clean_exit(switch.as_deref(), wine, streamline || frame_generation)
         && prepare_clean_exit();
     tracing::info!(
