@@ -208,7 +208,6 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
         ("LARP_NO_MODS", "1"),
         ("LARP_RESOLUTION", "2560x1440"),
         ("LARP_STREAMLINE_DIR", "@/game $ 雪/bin/streamline"),
-        ("LARP_ULTRAWIDE", "1"),
         ("LARP_XESS_PATH", "@/game $ 雪/bin/xess"),
     ]);
     assert_command(

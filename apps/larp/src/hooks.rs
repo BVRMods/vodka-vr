@@ -582,7 +582,7 @@ fn backbuffer_budget(
     target: Option<crate::mods::UltrawideTarget>,
 ) {
     let sites = c.backbuffer_budget;
-    let early = budget_now(larp_hle::settings::output_size(), target.is_some())
+    let early = budget_now(larp_hle::settings::output_size())
         .map(|(w, h)| ((w, h), patch_backbuffer_budget(&sites, base, w, h, None)));
     // The first settings apply settles any pending resolution. Patch each
     // site once and only certify the actual output for Series S DLAA.
@@ -599,9 +599,10 @@ fn backbuffer_budget(
     });
 }
 
-/// Even a listed mode can be superseded by the Ultrawide toggle.
-fn budget_now(output: Option<(u32, u32)>, pending: bool) -> Option<(u32, u32)> {
-    output.filter(|&(w, h)| !pending && larp_game::settings::title_lists(w, h))
+/// A listed environment size always takes precedence over the Ultrawide
+/// toggle. Auto has no environment size and waits for the actual output.
+fn budget_now(output: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    output.filter(|&(w, h)| larp_game::settings::title_lists(w, h))
 }
 
 fn backbuffer_target(
@@ -3697,16 +3698,12 @@ mod backbuffer_budget_tests {
 
     #[test]
     fn only_listed_sizes_are_budgeted_before_the_title_runs() {
-        // Listed: the environment's size is the run's.
-        assert_eq!(budget_now(Some((1920, 1080)), false), Some((1920, 1080)));
-        assert_eq!(budget_now(Some((3840, 2160)), false), Some((3840, 2160)));
-        // 16:10: waits for the first settings apply, which takes 2560x1440
-        // when the any-resolution patches did not go in.
-        assert_eq!(budget_now(Some((2560, 1600)), false), None);
-        assert_eq!(budget_now(Some((3840, 2400)), false), None);
-        assert_eq!(budget_now(None, false), None);
-        assert_eq!(budget_now(Some((1920, 1080)), true), None);
-        assert_eq!(budget_now(Some((3840, 2160)), true), None);
+        for size in larp_game::settings::TITLE_SIZES {
+            assert_eq!(budget_now(Some(size)), Some(size));
+        }
+        assert_eq!(budget_now(Some((2560, 1600))), None);
+        assert_eq!(budget_now(Some((3840, 2400))), None);
+        assert_eq!(budget_now(None), None);
     }
 
     #[test]
@@ -3742,6 +3739,10 @@ mod backbuffer_budget_tests {
     fn budgets_include_the_actual_ultrawide_ui_and_tile_padding() {
         for (w, h, expected) in [
             (5120, 2160, 0x0B20_0000), // 5171x2182 UI after the pause map adjustment
+            (3840, 1600, 0x0880_0000),
+            (1600, 900, 0x04E0_0000),
+            (1440, 1080, 0x0640_0000),
+            (2160, 1440, 0x0660_0000),
             (5160, 2160, 0x0B40_0000),
             (3440, 1440, 0x0800_0000),
             (5120, 1440, 0x0BC0_0000),
@@ -3765,6 +3766,7 @@ mod backbuffer_budget_tests {
         for c in def.choices {
             let (w, h) = larp_game::settings::size_of(c.value);
             if !larp_game::settings::title_lists(w, h) {
+                assert!(larp_ultrawide::host_covers_size((w, h)), "{}", c.text);
                 assert_eq!(
                     larp_game::settings::ui_plane(w, h),
                     larp_ultrawide::ui_size((w, h)),

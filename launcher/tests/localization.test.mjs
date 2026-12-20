@@ -29,6 +29,21 @@ const read = file => readFileSync(new URL(file, import.meta.url), 'utf8')
 const languages = LAUNCHER_LANGUAGES.map(([code]) => code).filter(code => !['en', 'auto'].includes(code))
 globalThis.document = { documentElement: {} }
 
+test('Aspect controls and display hints are translated in every locale', async () => {
+  const keys = [
+    settingCopy.aspectRatio.label, settingCopy.ultrawide.label, settingCopy.ultrawide.description,
+    'Black bars: {0} picture on a {1} display', 'Larger than display (downsampled)',
+    'An explicit resolution sets aspect and UI itself.',
+  ]
+  for (const lang of languages) {
+    const catalog = (await import('../src/locales/' + lang + '.ts')).default
+    for (const key of keys) {
+      assert.ok(catalog[key] && catalog[key] !== key, lang + ' ' + key)
+      assert.deepEqual(catalog[key].match(/\{\d\}/g)?.sort(), key.match(/\{\d\}/g)?.sort())
+    }
+  }
+})
+
 test('Benchmark failures keep the exit status and log name in every language', async () => {
   const disturbed = 'Benchmark was disturbed by background load or window focus loss.'
   const guidance = '. Open the run folder to inspect runner-errors.log.'

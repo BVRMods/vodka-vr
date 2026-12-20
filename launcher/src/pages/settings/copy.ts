@@ -126,10 +126,11 @@ export const settingCopy: Record<string, SettingCopy> = {
   neural_rendering_auto_mask: { label: 'Neural Rendering auto mask' },
   neural_rendering_preset: { label: 'Neural Rendering preset' },
   display_mode: { label: 'Display mode', description: 'Alt+Enter switches between them in game.' },
+  aspectRatio: { label: 'Aspect ratio' },
   resolution: { label: 'Resolution', impact: { GPU: 3, VRAM: 2 } },
   ultrawide: {
-    label: 'Ultrawide',
-    description: 'Fills 21:9 and wider displays instead of adding black bars.',
+    label: 'Ultrawide options (uw-options.ini)',
+    description: 'Native display size with FOV/HUD options from uw-options.ini. Applies with Resolution set to Auto.',
   },
   noLetterbox: {
     label: 'Remove letterboxing',

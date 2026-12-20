@@ -14,7 +14,11 @@ import {
   launchFields,
   pathFields,
   outputSize,
+  aspectRatios,
+  displayAspect,
+  resolutionAspect,
   resolutionChoices,
+  resolutionGroups,
   renderDimensions,
   segmentedTitleControls,
   titleSwitchOff,
@@ -285,6 +289,9 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (state.config?.linux?.pins && Object.hasOwn(state.config.linux.pins, key)) {
     return { disabled: true, offHint: t('Pinned in Settings → Launcher') }
   }
+  if (key === 'ultrawide' && state.config.launch.resolution !== 'default') {
+    return { disabled: true, offHint: t('An explicit resolution sets aspect and UI itself.') }
+  }
   if (state.config.launch.dsInput === 'sdl' && ['dsTriggers', 'dsTriggerStrength', 'dsLightbar'].includes(key)) {
     return { disabled: true, offHint: t('SDL mode disables adaptive triggers and light bar. USB haptics still work.') }
   }
@@ -446,18 +453,58 @@ function defaultResolutionLabel(): string {
   return t('Auto ({0})', outputSize(profile, 'default', state.hardware, ultrawide))
 }
 
-function renderResolutionSelectHtml(id: string): string {
-  const resDef = state.definitions.get('resolution')
-  const choices = resDef?.choices ?? resolutionChoices
+function renderAspectRatioRow(): string {
+  const display = displayAspect(state.hardware)
+  const current = resolutionAspect(state.config.launch.resolution) ?? 'default'
+  const auto = display ? t('Auto ({0})', display) : t('Auto')
+  const disabled = getFieldDimState('resolution').disabled
+  return `<div class="setting-row ${disabled ? 'is-dimmed' : ''}" data-row-key="aspectRatio">
+    <div class="setting-info">
+      <div class="setting-label-row">
+        <label class="setting-label" for="option-aspectRatio">${tx('Aspect ratio')}</label>
+      </div>
+    </div>
+    <div class="setting-control-cell wide">
+      <div class="select-wrap">
+        <select id="option-aspectRatio" class="select-native" data-option="aspectRatio"${disabled ? ' disabled' : ''}>
+          <option value="default"${current === 'default' ? ' selected' : ''}>${esc(auto)}</option>
+          ${aspectRatios.map(a => `<option value="${a}"${current === a ? ' selected' : ''}>${a}</option>`).join('')}
+        </select>
+        <span class="select-chevron">${icons.chevron}</span>
+      </div>
+    </div>
+  </div>`
+}
+
+function resolutionHints(size: string): string {
+  const { displayWidth: width, displayHeight: height } = state.hardware ?? {}
+  if (size === 'default' || !width || !height) return ''
+  const [w, h] = size.split('x').map(Number)
+  const picture = resolutionAspect(size)
+  const screen = displayAspect(state.hardware)
+  const hints = []
+  if (picture && screen && picture !== screen) hints.push(tx('Black bars: {0} picture on a {1} display', picture, screen))
+  if (w > width || h > height) hints.push(tx('Larger than display (downsampled)'))
+  return hints.map(text => `<p class="setting-desc">${text}</p>`).join('')
+}
+
+function resolutionOptions(current: string, filter?: string): string {
+  const groups = resolutionGroups(resolutionChoices(state.definitions), state.hardware)
+  const options = (sizes: string[]) => sizes.map(size =>
+    `<option value="${esc(size)}"${current === size ? ' selected' : ''}>${esc(formatChoiceLabel(size))}</option>`,
+  ).join('')
+  if (filter) return options(groups.find(group => group.aspect === filter)?.sizes ?? [])
+  return groups.map(group => `<optgroup label="${group.aspect}">${options(group.sizes)}</optgroup>`).join('')
+}
+
+function renderResolutionSelectHtml(id: string, disabled = false): string {
   const current = state.config.launch.resolution
-  const opts: [string, string][] = [
-    ['default', defaultResolutionLabel()],
-    ...choices.map(c => [c, formatChoiceLabel(c)] as [string, string]),
-  ]
+  const aspect = resolutionAspect(current)
   return `
     <div class="select-wrap">
-      <select id="${id}" class="select-native" aria-label="${tx('Resolution')}" data-option="resolution">
-        ${opts.map(([v, l]) => `<option value="${esc(v)}"${current === v ? ' selected' : ''}>${tx(l)}</option>`).join('')}
+      <select id="${id}" class="select-native" aria-label="${tx('Resolution')}" data-option="resolution"${disabled ? ' disabled' : ''}>
+        ${aspect ? '' : `<option value="default" selected>${esc(defaultResolutionLabel())}</option>`}
+        ${resolutionOptions(current, aspect)}
       </select>
       <span class="select-chevron">${icons.chevron}</span>
     </div>`
@@ -521,7 +568,10 @@ function renderTitleSettingRow(def: Definition): string {
   let controlHtml = ''
   let cellClass = 'setting-control-cell'
 
-  if (!isRes && (def.key === 'upscaler_sharpening' || def.key === 'gamma' || def.key === 'first_person_fov' || hdrSliderFields.includes(def.key) || percentageKeys.has(def.key))) {
+  if (isRes) {
+    cellClass += ' wide'
+    controlHtml = renderResolutionSelectHtml(id, dim.disabled)
+  } else if (def.key === 'upscaler_sharpening' || def.key === 'gamma' || def.key === 'first_person_fov' || hdrSliderFields.includes(def.key) || percentageKeys.has(def.key)) {
     const sl = formatSliderReadout(def.key, current)
     controlHtml = `
       <div class="slider-control">
@@ -533,25 +583,21 @@ function renderTitleSettingRow(def: Definition): string {
   } else if (def.key === 'upscaler_mode') {
     cellClass += ' wide'
     controlHtml = renderUpscalerModeSelectHtml(id, dim.disabled)
-  } else if (!isRes && titleSwitchOff[def.key]) {
+  } else if (titleSwitchOff[def.key]) {
     controlHtml = renderSwitch('title-switch', def.key, label, current === 'on', dim.disabled)
-  } else if (!isRes && segmentedTitleControls[def.key]) {
+  } else if (segmentedTitleControls[def.key]) {
     const segOptions = def.key === 'frame_generation' ? frameGenerationOptions() : segmentedTitleControls[def.key]
     controlHtml = renderSegmentedHtml('setting', def.key, current, segOptions, dim.disabled)
-  } else if (!isRes && isBinarySwitchDef(def)) {
+  } else if (isBinarySwitchDef(def)) {
     controlHtml = renderSegmentedHtml('setting', def.key, current, automaticSwitchOptions, dim.disabled)
   } else {
     cellClass += ' wide'
-    const defaultLabel = isRes
-      ? defaultResolutionLabel()
-      : def.defaultDetail
-        ? t('Auto ({0})', formatChoiceLabel(def.defaultDetail))
-        : t('Auto')
+    const defaultLabel = def.defaultDetail ? t('Auto ({0})', formatChoiceLabel(def.defaultDetail)) : t('Auto')
     const opts: [string, string][] = [
       ['default', defaultLabel],
       ...def.choices.map(choice => [choice, decoration?.choices[choice] ?? formatChoiceLabel(choice)] as [string, string]),
     ]
-    const attr = isRes ? 'data-option="resolution"' : `data-setting="${esc(def.key)}"`
+    const attr = `data-setting="${esc(def.key)}"`
     controlHtml = `
       <div class="select-wrap">
         <select id="${id}" class="select-native" ${attr}${dim.disabled ? ' disabled' : ''}>
@@ -571,6 +617,7 @@ function renderTitleSettingRow(def: Definition): string {
           <span class="mod-dot" title="${esc(t('Modified from default'))}"></span>
         </div>
         ${desc ? '<p class="setting-desc">' + tx(desc) + '</p>' : ''}
+        ${isRes ? resolutionHints(current) : ''}
         ${def.key === 'draw_scale' && settingValue('lod_scale') !== 'default' ? `<p class="setting-desc">
           ${tx('Object distance is set separately under {0}.', t('Engine overrides'))}
           <button type="button" class="link-btn" data-revert-kind="setting" data-revert-key="lod_scale">${tx('Reset')}</button>
@@ -743,6 +790,7 @@ function renderPathSettingRow(key: keyof Paths): string {
 }
 
 function renderFieldByKey(key: string): string {
+  if (key === 'aspectRatio') return renderAspectRatioRow()
   const def = state.definitions.get(key)
   if (def) return renderTitleSettingRow(def)
   const lf = launchFields.find(f => f.key === key)
@@ -807,6 +855,7 @@ export {
   renderLaunchFieldRow,
   renderPathSettingRow,
   renderResolutionSelectHtml,
+  resolutionOptions,
   renderSegmentedHtml,
   renderTitleSettingRow,
   renderUpscalerModeSelectHtml,
