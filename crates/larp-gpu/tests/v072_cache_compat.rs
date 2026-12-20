@@ -99,7 +99,7 @@ fn translation_inputs() {
     pin(
         "translator",
         larp_shader::sources().iter().copied().chain([SHADER]),
-        "7c2f09f054a9829943fe702f4e0b20980fa84b613388e285f4f497219db8b567",
+        "b5f8337f60faefdda3421c0bc099f1961e9cc187b4363f8a5afabcfb2e0f99b9",
     );
     // Per-program rules are deliberately excluded from sources().
     let src = repo().join("crates/larp-shader/src/emit");
@@ -221,7 +221,7 @@ fn replacement_inputs() {
             section(build, "fn compile(", "fn stage_replacements(").to_owned(),
             section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
         ]),
-        "c8cca8462a789d4c187516d4e1e14e0ff4595447dc891ebe21c0b4098c379017",
+        "d845efa0bcc3dda7fffa712dfd479619adb6a61c035c1a68eac5a4eebe1bb92c",
     );
 }
 
@@ -460,7 +460,7 @@ cf1cfaa12817a72745b6da9133ce4c9983caee0b6b2287b8aa0ac7ced54411dc  b0f711280e2980
 0aa7f0d41606b890fbffff0aab3ec777b89dc6228468d9c2601b32fa1553a8e3  b1317a69b11072be.compute.dxil
 c037f432833e5b56213caa3a5fa0e89e3aeee68d1915068bac708c524b473137  b1e1f8b58b12a8bb.compute.dxil
 59f7c3690e7f50a83e608c39038f4410b8fba6a11ae1dc55f973a86b1d4f22c9  b1e1f8b58b12a8bb.compute.views
-6ef6a2abfaaa9de4b3ab5044cc8d1fdc6829ebaee6ecfd4d8349aedd02a19bce  b1eb5db361c10621.compute.dxil
+d76830f637e11029bbcb6b7fcdf40456fac471ecdbf98b603c92f1b1ac26e9b1  b1eb5db361c10621.compute.dxil
 7563c4f2a19f11f2a7cd3ff70619a2a865a43bc274cedb70fcf4378982d7f535  b58eb3ca6ee46427.compute.dxil
 a68d650b56dc0c9e07602d5956bf2a01d938e40254231dc3771727634b3d08e0  b58eb3ca6ee46427.compute.views
 36ed2cab0336d5dae48541db7d90a32e702604edf9f05a8dd1f6fd2f5d836b6a  b8f3f7979d6bbc50.compute.dxil
@@ -469,7 +469,7 @@ cb9696c6a4683016dda166f310db8d77f9bd485ee01c882a39ebc3e8cd67eadd  be1e7049f0bd75
 220e6d1292fb91d352972a030aaab3fe1aa947aecf88a556de88013bb402695d  be1e7049f0bd75d0.compute.views
 6aaace7673dacdec4aa50cd86b1765f7e0261ea53177ffc7e10ed6dcc969c5c5  be59cd593738e557.compute.dxil
 aabaf83916b7ba0df5302f9275d0a4ae4f0c11de99ce6a3dd3c24cdb7f6da018  be59cd593738e557.compute.views
-9e4006284143382922b2644586b248e4b363850713c71a898aefed09db4c6b62  c07823591d4c66c0.compute.dxil
+e4b0fedec247bec7e49f3d8e046aa030866af39be6429b517de36cd8510fb6f4  c07823591d4c66c0.compute.dxil
 5769812c79dfe6013b068bf9ce721003e9d3082a7cebb731a7c766b1d0f1ff35  c2d3fdeffa839418.compute.dxil
 bc9cba98501220aab033617aa1a82d34df6e7c3ce62891c2a106b956b5d9df4d  c2d3fdeffa839418.compute.views
 1294af1fc5f21c6b7b3a36aa3f425ce86584d916d1f83138b42573c843471200  c3f65a5eb6b8cbb3.pixel.dxil
@@ -498,7 +498,7 @@ f0813cdae4d06a4f837e9302ca1738f4205843138f75688ca9f74b510d03ffe2  e8c962358d862e
 28e2d8de7f754012c678d2fb01d4f98197f3b2a2f2e17742bb7fdf10d6e709ca  eae3498e6553afa8.compute.dxil
 9a06085f1f4e6d55e6c842eb594b0e81b4fed132f7b750e991399568f7235f94  ecbdc68c0c21db6f.compute.dxil
 ea97f235f62c45c0e6a9ff8f7d77b4ecafce891c9738b44e35cc0bd3ae95a008  f0c91b4d2578f5bf.compute.cbvs
-ac3b69f98fd61cd8a626a9383f3727a16c81df44411bde22bb6ead2b270026a6  f0c91b4d2578f5bf.compute.dxil
+5c226477f6810fd8f9b470f75a3c6c2bbe34f083a78fddce4ae9e4de95541adf  f0c91b4d2578f5bf.compute.dxil
 96e9a094a8b6502b3fb389b4111a873eb9cac8d2c67b4ee31ba6169aa9ad7d03  f0c91b4d2578f5bf.compute.srvs
 25c26b541adf19c3eb0d890fea6ea1468dcd9dcfd05ae94db208d44670c3ab00  f0c91b4d2578f5bf.compute.tsrvs
 f17cb8e57c176cce1bea2ec88f95bd281ed8ef18a5480f1c4db6fb2c86e98b3d  f0c91b4d2578f5bf.compute.tuavs
