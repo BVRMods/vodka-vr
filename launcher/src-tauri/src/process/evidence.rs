@@ -105,6 +105,7 @@ pub(super) struct Diagnostics {
     pub(super) fault: Vec<String>,
     pub(super) terminal: Option<StartupError>,
     pub(super) image_error: Option<crash::ImageError>,
+    pub(super) shader_pack_error: Option<String>,
     pub(super) terminal_backtrace: bool,
     pub(super) sdk: Option<SdkFailure>,
     pub(super) preparation: Preparation,
@@ -188,7 +189,7 @@ impl Diagnostics {
         // anyhow may append a backtrace to the final error. Only accept
         // its header after an actual terminal diagnostic, and only numbered
         // frames and source locations after that header. Later errors win.
-        if (self.terminal.is_some() || self.image_error.is_some())
+        if (self.terminal.is_some() || self.image_error.is_some() || self.shader_pack_error.is_some())
             && self.sdk.is_none()
             && lower == "stack backtrace:"
         {
@@ -206,6 +207,12 @@ impl Diagnostics {
         }
         self.terminal_backtrace = false;
         self.image_error = crash::ImageError::parse(trimmed);
+        // Keep the repair guidance in the status. The complete file list
+        // and local folder remain in the child's stderr in launcher.log.
+        self.shader_pack_error = line.text.strip_prefix("Error: ")
+            .filter(|message| message.starts_with("Incompatible lighting-tile shaders: "))
+            .and_then(|message| message.split_once(" Folder "))
+            .map(|(guidance, _)| guidance.to_owned());
         // A plain exit 1 must end with the diagnostic, not an earlier warning
         // or text quoted by the title. Tracing may prepend a UTC timestamp.
         let trace = trimmed

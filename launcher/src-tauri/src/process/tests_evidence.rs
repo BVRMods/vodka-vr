@@ -455,6 +455,88 @@ fn sdk_recovery_correlates_the_current_host_failure_with_the_final_xdxr_throw() 
 }
 
 #[test]
+fn tile_layout_failure_surfaces_the_repair_instead_of_a_crash_card() {
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt;
+    #[cfg(windows)]
+    use std::os::windows::process::ExitStatusExt;
+
+    let guidance = "Incompatible lighting-tile shaders: restore vodka.exe and shader-replace/ together.";
+    let error = format!("Error: {guidance} Folder path. Affected files: example.compute.dxil");
+    for kind in [Kind::Play, Kind::Shaders] {
+        let mut report = RunReport {
+            #[cfg(unix)]
+            exit: ExitStatus::from_raw(1 << 8),
+            #[cfg(windows)]
+            exit: ExitStatus::from_raw(1),
+            pid: 0,
+            started: 0,
+            unknown_prepare: false,
+            compatibility_mode: false,
+            diagnostics: diagnostics_for(kind, &[&error, "Stack backtrace:", "  0: example"]),
+        };
+        let diagnose = |report: &RunReport| diagnose_exit(kind, report, Path::new(""), Path::new(""), None);
+        let (message, hint, crash) = diagnose(&report);
+        assert_eq!(message, guidance);
+        assert!(hint.is_none() && crash.is_none());
+        for lines in [vec![&*error, "Error: another failure"], vec![&*error, THROW]] {
+            report.diagnostics = diagnostics_for(kind, &lines);
+            assert_ne!(diagnose(&report).0, guidance);
+        }
+    }
+}
+
+#[test]
+fn shader_pack_preflight_skips_dev_and_custom_packs() {
+    use crate::pcsetup::shader_pack_warning;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut config = Config::default();
+    config.paths.shader_replace.clear();
+    let dir = root.join("shader-replace");
+    fs::create_dir(&dir).unwrap();
+    assert!(shader_pack_warning(&config, root, "dev").is_none());
+    let warning = shader_pack_warning(&config, root, "release").unwrap();
+    assert!(warning.contains("Cannot verify") && warning.contains("matching release"));
+    config.paths.shader_replace = root.join("custom");
+    assert!(shader_pack_warning(&config, root, "release").is_none());
+    config.paths.shader_replace = dir.clone();
+    assert_eq!(shader_pack_warning(&config, root, "release"), Some(warning));
+    fs::create_dir(dir.join(".vodka-build")).unwrap();
+    assert!(shader_pack_warning(&config, root, "release").is_none());
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "set VODKA_SHADER_REPLACE_DIR to the unpacked v0.9.0 release pack"]
+fn release_preflight_pairs_the_actual_pack_with_the_selected_core() {
+    use crate::pcsetup::shader_pack_warning;
+    let dir = PathBuf::from(std::env::var_os("VODKA_SHADER_REPLACE_DIR").unwrap());
+    let root = dir.parent().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let launcher = "123456789abc-20261220123456";
+    let mut config = Config::default();
+    config.paths.shader_replace.clear();
+    config.paths.larp_exe.clear();
+    assert!(shader_pack_warning(&config, root, launcher).is_none());
+    config.paths.larp_exe = temp.path().join("vodka.exe");
+    for (stamp, expected) in [
+        (launcher, None),
+        ("da4549a76632-20261219050901", Some("v0.8.1")),
+        ("dev", Some("custom/dev")),
+    ] {
+        fs::write(&config.paths.larp_exe, format!("MZ\0VODKA-BUILD-ID:{stamp};")).unwrap();
+        let warning = shader_pack_warning(&config, root, launcher);
+        if let Some(detail) = expected {
+            let warning = warning.unwrap();
+            assert!(warning.contains(detail) && warning.contains("horizontal shadow striping"));
+        } else {
+            assert!(warning.is_none(), "{warning:?}");
+        }
+    }
+}
+
+#[test]
 fn matching_crash_file_suppresses_plain_startup_recovery() {
     #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;

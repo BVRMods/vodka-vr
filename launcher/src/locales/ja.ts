@@ -1,6 +1,9 @@
 // Full Japanese (ja) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "shader-replace uses 9-bit tiles (build {0}). The selected vodka.exe is {1}. Mixing formats causes horizontal shadow striping and broken lighting. Use both from the same release.": "shader-replace は 9 ビットのタイルを使用します（ビルド {0}）。選択した vodka.exe は {1} です。形式が混在すると影に横縞が入り、照明が乱れます。両方とも同じリリースのものを使用してください。",
+  "shader-replace uses 9-bit tiles (build {0}). This custom/dev vodka.exe has no matching stamp. Builds based on v0.8.1 or older cause horizontal shadow striping. If lighting looks wrong, restore the official vodka.exe from this release.": "shader-replace は 9 ビットのタイルを使用します（ビルド {0}）。このカスタム版または開発版の vodka.exe には一致するビルド ID がありません。v0.8.1 以前をベースにした場合、影に横縞が入ります。照明が乱れる場合はこのリリースの公式 vodka.exe に戻してください。",
+  "Incompatible lighting-tile shaders: pre-v0.9.0 shaders use an 8-bit tile layout. This v0.9.0+ vodka.exe uses a 9-bit wide-tile layout. Mixing them causes horizontal shadow striping and broken lighting. Restore vodka.exe and shader-replace/ together from the same complete VODKA release.": "v0.9.0 より前のシェーダーの 8 ビットタイルは、この vodka.exe の 9 ビットタイルと互換性がありません。混在すると影に横縞が入り、照明が乱れます。同じ VODKA 完全版パッケージから vodka.exe と shader-replace/ を一緒に復元してください。",
   "Aircraft Tenkeyless": "テンキーなしの航空機操作",
   "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).": "操縦中はキーボードの視点操作キーでピッチとロールを操作します（既定では I/K と J/L）。",
   "Aircraft Bumper Yaw": "航空機のバンパーヨー操作",

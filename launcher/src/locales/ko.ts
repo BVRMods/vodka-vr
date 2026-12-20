@@ -1,6 +1,9 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "shader-replace uses 9-bit tiles (build {0}). The selected vodka.exe is {1}. Mixing formats causes horizontal shadow striping and broken lighting. Use both from the same release.": "shader-replace는 9비트 타일을 사용합니다(빌드 {0}). 선택한 vodka.exe는 {1}입니다. 형식을 혼용하면 그림자에 가로줄이 생기고 조명이 깨집니다. 같은 릴리스의 두 항목을 사용하세요.",
+  "shader-replace uses 9-bit tiles (build {0}). This custom/dev vodka.exe has no matching stamp. Builds based on v0.8.1 or older cause horizontal shadow striping. If lighting looks wrong, restore the official vodka.exe from this release.": "shader-replace는 9비트 타일을 사용합니다(빌드 {0}). 이 사용자 지정 또는 개발용 vodka.exe에는 일치하는 빌드 ID가 없습니다. v0.8.1 이하를 기반으로 한 빌드는 그림자에 가로줄이 생깁니다. 조명이 이상하면 이 릴리스의 공식 vodka.exe를 복원하세요.",
+  "Incompatible lighting-tile shaders: pre-v0.9.0 shaders use an 8-bit tile layout. This v0.9.0+ vodka.exe uses a 9-bit wide-tile layout. Mixing them causes horizontal shadow striping and broken lighting. Restore vodka.exe and shader-replace/ together from the same complete VODKA release.": "v0.9.0 이전 셰이더의 8비트 타일은 이 vodka.exe의 9비트 타일과 호환되지 않습니다. 혼용하면 그림자에 가로줄이 생기고 조명이 깨집니다. 동일한 VODKA 전체 패키지에서 vodka.exe와 shader-replace/를 함께 복원하세요.",
   "Aircraft Tenkeyless": "항공기 텐키리스",
   "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).": "항공기 조종 중 키보드 시점 키로 피치와 롤을 조작합니다. 기본값은 I/K와 J/L입니다.",
   "Aircraft Bumper Yaw": "항공기 범퍼 요 조작",
