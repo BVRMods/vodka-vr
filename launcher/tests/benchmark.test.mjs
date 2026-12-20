@@ -13,7 +13,7 @@ function load(file, bindings, result) {
 
 function fixture(overrides = {}) {
   const calls = []
-  const idle = { active: false, cacheReady: false, downloading: false, virageInstalled: false, virageVersion: '0.7.2', runs: [] }
+  const idle = { active: false, cacheReady: false, downloading: false, virageInstalled: false, virageVersion: '0.7.3', runs: [] }
   const api = load('pages/benchmark.ts', {
     esc: String, t: String, tx: String, formatChoiceLabel: String, getLanguage: () => 'en',
     isBusyProcess: () => false, shadersReady: () => true, icons: {}, virageIcon: '',

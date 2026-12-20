@@ -24,12 +24,11 @@ use crate::{
     settings::{self, DEFAULT, SETTINGS, Values},
 };
 
-// Revisit the pin for 0.7.3 when VIrage-bench/VIrage#112 lands.
-const VERSION: &str = "0.7.2";
-const PACKAGE: &str = "virage-v0.7.2-win-x64";
+const VERSION: &str = "0.7.3";
+const PACKAGE: &str = "virage-v0.7.3-win-x64";
 const URL: &str =
-    "https://github.com/VIrage-bench/VIrage/releases/download/v0.7.2/virage-v0.7.2-win-x64.zip";
-const SHA256: &str = "f460b2c2f6192d60245040e6ea99ec708b5ce478471a0e466d0d54da227108f5";
+    "https://github.com/VIrage-bench/VIrage/releases/download/v0.7.3/virage-v0.7.3-win-x64.zip";
+const SHA256: &str = "157326c0b9a89ea5d6f0e2a7c1322a75779559e3c521ba218e2f1e714ef6be3d";
 const DISTURBED: &str = "Benchmark was disturbed by background load or window focus loss.";
 const DOWNLOAD_LIMIT: u64 = 256 * 1024 * 1024;
 pub const TRACKS: &[&str] = &[
