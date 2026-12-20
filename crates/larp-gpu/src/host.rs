@@ -222,6 +222,7 @@ thread_local! {
 
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
+    _sampler_pipelines: Vec<(ID3D12RootSignature, ID3D12PipelineState)>,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [ID3D12CommandQueue; 2],
     /// Each queue's fence, signalled behind what goes to it.
@@ -4329,6 +4330,13 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             }
         };
         let policy = crate::vendor::init(desc.VendorId, desc.DeviceId, name, wave, || umd);
+        // Gameplay can initialize Streamline below. Prime before any SDK
+        // has a chance to compile a pipeline, just as in offline preparation.
+        let sampler_pipelines = if policy.sampler_priming == crate::vendor::SamplerPriming::WinePipelines {
+            crate::pipeline::samplers::prime_wine(&device)
+        } else {
+            Vec::new()
+        };
         let (driver_umd, release) = driver_labels(desc.VendorId, umd);
         if usage == HostUse::Gameplay && umd.is_some_and(|v| v != 0) {
             let version = release.as_ref().map_or_else(|| driver_umd.clone(), |v| format!("{driver_umd} (NVIDIA {v})"));
@@ -4399,11 +4407,12 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         }
         tracing::info!("host device: D3D12 device made");
         // Before anything else has a static sampler (larpcity/larp #1858 + #3431).
-        if policy.static_sampler_order_nvidia {
+        if policy.sampler_priming == crate::vendor::SamplerPriming::NativeRoots {
             crate::pipeline::samplers::prime(&device);
         }
         Ok(Host {
             device,
+            _sampler_pipelines: sampler_pipelines,
             queues: [queue, compute],
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
