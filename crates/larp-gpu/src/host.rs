@@ -6861,6 +6861,46 @@ impl ReleaseQueue {
     }
 }
 
+// A sweep runs under the submission lock, and clearing a list can drop RT
+// temporaries under its recording lock. If the bounded worker refuses a
+// batch, keep it on this thread only until the outermost such lock is gone.
+thread_local! {
+    static RELEASE_FALLBACK: std::cell::RefCell<Option<Vec<Box<dyn std::any::Any + Send>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct ReleaseScope {
+    outer: bool,
+    _local: std::marker::PhantomData<*const ()>,
+}
+
+impl ReleaseScope {
+    fn enter() -> Self {
+        let outer = RELEASE_FALLBACK.with_borrow_mut(|slot| {
+            if slot.is_some() {
+                return false;
+            }
+            *slot = Some(Vec::new());
+            true
+        });
+        Self { outer, _local: std::marker::PhantomData }
+    }
+}
+
+impl Drop for ReleaseScope {
+    fn drop(&mut self) {
+        if self.outer {
+            // Release outside the TLS borrow too: destruction can reenter.
+            let batches = RELEASE_FALLBACK.take();
+            if HOST_FAILING.load(Ordering::Acquire) {
+                std::mem::forget(batches);
+            } else {
+                drop(batches);
+            }
+        }
+    }
+}
+
 /// Lets `gone` go on the release thread: host objects whose last reference
 /// this may be, holding `bytes` of host memory. That release is the
 /// driver's destroy path, which can block in the kernel for tens of
@@ -6870,8 +6910,9 @@ impl ReleaseQueue {
 ///
 /// The backlog is bounded ([`RELEASE_PENDING_MOST`]), and the caller never
 /// waits for the thread: what has no room, and everything where the thread
-/// could not be started, goes here, as before. The caller holds no lock
-/// either way. On a failing host nothing is released at all
+/// could not be started, goes on this thread. Drop pool locks first and
+/// enter a [`ReleaseScope`] before taking an enclosing submission or list
+/// lock. On a failing host nothing is released at all
 /// ([`HOST_FAILING`]).
 pub(crate) fn release_later<T: Send + 'static>(gone: Vec<T>, bytes: u64) {
     static QUEUE: OnceLock<Option<ReleaseQueue>> = OnceLock::new();
@@ -6890,6 +6931,12 @@ pub(crate) fn release_later<T: Send + 'static>(gone: Vec<T>, bytes: u64) {
             std::mem::forget(back);
         } else {
             RELEASED_INLINE.fetch_add(1, Ordering::Relaxed);
+            let mut back = Some(back);
+            let _ = RELEASE_FALLBACK.try_with(|slot| {
+                if let Some(batches) = slot.borrow_mut().as_mut() {
+                    batches.push(Box::new(back.take().unwrap()));
+                }
+            });
             drop(back);
         }
     }
@@ -7943,6 +7990,40 @@ mod scratch_pool_tests {
         }
         assert!(queue.offer(vec![Quick(tx)], 100).is_none());
         assert_ne!(released.recv_timeout(wait).unwrap(), here);
+    }
+
+    #[test]
+    fn a_disconnected_release_queue_returns_ownership_and_refunds_bytes() {
+        let (batches, receiver) = std::sync::mpsc::sync_channel(1);
+        drop(receiver);
+        let pending = leaked(AtomicU64::new(12));
+        let queue = ReleaseQueue { batches, pending, most: 100, stopped: leaked(AtomicBool::new(false)) };
+        assert_eq!(queue.offer(vec![42], 32), Some(vec![42]));
+        assert_eq!(pending.load(Ordering::Acquire), 12);
+    }
+
+    #[test]
+    fn release_later_overflow_waits_for_the_outer_lock_and_allows_reentry() {
+        struct Probe(std::sync::Arc<Mutex<()>>, std::sync::Arc<AtomicBool>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                assert!(self.0.try_lock().is_ok());
+                let _nested = ReleaseScope::enter();
+                self.1.store(true, Ordering::Release);
+            }
+        }
+        let lock = std::sync::Arc::new(Mutex::new(()));
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        {
+            let _outer = ReleaseScope::enter();
+            let _held = lock.lock().unwrap();
+            {
+                let _inner = ReleaseScope::enter();
+                release_later(vec![Probe(lock.clone(), done.clone())], RELEASE_PENDING_MOST + 1);
+            }
+            assert!(!done.load(Ordering::Acquire));
+        }
+        assert!(done.load(Ordering::Acquire));
     }
 
     #[test]
@@ -15521,6 +15602,7 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
+        let _releases = ReleaseScope::enter();
         let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2], false, None);
     }
 
@@ -15950,6 +16032,7 @@ impl Host {
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
+        let _releases = ReleaseScope::enter();
         drop(self.execute_late_group(lists, order, queue, after, None));
     }
 
@@ -16088,6 +16171,7 @@ impl Host {
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
+        let _releases = ReleaseScope::enter();
         let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2], false, None) else {
             return 0;
         };
@@ -17694,6 +17778,7 @@ impl HostList {
             self._alive.used();
         } else {
             self.finish_pending_close();
+            let _releases = ReleaseScope::enter();
             self.clear();
         }
         self.open();
@@ -17720,6 +17805,7 @@ impl HostList {
     /// ([`HostList::released`]) until it is opened again.
     pub(crate) fn release(&self) {
         self.finish_pending_close();
+        let _releases = ReleaseScope::enter();
         self.clear();
         *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None];
     }

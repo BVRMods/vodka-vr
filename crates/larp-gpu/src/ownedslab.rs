@@ -328,14 +328,13 @@ impl<H> ReuseSlabs<H> {
         Self { pools: Mutex::new([Vec::new(), Vec::new()]), counts, over_budget }
     }
 
-    fn sweep(&self, idle: impl Fn(u64) -> bool) {
+    fn sweep(&self, idle: impl Fn(u64) -> bool) -> Vec<ReuseHeap<H>> {
         let mut gone = Vec::new();
-        let Ok(mut pools) = self.pools.try_lock() else { return };
+        let Ok(mut pools) = self.pools.try_lock() else { return gone };
         for pool in pools.iter_mut() {
             gone.extend(pool.extract_if(.., |h| h.empty_since.is_some_and(&idle)));
         }
-        drop(pools);
-        drop(gone);
+        gone
     }
 }
 
@@ -530,16 +529,15 @@ fn budget_gate_enabled() -> bool {
     })
 }
 
-fn trim_idle<H>(slabs: &Mutex<Slabs<H>>, idle: impl Fn(u64) -> bool) {
-    let Ok(mut locked) = slabs.try_lock() else { return };
+fn trim_idle<H>(slabs: &Mutex<Slabs<H>>, idle: impl Fn(u64) -> bool) -> Vec<Now<H>> {
     let mut gone = Vec::new();
+    let Ok(mut locked) = slabs.try_lock() else { return gone };
     for bin in &mut locked.bins {
         if let Some(now) = bin.take_if(|n| Arc::strong_count(&n.book) == 1 && idle(n.last_used)) {
             gone.push(now);
         }
     }
-    drop(locked);
-    drop(gone);
+    gone
 }
 
 /// Called by the once-per-second host sweep. External resource references
@@ -558,9 +556,15 @@ pub(crate) fn sweep() {
     };
     let idle = |stamp| crate::host::long_ago(stamp, ms, frames);
     if reuse_enabled() {
-        REUSE_SLABS.sweep(|stamp| f.over_budget() || idle(stamp));
+        // Only empty heaps cross threads. Slot returns stay synchronous,
+        // and the Book stays with its heap through driver destruction.
+        let gone = REUSE_SLABS.sweep(|stamp| f.over_budget() || idle(stamp));
+        let bytes = gone.iter().map(|h| h.size).sum();
+        crate::host::release_later(gone, bytes);
     } else {
-        trim_idle(&SLABS, idle);
+        let gone = trim_idle(&SLABS, idle);
+        let bytes = gone.iter().map(|h| h.book.capacity).sum();
+        crate::host::release_later(gone, bytes);
     }
 }
 
@@ -822,7 +826,11 @@ mod tests {
         drop((full, fill));
         assert_eq!(releases.load(Relaxed), 1);
         assert_eq!(slabs.counts.kept.load(Relaxed), 4 * ALIGN);
-        slabs.sweep(|_| true);
+        let gone = slabs.sweep(|_| true);
+        assert!(slabs.pools.try_lock().unwrap()[PoolKind::Uploaded as usize].is_empty());
+        assert_eq!(slabs.counts.reserved.load(Relaxed), 4 * ALIGN);
+        assert_eq!(releases.load(Relaxed), 1);
+        drop(gone);
         assert_eq!(releases.load(Relaxed), 2);
         assert_eq!(slabs.counts.reserved.load(Relaxed), 0);
     }

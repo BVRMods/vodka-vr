@@ -763,7 +763,7 @@ struct TransientBuffer {
 type TransientPools<T> = [TransientSpares<T>; 3];
 static TRANSIENT_POOLS: Mutex<TransientPools<TransientBuffer>> = Mutex::new([const { TransientSpares::new() }; 3]);
 
-fn drain_transients<T>(pools: &Mutex<TransientPools<T>>, limit: u64) {
+fn drain_transients<T>(pools: &Mutex<TransientPools<T>>, limit: u64, mut release: impl FnMut(Vec<(u64, T)>, u64)) {
     if limit != 0 {
         return;
     }
@@ -771,7 +771,13 @@ fn drain_transients<T>(pools: &Mutex<TransientPools<T>>, limit: u64) {
         let mut pools = pools.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::replace(&mut *pools, [const { TransientSpares::new() }; 3])
     };
-    drop(drained);
+    // Each kind has its own capacity limit. Offer them separately so
+    // a combined drain above the queue limit needn't all fall back.
+    for pool in drained {
+        if !pool.buffers.is_empty() {
+            release(pool.buffers, pool.bytes);
+        }
+    }
 }
 
 /// Sample before taking the pool lock. Drain all kinds together and release
@@ -781,7 +787,7 @@ fn trim_transients() -> u64 {
         return 0;
     }
     let limit = transient_limit(tight_vram(), crate::cardmem::pressure_level(), crate::cardmem::figures());
-    drain_transients(&TRANSIENT_POOLS, limit);
+    drain_transients(&TRANSIENT_POOLS, limit, crate::host::release_later);
     limit
 }
 
@@ -837,14 +843,19 @@ impl TransientUav {
 
 impl Drop for TransientUav {
     fn drop(&mut self) {
-        if self.cap == 0 {
-            return;
-        }
-        let limit = trim_transients();
-        if limit != 0 && let Some(buffer) = self.buffer.take() {
-            let excess = TRANSIENT_POOLS.lock().unwrap_or_else(|e| e.into_inner())[self.kind as usize]
-                .put(self.cap, buffer, limit);
-            drop(excess);
+        let Some(buffer) = self.buffer.take() else { return };
+        let limit = if self.cap == 0 { 0 } else { trim_transients() };
+        let excess = if limit == 0 {
+            Some(buffer)
+        } else {
+            TRANSIENT_POOLS.lock().unwrap_or_else(|e| e.into_inner())[self.kind as usize]
+                .put(self.cap, buffer, limit)
+        };
+        if let Some(buffer) = excess {
+            // One-shot buffers have no pool cap. Charge their actual
+            // allocation granularity and retain the counter until release.
+            let bytes = buffer._bytes.1.next_multiple_of(64 << 10);
+            crate::host::release_later(vec![buffer], bytes);
         }
     }
 }
@@ -9135,13 +9146,20 @@ mod prebuilt_tests {
         for pool in pools.lock().unwrap().iter_mut() {
             assert_eq!(pool.put(limit, (), limit), None);
         }
-        drain_transients(&pools, limit);
+        drain_transients(&pools, limit, |_, _| panic!("released below pressure threshold"));
         assert!(pools.lock().unwrap().iter().all(|p| p.bytes == limit));
         assert_eq!(transient_limit(false, 1, None), 0);
         f.used += 1;
         let near = transient_limit(true, 0, Some(f));
         assert_eq!(near, 0);
-        drain_transients(&pools, near);
+        let mut batches = 0;
+        drain_transients(&pools, near, |buffers, bytes| {
+            assert!(pools.try_lock().unwrap().iter().all(|p| p.buffers.is_empty()));
+            assert_eq!(buffers, [(limit, ())]);
+            assert_eq!(bytes, limit);
+            batches += 1;
+        });
+        assert_eq!(batches, 3);
         for pool in pools.lock().unwrap().iter_mut() {
             assert!(pool.buffers.is_empty());
             assert_eq!(pool.bytes, 0);

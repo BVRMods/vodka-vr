@@ -781,10 +781,15 @@ pub(crate) fn trim_idle_card_spare() {
             .and_then(Option::take);
         (kind, spare)
     });
-    // This sweep only runs at or above target. Reclaim before returning,
-    // even if the next memory sample would allow deferral again.
+    // Use the bounded release queue even under pressure. Offer each spare
+    // separately so a large heap can't force the smaller ones inline.
     for (kind, spare) in released {
-        release(kind, spare);
+        if let Some(heap) = spare {
+            let bytes = heap.size;
+            // Keep hostmem charged until the batch is actually destroyed.
+            let batch = ReleaseBatch { heaps: vec![(kind, heap)], reservation: None };
+            crate::host::release_later(vec![batch], bytes);
+        }
     }
 }
 
