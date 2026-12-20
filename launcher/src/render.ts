@@ -455,9 +455,11 @@ function defaultResolutionLabel(): string {
 }
 
 function renderAspectRatioRow(): string {
-  const display = displayAspect(state.hardware)
-  const current = resolutionAspect(state.config.launch.resolution) ?? 'default'
-  const auto = display ? t('Auto ({0})', display) : t('Auto')
+  const { console: profile, resolution, ultrawide } = state.config.launch
+  const aspect = state.hardware?.displayWidth && state.hardware.displayHeight
+    ? resolutionAspect(outputSize(profile, 'default', state.hardware, ultrawide)) : undefined
+  const current = resolutionAspect(resolution) ?? 'default'
+  const auto = aspect ? t('Auto ({0})', aspect) : t('Auto')
   const disabled = getFieldDimState('resolution').disabled
   return `<div class="setting-row ${disabled ? 'is-dimmed' : ''}" data-row-key="aspectRatio">
     <div class="setting-info">
@@ -479,9 +481,11 @@ function renderAspectRatioRow(): string {
 
 function resolutionHints(size: string): string {
   const { displayWidth: width, displayHeight: height } = state.hardware ?? {}
-  if (size === 'default' || !width || !height) return ''
-  const [w, h] = size.split('x').map(Number)
-  const picture = resolutionAspect(size)
+  if (!width || !height) return ''
+  const { console: profile, ultrawide } = state.config.launch
+  const output = outputSize(profile, size, state.hardware, ultrawide)
+  const [w, h] = output.split('x').map(Number)
+  const picture = resolutionAspect(output)
   const screen = displayAspect(state.hardware)
   const hints = []
   if (picture && screen && picture !== screen) hints.push(tx('Black bars: {0} picture on a {1} display', picture, screen))

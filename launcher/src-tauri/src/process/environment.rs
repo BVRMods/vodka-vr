@@ -401,7 +401,8 @@ fn build_for_adapter(
     let ultrawide = launch.ultrawide && launch.resolution == DEFAULT;
     let output = if launch.resolution != DEFAULT {
         Some(launch.resolution.as_str())
-    } else if crate::hardware::ultrawide_display(ultrawide, display).is_some() {
+    } else if ultrawide {
+        // Even outside auto_res's bounds, a fixed size in uw-options.ini can apply.
         None
     } else {
         let size = crate::hardware::default_resolution(&launch.console, display);

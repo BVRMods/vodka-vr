@@ -9,6 +9,7 @@ type Control = {
 }
 type Menu = Control & {
   list: HTMLElement
+  rows: HTMLElement[]
   active: number
   prefix: string
   selected: number
@@ -20,8 +21,17 @@ const controls = new WeakMap<Element, Control>()
 let current: Menu | undefined
 let serial = 0
 
-function available(option: HTMLOptionElement): boolean {
-  return !option.matches(':disabled') && !option.closest('option[hidden], optgroup[hidden]')
+export function optionAvailable(option: HTMLOptionElement): boolean {
+  return !option.disabled && !option.hidden && !option.closest('optgroup[disabled], optgroup[hidden]')
+}
+
+function openPopover(trigger: HTMLElement): Element | null {
+  try {
+    return trigger.closest('[popover]:popover-open')
+  } catch {
+    // Older WebKit rejects the pseudo-class even when no popover exists.
+    return null
+  }
 }
 
 function labelValue(value: HTMLElement, option: HTMLOptionElement | undefined, fallback = ''): void {
@@ -85,14 +95,14 @@ function syncStepper(picker: HTMLElement, select: HTMLSelectElement, text: strin
   const selected = custom ? count - 1 : index
   for (const [i, pip] of [...pips.children].entries()) pip.classList.toggle('on', i === selected)
   const [previous, next] = picker.querySelectorAll<HTMLButtonElement>('.step')
-  previous.disabled = disabled || (!custom && ![...select.options].slice(0, index).some(available))
-  next.disabled = disabled || (!custom && ![...select.options].slice(index + 1).some(available))
+  previous.disabled = disabled || (!custom && ![...select.options].slice(0, index).some(optionAvailable))
+  next.disabled = disabled || (!custom && ![...select.options].slice(index + 1).some(optionAvailable))
   picker.classList.toggle('locked', disabled)
 }
 
 function sync(control: Control): void {
   const { select, trigger, value } = control
-  const disabled = select.matches(':disabled') || ![...select.options].some(available)
+  const disabled = select.matches(':disabled') || ![...select.options].some(optionAvailable)
   if (trigger.disabled !== disabled) trigger.disabled = disabled
   const picker = trigger.closest<HTMLElement>('.picker')
   labelValue(value, select.selectedOptions[0], picker ? t('Custom') : '')
@@ -153,9 +163,9 @@ function position({ trigger, list }: Menu): void {
 }
 
 function activate(menu: Menu, index: number): void {
-  const { list, trigger } = menu
-  const row = list.children[index] as HTMLElement
-  list.children[menu.active]?.classList.remove('active')
+  const { list, trigger, rows } = menu
+  const row = rows[index]
+  rows[menu.active]?.classList.remove('active')
   menu.active = index
   row.classList.add('active')
   trigger.setAttribute('aria-activedescendant', row.id)
@@ -168,7 +178,7 @@ function activate(menu: Menu, index: number): void {
 function choose(menu: Menu, index: number): void {
   const { select, trigger } = menu
   const option = select.options[index]
-  if (!option || !available(option) || select.matches(':disabled')) return
+  if (!option || !optionAvailable(option) || select.matches(':disabled')) return
   closeDropdown()
   trigger.focus({ preventScroll: true })
   if (index === select.selectedIndex) return
@@ -183,7 +193,7 @@ function openDropdown(control: Control): void {
   if (!trigger.isConnected || trigger.closest('[hidden], [inert]') ||
       select.matches(':disabled') || !trigger.getClientRects().length) return
   const options = [...select.options]
-  const enabled = options.filter(available)
+  const enabled = options.filter(optionAvailable)
   if (!enabled.length) return
   const selected = select.selectedIndex
   const nearest = enabled.reduce((best, option) =>
@@ -199,24 +209,47 @@ function openDropdown(control: Control): void {
     if (name) list.setAttribute(key, name)
   }
   const menu: Menu = {
-    ...control, list, active: -1, selected, prefix: '', lastKey: 0, events: new AbortController(),
+    ...control, list, rows: [], active: -1, selected, prefix: '', lastKey: 0, events: new AbortController(),
   }
-  options.forEach((option, index) => {
+  // Index by native option position, including gaps for hidden groups.
+  function appendOption(parent: HTMLElement, option: HTMLOptionElement): void {
+    if (option.hidden) return
+    const index = option.index
     const row = document.createElement('div')
     row.id = 'dropdown-option-' + index
     row.dataset.index = String(index)
     row.setAttribute('role', 'option')
     row.setAttribute('aria-selected', String(option.selected))
-    row.setAttribute('aria-disabled', String(!available(option)))
-    row.hidden = !!option.closest('option[hidden], optgroup[hidden]')
+    row.setAttribute('aria-disabled', String(!optionAvailable(option)))
     if (option.title) row.title = option.title
     const label = document.createElement('bdi')
     labelValue(label, option)
     if (option.selected) row.innerHTML = icons.check
     row.prepend(label)
-    list.append(row)
-  })
-  const owner = trigger.closest('dialog[open], [popover]:popover-open') ?? document.body
+    menu.rows[index] = row
+    parent.append(row)
+  }
+  for (const child of select.children) {
+    if (child instanceof HTMLOptionElement) appendOption(list, child)
+    else if (child instanceof HTMLOptGroupElement && !child.hidden) {
+      const group = document.createElement('div')
+      group.className = 'dropdown-group'
+      group.setAttribute('role', 'group')
+      const header = document.createElement('div')
+      header.className = 'dropdown-group-label'
+      header.id = 'dropdown-group-' + list.childElementCount
+      header.setAttribute('role', 'presentation')
+      header.textContent = child.label
+      group.setAttribute('aria-labelledby', header.id)
+      if (child.disabled) group.setAttribute('aria-disabled', 'true')
+      group.append(header)
+      for (const option of child.children) {
+        if (option instanceof HTMLOptionElement) appendOption(group, option)
+      }
+      list.append(group)
+    }
+  }
+  const owner = openPopover(trigger) ?? trigger.closest('dialog[open]') ?? document.body
   list.popover = 'manual'
   owner.append(list)
   list.showPopover?.()
@@ -253,7 +286,7 @@ function openDropdown(control: Control): void {
 }
 
 function navigateMenu(menu: Menu, key: string, now: number): void {
-  const options = [...menu.select.options].filter(available)
+  const options = [...menu.select.options].filter(optionAvailable)
   const at = options.findIndex(option => option.index === menu.active)
   let next: HTMLOptionElement | undefined
   if (key.length > 1) menu.prefix = ''
@@ -281,8 +314,11 @@ function handleKey(event: KeyboardEvent): void {
     closeDropdown()
     return
   }
-  if (event.ctrlKey || event.metaKey || event.altKey) return
+  const altDown = !current && event.altKey && key === 'ArrowDown'
+  if (event.ctrlKey || event.metaKey || (event.altKey && !altDown)) return
   const confirm = key === 'Enter' || key === ' '
+  // Closed Settings pickers leave row navigation, reset and tab shortcuts alone.
+  if (!current && !confirm && !altDown && control.trigger.closest('#settings-content .setting-row')) return
   const vertical = key === 'ArrowUp' || key === 'ArrowDown'
   if (!confirm && !vertical && key !== 'Home' && key !== 'End' && key.length !== 1 &&
       !(current && ['Escape', 'ArrowLeft', 'ArrowRight'].includes(key))) return

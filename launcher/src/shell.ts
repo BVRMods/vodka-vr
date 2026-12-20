@@ -493,7 +493,7 @@ export function navigate(event: KeyboardEvent): boolean {
   if (event.ctrlKey && /^[1-4]$/.test(event.key)) {
     selectTab(primary[Number(event.key) - 1], true)
   } else if (!event.ctrlKey && !event.metaKey && !event.shiftKey && /^[qe]$/i.test(event.key) &&
-      !(event.target as Element).closest('input:not([type=range],[type=checkbox]), textarea, select, [contenteditable], :popover-open')) {
+      !(event.target as Element).closest('input:not([type=range],[type=checkbox]), textarea, select, :is([contenteditable], :popover-open)')) {
     const items = [...document.querySelectorAll<HTMLButtonElement>('.tab-track [role=tab]')]
     if (!items.length) return false
     const index = items.findIndex(item => item.getAttribute('aria-selected') === 'true')

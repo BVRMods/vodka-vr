@@ -279,6 +279,9 @@ fn auto_ultrawide_leaves_the_native_display_size_to_the_game() {
         ((3440, 1440), true, "default", None, None),
         ((2560, 1080), true, "default", None, None),
         ((1920, 1080), true, "default", None, None),
+        // Surround and portrait arrays exceed auto_res. Keep the INI in charge.
+        ((11520, 2160), true, "default", None, None),
+        ((3840, 6480), true, "default", None, None),
         ((3840, 1600), true, "2560x1440", Some("2560x1440"), Some("2560x1440")),
         ((3840, 1600), true, "3440x1440", Some("3440x1440"), Some("3440x1440")),
         ((3840, 1600), false, "default", Some("2560x1440"), Some("3440x1440")),

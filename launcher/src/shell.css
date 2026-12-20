@@ -784,6 +784,23 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
   transform-origin: bottom center;
 }
 
+.dropdown-list:has(.dropdown-group) {
+  max-height: 600px;
+}
+
+.dropdown-group + .dropdown-group {
+  margin-block-start: 4px;
+  border-block-start: 1px solid var(--border);
+}
+
+.dropdown-group-label {
+  padding: 7px 10px 3px;
+  color: color-mix(in srgb, var(--fg-muted) 75%, var(--fg));
+  font-size: 12px;
+  font-weight: 700;
+  user-select: none;
+}
+
 .dropdown-list [role="option"] {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 16px;

@@ -90,6 +90,14 @@ test('Aspect edits persist only resolution, keep the toggle and update grouped c
   assert.equal(launch.resolution, 'default')
   assert.equal(app.getFieldDimState('ultrawide').disabled, false)
   assert.equal(app.resolutionHints(launch.resolution), '')
+  app.hardware = { displayWidth: 2560, displayHeight: 1080 }
+  launch.ultrawide = false
+  assert.match(app.renderAspectRatioRow(), /value="default" selected>Auto \(16:9\)/)
+  assert.match(select(), /Auto \(1920x1080\)/)
+  assert.match(app.resolutionHints('default'), /Black bars: 16:9 picture on a 21:9 display/)
+  launch.ultrawide = true
+  assert.match(app.renderAspectRatioRow(), /value="default" selected>Auto \(21:9\)/)
+  assert.equal(app.resolutionHints('default'), '')
   app.hardware = undefined
   assert.match(app.renderAspectRatioRow(), /value="default" selected>Auto<\/option>/)
   change('3:2')

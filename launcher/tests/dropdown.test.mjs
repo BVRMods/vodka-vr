@@ -17,7 +17,7 @@ function fixture(owner = 'body') {
     dataset = {}
     style = {}
     attributes = new Map()
-    classList = { add() {}, remove() {}, toggle(key, value) { this[key] = value } }
+    classList = { add(key) { this[key] = true }, remove(key) { this[key] = false }, toggle(key, value) { this[key] = value } }
     isConnected = true
     offsetWidth = 160
     offsetHeight = 180
@@ -29,7 +29,7 @@ function fixture(owner = 'body') {
     closest(selector) {
       if (selector.includes('dialog[open]') && owner === 'dialog') return portal
       if (selector.includes('[popover]:popover-open') && owner === 'popover') return portal
-      if (selector === '[role=option]') return this
+      if (selector === '[role=option]' && this.getAttribute('role') === 'option') return this
       return null
     }
     get childElementCount() { return this.children.length }
@@ -41,14 +41,24 @@ function fixture(owner = 'body') {
     showPopover() { this.shown = true }
     contains(child) { return this === child || this.children.includes(child) }
   }
+  class OptGroup extends Element {}
+  class Option extends Element {
+    closest(selector) {
+      const group = this.parentElement
+      if (group instanceof OptGroup && ((group.disabled && selector.includes('optgroup[disabled]')) ||
+        (group.hidden && selector.includes('optgroup[hidden]')))) return group
+      return super.closest(selector)
+    }
+  }
   class Select extends Element {
     id = 'field'
     labels = [{ textContent: 'Quality' }]
     selectedIndex = 0
-    options = ['Auto', 'Absent', 'Alpha', 'Alpine', '3440×1440', 'New'].map((label, index) => ({
+    options = ['Auto', 'Absent', 'Alpha', 'Alpine', '3440×1440', 'New'].map((label, index) => Object.assign(new Option(), {
       label, index, value: index === 5 ? '' : index < 3 ? 'same' : String(index),
-      matches: () => index === 1, closest: () => null,
+      disabled: index === 1,
     }))
+    children = this.options
     get length() { return this.options.length }
     get selectedOptions() { return this.options.slice(this.selectedIndex, this.selectedIndex + 1) }
     matches(selector) { return selector === ':disabled' ? this.disabled : selector.includes('select.select-native') }
@@ -73,6 +83,7 @@ function fixture(owner = 'body') {
   const app = {
     document, window: Object.assign(new Element(), { innerWidth: 800, innerHeight: 600 }),
     Element, HTMLElement: Element, HTMLSelectElement: Select, HTMLFieldSetElement: class {},
+    HTMLOptionElement: Option, HTMLOptGroupElement: OptGroup,
     icons: { chevron: '', check: '' }, getComputedStyle: () => ({ direction: 'rtl' }),
     MutationObserver: class { constructor(callback) { app.mutate = callback } observe() {} },
     AbortController, Event, t: String,
@@ -142,6 +153,83 @@ test('keyboard navigation skips disabled entries, preserves duplicate values and
   key('Enter')
   assert.equal(direct, 1)
   assert.equal(changes.length, 1)
+})
+
+test('named groups keep headers out of selection and highlight native indices across hidden and disabled groups', () => {
+  const { app, key, menu, active, select, changes } = fixture()
+  const group = (label, indices, attrs = {}) => {
+    const node = Object.assign(new app.HTMLOptGroupElement(), { label }, attrs)
+    for (const index of indices) node.append(select.options[index])
+    return node
+  }
+  select.children = [select.options[0], group('16:9', [1, 2]), group('Hidden', [3], { hidden: true }),
+    group('21:9', [4], { disabled: true }), group('32:9', [5])]
+  key('Enter')
+  const [auto, first, disabled, last] = menu().children
+  assert.equal(menu().children.length, 4)
+  assert.equal(auto.getAttribute('role'), 'option')
+  assert.equal(first.className, 'dropdown-group')
+  assert.equal(first.getAttribute('role'), 'group')
+  const [header, absent, alpha] = first.children
+  assert.equal(header.textContent, '16:9')
+  assert.equal(header.className, 'dropdown-group-label')
+  assert.equal(header.getAttribute('role'), 'presentation')
+  assert.equal(first.getAttribute('aria-labelledby'), header.id)
+  assert.notEqual(header.id, last.children[0].id)
+  assert.equal(disabled.getAttribute('aria-disabled'), 'true')
+  assert.equal(disabled.children[1].getAttribute('aria-disabled'), 'true')
+  assert.equal(absent.getAttribute('aria-disabled'), 'true')
+  for (const target of [header, disabled.children[1]]) {
+    const click = new Event('click')
+    Object.defineProperty(click, 'target', { value: target })
+    menu().dispatchEvent(click)
+    assert.equal(active(), auto.id)
+  }
+  key('ArrowDown')
+  assert.equal(active(), alpha.id)
+  assert.ok(alpha.classList.active)
+  key('ArrowDown')
+  assert.equal(active(), last.children[1].id)
+  assert.equal(alpha.classList.active, false)
+  key('ArrowUp')
+  assert.equal(active(), alpha.id)
+  key('Home')
+  assert.equal(active(), auto.id)
+  key('End')
+  assert.equal(active(), last.children[1].id)
+  key('a')
+  assert.equal(active(), auto.id)
+  key('l')
+  assert.equal(active(), alpha.id)
+  key(' ')
+  assert.deepEqual(changes, [['change', 2, 'same']])
+})
+
+test('closed Settings steppers reserve shortcuts for the row and open on Enter, Space or Alt+Down', () => {
+  const { key, trigger, menu, active } = fixture()
+  trigger.closest = selector => selector === '#settings-content .setting-row' ? trigger : null
+  for (const shortcut of ['ArrowUp', 'ArrowDown', 'r', 'Home', 'End', 'e']) {
+    assert.equal(key(shortcut, 100, { stopImmediatePropagation: assert.fail }), false)
+    assert.equal(menu(), undefined)
+  }
+  for (const open of ['Enter', ' ', 'ArrowDown']) {
+    assert.ok(key(open, 200, { altKey: open === 'ArrowDown' }))
+    assert.ok(menu())
+    key('ArrowDown')
+    assert.equal(active(), 'dropdown-option-2')
+    key('Escape')
+  }
+})
+
+test('opening inside a dialog survives WebKit without :popover-open', () => {
+  const { trigger, menu, key } = fixture('dialog')
+  const closest = trigger.closest.bind(trigger)
+  trigger.closest = selector => {
+    if (selector.includes(':popover-open')) throw new SyntaxError()
+    return closest(selector)
+  }
+  key('Enter')
+  assert.ok(menu())
 })
 
 test('empty profile command preserves handler focus and synchronous rollback', () => {

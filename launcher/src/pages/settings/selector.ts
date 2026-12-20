@@ -1,5 +1,5 @@
 import { icons } from '../../controls'
-import { syncDropdowns } from '../../dropdown'
+import { optionAvailable, syncDropdowns } from '../../dropdown'
 import { getLanguage, t } from '../../i18n'
 import {
   el, formatSliderReadout, getFieldDimState, isIntelGpu, isNvidiaGpu,
@@ -165,7 +165,7 @@ export function stepRow(row: HTMLElement, dir: number): void {
   const input = row.querySelector('input')
   if (select) {
     if (select.disabled) return
-    const options = [...select.options].filter((option) => !option.disabled)
+    const options = [...select.options].filter(optionAvailable)
     const index = options.findIndex((option) => option.selected)
     const next = options[index < 0 ? (dir > 0 ? 0 : options.length - 1) : index + dir]
     if (!next) return
@@ -337,7 +337,7 @@ export function showRow(row?: HTMLElement): void {
 export function rowShortcut(event: KeyboardEvent): boolean {
   if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return false
   const target = event.target as HTMLElement
-  if (target.closest('input:not([type=range],[type=checkbox]), textarea, [contenteditable], :popover-open'))
+  if (target.closest('input:not([type=range],[type=checkbox]), textarea, :is([contenteditable], :popover-open)'))
     return false
   const key = event.key
   const rows = [...document.querySelectorAll<HTMLElement>('#settings-content .setting-row')].filter(
