@@ -87,7 +87,7 @@ fn empty_config_has_the_windows_wire_defaults() {
             "perfOverlay": false, "hidePipelineBanner": false, "autoMinimize": true, "autoRuntimes": true,
             "gameLanguage": "auto", "ultrawide": false, "noLetterbox": false, "disableNativeMods": false,
             "allowTearing": true, "vsync": false, "asyncCompute": true,
-            "weatherFix": false, "rainFix": false, "gpuCrashDiagnostics": false,
+            "weatherFix": false, "rainFix": true, "gpuCrashDiagnostics": false,
             "dsInput": "auto", "dsTriggers": true, "dsTriggerStrength": "strong",
             "dsLightbar": "dynamic", "dsHaptics": true, "dstorageCacheGb": null,
             "useMfgUnlocker": true, "mfgUnlocker": ""
@@ -100,6 +100,14 @@ fn empty_config_has_the_windows_wire_defaults() {
         to_value(serde_json::from_str::<Config>("{}").unwrap()).unwrap(),
         defaults
     );
+}
+
+#[test]
+fn missing_rain_fix_defaults_on_and_saved_off_survives() {
+    let legacy: Config = serde_json::from_str(r#"{"launch":{"weatherFix":false}}"#).unwrap();
+    assert!(legacy.launch.rain_fix);
+    let saved: Config = serde_json::from_str(r#"{"launch":{"rainFix":false}}"#).unwrap();
+    assert!(!saved.launch.rain_fix);
 }
 
 #[cfg(windows)]
