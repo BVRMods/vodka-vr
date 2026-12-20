@@ -1060,6 +1060,19 @@ impl Module {
         }
     }
 
+    /// True for DXIL screen-space derivative intrinsics (`dx.op.unary.*`
+    /// opcodes 83..=86: `DerivCoarseX/Y`, `DerivFineX/Y`), which read
+    /// neighbouring quad lanes and must not cross control flow.
+    fn is_derivative_call(&self, f: u32, args: &[V]) -> bool {
+        self.funcs
+            .get(f as usize)
+            .is_some_and(|func| func.name.starts_with("dx.op.unary."))
+            && args
+                .first()
+                .and_then(|&v| self.int_value(v))
+                .is_some_and(|code| matches!(code, 83..=86))
+    }
+
     fn is_sinkable_pure(&self, effects: &[Effect], id: u32) -> bool {
         if self.class(effects, id) != Effect::Pure {
             return false;
@@ -1075,17 +1088,9 @@ impl Module {
                         Op::Call(f, _) if self.funcs[*f as usize].name.starts_with("dx.op.cbufferLoadLegacy.")
                     )
             }
-            Op::Call(f, args) => {
+            Op::Call(f, _) => {
                 let name = self.funcs[*f as usize].name.as_str();
                 if name.starts_with("dx.op.loadInput.") {
-                    return false;
-                }
-                if name.starts_with("dx.op.unary.")
-                    && args
-                        .first()
-                        .and_then(|&v| self.int_value(v))
-                        .is_some_and(|code| matches!(code, 83..=86))
-                {
                     return false;
                 }
                 true
@@ -6158,8 +6163,10 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => {
-                if self.is_host_table_read(i) {
+            Op::Call(f, args) => {
+                if self.is_derivative_call(*f, args) {
+                    Effect::Lanes
+                } else if self.is_host_table_read(i) {
                     Effect::Pure
                 } else {
                     effects
@@ -11030,9 +11037,6 @@ impl Module {
             Op::Call(f, args) => {
                 let name = self.funcs[*f as usize].name.as_str();
                 let short = name.strip_prefix("dx.op.").unwrap_or(name);
-                if short.starts_with("deriv") {
-                    return false;
-                }
                 if name == "dx.op.createHandleFromHeap" {
                     let non_uniform = args
                         .get(3)
@@ -11596,7 +11600,7 @@ impl Module {
                                     V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef)
                                 ) || is_u(off)
                             })
-                    } else if short.starts_with("unary.")
+                    } else if (short.starts_with("unary.") && !self.is_derivative_call(*f, args))
                         || short.starts_with("unaryBits.")
                         || short.starts_with("binary.")
                         || short.starts_with("tertiary.")
@@ -13436,7 +13440,6 @@ impl Module {
                     DepCall::StoreOutput
                 } else if name.starts_with("wave")
                     || name.starts_with("quad")
-                    || name.starts_with("deriv")
                     || name.starts_with("sample.")
                     || name.starts_with("sampleBias.")
                     || name.starts_with("sampleCmp.")
@@ -13513,6 +13516,9 @@ impl Module {
                                 }
                             }
                             DepCall::CrossLane => {
+                                d |= ctrl;
+                            }
+                            DepCall::None if self.is_derivative_call(*f, args) => {
                                 d |= ctrl;
                             }
                             DepCall::StoreOutput | DepCall::None => {}
@@ -19513,6 +19519,189 @@ mod pr3145_tests {
             .collect();
         assert_eq!(rlfs.len(), 1, "uniform waveReadLaneFirst should fold, divergent must stay");
         assert_eq!(rlfs[0], rlf_div);
+    }
+
+    #[test]
+    fn hoist_loop_invariant_keeps_dxil_derivatives_inside_loop_in_both_modes() {
+        for mode in [LicmMode::Full, LicmMode::CappedHeader12] {
+            for opcode in 83..=86 {
+                let mut s = crate::emit::shader::Shader::new(false);
+                let pre = s.entry;
+                let hdr = s.m.new_block();
+                let exit = s.m.new_block();
+                let k0 = s.m.i32(0);
+                let k1 = s.m.i32(1);
+                let k4 = s.m.i32(4);
+                let h = s.root_cbv_handle(0);
+                let cb = s.op(pre, "cbufferLoadLegacy.f32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, k0]);
+                let inv_x = s.m.extract(pre, cb, 0);
+                s.m.terminate(pre, Term::Br(hdr));
+
+                let i = s.m.phi(hdr, s.t.i32);
+                let deriv = s.op(hdr, "unary.f32", Attr::ReadNone, s.t.f32, opcode, &[inv_x]);
+                let abs_v = s.op(hdr, "unary.f32", Attr::ReadNone, s.t.f32, 6, &[inv_x]);
+                // Boundary non-derivative opcodes directly adjacent to 83..=86.
+                let adj_lo = s.op(hdr, "unary.f32", Attr::ReadNone, s.t.f32, 82, &[inv_x]);
+                let adj_hi = s.op(hdr, "unary.f32", Attr::ReadNone, s.t.f32, 87, &[inv_x]);
+                let sum0 = s.m.bin(hdr, Bin::Add, deriv, abs_v);
+                let sum1 = s.m.bin(hdr, Bin::Add, adj_lo, adj_hi);
+                let sum = s.m.bin(hdr, Bin::Add, sum0, sum1);
+                let next_i = s.m.bin(hdr, Bin::Add, i, k1);
+                s.m.set_phi(i, vec![(k0, pre), (next_i, hdr)]);
+                let done = s.m.cmp(hdr, pred::EQ, next_i, k4);
+                s.m.terminate(hdr, Term::CondBr(done, exit, hdr));
+
+                let ptr = s.m.global("out", s.t.f32, 3);
+                s.m.store(exit, ptr, sum);
+                s.m.terminate(exit, Term::Ret);
+
+                let V::Inst(deriv_id) = deriv else { unreachable!() };
+                let V::Inst(abs_id) = abs_v else { unreachable!() };
+                let V::Inst(adj_lo_id) = adj_lo else { unreachable!() };
+                let V::Inst(adj_hi_id) = adj_hi else { unreachable!() };
+                s.m.hoist_loop_invariant(mode);
+
+                assert!(
+                    s.m.blocks[hdr].body.contains(&deriv_id),
+                    "DXIL derivative opcode {opcode} must stay in loop under {mode:?}"
+                );
+                assert!(
+                    !s.m.blocks[pre].body.contains(&deriv_id),
+                    "DXIL derivative opcode {opcode} must not hoist to preheader under {mode:?}"
+                );
+                assert!(
+                    s.m.blocks[pre].body.contains(&abs_id),
+                    "non-derivative unary FAbs (6) should still hoist under {mode:?}"
+                );
+                assert!(
+                    s.m.blocks[pre].body.contains(&adj_lo_id),
+                    "adjacent non-derivative opcode 82 should still hoist under {mode:?}"
+                );
+                assert!(
+                    s.m.blocks[pre].body.contains(&adj_hi_id),
+                    "adjacent non-derivative opcode 87 should still hoist under {mode:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn view_id_deps_propagates_control_dep_through_dxil_derivatives() {
+        use crate::emit::container::SigElement;
+
+        let make_sig = |index: u32, col: u8| SigElement {
+            name: "TEXCOORD".into(),
+            index,
+            kind: 0,
+            comp: 9, // f32
+            interp: 2,
+            row: Some(0),
+            col,
+            cols: 1,
+            usage: 1,
+            half: false,
+        };
+        let inputs = vec![make_sig(0, 0), make_sig(1, 1)];
+        let outputs = vec![make_sig(0, 0)];
+
+        for (opcode, expect_ctrl_dep) in
+            [(82, false), (83, true), (84, true), (85, true), (86, true), (87, false), (6, false)]
+        {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let entry = s.entry;
+            let loop_hdr = s.m.new_block();
+            let exit = s.m.new_block();
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let k8_0 = s.m.i8(0);
+            let undef = s.m.undef(s.t.i32);
+            let f0 = s.m.f32(0.0f32.to_bits());
+
+            let in0 = s.op(entry, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &[k0, k0, k8_0, undef]);
+            let in1 = s.op(entry, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &[k1, k0, k8_0, undef]);
+            s.m.terminate(entry, Term::Br(loop_hdr));
+
+            // Self-loop makes `loop_hdr` control-dependent on `in0`, while `exit`
+            // post-dominates `loop_hdr` and has `block_ctrl[exit] == 0`.
+            let val = s.op(loop_hdr, "unary.f32", Attr::ReadNone, s.t.f32, opcode, &[in1]);
+            let cond = s.m.cmp(loop_hdr, pred::OGT, in0, f0);
+            s.m.terminate(loop_hdr, Term::CondBr(cond, loop_hdr, exit));
+
+            s.op(exit, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[k0, k0, k8_0, val]);
+            s.m.terminate(exit, Term::Ret);
+
+            let deps = s.m.view_id_deps(&inputs, &outputs, 2, 1).expect("exact view id deps");
+            let expected_ctrl = u128::from(expect_ctrl_dep);
+            assert_eq!(
+                deps[0], expected_ctrl,
+                "opcode {opcode}: expected control-input dep {expected_ctrl:#b}, got {:#b}",
+                deps[0]
+            );
+            assert_eq!(deps[1], 1, "opcode {opcode}: data input must always affect output 0");
+        }
+    }
+
+    #[test]
+    fn dxil_derivatives_are_lane_dependent_in_cse_and_wave_uniformity() {
+        // 1. CSE (`merge`) must not deduplicate derivatives across `dx.op.discard`,
+        // while non-derivative unary `FAbs` (opcode 6) still merges.
+        let mut s = crate::emit::shader::Shader::new(false);
+        let b = s.entry;
+        let k0 = s.m.i32(0);
+        let k8_0 = s.m.i8(0);
+        let undef = s.m.undef(s.t.i32);
+        let x = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &[k0, k0, k8_0, undef]);
+        let d1 = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 83, &[x]);
+        let a1 = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 6, &[x]);
+        let f0 = s.m.f32(0.0f32.to_bits());
+        let cond = s.m.cmp(b, pred::OGT, x, f0);
+        s.op(b, "discard", Attr::NoUnwind, s.t.void, 82, &[cond]);
+        let d2 = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 83, &[x]);
+        let a2 = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 6, &[x]);
+        let s1 = s.m.bin(b, Bin::Add, d1, d2);
+        let s2 = s.m.bin(b, Bin::Add, a1, a2);
+        let total = s.m.bin(b, Bin::Add, s1, s2);
+        let ptr = s.m.global("out", s.t.f32, 3);
+        s.m.store(b, ptr, total);
+        s.m.terminate(b, Term::Ret);
+
+        s.m.optimise(DEAD | REUSE | LOADS);
+        let count_op = |code: i64| {
+            s.m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&id| {
+                    matches!(
+                        &s.m.insts[id as usize].op,
+                        Op::Call(f, args)
+                            if s.m.funcs[*f as usize].name == "dx.op.unary.f32"
+                                && args.first().and_then(|&v| s.m.int_value(v)) == Some(code)
+                    )
+                })
+                .count()
+        };
+        assert_eq!(count_op(83), 2, "DerivCoarseX must not CSE across discard");
+        assert_eq!(count_op(6), 1, "FAbs should still CSE across discard");
+
+        // 2. `wave_uniformity` must not treat derivatives as wave-uniform, even on uniform input.
+        let mut su = crate::emit::shader::Shader::new(false);
+        let bu = su.entry;
+        let k0 = su.m.i32(0);
+        let h = su.root_cbv_handle(0);
+        let cb = su.op(bu, "cbufferLoadLegacy.f32", Attr::ReadOnly, su.t.cbuf_ret, 59, &[h, k0]);
+        let uni_x = su.m.extract(bu, cb, 0);
+        let deriv_u = su.op(bu, "unary.f32", Attr::ReadNone, su.t.f32, 85, &[uni_x]);
+        let abs_u = su.op(bu, "unary.f32", Attr::ReadNone, su.t.f32, 6, &[uni_x]);
+        let sum_u = su.m.bin(bu, Bin::Add, deriv_u, abs_u);
+        let ptr_u = su.m.global("out", su.t.f32, 3);
+        su.m.store(bu, ptr_u, sum_u);
+        su.m.terminate(bu, Term::Ret);
+
+        let facts = su.m.wave_uniformity();
+        let V::Inst(deriv_uid) = deriv_u else { unreachable!() };
+        let V::Inst(abs_uid) = abs_u else { unreachable!() };
+        assert!(!facts.uni[deriv_uid as usize], "DerivFineX must not be marked wave-uniform");
+        assert!(facts.uni[abs_uid as usize], "FAbs of uniform value must stay wave-uniform");
     }
 }
 
