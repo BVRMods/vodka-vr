@@ -21972,7 +21972,8 @@ impl Host {
             // HUD/UI unwarped on top.
             let sl_warped = crate::dlssfg::take_streamline_warped();
             let direct_warped = if sl_warped.is_none() && !xefg && crate::framewarp::active() {
-                crate::dlssfg::take_for_framewarp().and_then(|fw_in| {
+                let inputs = crate::dlssfg::take_for_framewarp();
+                crate::framewarp::direct_inputs(drawn, inputs).and_then(|fw_in| {
                     let mut work = crate::framewarp::WarpWork::default();
                     let target = crate::framewarp::record_warp(
                         self,
