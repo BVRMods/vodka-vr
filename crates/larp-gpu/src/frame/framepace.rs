@@ -280,6 +280,16 @@ impl Pacer {
         self.since_look = 0;
     }
 
+    fn reset_adaptation(&mut self) {
+        self.lates = 0;
+        self.quiet = 0;
+        self.since_rise = u32::MAX;
+        self.known_us = 0;
+        self.usual_us = 0;
+        self.edge_usual_us = 0;
+        self.wait = REST;
+    }
+
     /// Periodically check whether the title still keeps its own cap.
     fn unheld(&mut self, title_us: u32) {
         self.since_look = self.since_look.saturating_add(1);
@@ -294,13 +304,7 @@ impl Pacer {
             // Estimate submit work afresh once the producer has some slack.
             self.natural.clear();
             self.recent.clear();
-            self.lates = 0;
-            self.quiet = 0;
-            self.since_rise = u32::MAX;
-            self.known_us = 0;
-            self.usual_us = 0;
-            self.edge_usual_us = 0;
-            self.wait = REST;
+            self.reset_adaptation();
             tracing::debug!(
                 interval_us = interval,
                 "frame pacer: the title's frames are held"
@@ -466,29 +470,38 @@ impl Pacer {
         self.target = None;
         let anchor = self.anchor?;
         let since = now.saturating_duration_since(anchor).as_micros() as u64;
-        // Omit loading gaps from both throughput and lateness estimates.
-        let hitch = since > HITCH_US;
+        if since > HITCH_US {
+            // A loading gap ends the scene even while learning. Forget both
+            // clocks so release anchors the next full window of fresh gaps.
+            self.stop();
+            self.anchor = None;
+            self.went = None;
+            self.came = None;
+            self.natural.clear();
+            self.between.clear();
+            self.since_spike = u32::MAX;
+            self.reset_adaptation();
+            return None;
+        }
         let between = self
             .came
             .replace(now)
             .map(|came| now.saturating_duration_since(came).as_micros() as u64);
-        if !hitch {
-            if self.natural.len() == NATURAL {
-                self.natural.pop_front();
-            }
-            self.natural.push_back(since as u32);
-            if self.between.len() == RUN as usize {
-                self.between.pop_front();
-            }
-            self.between
-                .push_back(between.unwrap_or(since).min(HITCH_US) as u32);
+        if self.natural.len() == NATURAL {
+            self.natural.pop_front();
         }
+        self.natural.push_back(since as u32);
+        if self.between.len() == RUN as usize {
+            self.between.pop_front();
+        }
+        self.between
+            .push_back(between.unwrap_or(since).min(HITCH_US) as u32);
         if !holds(self.interval_us, title_us) {
             self.unheld(title_us);
             // A new target first applies to the next frame.
             return None;
         }
-        if !hitch && !self.held(due(since, self.interval_us).1, title_us) {
+        if !self.held(due(since, self.interval_us).1, title_us) {
             return None;
         }
         let interval = self.interval_us;
@@ -501,7 +514,7 @@ impl Pacer {
             let target = anchor.checked_add(Duration::from_micros(u64::from(interval)))?;
             self.target = Some(target);
             return Some(target.saturating_duration_since(now));
-        } else if late > LATE_US && !hitch {
+        } else if late > LATE_US {
             self.late_frames += 1;
         }
         Some(Duration::ZERO)
@@ -538,6 +551,52 @@ mod tests {
         for text in ["off", "Off", "0", "false", "no"] {
             assert!(!parse(Some(text)), "{text}");
         }
+    }
+
+    fn cross_loading_gap(active: bool) {
+        let mut pacer = Pacer::default();
+        let mut now = Instant::now();
+        let us = Duration::from_micros;
+        pacer.released(now);
+        // Stop just before engagement, or keep going into an active 50 ms cap.
+        for _ in 0..GAPS + if active { 6 } else { 0 } {
+            now += us(60_000);
+            pacer.arrived(now, 16_667);
+            pacer.released(now);
+        }
+        assert_eq!(pacer.gaps.len(), GAPS);
+        assert_eq!(pacer.interval_us, if active { MOST_US } else { 0 });
+        now += us(HITCH_US + 1);
+        assert_eq!(pacer.arrived(now, 16_667), None);
+        assert_eq!((pacer.interval_us, pacer.since_look, pacer.run), (0, 0, 0));
+        assert!(pacer.natural.is_empty() && pacer.between.is_empty() && pacer.recent.is_empty());
+        assert_eq!((pacer.lates, pacer.known_us, pacer.usual_us), (0, 0, 0));
+        now += us(500);
+        pacer.released(now);
+        assert_eq!(pacer.anchor, Some(now));
+        assert!(pacer.gaps.is_empty());
+
+        for _ in 0..GAPS {
+            now += us(20_000);
+            assert_eq!(pacer.arrived(now, 16_667), None);
+            assert_eq!(pacer.interval_us, 0);
+            pacer.released(now);
+        }
+        now += us(20_000);
+        assert_eq!(pacer.arrived(now, 16_667), None);
+        assert_eq!(pacer.interval_us, 20_600);
+        pacer.released(now);
+        assert_eq!(pacer.arrived(now + us(20_000), 16_667), Some(us(600)));
+    }
+
+    #[test]
+    fn loading_gap_releases_active_hold_and_relearns() {
+        cross_loading_gap(true);
+    }
+
+    #[test]
+    fn loading_gap_cannot_engage_from_stale_learning_samples() {
+        cross_loading_gap(false);
     }
 
     #[test]

@@ -223,8 +223,14 @@ impl Timer {
     }
 
     fn flip_pacer(
-        &mut self, kind: u32, plan: &Plan, pacing: Pacing,
+        &mut self, kind: u32, plan: &Plan, pacing: Pacing, generating: bool,
     ) -> Option<Arc<Mutex<framepace::Pacer>>> {
+        // Generation owns presentation pacing. Discard the old controller
+        // even on a poll, without disturbing any in-flight wait or native tick.
+        if kind == FLIP && generating {
+            self.pacer = None;
+            return None;
+        }
         if kind != FLIP || plan.poll || plan.hr != S_OK {
             return None;
         }
@@ -547,8 +553,15 @@ impl Plan {
         native.as_micros() as u64
     }
 
+    // Use measured blocking, including oversleep, never the requested extension.
+    fn wait_parts_us(&self, blocked: Duration, late: Duration) -> (u64, u64) {
+        let native = self.cap_wait_us(blocked, late);
+        (native, (blocked.as_micros() as u64).saturating_sub(native))
+    }
+
     fn report_cap_wait(&self, kind: u32, blocked: Duration, late: Duration) {
-        let native_us = self.cap_wait_us(blocked, late);
+        let (native_us, adaptive_us) = self.wait_parts_us(blocked, late);
+        crate::host::note_hitch_us(crate::host::HITCH_ADAPTIVE_WAIT, adaptive_us);
         if native_us == 0 {
             return;
         }
@@ -681,7 +694,7 @@ pub(crate) extern "system" fn wait(
         let c = &mut timer.clocks[index];
         let start = c.start;
         let plan = c.plan_with_rebase(now, interval, previous, limit, pacing);
-        let pacer = timer.flip_pacer(kind, &plan, pacing);
+        let pacer = timer.flip_pacer(kind, &plan, pacing, kind == FLIP && crate::dlssfg::OBSERVED.generating());
         (start, interval, timer.generation, plan, now, pacer)
     };
     let interval_us = interval.as_micros().min(u128::from(u32::MAX)) as u32;
@@ -775,10 +788,14 @@ mod tests {
 
     /// Complete a flip at its planned deadline without changing global clocks.
     fn flip(timer: &mut Timer, now: Instant, last: u64, limit: Duration, pacing: Pacing) -> Plan {
+        flip_with_generation(timer, now, last, limit, pacing, false)
+    }
+
+    fn flip_with_generation(timer: &mut Timer, now: Instant, last: u64, limit: Duration, pacing: Pacing, generating: bool) -> Plan {
         let c = &mut timer.clocks[FLIP as usize];
         let start = c.start;
         let mut p = c.plan_with_rebase(now, timer.interval, last, limit, pacing);
-        let pacer = timer.flip_pacer(FLIP, &p, pacing);
+        let pacer = timer.flip_pacer(FLIP, &p, pacing, generating);
         let interval_us = timer.interval.as_micros() as u32;
         if let Some(mut sample) = p.sample(pacer.as_deref(), now, interval_us, limit) {
             let release = start + p.target;
@@ -834,12 +851,12 @@ mod tests {
             (FLIP, 19, 0, 10, Pacing { replay: true, ..ADAPTIVE }),
         ] {
             let p = plan(ms(elapsed), timer.interval, 0, last, ms(limit), pacing).unwrap();
-            assert!(timer.flip_pacer(kind, &p, pacing).is_none());
+            assert!(timer.flip_pacer(kind, &p, pacing, false).is_none());
             assert!(timer.pacer.is_none());
         }
         for t in [1, 19] {
             let p = plan(ms(t), timer.interval, 0, 0, ms(10), ADAPTIVE).unwrap();
-            assert!(timer.flip_pacer(FLIP, &p, ADAPTIVE).is_some());
+            assert!(timer.flip_pacer(FLIP, &p, ADAPTIVE, false).is_some());
         }
     }
 
@@ -874,6 +891,38 @@ mod tests {
         assert!(!Arc::ptr_eq(&old, timer.pacer.as_ref().unwrap()));
         old_sample.released(timer.clocks[FLIP as usize].start);
         assert_eq!(frames(&mut timer, ADAPTIVE, 20), Duration::from_micros(930));
+    }
+
+    #[test]
+    fn generation_suspends_only_adaptive_holds_and_restarts_learning() {
+        let mut now = Instant::now();
+        let mut timer = Timer::new(now, SIXTIETH, 0);
+        let mut last = 0;
+        let ms = Duration::from_millis;
+        let mut step = |timer: &mut Timer, gap, generating| {
+            now += ms(gap);
+            let p = flip_with_generation(timer, now, last, ms(60), ADAPTIVE, generating);
+            last = p.tick;
+            now += p.planned;
+            p
+        };
+        for _ in 0..40 {
+            step(&mut timer, 31, false);
+        }
+        assert!(!step(&mut timer, 31, false).extra.is_zero());
+        let old = timer.pacer.clone().unwrap();
+        assert_eq!(step(&mut timer, 31, true).planned, Duration::ZERO);
+        assert!(timer.pacer.is_none());
+        let native = step(&mut timer, 2, true);
+        assert!(native.planned > Duration::ZERO && native.extra.is_zero());
+        for _ in 0..30 {
+            assert!(step(&mut timer, 20, false).extra.is_zero());
+        }
+        assert!(!Arc::ptr_eq(&old, timer.pacer.as_ref().unwrap()));
+        for _ in 0..5 {
+            step(&mut timer, 20, false);
+        }
+        assert_eq!(step(&mut timer, 20, false).extra, Duration::from_micros(600));
     }
 
     #[test]
@@ -918,12 +967,12 @@ mod tests {
         missed.hold(ms(4), ms(12));
         // Even a hold above both Reflex cap thresholds, with oversleep, is uncapped.
         assert_eq!(missed.planned, ms(4));
-        assert_eq!(missed.cap_wait_us(ms(5), ms(1)), 0);
+        assert_eq!(missed.wait_parts_us(ms(5), ms(1)), (0, 5_000));
         let mut early = plan(ms(7), ms(10), 0, 0, ms(12), ADAPTIVE).unwrap();
-        assert_eq!(early.cap_wait_us(ms(4), ms(1)), 4_000);
+        assert_eq!(early.wait_parts_us(ms(4), ms(1)), (4_000, 0));
         early.hold(ms(8), ms(12));
         // One millisecond of preemption leaves two of the original three to block.
-        assert_eq!(early.cap_wait_us(ms(8), ms(1)), 2_000);
+        assert_eq!(early.wait_parts_us(ms(8), ms(1)), (2_000, 6_000));
     }
 
     #[test]
