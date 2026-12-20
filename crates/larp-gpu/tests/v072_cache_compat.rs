@@ -178,7 +178,8 @@ fn pipeline_keys() {
     pin(
         "static sampler encoding",
         [section(SAMPLERS, "type Words =", "\n#[cfg(test)]")],
-        "f99588b336a0e6b8f8b66db2048ef456994e962af844fb600fd60c07dd059fa1",
+        // The snapshot includes Wine priming (#3377). Native places and descriptor fields are unchanged.
+        "7132ec38df49da669dc8a40a82a3f1ee524568a27c592f5e2476637be76e7b04",
     );
     // Identical keys still miss if the host bucket or payload format moves.
     pin(

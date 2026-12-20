@@ -222,6 +222,7 @@ thread_local! {
 
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
+    _sampler_pipelines: Vec<(ID3D12RootSignature, ID3D12PipelineState)>,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [ID3D12CommandQueue; 2],
     /// Each queue's fence, signalled behind what goes to it.
@@ -4329,6 +4330,13 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             }
         };
         let policy = crate::vendor::init(desc.VendorId, desc.DeviceId, name, wave, || umd);
+        // Gameplay can initialize Streamline below. Prime before any SDK
+        // has a chance to compile a pipeline, just as in offline preparation.
+        let sampler_pipelines = if policy.sampler_priming == crate::vendor::SamplerPriming::WinePipelines {
+            crate::pipeline::samplers::prime_wine(&device)
+        } else {
+            Vec::new()
+        };
         let (driver_umd, release) = driver_labels(desc.VendorId, umd);
         if usage == HostUse::Gameplay && umd.is_some_and(|v| v != 0) {
             let version = release.as_ref().map_or_else(|| driver_umd.clone(), |v| format!("{driver_umd} (NVIDIA {v})"));
@@ -4399,11 +4407,12 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         }
         tracing::info!("host device: D3D12 device made");
         // Before anything else has a static sampler (larpcity/larp #1858 + #3431).
-        if policy.static_sampler_order_nvidia {
+        if policy.sampler_priming == crate::vendor::SamplerPriming::NativeRoots {
             crate::pipeline::samplers::prime(&device);
         }
         Ok(Host {
             device,
+            _sampler_pipelines: sampler_pipelines,
             queues: [queue, compute],
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
@@ -5024,6 +5033,9 @@ pub(crate) struct HostList {
     /// memory (barriers, dispatches, copies, clears, foreign passes); scopes
     /// `draw::State`'s cached zero-GS indirect argument expansion.
     indirect_epoch: std::sync::atomic::AtomicU64,
+    /// Title dispatches recorded since the list opened or since the last
+    /// barrier of [`crate::barriers::before_dispatch`].
+    pub(crate) compute_run: std::sync::atomic::AtomicU32,
     /// Whether at least one GPU-observable command (draw, dispatch, indirect,
     /// barrier, copy, clear, resolve, occlusion query, or foreign pass) was
     /// recorded since the list opened. Empty / state-only lists are skipped
@@ -13003,6 +13015,7 @@ impl Host {
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
+                compute_run: std::sync::atomic::AtomicU32::new(0),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
                 synced_twin: Mutex::new(TwinSyncTracker::default()),
                 barrier_batches: Mutex::default(),
@@ -18143,6 +18156,7 @@ impl HostList {
             self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.indirect_epoch.store(0, Ordering::Relaxed);
+        self.compute_run.store(0, Ordering::Relaxed);
         clear_deferred(&self.record, &self.held_lately);
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
@@ -25969,6 +25983,7 @@ mod removal_report_tests {
         list.note_gpu_work();
         list.bump_indirect_epoch();
         let epoch = list.indirect_epoch();
+        list.compute_run.store(3, Ordering::Relaxed);
         list.deferred().budget_zeroed = true;
         // Not left open by a title close: nothing to take.
         assert!(!list.tail_open() && !list.claim_tail());
@@ -25978,6 +25993,7 @@ mod removal_report_tests {
         assert!(list.carries_on() && !list.deferred().budget_zeroed);
         list.begin_segment();
         assert_eq!((list.id(), list.indirect_epoch(), list.segments()), (id, epoch, 2));
+        assert_eq!(list.compute_run.load(Ordering::Relaxed), 3);
         assert!(list.has_gpu_work());
         // The last recording closes it, as a title close does.
         list.close_title();
@@ -25988,6 +26004,7 @@ mod removal_report_tests {
         // its close gave the buffer back, so the recording that takes the
         // list zeroes it again.
         list.open();
+        assert_eq!(list.compute_run.load(Ordering::Relaxed), 0);
         list.note_gpu_work();
         assert!(list.budget_with_notes(false).is_some() && list.deferred().budget_zeroed);
         assert!(!list.shares_budget());

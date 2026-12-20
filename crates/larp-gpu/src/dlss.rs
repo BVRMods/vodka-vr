@@ -996,6 +996,14 @@ pub fn mode_picked(picked: u32, answered: u32) {
     FORCED.fetch_add(u64::from(picked != answered), Relaxed);
 }
 
+// Count actual RR handles, including in-flight holds during a rebuild.
+// Capability discovery alone cannot guarantee that NGX created a feature.
+static LIVE_RR: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn rr_resident() -> bool {
+    LIVE_RR.load(Relaxed) != 0 && crate::rr::ready()
+}
+
 /// A DLSS feature and the parameter map it is evaluated with. Released
 /// when the last share goes: the context's, and each host list's that
 /// evaluated it ([`crate::host::HostList::hold`]), let go once it has run.
@@ -1026,6 +1034,9 @@ impl Drop for Feature {
                 tracing::warn!(result = format_args!("{result:#x}"), "DLSS: a feature could not be released");
             }
             (ngx.destroy)(self.params as *mut Params);
+        }
+        if self.packed.is_some() {
+            LIVE_RR.fetch_sub(1, Relaxed);
         }
         RELEASED.fetch_add(1, Relaxed);
     }
@@ -1466,7 +1477,9 @@ fn make_feature(
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
-    if packed.is_none() {
+    if packed.is_some() {
+        LIVE_RR.fetch_add(1, Relaxed);
+    } else {
         // Count successful SR creation (including standby) from the start
         // of the request, so a slow NGX call cannot hide a quick fallback.
         SR_BACKOFF.lock().unwrap_or_else(|e| e.into_inner()).created(started);

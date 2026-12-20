@@ -2298,6 +2298,33 @@ pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList7) {
     record(list, &[FULL], &[]);
 }
 
+/// Counts a dispatch in `run`: whether `limit` of them (0: no limit) went
+/// before it since the last barrier, so that one is due.
+fn run_is_full(run: &std::sync::atomic::AtomicU32, limit: u32) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if limit == 0 {
+        return false;
+    }
+    // One thread records a list at a time.
+    let before = run.load(Relaxed);
+    let full = before >= limit;
+    run.store(if full { 1 } else { before + 1 }, Relaxed);
+    full
+}
+
+/// Right before a title dispatch on `list`, direct or indirect: a full
+/// barrier after each configured run. Count a split dispatch once and
+/// carry the count across title segments in the same native list.
+/// It only orders more than the title asked for.
+pub(crate) fn before_dispatch(list: &HostList) {
+    if run_is_full(&list.compute_run, crate::vendor::policy().compute_run_limit) {
+        list.flush_pending_barriers();
+        sync_on(&list.list7);
+        #[cfg(feature = "diagnostics")]
+        recorded(list, stats::SITE_SYNC);
+    }
+}
+
 /// What `crate::barriers` keeps of a host list's draws and barrier calls
 /// (`crate::host::HostList::barrier_marks`), for the list numbered `id`
 /// ([`HostList::id`]): taken anew when the number is not the list's now.
@@ -2821,6 +2848,36 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_barrier_goes_before_the_dispatch_past_each_full_run() {
+        let run = std::sync::atomic::AtomicU32::new(0);
+        let due: Vec<u32> = (1..=10).filter(|_| run_is_full(&run, 4)).collect();
+        assert_eq!(due, [5, 9]);
+        let never = std::sync::atomic::AtomicU32::new(0);
+        assert!((0..1000).all(|_| !run_is_full(&never, 0)));
+    }
+
+    #[test]
+    fn title_dispatches_are_counted_right_before_they_are_recorded() {
+        let draw = include_str!("draw.rs");
+        for (name, call, command) in [
+            ("dispatch", "\n        crate::barriers::before_dispatch(list);\n", "list.list.Dispatch("),
+            (
+                "execute_indirect_resolved",
+                "\n        if kind == DISPATCH {\n            crate::barriers::before_dispatch(list);\n        }\n",
+                "list.list.ExecuteIndirect(",
+            ),
+        ] {
+            let (_, tail) = draw.split_once(&format!(" fn {name}(")).unwrap();
+            let (body, _) = tail.split_once("\n    }\n").unwrap();
+            let (before, after) = body.split_once(call).unwrap_or_else(|| panic!("{name} does not count its dispatches"));
+            assert!(!before.contains(command), "{name} records before it counts");
+            assert_eq!(after.matches(command).count(), 2, "{name}");
+            // Nothing may bind another pipeline or record in between.
+            assert!(!after.contains("self.bind("), "{name}");
+        }
+    }
 
     fn transition(mip: u32, slice: u32) -> Texture {
         Texture {

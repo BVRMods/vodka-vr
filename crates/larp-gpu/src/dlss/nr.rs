@@ -288,6 +288,12 @@ pub fn asked() -> bool {
     EPOCH.load(Relaxed) != 0
 }
 
+/// The applied scale is published after evaluation and cleared on
+/// suspension, failure and disable. A pending request has no feature.
+pub(crate) fn reserve_active() -> bool {
+    ACTIVE_SCALE.load(Acquire) != 0 && !CLOSED.load(Relaxed) && GIVEN_UP.get().is_none()
+}
+
 /// The dispatch path only needs an atomic read. Never verify a DLL or ask
 /// the driver from a dispatch, a settings query or offline preparation.
 pub(crate) fn epoch() -> u64 {
@@ -3218,8 +3224,11 @@ mod tests {
         assert!(asked());
         assert_eq!(epoch(), 0, "no probe has passed");
         EPOCH.store(PENDING + 1, Relaxed);
+        assert!(!reserve_active());
         ACTIVE_SCALE.store(0.75_f32.to_bits(), Relaxed);
+        assert!(reserve_active());
         suspend();
+        assert!(!reserve_active());
         assert!(asked(), "disabling the upscaler preserves the preference");
         assert_eq!(epoch(), 0, "stale guides cannot be reused");
         assert_eq!(ACTIVE_SCALE.load(Relaxed), 0);
