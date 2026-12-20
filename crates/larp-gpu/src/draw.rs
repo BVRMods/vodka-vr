@@ -1062,6 +1062,7 @@ pub(crate) struct State {
 #[derive(Clone, Copy)]
 struct DrawFlags {
     carry_stream_isolate: bool,
+    transient_keep_on_stream: bool,
     promoted_stage_cache: bool,
     bundle_record_cache: bool,
     bundle_runs: bool,
@@ -1077,11 +1078,15 @@ struct DrawFlags {
 impl Default for DrawFlags {
     fn default() -> Self {
         static ISOLATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static KEEP_ON_STREAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static SUBRANGES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static ARRAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         Self {
             carry_stream_isolate: *ISOLATE.get_or_init(|| opt_flag("LARP_CARRY_STREAM_ISOLATE")),
+            transient_keep_on_stream: *KEEP_ON_STREAM.get_or_init(|| {
+                std::env::var("LARP_TRANSIENT_KEEP_ON_STREAM").is_ok_and(|s| s.trim() == "1")
+            }),
             promoted_stage_cache: promoted_stage_cache_enabled(),
             bundle_record_cache: bundle_record_cache_enabled(),
             bundle_runs: *RUNS.get_or_init(|| opt_flag("LARP_BUNDLE_RUNS")),
@@ -4053,6 +4058,32 @@ const TABLE_SHAPE: u32 = crate::tablefill::INDEX | 3 << crate::tablefill::CLASS_
 static TRANSIENT_TABLE_HITS: AtomicU64 = AtomicU64::new(0);
 static TRANSIENT_TABLE_MISSES: AtomicU64 = AtomicU64::new(0);
 
+// Like hit counts, collect these only in diagnostics or explicit probe mode.
+// A reset invalidates the whole cache. A retained sequence change does not say
+// how many individual tables survived, so report revalidation separately.
+#[repr(usize)]
+enum TransientEvent {
+    Reset,
+    Scope,
+    Moved,
+    Published,
+    Stream,
+    Retained,
+    Revalidated,
+    Rejected,
+}
+
+const TRANSIENT_EVENT_COUNT: usize = TransientEvent::Rejected as usize + 1;
+static TRANSIENT_EVENTS: [AtomicU64; TRANSIENT_EVENT_COUNT] = [const { AtomicU64::new(0) }; TRANSIENT_EVENT_COUNT];
+
+impl TransientEvent {
+    fn note(self) {
+        if matches!(transient_mode(), TransientMode::Probe) {
+            TRANSIENT_EVENTS[self as usize].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum TransientMode {
     Off,
@@ -4176,12 +4207,12 @@ struct TransientSet<T> {
 }
 
 impl<T> TransientSet<T> {
-    fn find(&mut self, generation: u32, hash: u64, matches: impl Fn(&T) -> bool) -> Option<&T> {
+    fn find(&mut self, generation: u32, hash: u64, matches: impl Fn(&mut T) -> bool) -> Option<&T> {
         for i in [self.mru, self.mru ^ 1] {
-            let way = &self.ways[i];
-            if way.generation == generation && way.hash == hash && matches(&way.built) {
+            let way = &mut self.ways[i];
+            if way.generation == generation && way.hash == hash && matches(&mut way.built) {
                 self.mru = i;
-                return Some(&way.built);
+                return Some(&self.ways[i].built);
             }
         }
         None
@@ -4237,26 +4268,43 @@ struct TransientTableCache {
 
 impl TransientTableCache {
     fn invalidate(&mut self) {
-        self.scope = None;
+        if self.scope.take().is_some() {
+            TransientEvent::Reset.note();
+        }
     }
 
     #[inline]
-    fn sync(&mut self, part: u64, scope: StagedScope) {
-        if self.scope != Some((part, scope)) {
-            self.scope = Some((part, scope));
-            self.generation = self.generation.wrapping_add(1);
-            // Allocate one slab at first use. Retain it across list resets.
-            // On wrap, stale ways must be discarded before reusing epoch 1.
-            if self.generation <= 1 {
-                match &mut self.storage {
-                    TransientStorage::Compact(sets) => {
-                        sets.clear();
-                        sets.resize_with(TRANSIENT_SETS, TransientSet::default);
-                    }
-                    TransientStorage::Legacy(sets) => sets.clear(),
+    fn sync(&mut self, part: u64, scope: StagedScope, keep_on_stream: bool) {
+        if self.scope == Some((part, scope)) {
+            return;
+        }
+        if let Some((old_part, old)) = self.scope.replace((part, scope)) {
+            if old_part == part && scope == (StagedScope { seq: scope.seq, ..old }) {
+                if keep_on_stream {
+                    TransientEvent::Retained.note();
+                    return;
                 }
-                self.generation = 1;
+                TransientEvent::Stream.note();
+            } else if old.moved != scope.moved {
+                TransientEvent::Moved.note();
+            } else if old.published != scope.published {
+                TransientEvent::Published.note();
+            } else {
+                TransientEvent::Scope.note();
             }
+        }
+        self.generation = self.generation.wrapping_add(1);
+        // Allocate one slab at first use. Retain it across list resets.
+        // On wrap, stale ways must be discarded before reusing epoch 1.
+        if self.generation <= 1 {
+            match &mut self.storage {
+                TransientStorage::Compact(sets) => {
+                    sets.clear();
+                    sets.resize_with(TRANSIENT_SETS, TransientSet::default);
+                }
+                TransientStorage::Legacy(sets) => sets.clear(),
+            }
+            self.generation = 1;
         }
     }
 
@@ -4271,8 +4319,40 @@ impl TransientTableCache {
         h ^ (h >> 32)
     }
 
-    fn lookup(&mut self, hash: u64, layout: u64, count: u32, entries: &[u32], records: &[[u64; 4]]) -> Option<TransientHit<'_>> {
-        self.scope?;
+    // A retained way can span several streaming changes. Stamp just this
+    // way, only after every word (including unread slots) still answers.
+    fn revalidate(
+        saved: &mut u64,
+        seq: u64,
+        region: (u32, u32),
+        entries: &[u32],
+        records: &[[u64; 4]],
+        word: impl Fn(usize, u32) -> u32,
+    ) -> bool {
+        if *saved == seq {
+            return true;
+        }
+        for (i, &entry) in entries.iter().enumerate() {
+            if !carry_after_streaming(Own::of(entry), records[i], word(i, entry), Some(region)) {
+                TransientEvent::Rejected.note();
+                return false;
+            }
+        }
+        *saved = seq;
+        TransientEvent::Revalidated.note();
+        true
+    }
+
+    fn lookup(
+        &mut self,
+        hash: u64,
+        layout: u64,
+        count: u32,
+        entries: &[u32],
+        records: &[[u64; 4]],
+        region: (u32, u32),
+    ) -> Option<TransientHit<'_>> {
+        let seq = self.scope?.1.seq;
         let index = hash as usize & (TRANSIENT_SETS - 1);
         let matches = |saved: &[u32], words: &[[u64; 4]]| {
             saved.len() == entries.len() && words.len() == records.len()
@@ -4283,9 +4363,12 @@ impl TransientTableCache {
             TransientStorage::Compact(sets) => sets.get_mut(index)?.find(self.generation, hash, |b| {
                 let n = usize::from(b.len);
                 b.layout == layout && b.count == count && matches(&b.entries[..n], &b.records[..n])
+                    && Self::revalidate(&mut b.revision.0, seq, region, &b.entries[..n], records, |i, _| b.words[i])
             }).map(TransientHit::Compact),
             TransientStorage::Legacy(sets) => sets.get_mut(index)?.find(self.generation, hash, |b| {
                 b.layout == layout && b.count == count && matches(&b.entries, &b.records)
+                    && Self::revalidate(&mut b.revision.0, seq, region, &b.entries, records,
+                        |_, entry| b.words[(entry & crate::tablefill::INDEX) as usize])
             }).map(TransientHit::Legacy),
         }
     }
@@ -5227,7 +5310,13 @@ pub(crate) fn presented(drawn: u64) -> bool {
             let hits = TRANSIENT_TABLE_HITS.swap(0, Ordering::Relaxed);
             let misses = TRANSIENT_TABLE_MISSES.swap(0, Ordering::Relaxed);
             let rate = 100.0 * hits as f64 / (hits + misses).max(1) as f64;
-            tracing::info!("transient tables: hits={hits} misses={misses} repeat={rate:.2}%");
+            use TransientEvent::*;
+            let [reset, scope, moved, published, stream, retained, validated, rejected] =
+                [Reset, Scope, Moved, Published, Stream, Retained, Revalidated, Rejected]
+                    .map(|event| TRANSIENT_EVENTS[event as usize].swap(0, Ordering::Relaxed));
+            tracing::info!("transient tables: hits={hits} misses={misses} repeat={rate:.2}% \
+                flush_reset={reset} flush_scope={scope} flush_moved={moved} flush_published={published} \
+                flush_stream={stream} stream_kept={retained} stream_validated={validated} stream_rejected={rejected}");
         }
     }
     WORLD.presented(drawn)
@@ -13444,9 +13533,11 @@ impl State {
                 && count <= TRANSIENT_MAX_SLOTS && (1..=TRANSIENT_MAX_ENTRIES).contains(&built.entries.len())
                 && let Some((base, slots)) = staged_here
             {
-                self.transient_tables.sync(self.part, scope);
+                self.transient_tables.sync(self.part, scope, self.flags.transient_keep_on_stream);
                 let hash = TransientTableCache::hash(layout, count, &built.entries, &snapshot.entries);
-                if let Some(saved) = self.transient_tables.lookup(hash, layout, count, &built.entries, &snapshot.entries) {
+                if let Some(saved) = self.transient_tables.lookup(
+                    hash, layout, count, &built.entries, &snapshot.entries, (base, slots),
+                ) {
                     hit = true;
                     if matches!(mode, TransientMode::Reuse) {
                         saved.restore_into(built, host.title_null());
@@ -17091,6 +17182,7 @@ mod tests {
         seen.named.set(1);
         let mut built = Built {
             made: true, layout: 100, count: 2, chunk: 7, offset: 128, heap: 1, list: 2, live: 3,
+            revision: (scope.seq, scope.published),
             counts: Counts { moved: 4, ..Default::default() },
             entries: vec![((Lasts::Textures as u32) << LASTS_SHIFT) | (crate::tablefill::SRV << crate::tablefill::CLASS_SHIFT),
                           1 | (crate::tablefill::SRV << crate::tablefill::CLASS_SHIFT)],
@@ -17107,6 +17199,8 @@ mod tests {
         assert_eq!(matches!(state.transient_tables.storage, TransientStorage::Compact(_)),
             opt_flag("LARP_COMPACT_TRANSIENT_CACHE"));
         assert_eq!(state.staged_memo.enabled, opt_flag("LARP_STAGED_MEMO"));
+        assert_eq!(state.flags.transient_keep_on_stream,
+            std::env::var("LARP_TRANSIENT_KEEP_ON_STREAM").is_ok_and(|s| s.trim() == "1"));
     }
 
     #[test]
@@ -17148,12 +17242,12 @@ mod tests {
             b.shifted.reverse();
             b.owe();
             for (cache, out) in [(&mut compact, &mut dst), (&mut legacy, &mut expected)] {
-                cache.sync(b.part, scope);
+                cache.sync(b.part, scope, false);
                 cache.remember(3, &b, (10, 2), 99, &seen);
                 out.prior = true;
                 out.found.push(1);
                 out.writes = 123;
-                cache.lookup(3, b.layout, count, &b.entries, &b.records).unwrap().restore_into(out, 99);
+                cache.lookup(3, b.layout, count, &b.entries, &b.records, (10, 2)).unwrap().restore_into(out, 99);
                 assert!(out.made && !out.prior && out.found.is_empty() && out.writes == 0);
                 assert_eq!((out.part, out.list, out.live, out.heap), (b.part, b.list, b.live, b.heap));
                 assert_eq!((out.count, out.layout, out.revision), (count, b.layout, b.revision));
@@ -17181,19 +17275,19 @@ mod tests {
             assert_eq!(sets.len(), TRANSIENT_SETS);
             (sets.as_ptr(), sets.capacity())
         };
-        state.transient_tables.sync(0, scope);
+        state.transient_tables.sync(0, scope, false);
         let initial = slab(&state);
         for hash in 0..(TRANSIENT_SETS * 4) as u64 {
             state.transient_tables.remember(hash, &b, (10, 2), 99, &seen);
         }
         let h = (TRANSIENT_SETS * 4 - 1) as u64;
-        let hit = |cache: &mut TransientTableCache| cache.lookup(h, b.layout, b.count, &b.entries, &b.records).is_some();
+        let hit = |cache: &mut TransientTableCache| cache.lookup(h, b.layout, b.count, &b.entries, &b.records, (10, 2)).is_some();
         assert!(hit(&mut state.transient_tables));
         state.clear();
         assert_eq!(slab(&state), initial);
         assert!(!hit(&mut state.transient_tables));
         state.transient_tables.generation = u32::MAX;
-        state.transient_tables.sync(0, scope);
+        state.transient_tables.sync(0, scope, false);
         assert_eq!(slab(&state), initial);
         assert!(!hit(&mut state.transient_tables));
     }
@@ -17202,14 +17296,14 @@ mod tests {
     fn transient_alternating_collision_chain_requires_exact_records_and_shape() {
         let (a, seen, scope) = transient_fixture();
         let mut cache = TransientTableCache::default();
-        cache.sync(0, scope);
+        cache.sync(0, scope, false);
         let h = TransientTableCache::hash(a.layout, a.count, &a.entries, &a.records);
         let mut b = Built::default();
         b.copy_standing(&a);
         b.offset = 256;
         b.records[1][3] ^= 1;
         let find = |cache: &mut TransientTableCache, built: &Built| {
-            cache.lookup(h, built.layout, built.count, &built.entries, &built.records).map(|hit| {
+            cache.lookup(h, built.layout, built.count, &built.entries, &built.records, (10, 2)).map(|hit| {
                 let mut dst = Built::default();
                 hit.restore_into(&mut dst, 99);
                 dst.offset
@@ -17244,10 +17338,10 @@ mod tests {
         let (a, seen, scope) = transient_fixture();
         let mut state = State::default();
         let prime = |cache: &mut TransientTableCache| {
-            cache.sync(0, scope);
+            cache.sync(0, scope, false);
             cache.remember(3, &a, (10, 2), 99, &seen);
         };
-        let hits = |cache: &mut TransientTableCache| cache.lookup(3, a.layout, a.count, &a.entries, &a.records).is_some();
+        let hits = |cache: &mut TransientTableCache| cache.lookup(3, a.layout, a.count, &a.entries, &a.records, (10, 2)).is_some();
         for (part, changed) in [
             (1, scope), (0, StagedScope { heap_key: 7, ..scope }), (0, StagedScope { list_id: 7, ..scope }),
             (0, StagedScope { live_serial: 7, ..scope }), (0, StagedScope { moved: 7, ..scope }),
@@ -17256,25 +17350,132 @@ mod tests {
             let cache = &mut state.transient_tables;
             prime(cache);
             assert!(hits(cache));
-            cache.sync(part, changed);
+            cache.sync(part, changed, false);
             assert!(!hits(cache));
-            cache.sync(0, scope);
+            cache.sync(0, scope, false);
             assert!(!hits(cache));
         }
         for reset in [State::tables_done, State::clear] {
             prime(&mut state.transient_tables);
             reset(&mut state);
-            state.transient_tables.sync(0, scope);
+            state.transient_tables.sync(0, scope, false);
             assert!(!hits(&mut state.transient_tables));
         }
         prime(&mut state.transient_tables);
         assert!(state.try_table_slots(|_| None).is_none());
-        state.transient_tables.sync(0, scope);
+        state.transient_tables.sync(0, scope, false);
         assert!(!hits(&mut state.transient_tables));
         prime(&mut state.transient_tables);
         state.transient_tables.generation = u32::MAX;
-        state.transient_tables.sync(1, scope);
+        state.transient_tables.sync(1, scope, false);
         assert!(!hits(&mut state.transient_tables));
+    }
+
+    #[test]
+    fn transient_keep_on_stream_only_preserves_sequence_changes() {
+        let (b, seen, scope) = transient_fixture();
+        let streamed = StagedScope { seq: scope.seq + 1, ..scope };
+        for storage in [TransientStorage::Compact(Vec::new()), TransientStorage::Legacy(Vec::new())] {
+            let mut cache = TransientTableCache { storage, ..Default::default() };
+            let prime = |cache: &mut TransientTableCache| {
+                cache.sync(0, scope, true);
+                cache.remember(3, &b, (10, 2), 99, &seen);
+                assert!(cache.lookup(3, b.layout, b.count, &b.entries, &b.records, (10, 2)).is_some());
+                cache.generation
+            };
+            for (part, next) in [
+                (1, streamed), (0, StagedScope { heap_key: 7, ..streamed }),
+                (0, StagedScope { list_id: 7, ..streamed }), (0, StagedScope { live_serial: 7, ..streamed }),
+                (0, StagedScope { moved: 7, ..streamed }), (0, StagedScope { published: 7, ..streamed }),
+            ] {
+                let generation = prime(&mut cache);
+                cache.sync(part, next, true);
+                assert_ne!(cache.generation, generation);
+                cache.sync(0, scope, true);
+                assert!(cache.lookup(3, b.layout, b.count, &b.entries, &b.records, (10, 2)).is_none());
+            }
+            let generation = prime(&mut cache);
+            cache.sync(0, streamed, true);
+            assert_eq!(cache.generation, generation);
+            cache.invalidate();
+            cache.sync(0, streamed, true);
+            assert_ne!(cache.generation, generation);
+            assert!(cache.lookup(3, b.layout, b.count, &b.entries, &b.records, (10, 2)).is_none());
+        }
+    }
+
+    #[test]
+    fn transient_stream_revalidates_each_way_and_unread_staged_word() {
+        use crate::descriptor::stage;
+        if stage::run_isolated("draw::tests::transient_stream_revalidates_each_way_and_unread_staged_word") {
+            return;
+        }
+        let mut live = stage::Live::default();
+        let live_serial = live.begin();
+        let range = (0x20000, 0x20040);
+        let (set, framed) = stage::framed_test_record(range);
+        let indexed = stage::indexed_test_record(10);
+        let (mut good, seen, fixture) = transient_fixture();
+        let sample = || StagedScope {
+            live_serial, moved: stage::moved(), seq: stage::seq(), published: stage::published(), ..fixture
+        };
+        let before = sample();
+        good.live = live_serial;
+        good.revision = (before.seq, before.published);
+        good.counts.moved = before.moved;
+        // Slot order differs from layout order. The first word is in-place,
+        // while the second needs a real indexed answer even when still owed.
+        good.words[1] = larp_shader::emit::CONSTANTS_IN_HEAP | 42;
+        good.entries[1] |= (Own::Place as u32) << OWN_SHIFT;
+        good.entries[0] |= OWED;
+        good.records[0] = indexed;
+        good.entries.reverse();
+        good.records.reverse();
+        good.at.reverse();
+        good.owe();
+        let mut stale = Built::default();
+        stale.copy_standing(&good);
+        stale.words[0] = 11;
+        stale.records[1] = framed;
+        let mut caches = [
+            TransientTableCache { storage: TransientStorage::Compact(Vec::new()), ..Default::default() },
+            TransientTableCache { storage: TransientStorage::Legacy(Vec::new()), ..Default::default() },
+        ];
+        let lookup = |cache: &mut TransientTableCache, b: &Built| {
+            cache.lookup(3, b.layout, b.count, &b.entries, &b.records, (10, 2)).map(|hit| {
+                let mut out = Built::default();
+                hit.restore_into(&mut out, 99);
+                assert_eq!(out.words, b.words);
+                assert!(out.owes(0));
+                out.revision
+            })
+        };
+        for cache in &mut caches {
+            cache.sync(0, before, true);
+            // Deliberately collide, so validating one way cannot bless the other.
+            cache.remember(3, &good, (10, 2), 99, &seen);
+            cache.remember(3, &stale, (10, 2), 99, &seen);
+            assert_eq!(lookup(cache, &stale), Some(stale.revision));
+        }
+        drop(set);
+        stage::changed(range.0, range.1);
+        stage::placed_texture_changed(0x40000);
+        let after = sample();
+        assert!(after == StagedScope { seq: before.seq + 2, ..before });
+        for cache in &mut caches {
+            cache.sync(0, after, true);
+            assert_eq!(lookup(cache, &good), Some((after.seq, after.published)));
+            assert_eq!(lookup(cache, &stale), None);
+            assert_eq!(lookup(cache, &stale), None);
+        }
+        // A different slot inside the very same staged region is also stale.
+        assert_eq!(stage::indexed_test_record(11), indexed);
+        stage::changed(range.0, range.1);
+        for cache in &mut caches {
+            cache.sync(0, sample(), true);
+            assert_eq!(lookup(cache, &good), None);
+        }
+        live.end();
     }
 
     #[test]
