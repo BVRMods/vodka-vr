@@ -346,6 +346,12 @@ fn deferring() -> bool {
 pub(crate) fn frame(now: std::time::Instant) {
     if on() {
         scheduling_line(now);
+        if let Some(shed) = adaptive_shed() {
+            // Producers publish under DirectStorage/mip locks. Recount
+            // sleepers here, outside those locks, even with no new lists.
+            shed.observe(&stream());
+            shed.wake_recovered(|| wake_takers(&READY, &WORK, || Reserve::ours().room_now()));
+        }
     }
     if !AUTO.get().copied().unwrap_or(false) {
         return;
@@ -914,7 +920,7 @@ fn give(recording: &Arc<Recording>, queue: &Mutex<ReadyQueue>, reserve: Reserve,
     } else {
         ready.queue.push_back(recording.clone());
     }
-    if reserve.on() {
+    if reserve.constrained() {
         ready.given_reserved(recording.demanded(), room)
     } else {
         ready.given()
@@ -1041,6 +1047,12 @@ fn scheduling_line(now: std::time::Instant) {
         per(&SPINS[0]),
         per(&SPINS[1]),
     );
+    if let Some(shed) = adaptive_shed() {
+        tracing::debug!(
+            first = shed.steps[0].swap(0, Relaxed), second = shed.steps[1].swap(0, Relaxed),
+            withheld = shed.slots(), "deferred lists: speculative shedding steps"
+        );
+    }
 }
 
 /// Recordings with words to translate, waiting for a thread.
@@ -1132,8 +1144,101 @@ fn streaming_boost_cap() -> bool {
     *ENABLED.get_or_init(|| default_on_flag(std::env::var("LARP_THIN_BOOST_CAP_STREAMING").ok().as_deref()))
 }
 
+/// LARP_THIN_ADAPTIVE_SHED is independent of the legacy inline/priority
+/// policy. It only limits speculative work, on any size frame pool. As with
+/// BACKGROUND_MAX, early marking is needed to distinguish submission demand.
+fn adaptive_shed() -> Option<&'static AdaptiveShed> {
+    static SHED: OnceLock<Option<AdaptiveShed>> = OnceLock::new();
+    SHED.get_or_init(|| {
+        let enabled = opt_in_flag(std::env::var("LARP_THIN_ADAPTIVE_SHED").ok().as_deref());
+        (enabled && early_priority()).then(AdaptiveShed::default)
+    }).as_ref()
+}
+
+#[derive(Default)]
+struct AdaptiveShed {
+    // Low two bits: slots withheld, bit 2: rising, upper bits: next step in ms.
+    state: AtomicU64,
+    recovered: AtomicBool,
+    // Count transitions, without a counter update for each sample or frame.
+    steps: [AtomicU64; 2],
+}
+
+impl AdaptiveShed {
+    const FIRST_MS: u64 = 8;
+    const SECOND_MS: u64 = 24;
+    const RECOVER_MS: u64 = 50;
+    const RISING: u64 = 4;
+
+    fn slots(&self) -> usize {
+        (self.state.load(Acquire) & 3) as usize
+    }
+
+    fn observe(&self, bus: &StreamPressure) {
+        if self.state.load(Acquire) == 0 && bus.reads.load(Acquire) == 0 && bus.detiles.load(Acquire) < 8 {
+            return;
+        }
+        self.sample_with(bus, || stream_ms(std::time::Instant::now()));
+    }
+
+    #[cfg(test)]
+    fn sample(&self, bus: &StreamPressure, now: u64) {
+        self.sample_with(bus, || now);
+    }
+
+    // Use the existing queue snapshots, not the hysteretic boost or inline
+    // policy. A direction change always starts a fresh dwell. Even if the
+    // sampler was preempted, take at most one step per observation.
+    fn sample_with(&self, bus: &StreamPressure, mut clock: impl FnMut() -> u64) {
+        let mut old = self.state.load(Acquire);
+        loop {
+            // A competing step can complete while this thread is off CPU.
+            // Its new dwell must never be armed with our preemption time.
+            let now = clock();
+            let (waiting, age, _, detiles) = bus.backlog(now);
+            let busy = waiting >= 4 || age >= 12 || detiles >= 8;
+            let slots = old & 3;
+            let rising = old & Self::RISING != 0;
+            let deadline = old >> 3;
+            let next = if busy != rising {
+                slots
+            } else if deadline == 0 || now < deadline {
+                return;
+            } else if busy {
+                slots + 1
+            } else {
+                slots - 1
+            };
+            let new = match (busy, next) {
+                (false, 0) => 0,
+                (false, _) => ((now + Self::RECOVER_MS) << 3) | next,
+                (true, 0) => ((now + Self::FIRST_MS) << 3) | Self::RISING,
+                (true, 1) => ((now + Self::SECOND_MS) << 3) | Self::RISING | 1,
+                (true, _) => Self::RISING | 2,
+            };
+            match self.state.compare_exchange_weak(old, new, AcqRel, Acquire) {
+                Ok(_) => {
+                    if next < slots {
+                        self.recovered.store(true, Release);
+                    } else if next > slots {
+                        self.steps[slots as usize].fetch_add(1, Relaxed);
+                    }
+                    return;
+                }
+                Err(actual) => old = actual,
+            }
+        }
+    }
+
+    fn wake_recovered(&self, wake: impl FnOnce()) {
+        if self.recovered.load(Acquire) && self.recovered.swap(false, AcqRel) {
+            wake();
+        }
+    }
+}
+
 fn stream_enabled() -> bool {
-    legacy_stream_shed() || streaming_boost_cap()
+    legacy_stream_shed() || streaming_boost_cap() || adaptive_shed().is_some()
 }
 
 fn stream_ms(at: std::time::Instant) -> u64 {
@@ -1149,6 +1254,13 @@ impl StreamPressure {
         self.reads.store(reads, Release);
     }
 
+    fn backlog(&self, now: u64) -> (u64, u64, bool, usize) {
+        let reads = self.reads.load(Acquire);
+        let waiting = reads & 31;
+        let age = if waiting != 0 { now.saturating_sub(reads >> 6) } else { 0 };
+        (waiting, age, reads & 32 != 0, self.detiles.load(Acquire))
+    }
+
     // Re-evaluate on reads as well as writes: a staging stall ages even when
     // no worker is running, and an empty queue has no later event to clear it.
     fn sample(&self, now: u64, legacy: bool, cap: bool) -> Pressure {
@@ -1157,11 +1269,7 @@ impl StreamPressure {
         }
         let mut old = self.state.load(Acquire);
         loop {
-            let reads = self.reads.load(Acquire);
-            let waiting = reads & 31;
-            let urgent = reads & 32 != 0;
-            let age = if waiting != 0 { now.saturating_sub(reads >> 6) } else { 0 };
-            let detiles = self.detiles.load(Acquire);
+            let (waiting, age, urgent, detiles) = self.backlog(now);
             let critical = age >= 40 || waiting >= 16 || urgent && age >= 15 || detiles >= 24;
             let active = waiting >= 4 || age >= 12 || detiles >= 8;
             let quiet = waiting < 2 && age < 8 && detiles < 4;
@@ -1206,6 +1314,9 @@ impl StreamPressure {
 
     #[inline]
     fn pressure(&self) -> Pressure {
+        if let Some(shed) = adaptive_shed() {
+            shed.observe(self);
+        }
         if self.state.load(Acquire) == 0 && self.reads.load(Acquire) == 0 && self.detiles.load(Acquire) < 8 {
             return Pressure::Calm;
         }
@@ -1816,10 +1927,9 @@ pub fn enter_recording_task() -> Option<impl Drop> {
 /// - a worker lets go of its place: it looks at the queue itself right after,
 ///   and wakes one more if more can be taken ([`Look::more`]).
 ///
-/// Only a streaming burst's end (`LARP_THIN_STREAM_YIELD`) raises the limit
-/// with no event. So in a burst, as before the cap, a worker kept from the
-/// queue looks again before long ([`Look::timed`]), and an entry left queued
-/// has a sleeping one told, which makes it one of those ([`Room::burst`]).
+/// A streaming burst can end with no new work. Adaptive recovery wakes
+/// takers at the next frame. Even if that frame is blocked, both streaming
+/// policies leave a timed sleeper ([`Look::timed`], [`Room::burst`]).
 ///
 /// Off, nothing here is asked and every path is as before.
 #[derive(Clone, Copy)]
@@ -1827,6 +1937,7 @@ struct Reserve {
     /// [`background_max`] (0: no cap).
     max: usize,
     phase: Option<&'static Phase>,
+    adaptive: Option<&'static AdaptiveShed>,
     /// [`ACTIVE_WORKERS`] and [`LIVE_WORKERS`] (a test's own in a test).
     active: &'static AtomicUsize,
     live: &'static AtomicUsize,
@@ -1852,28 +1963,48 @@ impl Room {
 
 impl Reserve {
     fn ours() -> Self {
-        Reserve { max: background_max(), phase: background_phase(), active: &ACTIVE_WORKERS, live: &LIVE_WORKERS }
+        Reserve {
+            max: background_max(), phase: background_phase(), adaptive: adaptive_shed(),
+            active: &ACTIVE_WORKERS, live: &LIVE_WORKERS,
+        }
     }
 
     fn on(&self) -> bool {
-        self.max != 0
+        self.max != 0 || self.adaptive.is_some()
+    }
+
+    // With no fixed limit and no slots withheld there are no speculative
+    // sleepers to recount. Keep S4's cheap wakes throughout a calm scene.
+    fn constrained(&self) -> bool {
+        self.max != 0 || self.adaptive.is_some_and(|shed| shed.slots() != 0)
     }
 
     /// The workers at work above which speculative translation neither
     /// begins nor goes on, where a streaming burst allows `pressure_limit`
     /// ([`background_limit`]). Without the cap that is the limit, as before.
-    fn limit(&self, pressure_limit: usize) -> usize {
-        if self.max == 0 {
+    fn limit(&self, pressure_limit: usize, shed: usize) -> usize {
+        if !self.on() {
             return pressure_limit;
         }
-        let available = pressure_limit.min(self.live.load(Acquire));
-        if self.phase.is_some_and(|phase| !phase.active()) { available } else { available.min(self.max) }
+        let live = self.live.load(Acquire);
+        // Subtract from the actual pool, never from a tighter manual or
+        // legacy cap. A partial spawn still leaves one translator to drain.
+        let available = pressure_limit.min(live).min(live.saturating_sub(shed).max(1));
+        if self.max == 0 || self.phase.is_some_and(|phase| !phase.active()) {
+            available
+        } else {
+            available.min(self.max)
+        }
     }
 
     /// [`Room`], of `n` workers asked for.
     fn room(&self, n: usize, pressure: Pressure) -> Room {
         let pressure_limit = background_limit(n, pressure);
-        Room { now: self.limit(pressure_limit).saturating_sub(self.active.load(Acquire)), burst: pressure_limit < n }
+        let shed = self.adaptive.map_or(0, AdaptiveShed::slots);
+        Room {
+            now: self.limit(pressure_limit, shed).saturating_sub(self.active.load(Acquire)),
+            burst: pressure_limit < n || shed != 0,
+        }
     }
 
     /// [`Self::room`] of the threads of ours, as it is now.
@@ -1913,6 +2044,14 @@ fn look(
     if ready.queue.is_empty() {
         return Look { taken: None, capped: false, timed: false, more: false };
     }
+    let room = reserve.room(n, pressure());
+    if reserve.max == 0 && !room.burst {
+        // Preserve the ordinary S4 pick and avoid a second queue scan in
+        // calm periods. A timed sleeper may be the first to see recovery.
+        let taken = ready.pick(submitting, by_size);
+        let more = ready.idle != 0 && !ready.queue.is_empty() && room.now > 1;
+        return Look { taken, capped: false, timed: false, more };
+    }
     // What is asked for goes first, whatever the cap: a waiting submission's
     // in the order it had before, then the oldest of the others.
     let urgent = if submitting { take_required(&mut ready.queue, by_size) } else { None };
@@ -1920,7 +2059,6 @@ fn look(
         let oldest = ready.queue.iter().position(|r| r.demanded())?;
         ready.queue.remove(oldest)
     });
-    let room = reserve.room(n, pressure());
     // (This worker is counted once it has taken an entry: one place less.)
     let left = Room { now: room.now.saturating_sub(1), ..room };
     let (taken, more) = match asked {
@@ -2291,7 +2429,10 @@ impl Recording {
         if kept {
             return false;
         }
-        let limit = reserve.limit(background_limit(n, pressure()));
+        let current_limit = || reserve.limit(
+            background_limit(n, pressure()), reserve.adaptive.map_or(0, AdaptiveShed::slots),
+        );
+        let limit = current_limit();
         if active.count.load(Acquire) <= limit {
             return false;
         }
@@ -2304,7 +2445,7 @@ impl Recording {
         }
         // A wave exit or submission may already have woken all takers
         // before we got READY. Never requeue against that obsolete cap.
-        let limit = if reserve.phase.is_some() { reserve.limit(background_limit(n, pressure())) } else { limit };
+        let limit = if reserve.phase.is_some() || reserve.adaptive.is_some() { current_limit() } else { limit };
         if !active.yield_excess(limit) {
             return false;
         }
@@ -2844,6 +2985,9 @@ fn start() {
             "LARP_THIN_BACKGROUND_MAX needs the early priority (LARP_THIN_EARLY_PRIORITY): no cap for this run"
         );
     }
+    if !early_priority() && opt_in_flag(std::env::var("LARP_THIN_ADAPTIVE_SHED").ok().as_deref()) {
+        tracing::warn!("LARP_THIN_ADAPTIVE_SHED needs LARP_THIN_EARLY_PRIORITY: disabled for this run");
+    }
     for i in 0..n {
         LIVE_WORKERS.fetch_add(1, AcqRel);
         let lifetime = WorkerLifetime;
@@ -2963,6 +3107,7 @@ fn start() {
         spin_us = spin_us(),
         background_max = reserve.max,
         background_phase = reserve.phase.is_some(),
+        adaptive_shed = reserve.adaptive.is_some(),
         disable_throttling = prio_mode.disable_throttling(),
         cores = if fast_cores { "fast" } else { "all" },
         "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)"
@@ -3070,7 +3215,7 @@ fn promote_pending_under(
     room: impl FnOnce() -> Room,
 ) -> (Option<Arc<Recording>>, usize) {
     let wake = |ready: &ReadyQueue, promoted: usize| {
-        if reserve.on() { ready.takers(room) } else { promoted.min(ready.idle) }
+        if reserve.constrained() { ready.takers(room) } else { promoted.min(ready.idle) }
     };
     if pending.len() > 1 && (by_size || pending.iter().any(|r| r.kind != 0)) {
         pending.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
@@ -3434,7 +3579,7 @@ fn enqueue_under(
     if ready.spinning != 0 {
         GIVEN.fetch_add(1, Release);
     }
-    if reserve.on() { ready.takers(room) } else { count.min(ready.idle) }
+    if reserve.constrained() { ready.takers(room) } else { count.min(ready.idle) }
 }
 
 /// The recordings of one submission in its order, closed and owned: what is
@@ -3508,7 +3653,7 @@ impl Batch {
             // they became this submission's, and not only once every list is
             // closed ([`Reserve`]). No list's lock is held.
             let reserve = Reserve::ours();
-            if reserve.on() && priority.is_some() {
+            if reserve.constrained() && priority.is_some() {
                 wake_takers(&READY, &WORK, || reserve.room_now());
             }
         }
@@ -3537,7 +3682,9 @@ impl Batch {
         }
         // A single list skips the pre-mark pass. Recount for the newly
         // uncapped queue only after dropping the last front lock.
-        if !premarked && priority.is_some() && background_phase().is_some() {
+        if !premarked && priority.is_some()
+            && (background_phase().is_some() || adaptive_shed().is_some_and(|s| s.slots() != 0))
+        {
             wake_takers(&READY, &WORK, || Reserve::ours().room_now());
         }
         // Its order is known from here: which of its recordings share lists.
@@ -5344,6 +5491,100 @@ mod scheduler_tests {
     }
 
     #[test]
+    fn adaptive_shedding_needs_sustained_backlog_and_recovers_one_slot_at_a_time() {
+        for (waiting, age, detiles) in [(4, 0u64, 0), (1, 12, 0), (0, 0, 8)] {
+            let shed = AdaptiveShed::default();
+            let bus = StreamPressure::default();
+            let check = |ms: u64, slots: usize| {
+                shed.sample(&bus, age + ms);
+                assert_eq!(shed.slots(), slots, "reads={waiting} age={age} detiles={detiles} at {ms}");
+            };
+            let pressure = |on| {
+                bus.publish(if on { waiting } else { 0 }, 0, false);
+                bus.detiles.store(if on { detiles } else { 0 }, Release);
+            };
+            pressure(true);
+            check(0, 0);
+            check(7, 0);
+            pressure(false);
+            check(8, 0);
+            pressure(true);
+            check(9, 0);
+            check(16, 0);
+            check(17, 1);
+            check(40, 1);
+            check(41, 2);
+            pressure(false);
+            check(50, 2);
+            check(99, 2);
+            pressure(true);
+            check(100, 2);
+            pressure(false);
+            check(101, 2);
+            shed.wake_recovered(|| panic!("a short lull cannot free a slot"));
+            check(151, 1);
+            let mut wakes = 0;
+            shed.wake_recovered(|| wakes += 1);
+            shed.wake_recovered(|| wakes += 1);
+            assert_eq!(wakes, 1);
+            check(200, 1);
+            check(201, 0);
+            shed.wake_recovered(|| wakes += 1);
+            assert_eq!(wakes, 2);
+            assert_eq!(bus.state.load(Acquire), 0, "no legacy boost or inline state");
+        }
+    }
+
+    #[test]
+    fn adaptive_samples_racing_on_an_aged_read_take_only_one_step() {
+        let bus = StreamPressure::default();
+        let shed = AdaptiveShed::default();
+        bus.publish(1, 1, false);
+        shed.sample(&bus, 12);
+        shed.sample(&bus, 13);
+        assert_eq!(shed.slots(), 0);
+        let race = |now, expected| {
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| shed.sample(&bus, now));
+                }
+            });
+            assert_eq!(shed.slots(), expected);
+        };
+        race(100, 1);
+        race(124, 2);
+        assert_eq!(shed.steps.each_ref().map(|n| n.load(Relaxed)), [1, 1]);
+        bus.publish(0, 0, false);
+        shed.sample(&bus, 125);
+        race(500, 1);
+        race(550, 0);
+    }
+
+    #[test]
+    fn racing_pressure_samples_start_recovery_from_the_fresh_clock() {
+        let bus = StreamPressure::default();
+        let shed = AdaptiveShed::default();
+        bus.publish(4, 0, false);
+        shed.sample(&bus, 0);
+        let mut preempted = false;
+        shed.sample_with(&bus, || {
+            if !std::mem::replace(&mut preempted, true) {
+                // Between reading the state and seeing an empty queue, a
+                // different sampler withheld a slot and the reads drained.
+                shed.sample(&bus, 8);
+                bus.publish(0, 0, false);
+                2
+            } else {
+                25
+            }
+        });
+        shed.sample(&bus, 74);
+        assert_eq!(shed.slots(), 1);
+        shed.sample(&bus, 75);
+        assert_eq!(shed.slots(), 0);
+    }
+
+    #[test]
     fn pressure_ages_without_new_reads_and_steps_down_only_after_quiet_intervals() {
         use Pressure::*;
         let bus = StreamPressure::default();
@@ -6374,7 +6615,7 @@ mod reserve_tests {
     }
 
     fn reserve(max: usize, active: usize, live: usize) -> Reserve {
-        Reserve { max, phase: None, active: leaked(active), live: leaked(live) }
+        Reserve { max, phase: None, adaptive: None, active: leaked(active), live: leaked(live) }
     }
 
     /// Room for `now` more, in no burst.
@@ -6423,7 +6664,9 @@ mod reserve_tests {
         let asked = std::env::var("LARP_THIN_BACKGROUND_MAX").ok();
         assert_eq!(background_max(), background_max_from(asked.as_deref(), early_priority()));
         let ours = Reserve::ours();
-        assert_eq!((ours.max, ours.on()), (background_max(), background_max() != 0));
+        let adaptive = early_priority() && opt_in_flag(std::env::var("LARP_THIN_ADAPTIVE_SHED").ok().as_deref());
+        assert_eq!(ours.adaptive.is_some(), adaptive);
+        assert_eq!((ours.max, ours.on()), (background_max(), background_max() != 0 || adaptive));
         assert!(std::ptr::eq(ours.active, &ACTIVE_WORKERS) && std::ptr::eq(ours.live, &LIVE_WORKERS));
     }
 
@@ -6436,7 +6679,7 @@ mod reserve_tests {
                     let pressure_limit = background_limit(n, pressure);
                     let cap = reserve(max, 0, live);
                     assert!(cap.on());
-                    assert_eq!(cap.limit(pressure_limit), live.min(pressure_limit).min(max));
+                    assert_eq!(cap.limit(pressure_limit, 0), live.min(pressure_limit).min(max));
                     for active in 0..=live + 1 {
                         cap.active.store(active, Release);
                         let now = live.min(pressure_limit).min(max).saturating_sub(active);
@@ -6448,14 +6691,85 @@ mod reserve_tests {
                     // Off: the pressure limit alone, as before, whoever lives.
                     let off = Reserve { max: 0, ..cap };
                     assert!(!off.on());
-                    assert_eq!(off.limit(pressure_limit), pressure_limit);
+                    assert_eq!(off.limit(pressure_limit, 0), pressure_limit);
                 }
             }
         }
         // A burst's limit of three of six and a cap of four or of two.
-        assert_eq!(reserve(4, 0, 6).limit(background_limit(6, Active)), 3);
-        assert_eq!(reserve(2, 0, 6).limit(background_limit(6, Active)), 2);
-        assert_eq!(reserve(4, 0, 6).limit(background_limit(6, Calm)), 4);
+        assert_eq!(reserve(4, 0, 6).limit(background_limit(6, Active), 0), 3);
+        assert_eq!(reserve(2, 0, 6).limit(background_limit(6, Active), 0), 2);
+        assert_eq!(reserve(4, 0, 6).limit(background_limit(6, Calm), 0), 4);
+    }
+
+    #[test]
+    fn adaptive_budget_uses_live_workers_and_survives_phase_and_submission_changes() {
+        let shed: &'static AdaptiveShed = Box::leak(Box::new(AdaptiveShed::default()));
+        let bus = StreamPressure::default();
+        let phase = Box::leak(Box::new(Phase { recording: AtomicUsize::new(1), submitting: leaked(0) }));
+        let cap = Reserve { adaptive: Some(shed), ..reserve(0, 0, 6) };
+        assert_eq!(cap.room(6, Pressure::Calm), room(6));
+        assert!(!cap.constrained());
+        bus.publish(16, 0, true);
+        shed.sample(&bus, 0);
+        shed.sample(&bus, 8);
+        assert!(cap.constrained());
+        assert_eq!(cap.room(6, Pressure::Calm), Room { now: 5, burst: true });
+        shed.sample(&bus, 32);
+        for n in [1, 2, 3, 6, 8, 12, MOST_THREADS] {
+            for live in 0..=n {
+                cap.live.store(live, Release);
+                let available = if live == 0 { 0 } else { live.saturating_sub(2).max(1) };
+                assert_eq!(cap.room(n, Pressure::Calm).now, available);
+                assert_eq!(cap.room(n, Pressure::BoostOnly).now, available);
+            }
+        }
+        cap.live.store(6, Release);
+        let wave = Reserve { max: 2, phase: Some(phase), ..cap };
+        assert_eq!(wave.room(6, Pressure::Calm).now, 2);
+        phase.submitting.store(1, Release);
+        assert_eq!(wave.room(6, Pressure::Calm).now, 4);
+        assert_eq!(wave.room(6, Pressure::Critical).now, 3);
+        cap.active.store(4, Release);
+        for demanded in asked_for() {
+            let mut ready = ReadyQueue::new();
+            ready.queue.extend([job(1), demanded.clone()]);
+            let take = |ready: &mut ReadyQueue| look(ready, wave, 6, true, true, || Pressure::Calm);
+            assert!(Arc::ptr_eq(&take(&mut ready).taken.unwrap(), &demanded));
+            let left = take(&mut ready);
+            assert!(left.taken.is_none() && left.capped && left.timed);
+        }
+        let mut worker = ActiveWorker::admit_to(0, cap.active);
+        let queue = Mutex::new(ReadyQueue::new());
+        for demanded in asked_for() {
+            assert!(!demanded.yields_excess(&mut worker, &queue, cap, 6, || true, || Pressure::Calm));
+        }
+        assert!(job(2).yields_excess(&mut worker, &queue, cap, 6, || true, || Pressure::Calm));
+        assert_eq!(cap.active.load(Acquire), 4);
+        assert_eq!(held(&queue).queue.len(), 1);
+    }
+
+    #[test]
+    fn recovering_under_ready_cancels_an_obsolete_pressure_yield() {
+        let shed: &'static AdaptiveShed = Box::leak(Box::new(AdaptiveShed::default()));
+        let bus = StreamPressure::default();
+        let queue = Mutex::new(ReadyQueue::new());
+        let cap = Reserve { adaptive: Some(shed), ..reserve(0, 5, 6) };
+        let mut worker = ActiveWorker::admit_to(0, cap.active);
+        bus.publish(4, 0, false);
+        shed.sample(&bus, 0);
+        shed.sample(&bus, 8);
+        bus.publish(0, 0, false);
+        shed.sample(&bus, 9);
+        let pressure = || {
+            if queue.try_lock().is_err() {
+                shed.sample(&bus, 59);
+            }
+            Pressure::Calm
+        };
+        assert!(!job(2).yields_excess(&mut worker, &queue, cap, 6, || true, pressure));
+        assert!(worker.counted && held(&queue).queue.is_empty());
+        assert_eq!(cap.active.load(Acquire), 6);
+        assert!(!cap.constrained());
     }
 
     #[test]
@@ -6474,7 +6788,7 @@ mod reserve_tests {
             return;
         }
         let live = leaked(5);
-        let limit = || Reserve { live, ..Reserve::ours() }.limit(6);
+        let limit = || Reserve { live, ..Reserve::ours() }.limit(6, 0);
         assert!(background_phase_requested());
         assert!(enter_recording_task().is_none());
         assert_eq!(limit(), 2);
@@ -7602,6 +7916,51 @@ mod reserve_tests {
             pool.rests(3);
         });
         assert_eq!(pool.most.load(Acquire), 3);
+    }
+
+    #[test]
+    fn adaptive_submission_admits_demand_then_recovers_with_and_without_a_frame() {
+        let (mut pool, seen) = Pool::new(6, 0, true);
+        let shed: &'static AdaptiveShed = Box::leak(Box::new(AdaptiveShed::default()));
+        pool.reserve.adaptive = Some(shed);
+        let pool = &pool;
+        let bus = StreamPressure::default();
+        bus.detiles.store(8, Release);
+        for ms in [0, 8, 32] {
+            shed.sample(&bus, ms);
+        }
+        pool.submitting.store(1, Release);
+        std::thread::scope(|scope| {
+            let _ending = Ending(pool);
+            for slot in 0..6 {
+                scope.spawn(move || pool.worker(slot));
+            }
+            pool.rests(6);
+            let jobs: Vec<_> = (0..6).map(|_| job(1)).collect();
+            jobs.iter().for_each(|r| pool.give(r));
+            expect(&seen, jobs[..4].iter().map(|r| Event::Chunk(id(r), 0)));
+            pool.settle("two speculative recordings wait", |r| r.idle == 2 && r.queue.len() == 2);
+            pool.counts_at_least("a timer for recovery", &pool.timed, 1);
+            pool.gates[1].open();
+            for demanded in asked_for() {
+                pool.give(&demanded);
+                expect(&seen, rest(&[demanded], 0, 1));
+            }
+            pool.counts("only speculative workers", pool.reserve.active, 4);
+            bus.detiles.store(0, Release);
+            shed.sample(&bus, 33);
+            shed.sample(&bus, 83);
+            shed.wake_recovered(|| pool.wake_takers());
+            assert_eq!(next(&seen), Event::Chunk(id(&jobs[4]), 0));
+            pool.settle("one more timed sleeper", |r| r.idle == 1 && r.queue.len() == 1);
+            // No frame, new submission or completed chunk to signal a worker.
+            shed.sample(&bus, 133);
+            assert_eq!(next(&seen), Event::Chunk(id(&jobs[5]), 0));
+            assert_eq!(pool.active(), 6);
+            pool.gates[0].open();
+            expect(&seen, rest(&jobs, 6, 1));
+            pool.rests(6);
+        });
     }
 
     #[test]
