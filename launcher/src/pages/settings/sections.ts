@@ -19,7 +19,7 @@ export const groups: Partial<Record<SettingsTab, Group[]>> = {
     ['Experimental', neuralRenderingFields],
   ],
   display: [
-    ['Screen', ['display_mode', 'resolution', 'ultrawide', 'vsync', 'frame_rate', 'frame_pacing']],
+    ['Screen', ['display_mode', 'resolution', 'ultrawide', 'noLetterbox', 'vsync', 'frame_rate', 'frame_pacing']],
     ['Brightness and HDR', ['gamma', 'hdr', 'hdr_peak_brightness', 'hdr_paper_white', 'hdr_black_level', 'hdr_brightness']],
     ['Overlays', ['perfOverlay', 'panel_scale', 'perf_alerts', 'hidePipelineBanner']],
   ],

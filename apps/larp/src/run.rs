@@ -331,6 +331,7 @@ pub fn run(
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::population(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
+    crate::hooks::letterbox(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::rain_height_range(&hash, image.base());
     crate::hooks::install_instance_list_guard(&hash, image.base(), image.info().size_of_image as usize);
     crate::record_room::install(&hash, image.base());

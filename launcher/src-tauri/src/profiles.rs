@@ -118,7 +118,10 @@ fn launch_hint(key: &str, default: &Value) -> String {
         "dsTriggerStrength" => choices(TRIGGER_STRENGTHS),
         "dsLightbar" => choices(LIGHTBAR_MODES),
         "subrenderWorkers" => "0, 5, 6, 7, 8".into(),
-        "streamBudget" | "cardBudget" | "keptMipsMb" => {
+        "streamBudget" | "cardBudget" => {
+            format!("{}–{}, null", config::MIN_MEMORY_BUDGET_MB, config::MAX_BUDGET_MB)
+        }
+        "keptMipsMb" => {
             format!("1–{}, null", config::MAX_BUDGET_MB)
         }
         "dstorageCacheGb" => format!("0–{}, null", config::MAX_CACHE_GB),
@@ -332,6 +335,9 @@ pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(C
     let selected = match action {
         Action::Import(path) => {
             let imported = read_profile(&path)?;
+            // The incoming file is validated strictly. Also migrate any
+            // legacy snapshots supplied by an older client before switching.
+            config.normalize_memory_budgets();
             let cleaned: String = imported.name.chars().filter(|c| !c.is_control()).collect();
             let shorten = |s: &str| s.trim().chars().take(40).collect::<String>();
             let mut name = shorten(&cleaned);
@@ -797,6 +803,47 @@ mod tests {
     }
 
     #[test]
+    fn legacy_memory_budgets_stay_cleared_across_profile_switches() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        fs::write(
+            base.join("launcher-config.json"),
+            r#"{"activeProfile":"Mine","launch":{"cardBudget":8,"streamBudget":512},
+                "profiles":{"Old":{"launch":{"cardBudget":511,"streamBudget":16,"keptMipsMb":1},"settings":{}}}}"#,
+        ).unwrap();
+        let loaded = Config::load(base).unwrap();
+        assert_eq!(Config::read_saved(base).unwrap().unwrap(), loaded);
+        let (old, _) = edit(base, loaded, Action::Select("Old".into())).unwrap();
+        assert_eq!(old.launch.card_budget, None);
+        assert_eq!(old.launch.stream_budget, None);
+        assert_eq!(old.launch.kept_mips_mb, Some(1));
+        let (mine, _) = edit(base, old, Action::Select("Mine".into())).unwrap();
+        assert_eq!(mine.launch.card_budget, None);
+        assert_eq!(mine.launch.stream_budget, Some(512));
+    }
+
+    #[test]
+    fn import_accepts_the_floor_and_migrates_existing_snapshots() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let path = base.join("Incoming.json");
+        fs::write(
+            &path,
+            r#"{"launch":{"cardBudget":512,"streamBudget":512,"keptMipsMb":1},"settings":{}}"#,
+        ).unwrap();
+        let mut config = Config::default();
+        config.active_profile = "Mine".into();
+        config.launch.card_budget = Some(8);
+        config.profiles.entry("Old".into()).or_default().launch.stream_budget = Some(511);
+        let (config, _) = edit(base, config, Action::Import(path)).unwrap();
+        assert_eq!(config.launch.card_budget, Some(512));
+        assert_eq!(config.launch.stream_budget, Some(512));
+        assert_eq!(config.launch.kept_mips_mb, Some(1));
+        assert_eq!(config.profiles["Mine"].launch.card_budget, None);
+        assert_eq!(config.profiles["Old"].launch.stream_budget, None);
+    }
+
+    #[test]
     fn import_errors_identify_fields_and_values_without_saving() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("test.json");
@@ -833,7 +880,21 @@ mod tests {
                 "invalid",
                 "launch.cardBudget",
                 "-1",
-                "1–",
+                "512–",
+            ),
+            (
+                r#"{"launch":{"streamBudget":511},"settings":{}}"#,
+                "invalid",
+                "launch.streamBudget",
+                "511",
+                "512–",
+            ),
+            (
+                r#"{"launch":{"cardBudget":511},"settings":{}}"#,
+                "invalid",
+                "launch.cardBudget",
+                "511",
+                "512–",
             ),
             (
                 r#"{"launch":{"dsInput":"pad"},"settings":{}}"#,

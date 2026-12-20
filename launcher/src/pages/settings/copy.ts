@@ -131,6 +131,10 @@ export const settingCopy: Record<string, SettingCopy> = {
     label: 'Ultrawide',
     description: 'Fills 21:9 and wider displays instead of adding black bars.',
   },
+  noLetterbox: {
+    label: 'Remove letterboxing',
+    description: 'Removes the black bars at the top and bottom of cutscenes and the idle camera.',
+  },
   vsync: {
     label: 'VSync',
     description: 'Matches frames to the display’s refresh rate to prevent tearing. Adds input latency.',
@@ -314,10 +318,10 @@ export const settingCopy: Record<string, SettingCopy> = {
     label: 'GPU crash diagnostics',
     description: 'Records extra detail for crash reports. Slightly lowers the frame rate.',
   },
-  cardBudget: { label: 'VRAM limit', description: 'How much VRAM the game may use.' },
+  cardBudget: { label: 'VRAM limit', description: 'VRAM budget cap in MB (minimum 512, e.g. 8192 for 8 GB). Leave blank for Default.' },
   streamBudget: {
     label: 'Texture streaming budget',
-    description: 'Limits memory for streamed textures. Auto gives the best quality.',
+    description: 'Caps texture streaming memory in MB (minimum 512, e.g. 4096 for 4 GB). Leave blank for best quality.',
   },
   keptMipsMb: { label: 'Texture cache', description: 'Extra VRAM reserved for textures.' },
   mipBias: {
