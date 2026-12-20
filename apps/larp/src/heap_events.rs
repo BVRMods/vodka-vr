@@ -108,6 +108,7 @@ const WALK_GUARD: usize = 1 << 16;
 
 /// The transient pool as `transient_pool_init` made it, and per page the
 /// cursor its holder had at its last kick (0: none since its last release).
+/// A fully sent retired page can use its base as the final cursor.
 struct Pool {
     base: usize,
     page: usize,
@@ -477,6 +478,30 @@ struct Held {
 /// page's mark until the page is released.
 static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
 
+fn skip_retired_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+fn skip_retired() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| skip_retired_asked(std::env::var("LARP_TRANSIENT_SKIP_RETIRED").ok().as_deref()))
+}
+
+/// Send the final bytes before publishing the page's lowest possible
+/// cursor. Release consumes it exactly once, even if it sends nothing.
+fn retire_page(
+    mark: Option<&AtomicUsize>,
+    memory: usize,
+    bytes: usize,
+    skip: bool,
+    write: impl FnOnce(usize, usize, Event),
+) {
+    write(memory, bytes, Event::TransientRetired);
+    if skip && let Some(mark) = mark {
+        mark.store(memory, Ordering::Release);
+    }
+}
+
 /// The pages a batch of the graphics queue names, at its enqueue. Its freed
 /// pages are final ([`release_freed`]). So are the pages its context
 /// retired and still holds: a context changes page when the current one is
@@ -497,22 +522,26 @@ static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::
 /// knows by its mark. Each that is neither freed nor kept goes up, whole,
 /// or below its mark: nothing but the CPU writes a page of the pool, and
 /// below a retired page's last cursor lie bytes no list of this lifetime
-/// reads. Its release later sends it again.
+/// reads. By default release sends those bytes again. With
+/// `LARP_TRANSIENT_SKIP_RETIRED=1` the final send lowers the mark to
+/// the base, so release only clears it. Untracked pages still go up whole.
 ///
 /// # Safety
 /// As [`walk_freed`].
 unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) {
     let tp = &t.transient;
     let mut freed = Vec::new();
+    let skip = skip_retired();
     // SAFETY: by the contract.
     unsafe {
         walk_freed(t, image, batch, |pool, memory, page| {
             freed.push(memory);
             release_page(pool, memory, page);
         });
-        walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
+        walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |pool, memory, page| {
             if memory != 0 && memory != held.kept && !freed.contains(&memory) {
-                heapfeed::written(memory, page, Event::TransientRetired);
+                let mark = if skip { pool.and_then(|p| p.mark(memory)) } else { None };
+                retire_page(mark, memory, page, skip, heapfeed::written);
             }
         });
     }
@@ -523,7 +552,7 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
         && let Some(mark) = MARKS.pool(t, image).and_then(|p| p.mark(memory))
         && mark.load(Ordering::Acquire) == cursor
     {
-        heapfeed::written(memory, cursor - memory, Event::TransientRetired);
+        retire_page(Some(mark), memory, cursor - memory, skip, heapfeed::written);
     }
 }
 
@@ -533,6 +562,13 @@ fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
         seen(OUTSIDE, 1);
         return;
     }
+    let bytes = release_bytes(pool, memory, page);
+    if bytes != 0 {
+        heapfeed::written(memory, bytes, Event::TransientRelease);
+    }
+}
+
+fn release_bytes(pool: Option<&Pool>, memory: usize, page: usize) -> usize {
     let end = memory + page;
     let mark = match pool.and_then(|p| p.mark(memory)) {
         Some(mark) => mark.swap(0, Ordering::AcqRel),
@@ -549,9 +585,7 @@ fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
             end
         }
     };
-    if top > memory {
-        heapfeed::written(memory, top - memory, Event::TransientRelease);
-    }
+    top - memory
 }
 
 /// A context's page state as it stands.
@@ -1653,7 +1687,47 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{push_card_range, skip_title_clwb_asked, writeback_result, CARD_RANGES};
+    use super::{
+        CARD_RANGES, Event, Pool, push_card_range, release_bytes, retire_page, skip_retired_asked,
+        skip_title_clwb_asked, writeback_result,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn check_retired_page(value: Option<&str>, previous: usize, expected: usize) {
+        let (memory, page) = (0x1000, 0x400);
+        let pool = Pool { base: memory, page, marks: Box::new([AtomicUsize::new(previous)]) };
+        let mark = pool.mark(memory).unwrap();
+        let bytes = if previous == 0 { page } else { previous - memory };
+        let mut sent = None;
+        retire_page(Some(mark), memory, bytes, skip_retired_asked(value), |at, len, event| {
+            assert!(matches!(event, Event::TransientRetired));
+            assert_eq!(mark.load(Ordering::Acquire), previous);
+            sent = Some((at, len));
+        });
+        assert_eq!(sent, Some((memory, bytes)));
+        assert_eq!(release_bytes(Some(&pool), memory, page), expected);
+        assert_eq!(mark.load(Ordering::Acquire), 0);
+        // The next lifetime has no mark and must send the whole page.
+        assert_eq!(release_bytes(Some(&pool), memory, page), page);
+    }
+
+    #[test]
+    fn retired_pages_are_resent_by_default() {
+        for value in [None, Some(""), Some("0"), Some("true")] {
+            check_retired_page(value, 0, 0x400);
+            check_retired_page(value, 0x1100, 0x100);
+        }
+    }
+
+    #[test]
+    fn retired_pages_skip_only_the_redundant_release_when_enabled() {
+        check_retired_page(Some("1"), 0, 0);
+        check_retired_page(Some(" 1 "), 0x1100, 0);
+        let mut sent = false;
+        retire_page(None, 0x1000, 0x400, true, |_, _, _| sent = true);
+        assert!(sent);
+        assert_eq!(release_bytes(None, 0x1000, 0x400), 0x400);
+    }
 
     #[test]
     fn skipped_writeback_returns_what_the_titles_lea_leaves_in_rax() {
