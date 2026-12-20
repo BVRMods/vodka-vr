@@ -1,5 +1,16 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "Aircraft Tenkeyless": "Управление полётом без цифрового блока",
+  "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).": "При пилотировании клавиши обзора управляют тангажом и креном (по умолчанию I/K и J/L).",
+  "Aircraft Bumper Yaw": "Рыскание бамперами",
+  "GTA V-style flight controls for keyboard, Xbox and DualSense. Controller remapping requires Extra PC keys.": "Управление полётом в стиле GTA V для клавиатуры, Xbox и DualSense. Для переназначения кнопок геймпада нужны дополнительные клавиши ПК.",
+  "Aircraft Roll Left": "Крен влево",
+  "Aircraft Roll Right": "Крен вправо",
+  "Aircraft Fire Override": "Отдельная стрельба в полёте",
+  "Pilot-only bank left. Bind both roll directions to replace the shared movement axis in flight.": "Крен влево только при пилотировании. Назначьте оба направления крена, чтобы заменить общую ось движения в полёте.",
+  "Pilot-only bank right. Unbound keeps the shared movement axis; walking and driving never change.": "Крен вправо только при пилотировании. Без назначения сохраняется общая ось движения; ходьба и вождение не меняются.",
+  "Pilot-only weapon fire (RB), independent of yaw keys. None keeps the original fire mapping.": "Стрельба (RB) только при пилотировании, независимо от клавиш рыскания. Без назначения сохраняется исходное управление стрельбой.",
+  "Air RB": "Полёт RB",
   "Launcher and core builds differ. Shader preparation may fail.": "Сборки лаунчера и ядра различаются. Подготовка шейдеров может завершиться ошибкой.",
   "No matching bundled vodka.exe found.": "В комплекте нет подходящего vodka.exe.",
   "Use bundled vodka.exe": "Использовать vodka.exe из комплекта",

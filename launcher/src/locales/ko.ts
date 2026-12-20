@@ -1,6 +1,17 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Aircraft Tenkeyless": "항공기 텐키리스",
+  "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).": "항공기 조종 중 키보드 시점 키로 피치와 롤을 조작합니다. 기본값은 I/K와 J/L입니다.",
+  "Aircraft Bumper Yaw": "항공기 범퍼 요 조작",
+  "GTA V-style flight controls for keyboard, Xbox and DualSense. Controller remapping requires Extra PC keys.": "키보드, Xbox, DualSense에서 GTA V식으로 비행합니다. 패드 버튼을 바꾸려면 추가 PC 키를 켜세요.",
+  "Aircraft Roll Left": "항공기 왼쪽 롤",
+  "Aircraft Roll Right": "항공기 오른쪽 롤",
+  "Aircraft Fire Override": "항공기 발사 별도 지정",
+  "Pilot-only bank left. Bind both roll directions to replace the shared movement axis in flight.": "조종 중에만 왼쪽으로 기울입니다. 양쪽 롤 키를 모두 지정하면 비행 중 공용 이동 축을 대체합니다.",
+  "Pilot-only bank right. Unbound keeps the shared movement axis; walking and driving never change.": "조종 중에만 오른쪽으로 기울입니다. 미지정 시 공용 이동 축을 유지하며 도보와 운전 조작은 바뀌지 않습니다.",
+  "Pilot-only weapon fire (RB), independent of yaw keys. None keeps the original fire mapping.": "요 키와 별개로 조종 중에만 무기를 발사합니다(RB). 미지정 시 기존 발사 키를 유지합니다.",
+  "Air RB": "항공 RB",
   "Launcher and core builds differ. Shader preparation may fail.": "런처와 코어의 빌드가 다릅니다. 셰이더 준비에 실패할 수 있습니다.",
   "No matching bundled vodka.exe found.": "빌드가 일치하는 동봉된 vodka.exe를 찾지 못했습니다.",
   "Use bundled vodka.exe": "동봉된 vodka.exe 사용",
