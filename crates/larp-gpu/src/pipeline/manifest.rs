@@ -179,6 +179,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "VODKA_BATCH_DETILE",
     "LARP_SYNC_LOG",
     "LARP_NV_COMPILER_PRIO",
+    "LARP_THROTTLE_NV_COMPILER",
     "LARP_LAZY_PIPELINES",
     "LARP_LAZY_DRAWN_REPLAY",
     "LARP_CUT_PSO_PRELOAD",
@@ -1344,6 +1345,7 @@ mod tests {
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for key in [
             "LARP_CACHE_GC", "LARP_CACHE_GC_GRACE_DAYS",
+            "LARP_THROTTLE_NV_COMPILER",
             "LARP_TEXEVENTS_DEFER_BLOCKED",
             "LARP_TEXEVENTS_WAIT_LOG",
             "LARP_DSTORAGE_WORKERS", "LARP_INFLATE",
