@@ -292,6 +292,10 @@ fn every_setter_moves_settings_and_generation() {
     change!(emit::set_view_heap_limit(999999));
     change!(emit::set_view_title_limit(606782));
     change!(emit::set_translator_facts(emit::TranslatorFacts {
+        rdna3: true,
+        ..Default::default()
+    }));
+    change!(emit::set_translator_facts(emit::TranslatorFacts {
         wine: true,
         ..Default::default()
     }));
@@ -321,6 +325,7 @@ fn each_later_switch_when_set_changes_signature() {
         return;
     }
     assert!(LATER_SWITCHES.contains(&"LARP_PLACE_VALUES"));
+    assert!(LATER_SWITCHES.contains(&"LARP_HELPER_AT_ENTRY"));
     let test = "each_later_switch_when_set_changes_signature";
     let clean = child(test, "clean", None);
     for &name in LATER_SWITCHES {
@@ -378,7 +383,7 @@ fn signature_separates_real_differences() {
     );
     macro_rules! bump {($($field:ident),*)=>{$({let mut t=s.clone();t.$field^=1;different(t);})*}}
     bump!(max_wave, float_bits, view_heap, view_title, loop_limit, shader_opt);
-    for field in 0..6 {
+    for field in 0..7 {
         let mut t = s.clone();
         match field {
             0 => t.facts.wine = true,
@@ -386,6 +391,7 @@ fn signature_separates_real_differences() {
             2 => t.facts.loop_exit = true,
             3 => t.facts.uniform_first_lane = true,
             4 => t.facts.promoted_cbv_shift = true,
+            5 => t.facts.rdna3 = !t.facts.rdna3,
             _ => t.facts.kill_exclusions = &[2, 1, 2],
         }
         different(t);
@@ -655,6 +661,7 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     ("emit/lower.rs", "tls", "LANE_PAIRS", ThreadScope),
     ("emit/lower.rs", "tls", "QUAD_MASK", ThreadScope),
     ("emit/lower.rs", "tls", "KILLS_GO_ON", ThreadScope),
+    ("emit/lower.rs", "tls", "HELPER_AT_ENTRY", ThreadScope),
     ("emit/lower.rs", "tls", "FORCED_WAVE32", ThreadScope),
     (
         "emit/lower.rs",

@@ -441,6 +441,7 @@ fn publish_translator_facts(policy: &HostPolicy, wave: Option<u32>, null_slot: O
     } = policy.translator;
     emit::set_translator_facts(emit::TranslatorFacts {
         wine,
+        rdna3: policy.family == GpuFamily::Rdna3,
         join_edges,
         loop_exit,
         uniform_first_lane,
@@ -1142,6 +1143,7 @@ mod tests {
             assert_ne!(simulated, early);
             assert_eq!((simulated.view_heap, simulated.view_title), (999_999, 606_782));
             assert_eq!(simulated.facts.wine, fixture.wine);
+            assert_eq!(simulated.facts.rdna3, matches!(profile, TranslationProfile::Amd | TranslationProfile::AmdWine));
             use TranslationProfile::*;
             assert_eq!(simulated.facts.join_edges, matches!(profile, Amd | AmdRdna2 | AmdRdna4));
             assert!(!simulated.facts.loop_exit && !simulated.facts.uniform_first_lane);
