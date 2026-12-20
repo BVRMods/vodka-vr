@@ -222,6 +222,8 @@ options! {
     EFFECTS("Effects") {
         "motion_blur" => row("Motion blur", "Blurs fast movement."),
         "depth_of_field" => row("Depth of field", "Blurs whatever is outside the camera's focus, mostly in cutscenes."),
+        "color_filter" => row("Colour filter",
+            "Reduces the yellow cast in the picture. 0% leaves it unchanged; 100% gives the strongest correction.").slider(),
         "vignette" => row("Vignette", "Darkens the corners of the screen."),
         "aim_vignette" => row("Aim and speed vignette", "Darkens the corners while you aim or drive fast."),
         "dark_edges" => row("Dark screen edges",

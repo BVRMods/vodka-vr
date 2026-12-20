@@ -713,6 +713,39 @@ fn dependent_rows_follow_the_preview_and_environment_pins_block_edits() {
 }
 
 #[test]
+fn color_filter_changes_live_and_saves_percent_choices() {
+    if !isolated(&[]) { return }
+    let mut s = open_menu();
+    s.path = std::env::temp_dir().join(format!("larp-color-filter-menu-{}.ini", std::process::id()));
+    let text = "[picture]\ncolor_filter = default\n; keep\n";
+    std::fs::write(&s.path, text).unwrap();
+    s.file = file::File::parse(text);
+    s.opts = crate::settings::options(&s.path, &s.file);
+    let index = s.opts.iter().position(|o| o.def.key == "color_filter").unwrap();
+    s.opts[index].env = None;
+    s.opts[index].running = None;
+
+    let item = Item::Option("color_filter");
+    select(&mut s, Tab::Graphics, item);
+    assert!(s.menu.items.contains(&Some(item)));
+    for expected in [25, 50, 75, 100] {
+        assert!(act(&mut s, Action::Step(1), Instant::now()));
+        assert_eq!(larp_gpu::color_filter::reduction_percent(), expected);
+        assert!(act(&mut s, Action::Release, Instant::now()));
+        assert_eq!(larp_gpu::color_filter::reduction_percent(), expected);
+        let saved = std::fs::read_to_string(&s.path).unwrap();
+        assert!(saved.contains("; keep"));
+        let reread = crate::settings::options(&s.path, &file::File::parse(&saved));
+        assert_eq!(reread[index].written(), Some(f64::from(expected)));
+    }
+
+    assert!(act(&mut s, Action::Reset, Instant::now()));
+    assert_eq!(larp_gpu::color_filter::reduction_percent(), 0);
+    assert!(std::fs::read_to_string(&s.path).unwrap().contains("color_filter = default"));
+    std::fs::remove_file(s.path).unwrap();
+}
+
+#[test]
 fn repeat_pause_selection_tab_close_and_reset_commit_the_last_step() {
     let mut s = menu_with_options();
     let key = "reflection_quality";

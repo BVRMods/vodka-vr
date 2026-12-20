@@ -231,6 +231,17 @@ fn parse_panel_scale_env(text: &str, min: u32, max: u32) -> Option<f64> {
     parse_scale_env(text, f64::from(min) / 100.0, f64::from(max) / 100.0)
 }
 
+fn parse_color_filter_env(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let percent = text
+        .strip_suffix('%')
+        .unwrap_or(text)
+        .trim()
+        .parse::<f64>()
+        .ok()?;
+    (percent.is_finite() && (0.0..=100.0).contains(&percent)).then_some(percent)
+}
+
 fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
     let t = text.trim();
     let v = if let Some(pct) = t.strip_suffix('%') {
@@ -347,6 +358,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             _ => parse_panel_scale_env(&text, 75, 200),
         },
         Target::HdrPaperWhite => larp_gpu::hdr::parse_paper_white(&text).map(f64::from),
+        Target::ColorFilter => parse_color_filter_env(&text),
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -428,6 +440,7 @@ fn ours(def: &Setting, value: Option<f64>) {
         Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
+        Target::ColorFilter => larp_gpu::color_filter::ask(value),
         Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
         Target::PanelScale => panels::apply(def, value),
         Target::StickSensitivity(stick) => sticks::set_sensitivity(stick, value.unwrap_or(1.0)),
@@ -481,6 +494,7 @@ fn ours_status(def: &Setting) -> String {
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::PerfAlerts => larp_gpu::overlay::advisor::status(),
+        Target::ColorFilter => larp_gpu::color_filter::status(),
         Target::StickSensitivity(_) | Target::StickCurve(_) => {
             if crate::mouselook::pad_screens_supported() {
                 String::new()
@@ -930,6 +944,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
+            | Target::ColorFilter
             | Target::PanelScale
             | Target::RainFix
             | Target::StickSensitivity(_)
@@ -985,6 +1000,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
+            | Target::ColorFilter
             | Target::PanelScale
             | Target::RainFix
             | Target::StickSensitivity(_)
@@ -1932,6 +1948,16 @@ mod tests {
         load(path.clone());
         assert_eq!(advisor::mode(), Mode::Auto);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn color_filter_env_accepts_percent_values_only_within_range() {
+        for (text, value) in [("0", 0.0), ("50%", 50.0), (" 100 ", 100.0)] {
+            assert_eq!(parse_color_filter_env(text), Some(value), "{text}");
+        }
+        for text in ["-1", "100.1", "NaN", "inf", "bad"] {
+            assert_eq!(parse_color_filter_env(text), None, "{text}");
+        }
     }
 
     #[test]

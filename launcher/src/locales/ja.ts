@@ -735,6 +735,8 @@ export default {
   "Close window": "ウィンドウを閉じる",
   "Color Presets": "カラープリセット",
   "Color Theme": "カラーテーマ",
+  "Colour filter": "色調フィルター",
+  "Reduces the yellow cast in the picture. 0% leaves it unchanged; 100% gives the strongest correction.": "映像の黄ばみを抑えます。0%では補正せず、100%で補正が最も強くなります。",
   "Combat and actions": "戦闘とアクション",
   "Compiled shaders and pipeline cache": "コンパイル済みシェーダーとパイプラインキャッシュ",
   "Connect by USB for detailed vibration effects.": "細かい振動効果を使うには USB で接続してください。",
