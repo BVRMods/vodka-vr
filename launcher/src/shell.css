@@ -835,7 +835,7 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
 
 .dropdown-list [role="option"].active {
   background: color-mix(in srgb, var(--surface-hover) 90%, var(--accent));
-  box-shadow: inset 0 0 0 1px var(--accent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
 }
 
 @keyframes dropdown-enter {

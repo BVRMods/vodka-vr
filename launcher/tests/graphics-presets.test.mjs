@@ -299,13 +299,13 @@ test('Graphics shows the active preset, gated Pro and a profile-scoped one-step 
   assert.match(html, /Quality preset.*Console profile/s)
   assert.match(html, /data-profile="balanced"/)
   assert.doesNotMatch(app.renderPresetRow(), /aria-checked="true"/)
-  assert.match(app.defaultResolutionLabel(), /Auto \(1920x1080\)/)
+  assert.match(app.defaultResolutionLabel(), /Auto \(1920×1080\)/)
   const { displayWidth, displayHeight } = app.hardware
   Object.assign(app.hardware, { displayWidth: 3840, displayHeight: 1600 })
   app.config.launch.ultrawide = true
-  assert.match(app.defaultResolutionLabel(), /Auto \(3840x1600\)/)
+  assert.match(app.defaultResolutionLabel(), /Auto \(3840×1600\)/)
   app.config.launch.ultrawide = false
-  assert.doesNotMatch(app.defaultResolutionLabel(), /3840x1600/)
+  assert.doesNotMatch(app.defaultResolutionLabel(), /3840×1600/)
   Object.assign(app.hardware, { displayWidth, displayHeight })
   const choices = [...html.matchAll(/data-seg-key="console" data-seg-value="([^"]+)"/g)].map(m => m[1])
   assert.deepEqual(choices, ['series-s', 'series-x', 'ps5-pro'])

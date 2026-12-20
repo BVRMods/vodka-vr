@@ -451,7 +451,7 @@ function formatSliderReadout(
 
 function defaultResolutionLabel(): string {
   const { console: profile, ultrawide } = state.config.launch
-  return t('Auto ({0})', outputSize(profile, 'default', state.hardware, ultrawide))
+  return t('Auto ({0})', formatChoiceLabel(outputSize(profile, 'default', state.hardware, ultrawide)))
 }
 
 function renderAspectRatioRow(): string {
