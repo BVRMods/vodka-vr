@@ -949,8 +949,9 @@ impl AutoHid {
         reports
     }
 
-    /// Keep sampling beside idle hosts (#862). Never sample a second
-    /// copy of a PlayStation pad opened by SDL.
+    /// Keep sampling beside idle hosts (#862). SDL can still list a PlayStation
+    /// pad despite the exclusion hints (#4722). Native needs the first HID
+    /// report before select_host_pads and motor_targets can switch away from SDL.
     fn sample_into(
         &mut self,
         mode: playstation::Mode,
@@ -959,11 +960,17 @@ impl AutoHid {
         reports: &mut Vec<(u64, PadState)>,
         read: impl FnOnce(&mut Vec<(u64, PadState)>),
     ) {
+        use playstation::Mode;
         reports.clear();
-        if mode != playstation::Mode::Off && !ps_slots.contains(&true) {
+        let sample_hid = match mode {
+            Mode::Off => false,
+            Mode::Native => true,
+            Mode::Auto | Mode::Both => !ps_slots.contains(&true),
+        };
+        if sample_hid {
             read(reports);
         }
-        if mode == playstation::Mode::Auto {
+        if mode == Mode::Auto {
             self.route(pads, reports.first_mut());
         } else {
             *self = Self::default();
@@ -1108,7 +1115,7 @@ fn motor_updates(
 }
 
 #[test]
-fn native_hid_respects_remappers_and_sdl_playstation_devices() {
+fn only_explicit_native_samples_hid_beside_an_sdl_playstation_pad() {
     use playstation::Mode;
     let mut auto = AutoHid::default();
     let mut pads = [None; PADS];
@@ -1124,9 +1131,10 @@ fn native_hid_respects_remappers_and_sdl_playstation_devices() {
         assert!(sampled(mode, ps_slots));
     }
     ps_slots[PADS - 1] = true;
-    for mode in [Mode::Off, Mode::Auto, Mode::Both, Mode::Native] {
+    for mode in [Mode::Off, Mode::Auto, Mode::Both] {
         assert!(!sampled(mode, ps_slots));
     }
+    assert!(sampled(Mode::Native, ps_slots));
 }
 
 #[cfg(test)]
@@ -1136,6 +1144,36 @@ mod auto_hid_tests {
 
     fn pad(buttons: u32) -> PadState {
         PadState { buttons, ..Default::default() }
+    }
+
+    #[test]
+    fn native_with_sdl_playstation_falls_back_only_while_hid_is_silent() {
+        use MotorTarget::{Hid, Host};
+        let mut auto = AutoHid::default();
+        let mut reports = Vec::new();
+        let mut targets = Vec::new();
+        let mut ps_slots = [false; PADS];
+        ps_slots[0] = true;
+        let mut read = |buttons: Option<u32>| {
+            let mut pads = [None; PADS];
+            pads[0] = Some(pad(B));
+            auto.sample_into(Mode::Native, &pads, &ps_slots, &mut reports, |out| {
+                out.extend(buttons.map(|bits| (42, pad(bits))));
+            });
+            auto.motor_targets(Mode::Native, &pads, &reports, &mut targets);
+            let hid = reports.first().map(|&(_, state)| state);
+            let activity = host_activity(&pads, &ps_slots);
+            let prompt = select_host_pads(Mode::Native, &mut pads, activity, hid);
+            let input = joined_input(Mode::Native, &pads, hid);
+            (input.buttons, prompt, targets.clone())
+        };
+        let ps = Some(LastInput::PlayStationPad);
+        let hosts = vec![Host(0), Host(1), Host(2), Host(3)];
+        assert_eq!(read(None), (B, ps, hosts.clone()));
+        assert_eq!(read(Some(VIEW)), (VIEW, ps, vec![Hid(42)]));
+        assert_eq!(read(Some(0)), (0, None, vec![Hid(42)]));
+        assert_eq!(read(None), (B, ps, hosts));
+        assert_eq!(read(Some(VIEW)), (VIEW, ps, vec![Hid(42)]));
     }
 
     fn poll(auto: &mut AutoHid, host: Option<PadState>, hid: Option<(u64, PadState)>) -> Option<PadState> {

@@ -1157,8 +1157,9 @@ fn parse_dualsense_mode(raw: Option<&str>) -> Mode {
 /// `LARP_DUALSENSE`, named before the DualShock 4 was read and kept for
 /// both: 0 disables HID, 1 combines it with host pads, native prefers
 /// reporting HID pads exclusively. Auto allows HID beside idle host pads
-/// and defers to nearby host button and trigger changes. SDL PlayStation pads
-/// always prevent a second reading over HID.
+/// and defers to nearby host button and trigger changes. Auto and Both skip
+/// HID when SDL reports a PlayStation pad. Native keeps SDL as a fallback
+/// until a HID pad reports.
 #[cfg(windows)]
 pub(super) fn mode() -> Mode {
     static MODE: std::sync::LazyLock<Mode> = std::sync::LazyLock::new(|| {
