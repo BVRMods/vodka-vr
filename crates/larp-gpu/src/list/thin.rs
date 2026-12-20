@@ -812,11 +812,53 @@ struct ReadyQueue {
     /// Workers watching [`GIVEN`] instead of sleeping (`LARP_THIN_SPIN_US`).
     /// Each takes this lock and looks at the queue once more before it sleeps.
     spinning: usize,
+    early_large: EarlyLarge,
+}
+
+/// Shared by all workers, so even concurrent picks alternate under READY.
+#[derive(Clone, Copy)]
+enum EarlyLarge {
+    Off,
+    Scan,
+    Front,
 }
 
 impl ReadyQueue {
     const fn new() -> Self {
-        Self { queue: VecDeque::new(), idle: 0, spinning: 0 }
+        Self { queue: VecDeque::new(), idle: 0, spinning: 0, early_large: EarlyLarge::Off }
+    }
+
+    /// Adapted from @Anon0ne (#3164). Only inspect atomics here: workers
+    /// can already hold a recording's inner lock when they try READY.
+    fn pick(&mut self, submitting: bool, by_size: bool) -> Option<Arc<Recording>> {
+        if submitting || !by_size || matches!(self.early_large, EarlyLarge::Off) {
+            return take_ready(&mut self.queue, submitting, by_size);
+        }
+        if matches!(self.early_large, EarlyLarge::Front) || self.queue.len() < 2 {
+            self.early_large = EarlyLarge::Scan;
+            return self.queue.pop_front();
+        }
+
+        let mut best = 0;
+        let mut front = 0;
+        let mut largest = 0;
+        for (i, r) in self.queue.iter().take(8).enumerate() {
+            if r.demanded() {
+                return self.queue.pop_front();
+            }
+            let words = r.remaining_work();
+            if i == 0 {
+                front = words;
+            } else if words >= 1536 && words / 2 >= front && words > largest && !r.abandoned.load(Acquire) {
+                best = i;
+                largest = words;
+            }
+        }
+        if best == 0 {
+            return self.queue.pop_front();
+        }
+        self.early_large = EarlyLarge::Front;
+        self.queue.remove(best)
     }
 
     /// An entry was just queued: whether a sleeping worker has to be woken for
@@ -1005,7 +1047,7 @@ fn scheduling_line(now: std::time::Instant) {
 static READY: Mutex<ReadyQueue> = Mutex::new(ReadyQueue::new());
 static WORK: Condvar = Condvar::new();
 
-// Ordinary hand-offs stay FIFO. When a blocking submission is waiting, a worker
+// Ordinary hand-offs default to FIFO. When a blocking submission is waiting, a worker
 // draining a non-required background list yields at the very next chunk boundary
 // (1 chunk) so required work never waits behind multi-chunk future-frame lists.
 const WORKER_QUANTUM: usize = 1;
@@ -1857,7 +1899,7 @@ fn look(
     if !reserve.on() {
         let capped = !ready.queue.is_empty() && !submitting
             && reserve.active.load(Acquire) >= background_limit(n, pressure());
-        let taken = if capped { None } else { take_ready(&mut ready.queue, submitting, by_size) };
+        let taken = if capped { None } else { ready.pick(submitting, by_size) };
         return Look { taken, capped, timed: capped, more: false };
     }
     if ready.queue.is_empty() {
@@ -1875,10 +1917,11 @@ fn look(
     let left = Room { now: room.now.saturating_sub(1), ..room };
     let (taken, more) = match asked {
         Some(r) => (Some(r), ready.takers(|| left) != 0),
-        // Nothing queued is asked for: the oldest, while there is room.
+        // Nothing queued is asked for. Required work was already checked
+        // above, so a submitting worker need only take the front.
         None if room.now != 0 => {
-            let oldest = ready.queue.pop_front();
-            (oldest, ready.idle != 0 && !ready.queue.is_empty() && left.takes())
+            let next = if submitting { ready.queue.pop_front() } else { ready.pick(false, by_size) };
+            (next, ready.idle != 0 && !ready.queue.is_empty() && left.takes())
         }
         None => (None, false),
     };
@@ -2763,6 +2806,10 @@ fn start() {
     let prio_mode = priority_mode();
     let fast_cores = fast_cores_enabled();
     let by_size = largest_first();
+    let early_large = by_size && opt_in_flag(std::env::var("LARP_THIN_EARLY_LARGE").ok().as_deref());
+    if early_large {
+        held(&READY).early_large = EarlyLarge::Scan;
+    }
     let reserve = Reserve::ours();
     if !reserve.on() && background_max_from(std::env::var("LARP_THIN_BACKGROUND_MAX").ok().as_deref(), true) != 0 {
         tracing::warn!(
@@ -2881,6 +2928,7 @@ fn start() {
         threads = n,
         early_priority = early_priority(),
         largest_first = by_size,
+        early_large,
         priority = prio_mode.label(),
         priority_hold = priority_hold(),
         spin_us = spin_us(),
@@ -5505,7 +5553,7 @@ mod scheduler_tests {
             for r in expected {
                 assert!(Arc::ptr_eq(&take_required(&mut queue, by_size).unwrap(), r));
             }
-            let queue = Mutex::new(ReadyQueue { queue: VecDeque::from(pending.clone()), idle: 3, spinning: 0 });
+            let queue = Mutex::new(ReadyQueue { queue: VecDeque::from(pending.clone()), idle: 3, ..ReadyQueue::new() });
             let (first, wake) = promote_pending(&mut pending, &queue, by_size, false);
             assert!(Arc::ptr_eq(&first.unwrap(), &compute));
             assert_eq!(wake, 3);
@@ -5552,7 +5600,7 @@ mod scheduler_tests {
             let mut pending = jobs.clone();
             pending.push(jobs[0].clone());
             let other = job(false);
-            let queue = Mutex::new(ReadyQueue { queue: jobs.iter().rev().cloned().collect(), idle: n, spinning: 0 });
+            let queue = Mutex::new(ReadyQueue { queue: jobs.iter().rev().cloned().collect(), idle: n, ..ReadyQueue::new() });
             held(&queue).queue.push_front(other.clone());
             let (first, wake) = promote_pending(&mut pending, &queue, true, true);
             assert!(first.is_none());
@@ -5613,7 +5661,7 @@ mod scheduler_tests {
             let queue = Mutex::new(ReadyQueue {
                 queue: VecDeque::from([other.clone(), tie.clone(), small.clone(), big.clone()]),
                 idle: 4,
-                spinning: 0,
+                ..ReadyQueue::new()
             });
             let (first, wake) = promote_pending(&mut pending, &queue, by_size, false);
             let first = first.unwrap();
@@ -5652,7 +5700,7 @@ mod scheduler_tests {
                     }
                     let mut expected = VecDeque::from(jobs[8..].to_vec());
                     expected.rotate_left(random() % 60);
-                    let queue = Mutex::new(ReadyQueue { queue: expected.clone(), idle, spinning: 0 });
+                    let queue = Mutex::new(ReadyQueue { queue: expected.clone(), idle, ..ReadyQueue::new() });
                     let mut sorted = pending.clone();
                     sorted.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
                     let mut hits = VecDeque::new();
@@ -5674,7 +5722,7 @@ mod scheduler_tests {
     #[test]
     fn racing_promotions_and_worker_claim_each_entry_once() {
         let jobs: Vec<_> = (0..64).map(|_| job(true)).collect();
-        let queue = Mutex::new(ReadyQueue { queue: jobs.clone().into(), idle: 1, spinning: 0 });
+        let queue = Mutex::new(ReadyQueue { queue: jobs.clone().into(), idle: 1, ..ReadyQueue::new() });
         let gate = std::sync::Barrier::new(3);
         let mut claims = std::thread::scope(|scope| {
             let submit = || {
@@ -5708,7 +5756,7 @@ mod scheduler_tests {
         let queue = Mutex::new(ReadyQueue {
             queue: VecDeque::from([tiny_one_chunk.clone(), heavy_one_chunk.clone(), multi_chunk.clone()]),
             idle: 1,
-            spinning: 0,
+            ..ReadyQueue::new()
         });
         let (first, wake) = promote_pending(&mut pending, &queue, true, false);
         assert!(Arc::ptr_eq(&first.unwrap(), &multi_chunk));
@@ -6413,6 +6461,76 @@ mod reserve_tests {
         }
     }
 
+    fn backlog(words: u64) -> Arc<Recording> {
+        let r = job(1);
+        r.handed_words.store(words, Relaxed);
+        r
+    }
+
+    #[test]
+    fn early_large_needs_both_the_word_threshold_and_double_the_front() {
+        for cap in [reserve(0, 0, 4), reserve(2, 0, 4)] {
+            for (front, words, early) in [(1, 1535, false), (768, 1536, true), (900, 1799, false), (900, 1800, true)] {
+                let jobs = [backlog(front), backlog(words)];
+                let mut ready = ReadyQueue { early_large: EarlyLarge::Scan, ..ReadyQueue::new() };
+                ready.queue.extend(jobs.iter().cloned());
+                let picked = look(&mut ready, cap, 4, false, true, || Pressure::Calm).taken.unwrap();
+                assert!(Arc::ptr_eq(&picked, &jobs[usize::from(early)]), "{front} vs {words}");
+            }
+        }
+    }
+
+    #[test]
+    fn early_large_scans_eight_breaks_ties_by_age_and_alternates_with_fifo() {
+        for cap in [reserve(0, 0, 4), reserve(2, 0, 4)] {
+            let mut ready = ReadyQueue { early_large: EarlyLarge::Scan, ..ReadyQueue::new() };
+            let jobs = [100, 100, 9000, 2000, 2000, 100, 100, 1500, 8000].map(backlog);
+            jobs[2].translated_words.store(8900, Relaxed);
+            jobs[7].chain_words.store(1000, Relaxed);
+            ready.queue.extend(jobs.iter().cloned());
+            // The eighth wins over earlier entries. The ninth must wait
+            // for the front, and the two ties each wait their turn.
+            for i in [7, 0, 8, 1, 3, 2, 4, 5, 6] {
+                let picked = look(&mut ready, cap, 4, false, true, || Pressure::Calm).taken.unwrap();
+                assert!(Arc::ptr_eq(&picked, &jobs[i]), "expected job {i}");
+            }
+            assert!(ready.queue.is_empty());
+        }
+    }
+
+    #[test]
+    fn early_large_preserves_fifo_when_disabled_and_never_bypasses_demand() {
+        for cap in [reserve(0, 0, 4), reserve(2, 0, 4)] {
+            for (mode, by_size, submitting) in [
+                (EarlyLarge::Off, true, false), (EarlyLarge::Scan, false, false), (EarlyLarge::Scan, true, true),
+            ] {
+                let jobs = [100, 2000, 8000].map(backlog);
+                let mut ready = ReadyQueue { early_large: mode, ..ReadyQueue::new() };
+                ready.queue.extend(jobs.iter().cloned());
+                for expected in &jobs {
+                    let picked = look(&mut ready, cap, 4, submitting, by_size, || Pressure::Calm).taken.unwrap();
+                    assert!(Arc::ptr_eq(&picked, expected));
+                }
+            }
+            for demanded in asked_for() {
+                let mut ready = ReadyQueue { early_large: EarlyLarge::Scan, ..ReadyQueue::new() };
+                let front = backlog(100);
+                ready.queue.extend([front.clone(), backlog(8000), demanded.clone()]);
+                let picked = look(&mut ready, cap, 4, false, true, || Pressure::Calm).taken.unwrap();
+                assert!(Arc::ptr_eq(&picked, if cap.on() { &demanded } else { &front }));
+            }
+            let mut ready = ReadyQueue { early_large: EarlyLarge::Scan, ..ReadyQueue::new() };
+            let [front, abandoned, urgent] = [100, 8000, 1].map(backlog);
+            abandoned.abandoned.store(true, Release);
+            urgent.required.store(true, Release);
+            ready.queue.extend([front.clone(), abandoned, urgent.clone()]);
+            let picked = look(&mut ready, cap, 4, true, true, || Pressure::Calm).taken.unwrap();
+            assert!(Arc::ptr_eq(&picked, &urgent));
+            let picked = look(&mut ready, cap, 4, false, true, || Pressure::Calm).taken.unwrap();
+            assert!(Arc::ptr_eq(&picked, &front));
+        }
+    }
+
     /// Each of the three ways a recording is asked for.
     fn asked_for() -> [Arc<Recording>; 3] {
         let asked: [Arc<Recording>; 3] = std::array::from_fn(|_| job(1));
@@ -6464,7 +6582,7 @@ mod reserve_tests {
                             let mut before = queue.clone();
                             let capped = !before.is_empty() && !submitting && active >= background_limit(6, pressure);
                             let taken = if capped { None } else { take_ready(&mut before, submitting, by_size) };
-                            let mut ready = ReadyQueue { queue, idle: 3, spinning: 0 };
+                            let mut ready = ReadyQueue { queue, idle: 3, ..ReadyQueue::new() };
                             let found = look(&mut ready, off, 6, submitting, by_size, || pressure);
                             assert_eq!(found.taken.as_ref().map(id), taken.as_ref().map(id));
                             assert_eq!((found.capped, found.timed, found.more), (capped, capped, false));
@@ -6487,7 +6605,7 @@ mod reserve_tests {
         // Six workers, four of them at work, a cap of four: no room.
         let cap = reserve(4, 4, 6);
         let [a, b] = [job(1), job(1)];
-        let mut ready = ReadyQueue { queue: [a.clone(), b.clone()].into(), idle: 2, spinning: 0 };
+        let mut ready = ReadyQueue { queue: [a.clone(), b.clone()].into(), idle: 2, ..ReadyQueue::new() };
         for submitting in [false, true] {
             let found = look(&mut ready, cap, 6, submitting, true, || Calm);
             assert!(found.taken.is_none() && found.capped && !found.more);
@@ -6520,7 +6638,7 @@ mod reserve_tests {
             let mut ready = ReadyQueue {
                 queue: [&a, &waited, &required, &b, &heavy, &placed].map(Arc::clone).into(),
                 idle: 0,
-                spinning: 0,
+                ..ReadyQueue::new()
             };
             let taken: Vec<_> = std::iter::from_fn(|| look(&mut ready, cap, 6, submitting, true, || Calm).taken)
                 .map(|r| id(&r))
@@ -6533,7 +6651,7 @@ mod reserve_tests {
 
         // Room for one: the oldest speculative one, and no other worker told.
         cap.active.store(3, Release);
-        let mut ready = ReadyQueue { queue: [a.clone(), b.clone()].into(), idle: 2, spinning: 0 };
+        let mut ready = ReadyQueue { queue: [a.clone(), b.clone()].into(), idle: 2, ..ReadyQueue::new() };
         let found = look(&mut ready, cap, 6, false, true, || Calm);
         assert!(Arc::ptr_eq(&found.taken.unwrap(), &a) && !found.capped && !found.more);
         // (The caller counts itself from here on.)
@@ -6547,7 +6665,7 @@ mod reserve_tests {
         // In a burst a sleeping worker is told of what is left, room or not:
         // it then sleeps with a time limit and sees the burst's end.
         cap.active.store(2, Release);
-        let mut ready = ReadyQueue { queue: [a.clone(), b.clone()].into(), idle: 2, spinning: 0 };
+        let mut ready = ReadyQueue { queue: [a.clone(), b.clone()].into(), idle: 2, ..ReadyQueue::new() };
         let found = look(&mut ready, cap, 6, false, true, || Active);
         assert!(found.taken.is_some() && found.more);
         ready.idle = 0;
@@ -6555,16 +6673,16 @@ mod reserve_tests {
 
         // Room for more than this worker takes: a sleeping one is told.
         cap.active.store(1, Release);
-        let mut ready = ReadyQueue { queue: [a.clone(), b.clone()].into(), idle: 2, spinning: 0 };
+        let mut ready = ReadyQueue { queue: [a.clone(), b.clone()].into(), idle: 2, ..ReadyQueue::new() };
         assert!(look(&mut ready, cap, 6, false, true, || Calm).more);
         cap.active.store(2, Release);
         assert!(!look(&mut ready, cap, 6, false, true, || Calm).more, "the last entry");
-        let mut ready = ReadyQueue { queue: [a.clone(), b.clone()].into(), idle: 0, spinning: 0 };
+        let mut ready = ReadyQueue { queue: [a.clone(), b.clone()].into(), idle: 0, ..ReadyQueue::new() };
         assert!(!look(&mut ready, cap, 6, false, true, || Calm).more, "nobody sleeps");
         // More asked for than this worker takes: one is told whatever the room.
         cap.active.store(6, Release);
         let [required, waited, _] = asked_for();
-        let mut ready = ReadyQueue { queue: [a.clone(), required, waited].into(), idle: 1, spinning: 0 };
+        let mut ready = ReadyQueue { queue: [a.clone(), required, waited].into(), idle: 1, ..ReadyQueue::new() };
         assert!(look(&mut ready, cap, 6, false, true, || Calm).more);
         assert!(!look(&mut ready, cap, 6, false, true, || Calm).more, "only speculative work is left");
         assert_eq!(ids(&ready.queue), [id(&a)]);
@@ -6603,7 +6721,7 @@ mod reserve_tests {
 
         // One entry queued ([`give`]): told for one asked for, or while there is room.
         let cap = reserve(4, 4, 6);
-        let queue = Mutex::new(ReadyQueue { queue: VecDeque::new(), idle: 2, spinning: 0 });
+        let queue = Mutex::new(ReadyQueue { queue: VecDeque::new(), idle: 2, ..ReadyQueue::new() });
         use Pressure::*;
         assert!(!give(&speculative[0], &queue, cap, || cap.room(6, Calm)), "no room");
         cap.active.store(3, Release);
@@ -6635,7 +6753,7 @@ mod reserve_tests {
 
         // Several queued by a submission ([`enqueue`]), and its own put first
         // ([`promote_pending`]): counted from the whole queue under a cap.
-        let queue = Mutex::new(ReadyQueue { queue: VecDeque::new(), idle: 3, spinning: 0 });
+        let queue = Mutex::new(ReadyQueue { queue: VecDeque::new(), idle: 3, ..ReadyQueue::new() });
         assert_eq!(enqueue_under(Vec::new(), &queue, cap, || unreachable!()), 0);
         assert_eq!(enqueue_under(vec![job(1), job(1)], &queue, cap, || cap.room(6, Calm)), 0, "no room");
         assert_eq!(enqueue_under(vec![job(1), job(1)], &queue, off, || unreachable!()), 2, "as before");
