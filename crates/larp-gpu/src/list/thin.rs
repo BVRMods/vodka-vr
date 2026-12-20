@@ -644,16 +644,8 @@ impl Front {
             recording.clone().run_guarded();
             return;
         }
-        let wake = {
-            let mut ready = held(&READY);
-            if recording.required.load(Acquire) {
-                ready.queue.push_front(recording.clone());
-            } else {
-                ready.queue.push_back(recording.clone());
-            }
-            ready.given()
-        };
-        if wake {
+        let reserve = Reserve::ours();
+        if give(recording, &READY, reserve, || reserve.room_now()) {
             WORK.notify_one();
         }
     }
@@ -837,6 +829,63 @@ impl ReadyQueue {
         }
         self.idle != 0 && self.queue.len() > self.spinning
     }
+
+    /// [`Self::given`] under a cap on speculative translation ([`Reserve`]):
+    /// a sleeping worker is woken only for an entry one may take now, which
+    /// is one asked for (`demanded`) or any while there is `room`. An entry
+    /// left without a wake is taken by the worker whose end makes the room:
+    /// each looks at the queue again when it lets go of its place.
+    ///
+    /// In a streaming burst one is told all the same, as before the cap: it
+    /// then sleeps with a time limit, and so sees the burst's end.
+    fn given_reserved(&self, demanded: bool, room: impl FnOnce() -> Room) -> bool {
+        self.given() && (demanded || room().takes())
+    }
+
+    /// Under a cap on speculative translation ([`Reserve`]): the sleeping
+    /// workers to wake for what is queued now, one for each entry a worker may
+    /// take: all that are asked for, and of the others as many as `room`.
+    /// Counted anew from the queue each time, so a wake left out before is
+    /// made up for here. In a streaming burst one more, for what is left
+    /// ([`Self::given_reserved`]).
+    fn takers(&self, room: impl FnOnce() -> Room) -> usize {
+        if self.idle == 0 || self.queue.is_empty() {
+            return 0;
+        }
+        let demanded = self.queue.iter().filter(|r| r.demanded()).count();
+        let speculative = self.queue.len() - demanded;
+        if speculative == 0 {
+            return demanded.min(self.idle);
+        }
+        let room = room();
+        let left = speculative.saturating_sub(room.now);
+        (demanded + speculative.min(room.now) + usize::from(room.burst && left != 0)).min(self.idle)
+    }
+}
+
+/// Queues `recording`, which no thread has: whether a sleeping worker is to
+/// be woken for it.
+fn give(recording: &Arc<Recording>, queue: &Mutex<ReadyQueue>, reserve: Reserve, room: impl FnOnce() -> Room) -> bool {
+    let mut ready = held(queue);
+    if recording.required.load(Acquire) {
+        ready.queue.push_front(recording.clone());
+    } else {
+        ready.queue.push_back(recording.clone());
+    }
+    if reserve.on() {
+        ready.given_reserved(recording.demanded(), room)
+    } else {
+        ready.given()
+    }
+}
+
+/// Under a cap on speculative translation ([`Reserve`]): wakes the sleeping
+/// workers that may take an entry now ([`ReadyQueue::takers`]). For whoever
+/// made queued recordings asked for without queueing them: a worker kept from
+/// them by the cap sleeps until it is told, with no time limit.
+fn wake_takers(queue: &Mutex<ReadyQueue>, work: &Condvar, room: impl FnOnce() -> Room) {
+    let wake = held(queue).takers(room);
+    wake_on(work, wake);
 }
 
 /// Moves when an entry is queued while a worker spins.
@@ -1590,16 +1639,22 @@ fn claim_excess(count: &AtomicUsize, limit: usize) -> bool {
 struct ActiveWorker {
     slot: usize,
     counted: bool,
+    /// [`ACTIVE_WORKERS`] (a test's own count in a test).
+    count: &'static AtomicUsize,
 }
 
 impl ActiveWorker {
     fn admit(slot: usize) -> Self {
-        ACTIVE_WORKERS.fetch_add(1, AcqRel);
-        Self { slot, counted: true }
+        Self::admit_to(slot, &ACTIVE_WORKERS)
+    }
+
+    fn admit_to(slot: usize, count: &'static AtomicUsize) -> Self {
+        count.fetch_add(1, AcqRel);
+        Self { slot, counted: true, count }
     }
 
     fn yield_excess(&mut self, limit: usize) -> bool {
-        if self.counted && claim_excess(&ACTIVE_WORKERS, limit) {
+        if self.counted && claim_excess(self.count, limit) {
             self.counted = false;
             return true;
         }
@@ -1610,13 +1665,168 @@ impl ActiveWorker {
 impl Drop for ActiveWorker {
     fn drop(&mut self) {
         if self.counted {
-            ACTIVE_WORKERS.fetch_sub(1, Release);
+            self.count.fetch_sub(1, Release);
         }
     }
 }
 
 fn background_limit(n: usize, pressure: Pressure) -> usize {
     if matches!(pressure, Pressure::Active | Pressure::Critical) { (n / 2).clamp(1, 3) } else { n }
+}
+
+/// `LARP_THIN_BACKGROUND_MAX` (unset or 0: off): the most workers at work
+/// while one of them begins, or goes on with, a recording nothing asks for
+/// yet ([`Recording::demanded`]): the title still records it, or has closed
+/// it and not submitted it. Translating those ahead is speculative, and each
+/// worker at it takes a processor from the title's own threads.
+///
+/// Every worker is started and stays there for what is asked for, whatever
+/// the cap: a recording a waiting submission named, one a thread waits for
+/// (a call made outside the stream too) and one its submission has placed,
+/// with those chained behind it.
+///
+/// It needs the early priority (`LARP_THIN_EARLY_PRIORITY`, on by default):
+/// without it no recording is marked for its submission, and all of a frame
+/// would count as speculative.
+fn background_max() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        background_max_from(std::env::var("LARP_THIN_BACKGROUND_MAX").ok().as_deref(), early_priority())
+    })
+}
+
+fn background_max_from(asked: Option<&str>, early_priority: bool) -> usize {
+    let max = asked.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+    if early_priority { max } else { 0 }
+}
+
+/// The cap on speculative translation ([`background_max`]) and the counts it
+/// is held against.
+///
+/// A worker kept from the queue by the cap sleeps with no time limit, so
+/// each change that lets a sleeping worker take an entry tells one, under
+/// the queue's lock:
+/// - an entry is queued that is asked for, or any while there is room
+///   ([`give`], [`enqueue`]);
+/// - queued recordings become asked for: a submission marks its own
+///   ([`Batch::close`]) and puts them first ([`promote_pending`]), both by a
+///   count made anew from the queue ([`ReadyQueue::takers`]);
+/// - a worker lets go of its place: it looks at the queue itself right after,
+///   and wakes one more if more can be taken ([`Look::more`]).
+///
+/// Only a streaming burst's end (`LARP_THIN_STREAM_YIELD`) raises the limit
+/// with no event. So in a burst, as before the cap, a worker kept from the
+/// queue looks again before long ([`Look::timed`]), and an entry left queued
+/// has a sleeping one told, which makes it one of those ([`Room::burst`]).
+///
+/// Off, nothing here is asked and every path is as before.
+#[derive(Clone, Copy)]
+struct Reserve {
+    /// [`background_max`] (0: no cap).
+    max: usize,
+    /// [`ACTIVE_WORKERS`] and [`LIVE_WORKERS`] (a test's own in a test).
+    active: &'static AtomicUsize,
+    live: &'static AtomicUsize,
+}
+
+/// What speculative translation may have now, under a cap ([`Reserve::room`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Room {
+    /// How many more workers may begin speculative work.
+    now: usize,
+    /// A streaming burst lowers the limit, and its end raises it again with
+    /// no event.
+    burst: bool,
+}
+
+impl Room {
+    /// Whether a sleeping worker is told of a speculative entry: it may take
+    /// it, or it is to look again when the burst may have ended.
+    fn takes(self) -> bool {
+        self.now != 0 || self.burst
+    }
+}
+
+impl Reserve {
+    fn ours() -> Self {
+        Reserve { max: background_max(), active: &ACTIVE_WORKERS, live: &LIVE_WORKERS }
+    }
+
+    fn on(&self) -> bool {
+        self.max != 0
+    }
+
+    /// The workers at work above which speculative translation neither
+    /// begins nor goes on, where a streaming burst allows `pressure_limit`
+    /// ([`background_limit`]). Without the cap that is the limit, as before.
+    fn limit(&self, pressure_limit: usize) -> usize {
+        if self.max == 0 { pressure_limit } else { pressure_limit.min(self.max).min(self.live.load(Acquire)) }
+    }
+
+    /// [`Room`], of `n` workers asked for.
+    fn room(&self, n: usize, pressure: Pressure) -> Room {
+        let pressure_limit = background_limit(n, pressure);
+        Room { now: self.limit(pressure_limit).saturating_sub(self.active.load(Acquire)), burst: pressure_limit < n }
+    }
+
+    /// [`Self::room`] of the threads of ours, as it is now.
+    fn room_now(&self) -> Room {
+        self.room(threads(), stream_pressure())
+    }
+}
+
+/// What a worker with nothing in hand finds in the queue.
+struct Look {
+    taken: Option<Arc<Recording>>,
+    /// Entries wait that it may not take now.
+    capped: bool,
+    /// What keeps it from them can end with no event (a streaming burst's
+    /// hysteresis runs out): it looks again before long.
+    timed: bool,
+    /// Under a cap: another sleeping worker is to look at the queue too.
+    more: bool,
+}
+
+/// A worker's look at the queue, with the queue's lock held. `n`: the workers
+/// asked for. `submitting`: a submission waits for its recordings.
+fn look(
+    ready: &mut ReadyQueue,
+    reserve: Reserve,
+    n: usize,
+    submitting: bool,
+    by_size: bool,
+    pressure: impl FnOnce() -> Pressure,
+) -> Look {
+    if !reserve.on() {
+        let capped = !ready.queue.is_empty() && !submitting
+            && reserve.active.load(Acquire) >= background_limit(n, pressure());
+        let taken = if capped { None } else { take_ready(&mut ready.queue, submitting, by_size) };
+        return Look { taken, capped, timed: capped, more: false };
+    }
+    if ready.queue.is_empty() {
+        return Look { taken: None, capped: false, timed: false, more: false };
+    }
+    // What is asked for goes first, whatever the cap: a waiting submission's
+    // in the order it had before, then the oldest of the others.
+    let urgent = if submitting { take_required(&mut ready.queue, by_size) } else { None };
+    let asked = urgent.or_else(|| {
+        let oldest = ready.queue.iter().position(|r| r.demanded())?;
+        ready.queue.remove(oldest)
+    });
+    let room = reserve.room(n, pressure());
+    // (This worker is counted once it has taken an entry: one place less.)
+    let left = Room { now: room.now.saturating_sub(1), ..room };
+    let (taken, more) = match asked {
+        Some(r) => (Some(r), ready.takers(|| left) != 0),
+        // Nothing queued is asked for: the oldest, while there is room.
+        None if room.now != 0 => {
+            let oldest = ready.queue.pop_front();
+            (oldest, ready.idle != 0 && !ready.queue.is_empty() && left.takes())
+        }
+        None => (None, false),
+    };
+    let capped = taken.is_none();
+    Look { taken, capped, timed: capped && room.burst, more }
 }
 
 fn boost_cap(logical: usize, n: usize, pressure: Pressure) -> usize {
@@ -1697,10 +1907,14 @@ fn boost_owner(rec: &Recording, blocked: bool) {
 }
 
 fn wake_workers(wake_count: usize) {
+    wake_on(&WORK, wake_count);
+}
+
+fn wake_on(work: &Condvar, wake_count: usize) {
     if wake_count > 1 {
-        WORK.notify_all();
+        work.notify_all();
     } else if wake_count == 1 {
-        WORK.notify_one();
+        work.notify_one();
     }
 }
 
@@ -1928,6 +2142,63 @@ impl Recording {
 
     fn done(&self) -> bool {
         self.done.load(Acquire)
+    }
+
+    /// Whether it is asked for, so that its translation is no longer
+    /// speculative ([`Reserve`]): a waiting submission named it, a thread
+    /// waits for it (a submission, a call made outside the stream, or a
+    /// submission that waits for the one that placed it), or its submission
+    /// has come and placed it. The last covers the first of a chain, which
+    /// the recordings behind it wait for, and a submission taken ahead.
+    #[inline]
+    fn demanded(&self) -> bool {
+        self.required.load(Acquire) || self.waiters.load(Acquire) != 0 || self.planned.load(Acquire)
+    }
+
+    /// A worker at a chunk boundary of this recording, which has more to
+    /// translate and nobody to tell: whether it gave the recording back to
+    /// `queue`, for more workers are at work than background work may have
+    /// (a streaming burst began, or under a cap work that is asked for took
+    /// the places, [`Reserve`]). It stays scheduled, and whoever takes it goes
+    /// on where this worker stopped. Never one that is asked for.
+    ///
+    /// Called with the recording's own lock held, so `queue` is only tried.
+    /// No worker is told: after this as many are at work as may be, and each
+    /// of them looks at the queue when it ends.
+    fn yields_excess(
+        self: &Arc<Self>,
+        active: &mut ActiveWorker,
+        queue: &Mutex<ReadyQueue>,
+        reserve: Reserve,
+        n: usize,
+        submitting: impl FnOnce() -> bool,
+        pressure: impl FnOnce() -> Pressure,
+    ) -> bool {
+        if self.required.load(Acquire) || self.waiters.load(Acquire) != 0 {
+            return false;
+        }
+        // Without a cap all work counts alike while a submission waits, and
+        // a worker changes to its recordings instead ([`handoff`]).
+        let kept = if reserve.on() { self.planned.load(Acquire) } else { submitting() };
+        if kept {
+            return false;
+        }
+        let limit = reserve.limit(background_limit(n, pressure()));
+        if active.count.load(Acquire) <= limit {
+            return false;
+        }
+        let Ok(mut ready) = queue.try_lock() else { return false };
+        // Looked at again with the queue held: whoever comes to ask for it
+        // says so first and looks at the queue after, so either it is seen
+        // here or the recording is found there.
+        if reserve.on() && self.demanded() {
+            return false;
+        }
+        if !active.yield_excess(limit) {
+            return false;
+        }
+        ready.queue.push_back(self.clone());
+        true
     }
 
     fn publish_cut(&self) {
@@ -2186,20 +2457,17 @@ impl Recording {
                         // background work at a chunk boundary. Keep scheduled
                         // set and never surrender a recording with a waiter.
                         if let Some(active) = active.as_deref_mut()
-                            && !wake && inner.has_pending() && !self.required.load(Acquire)
-                            && self.waiters.load(Acquire) == 0 && SUBMITTING.load(Acquire) == 0
+                            && !wake && inner.has_pending()
+                            && self.yields_excess(
+                                active, &READY, Reserve::ours(), threads(),
+                                || SUBMITTING.load(Acquire) != 0, stream_pressure,
+                            )
                         {
-                            let limit = background_limit(threads(), stream_pressure());
-                            if ACTIVE_WORKERS.load(Acquire) > limit
-                                && let Ok(mut ready) = READY.try_lock()
-                                && active.yield_excess(limit)
-                            {
-                                if let Some(t) = inner.trace_mut() {
-                                    t.queued = Some(std::time::Instant::now());
-                                }
-                                ready.queue.push_back(self.clone());
-                                return None;
+                            // (Whoever takes it waits for this lock first.)
+                            if let Some(t) = inner.trace_mut() {
+                                t.queued = Some(std::time::Instant::now());
                             }
+                            return None;
                         }
                         if worker
                             && SUBMITTING.load(Acquire) != 0
@@ -2435,6 +2703,12 @@ fn start() {
     let prio_mode = priority_mode();
     let fast_cores = fast_cores_enabled();
     let by_size = largest_first();
+    let reserve = Reserve::ours();
+    if !reserve.on() && background_max_from(std::env::var("LARP_THIN_BACKGROUND_MAX").ok().as_deref(), true) != 0 {
+        tracing::warn!(
+            "LARP_THIN_BACKGROUND_MAX needs the early priority (LARP_THIN_EARLY_PRIORITY): no cap for this run"
+        );
+    }
     for i in 0..n {
         LIVE_WORKERS.fetch_add(1, AcqRel);
         let lifetime = WorkerLifetime;
@@ -2459,17 +2733,17 @@ fn start() {
             loop {
                 // Raised, but not among BOOSTED_WORKERS while there is no work.
                 let mut asleep_raised = false;
-                let (mut recording, mut active) = {
+                let (mut recording, mut active, more) = {
                     let mut ready = held(&READY);
                     let mut tried_restore = false;
                     loop {
                         let submitting = SUBMITTING.load(Acquire) != 0;
-                        let capped = !ready.queue.is_empty() && !submitting
-                            && ACTIVE_WORKERS.load(Acquire) >= background_limit(n, stream_pressure());
-                        if !capped && let Some(r) = take_ready(&mut ready.queue, submitting, by_size) {
+                        let Look { taken, capped, timed, more } =
+                            look(&mut ready, reserve, n, submitting, by_size, stream_pressure);
+                        if let Some(r) = taken {
                             // Admissions are serialized by READY. Count calm work too so a
                             // pressure transition sees already-running background slices.
-                            break (r, ActiveWorker::admit(slot));
+                            break (r, ActiveWorker::admit(slot), more);
                         }
                         // Only a worker about to park must restore unconditionally.
                         // Recheck READY after the OS call, even if it failed.
@@ -2500,16 +2774,21 @@ fn start() {
                         }
                         PARKS.fetch_add(1, Relaxed);
                         ready.idle += 1;
-                        ready = if capped {
+                        ready = if timed {
                             // Hysteresis can expire without another producer event.
                             WORK.wait_timeout(ready, std::time::Duration::from_millis(20))
                                 .unwrap_or_else(|e| e.into_inner()).0
                         } else {
+                            // (Also kept from the queue by the cap alone: each
+                            // change that ends that tells a worker, [`Reserve`].)
                             WORK.wait(ready).unwrap_or_else(|e| e.into_inner())
                         };
                         ready.idle -= 1;
                     }
                 };
+                if more {
+                    WORK.notify_one();
+                }
                 if asleep_raised {
                     WORKER_SLOTS[slot].woken(&BOOSTED_WORKERS);
                 }
@@ -2545,6 +2824,7 @@ fn start() {
         priority = prio_mode.label(),
         priority_hold = priority_hold(),
         spin_us = spin_us(),
+        background_max = reserve.max,
         disable_throttling = prio_mode.disable_throttling(),
         cores = if fast_cores { "fast" } else { "all" },
         "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)"
@@ -2635,6 +2915,25 @@ fn promote_pending(
     by_size: bool,
     workers_first: bool,
 ) -> (Option<Arc<Recording>>, usize) {
+    let reserve = Reserve::ours();
+    promote_pending_under(pending, queue, by_size, workers_first, reserve, || reserve.room_now())
+}
+
+/// [`promote_pending`]. Under a cap on speculative translation the sleeping
+/// workers to wake are counted from the whole queue ([`ReadyQueue::takers`]):
+/// those promoted are asked for, and a worker the cap kept from them sleeps
+/// until it is told.
+fn promote_pending_under(
+    pending: &mut [Arc<Recording>],
+    queue: &Mutex<ReadyQueue>,
+    by_size: bool,
+    workers_first: bool,
+    reserve: Reserve,
+    room: impl FnOnce() -> Room,
+) -> (Option<Arc<Recording>>, usize) {
+    let wake = |ready: &ReadyQueue, promoted: usize| {
+        if reserve.on() { ready.takers(room) } else { promoted.min(ready.idle) }
+    };
     if pending.len() > 1 && (by_size || pending.iter().any(|r| r.kind != 0)) {
         pending.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
     }
@@ -2664,7 +2963,7 @@ fn promote_pending(
             ready.queue.push_front(rec);
             remaining += 1;
         }
-        return (first, remaining.min(ready.idle));
+        return (first, wake(&ready, remaining));
     }
     let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
     let mut ready = held(queue);
@@ -2685,7 +2984,7 @@ fn promote_pending(
     for r in ordered.rev() {
         ready.queue.push_front(r);
     }
-    let wake = remaining.min(ready.idle);
+    let wake = wake(&ready, remaining);
     (first, wake)
 }
 
@@ -2970,25 +3269,34 @@ impl Placed {
 
 /// Queues recordings no thread has, each with those chained behind it.
 fn enqueue(recordings: Vec<Arc<Recording>>, queue: &Mutex<ReadyQueue>) {
+    let reserve = Reserve::ours();
+    wake_workers(enqueue_under(recordings, queue, reserve, || reserve.room_now()));
+}
+
+/// [`enqueue`]: the sleeping workers to wake. Under a cap on speculative
+/// translation, as many as may take an entry now ([`ReadyQueue::takers`]).
+fn enqueue_under(
+    recordings: Vec<Arc<Recording>>,
+    queue: &Mutex<ReadyQueue>,
+    reserve: Reserve,
+    room: impl FnOnce() -> Room,
+) -> usize {
     if recordings.is_empty() {
-        return;
+        return 0;
     }
-    let wake = {
-        let mut ready = held(queue);
-        let count = recordings.len();
-        for recording in recordings {
-            if recording.required.load(Acquire) {
-                ready.queue.push_front(recording);
-            } else {
-                ready.queue.push_back(recording);
-            }
+    let mut ready = held(queue);
+    let count = recordings.len();
+    for recording in recordings {
+        if recording.required.load(Acquire) {
+            ready.queue.push_front(recording);
+        } else {
+            ready.queue.push_back(recording);
         }
-        if ready.spinning != 0 {
-            GIVEN.fetch_add(1, Release);
-        }
-        count.min(ready.idle)
-    };
-    wake_workers(wake);
+    }
+    if ready.spinning != 0 {
+        GIVEN.fetch_add(1, Release);
+    }
+    if reserve.on() { ready.takers(room) } else { count.min(ready.idle) }
 }
 
 /// The recordings of one submission in its order, closed and owned: what is
@@ -3056,6 +3364,14 @@ impl Batch {
                     priority.get_or_insert_with(Submission::begin);
                     r.required.store(true, Release);
                 }
+            }
+            // Under a cap on speculative translation those of them that are
+            // queued stood behind it, with workers asleep: told here, where
+            // they became this submission's, and not only once every list is
+            // closed ([`Reserve`]). No list's lock is held.
+            let reserve = Reserve::ours();
+            if reserve.on() && priority.is_some() {
+                wake_takers(&READY, &WORK, || reserve.room_now());
             }
         }
         for &l in lists {
@@ -5876,6 +6192,1147 @@ mod scheduler_tests {
         assert!(front.words.is_empty());
         assert_eq!(front.words.capacity(), 0);
         assert!(recording.remaining_work() > 0);
+    }
+}
+
+/// The cap on speculative translation (`LARP_THIN_BACKGROUND_MAX`, [`Reserve`]).
+#[cfg(test)]
+mod reserve_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    /// No sleep of a pool here ends by itself: an entry left behind with
+    /// workers asleep shows as this running out.
+    const LONG: Duration = Duration::from_secs(30);
+    /// Long enough for what must not happen to have happened.
+    const SHORT: Duration = Duration::from_millis(120);
+
+    fn leaked(n: usize) -> &'static AtomicUsize {
+        Box::leak(Box::new(AtomicUsize::new(n)))
+    }
+
+    fn reserve(max: usize, active: usize, live: usize) -> Reserve {
+        Reserve { max, active: leaked(active), live: leaked(live) }
+    }
+
+    /// Room for `now` more, in no burst.
+    fn room(now: usize) -> Room {
+        Room { now, burst: false }
+    }
+
+    /// A recording of `chunks` chunks as the queue holds it; each chunk is
+    /// its number. (Too large for the streams kept to use again, which other
+    /// tests take theirs from.)
+    fn job(chunks: u64) -> Arc<Recording> {
+        let recording = Arc::new(Recording::new(0));
+        let mut inner = held(&recording.inner);
+        inner.chunks.extend((0..chunks).map(|i| {
+            let mut words = Vec::with_capacity(16 * CHUNK + 1);
+            words.push(i);
+            words
+        }));
+        inner.scheduled = true;
+        drop(inner);
+        recording
+    }
+
+    fn id(recording: &Arc<Recording>) -> usize {
+        Arc::as_ptr(recording) as usize
+    }
+
+    fn ids(queue: &VecDeque<Arc<Recording>>) -> Vec<usize> {
+        queue.iter().map(id).collect()
+    }
+
+    #[test]
+    fn the_cap_is_off_unless_a_count_is_asked_for_and_needs_the_early_priority() {
+        let never = [
+            None, Some(""), Some("0"), Some(" 0 "), Some("off"), Some("on"), Some("true"), Some("-1"), Some("4.5"),
+            Some("four"), Some("4 6"), Some("99999999999999999999999999"),
+        ];
+        for asked in never {
+            assert_eq!(background_max_from(asked, true), 0, "{asked:?}");
+            assert_eq!(background_max_from(asked, false), 0, "{asked:?}");
+        }
+        for (asked, max) in [("1", 1), ("4", 4), (" 6 ", 6), ("64", 64)] {
+            assert_eq!(background_max_from(Some(asked), true), max);
+            assert_eq!(background_max_from(Some(asked), false), 0, "no recording is marked for its submission");
+        }
+        let asked = std::env::var("LARP_THIN_BACKGROUND_MAX").ok();
+        assert_eq!(background_max(), background_max_from(asked.as_deref(), early_priority()));
+        let ours = Reserve::ours();
+        assert_eq!((ours.max, ours.on()), (background_max(), background_max() != 0));
+        assert!(std::ptr::eq(ours.active, &ACTIVE_WORKERS) && std::ptr::eq(ours.live, &LIVE_WORKERS));
+    }
+
+    #[test]
+    fn speculative_work_has_the_least_of_the_live_pool_the_pressure_limit_and_the_cap() {
+        use Pressure::*;
+        for live in [0, 1, 4, 6] {
+            for max in [1, 4, 6, 8] {
+                for (n, pressure) in [(6, Calm), (6, BoostOnly), (6, Active), (6, Critical), (2, Active), (1, Calm)] {
+                    let pressure_limit = background_limit(n, pressure);
+                    let cap = reserve(max, 0, live);
+                    assert!(cap.on());
+                    assert_eq!(cap.limit(pressure_limit), live.min(pressure_limit).min(max));
+                    for active in 0..=live + 1 {
+                        cap.active.store(active, Release);
+                        let now = live.min(pressure_limit).min(max).saturating_sub(active);
+                        // A burst is one whether or not it is what leaves no room.
+                        let burst = matches!(pressure, Active | Critical) && n > 1;
+                        assert_eq!(cap.room(n, pressure), Room { now, burst });
+                        assert_eq!(cap.room(n, pressure).takes(), now != 0 || burst);
+                    }
+                    // Off: the pressure limit alone, as before, whoever lives.
+                    let off = Reserve { max: 0, ..cap };
+                    assert!(!off.on());
+                    assert_eq!(off.limit(pressure_limit), pressure_limit);
+                }
+            }
+        }
+        // A burst's limit of three of six and a cap of four or of two.
+        assert_eq!(reserve(4, 0, 6).limit(background_limit(6, Active)), 3);
+        assert_eq!(reserve(2, 0, 6).limit(background_limit(6, Active)), 2);
+        assert_eq!(reserve(4, 0, 6).limit(background_limit(6, Calm)), 4);
+    }
+
+    /// Each of the three ways a recording is asked for.
+    fn asked_for() -> [Arc<Recording>; 3] {
+        let asked: [Arc<Recording>; 3] = std::array::from_fn(|_| job(1));
+        asked[0].required.store(true, Release);
+        asked[1].waiters.store(1, Release);
+        asked[2].planned.store(true, Release);
+        asked
+    }
+
+    #[test]
+    fn a_recording_is_asked_for_by_a_submission_a_waiter_or_its_placing() {
+        let recording = job(1);
+        assert!(!recording.demanded());
+        // Let go of, or one that parts a carrier: still nobody's.
+        recording.abandoned.store(true, Release);
+        recording.solo.store(true, Release);
+        assert!(!recording.demanded());
+        assert!(asked_for().iter().all(|r| r.demanded()));
+        recording.waiters.store(2, Release);
+        assert!(recording.demanded());
+        recording.waiters.store(0, Release);
+        assert!(!recording.demanded());
+    }
+
+    #[test]
+    fn without_a_cap_a_worker_takes_and_sleeps_exactly_as_before() {
+        use Pressure::*;
+        let off = reserve(0, 0, 6);
+        let speculative = job(1);
+        let [required, waited, placed] = asked_for();
+        let heavy = job(1);
+        heavy.required.store(true, Release);
+        heavy.handed_words.store(900, Release);
+        let shapes: [Vec<&Arc<Recording>>; 5] = [
+            vec![],
+            vec![&speculative],
+            vec![&speculative, &required, &heavy, &waited],
+            vec![&waited, &placed, &speculative],
+            vec![&placed, &heavy, &required],
+        ];
+        for shape in &shapes {
+            for submitting in [false, true] {
+                for pressure in [Calm, BoostOnly, Active, Critical] {
+                    for active in 0..=6 {
+                        for by_size in [false, true] {
+                            off.active.store(active, Release);
+                            let queue: VecDeque<_> = shape.iter().map(|&r| r.clone()).collect();
+                            // As the worker's loop read before there was a cap.
+                            let mut before = queue.clone();
+                            let capped = !before.is_empty() && !submitting && active >= background_limit(6, pressure);
+                            let taken = if capped { None } else { take_ready(&mut before, submitting, by_size) };
+                            let mut ready = ReadyQueue { queue, idle: 3, spinning: 0 };
+                            let found = look(&mut ready, off, 6, submitting, by_size, || pressure);
+                            assert_eq!(found.taken.as_ref().map(id), taken.as_ref().map(id));
+                            assert_eq!((found.capped, found.timed, found.more), (capped, capped, false));
+                            assert_eq!(ids(&ready.queue), ids(&before));
+                        }
+                    }
+                }
+            }
+        }
+        // The pressure is asked for no more often than before.
+        let mut ready = ReadyQueue::new();
+        assert!(look(&mut ready, off, 6, false, true, || unreachable!()).taken.is_none());
+        ready.queue.push_back(speculative.clone());
+        assert!(look(&mut ready, off, 6, true, true, || unreachable!()).taken.is_some());
+    }
+
+    #[test]
+    fn under_a_cap_what_is_asked_for_is_taken_and_the_rest_waits_for_room() {
+        use Pressure::*;
+        // Six workers, four of them at work, a cap of four: no room.
+        let cap = reserve(4, 4, 6);
+        let [a, b] = [job(1), job(1)];
+        let mut ready = ReadyQueue { queue: [a.clone(), b.clone()].into(), idle: 2, spinning: 0 };
+        for submitting in [false, true] {
+            let found = look(&mut ready, cap, 6, submitting, true, || Calm);
+            assert!(found.taken.is_none() && found.capped && !found.more);
+            assert!(!found.timed, "the cap alone ends with an event: no time limit");
+            let found = look(&mut ready, cap, 6, submitting, true, || Active);
+            assert!(found.taken.is_none() && found.capped && found.timed, "a burst's end comes with none");
+        }
+        assert_eq!(ids(&ready.queue), [id(&a), id(&b)]);
+        // An empty queue keeps nobody from anything, and the pressure is not asked.
+        let found = look(&mut ReadyQueue::new(), cap, 6, false, true, || unreachable!());
+        assert!(found.taken.is_none() && !found.capped && !found.timed && !found.more);
+
+        // Each way of being asked for, with no submission waiting, behind the
+        // speculative ones: taken past the cap.
+        for asked in asked_for() {
+            ready.queue.push_back(asked.clone());
+            let found = look(&mut ready, cap, 6, false, true, || Calm);
+            assert!(Arc::ptr_eq(&found.taken.unwrap(), &asked));
+            assert!(!found.capped && !found.timed && !found.more);
+            assert_eq!(ids(&ready.queue), [id(&a), id(&b)]);
+        }
+
+        // A waiting submission's first, the largest of them first; then the
+        // oldest of the others asked for; the speculative ones stay.
+        let [required, waited, placed] = asked_for();
+        let heavy = job(1);
+        heavy.required.store(true, Release);
+        heavy.handed_words.store(900, Release);
+        let order = |submitting: bool| {
+            let mut ready = ReadyQueue {
+                queue: [&a, &waited, &required, &b, &heavy, &placed].map(Arc::clone).into(),
+                idle: 0,
+                spinning: 0,
+            };
+            let taken: Vec<_> = std::iter::from_fn(|| look(&mut ready, cap, 6, submitting, true, || Calm).taken)
+                .map(|r| id(&r))
+                .collect();
+            assert_eq!(ids(&ready.queue), [id(&a), id(&b)]);
+            taken
+        };
+        assert_eq!(order(true), [&heavy, &required, &waited, &placed].map(id));
+        assert_eq!(order(false), [&waited, &required, &heavy, &placed].map(id));
+
+        // Room for one: the oldest speculative one, and no other worker told.
+        cap.active.store(3, Release);
+        let mut ready = ReadyQueue { queue: [a.clone(), b.clone()].into(), idle: 2, spinning: 0 };
+        let found = look(&mut ready, cap, 6, false, true, || Calm);
+        assert!(Arc::ptr_eq(&found.taken.unwrap(), &a) && !found.capped && !found.more);
+        // (The caller counts itself from here on.)
+        cap.active.store(4, Release);
+        assert!(look(&mut ready, cap, 6, true, true, || Calm).taken.is_none());
+        // A burst takes the room away, and gives it back.
+        cap.active.store(3, Release);
+        let found = look(&mut ready, cap, 6, false, true, || Active);
+        assert!(found.taken.is_none() && found.capped && found.timed);
+        assert!(look(&mut ready, cap, 6, false, true, || Calm).taken.is_some());
+        // In a burst a sleeping worker is told of what is left, room or not:
+        // it then sleeps with a time limit and sees the burst's end.
+        cap.active.store(2, Release);
+        let mut ready = ReadyQueue { queue: [a.clone(), b.clone()].into(), idle: 2, spinning: 0 };
+        let found = look(&mut ready, cap, 6, false, true, || Active);
+        assert!(found.taken.is_some() && found.more);
+        ready.idle = 0;
+        assert!(!look(&mut ready, cap, 6, false, true, || Active).more, "nobody sleeps");
+
+        // Room for more than this worker takes: a sleeping one is told.
+        cap.active.store(1, Release);
+        let mut ready = ReadyQueue { queue: [a.clone(), b.clone()].into(), idle: 2, spinning: 0 };
+        assert!(look(&mut ready, cap, 6, false, true, || Calm).more);
+        cap.active.store(2, Release);
+        assert!(!look(&mut ready, cap, 6, false, true, || Calm).more, "the last entry");
+        let mut ready = ReadyQueue { queue: [a.clone(), b.clone()].into(), idle: 0, spinning: 0 };
+        assert!(!look(&mut ready, cap, 6, false, true, || Calm).more, "nobody sleeps");
+        // More asked for than this worker takes: one is told whatever the room.
+        cap.active.store(6, Release);
+        let [required, waited, _] = asked_for();
+        let mut ready = ReadyQueue { queue: [a.clone(), required, waited].into(), idle: 1, spinning: 0 };
+        assert!(look(&mut ready, cap, 6, false, true, || Calm).more);
+        assert!(!look(&mut ready, cap, 6, false, true, || Calm).more, "only speculative work is left");
+        assert_eq!(ids(&ready.queue), [id(&a)]);
+    }
+
+    #[test]
+    fn a_sleeping_worker_is_woken_only_for_an_entry_one_may_take() {
+        let mut ready = ReadyQueue::new();
+        assert_eq!(ready.takers(|| unreachable!()), 0, "nothing queued");
+        let speculative: [Arc<Recording>; 3] = std::array::from_fn(|_| job(1));
+        ready.queue.extend(speculative.iter().cloned());
+        assert_eq!(ready.takers(|| unreachable!()), 0, "nobody sleeps");
+        ready.idle = 2;
+        assert_eq!(ready.takers(|| room(0)), 0);
+        assert_eq!(ready.takers(|| room(1)), 1);
+        assert_eq!(ready.takers(|| room(5)), 2, "no more than sleep");
+        // In a burst one more, for what is left: it is to see the burst's end.
+        assert_eq!(ready.takers(|| Room { now: 0, burst: true }), 1);
+        ready.idle = 6;
+        assert_eq!(ready.takers(|| Room { now: 1, burst: true }), 2);
+        assert_eq!(ready.takers(|| Room { now: 3, burst: true }), 3, "nothing is left");
+        ready.idle = 2;
+        let [required, waited, placed] = asked_for();
+        ready.queue.push_back(required);
+        assert_eq!(ready.takers(|| room(0)), 1);
+        ready.queue.push_front(waited);
+        assert_eq!(ready.takers(|| room(0)), 2);
+        ready.idle = 6;
+        ready.queue.push_back(placed);
+        assert_eq!(ready.takers(|| room(0)), 3);
+        assert_eq!(ready.takers(|| room(2)), 5);
+        assert_eq!(ready.takers(|| room(9)), 6);
+        assert_eq!(ready.takers(|| Room { now: 0, burst: true }), 4);
+        ready.queue.retain(|r| r.demanded());
+        assert_eq!(ready.takers(|| unreachable!()), 3, "the room is not asked for what is asked for");
+
+        // One entry queued ([`give`]): told for one asked for, or while there is room.
+        let cap = reserve(4, 4, 6);
+        let queue = Mutex::new(ReadyQueue { queue: VecDeque::new(), idle: 2, spinning: 0 });
+        use Pressure::*;
+        assert!(!give(&speculative[0], &queue, cap, || cap.room(6, Calm)), "no room");
+        cap.active.store(3, Release);
+        assert!(give(&speculative[1], &queue, cap, || cap.room(6, Calm)));
+        assert_eq!(cap.room(6, Active), Room { now: 0, burst: true });
+        assert!(give(&speculative[2], &queue, cap, || cap.room(6, Active)), "to see the burst's end");
+        cap.active.store(6, Release);
+        let [required, waited, placed] = asked_for();
+        for asked in [&waited, &placed, &required] {
+            assert!(give(asked, &queue, cap, || unreachable!()));
+        }
+        // (A waiting submission's goes first, as before.)
+        assert_eq!(ids(&held(&queue).queue), [&required, &speculative[0], &speculative[1], &speculative[2], &waited, &placed].map(id));
+        held(&queue).idle = 0;
+        assert!(!give(&job(1), &queue, cap, || unreachable!()), "nobody sleeps");
+        // A spinning worker is told as before, also of an entry the cap keeps.
+        let mut ready = held(&queue);
+        (ready.idle, ready.spinning) = (1, 1);
+        let before = GIVEN.load(Acquire);
+        assert!(ready.given_reserved(false, || room(0)) || GIVEN.load(Acquire) != before);
+        assert!(!ready.given_reserved(false, || room(0)));
+        assert!(ready.given_reserved(false, || room(1)));
+        assert!(ready.given_reserved(false, || Room { now: 0, burst: true }));
+        assert!(ready.given_reserved(true, || unreachable!()));
+        drop(ready);
+        // Off: as before, whatever the entry.
+        let off = Reserve { max: 0, ..cap };
+        assert!(give(&job(1), &queue, off, || unreachable!()));
+
+        // Several queued by a submission ([`enqueue`]), and its own put first
+        // ([`promote_pending`]): counted from the whole queue under a cap.
+        let queue = Mutex::new(ReadyQueue { queue: VecDeque::new(), idle: 3, spinning: 0 });
+        assert_eq!(enqueue_under(Vec::new(), &queue, cap, || unreachable!()), 0);
+        assert_eq!(enqueue_under(vec![job(1), job(1)], &queue, cap, || cap.room(6, Calm)), 0, "no room");
+        assert_eq!(enqueue_under(vec![job(1), job(1)], &queue, off, || unreachable!()), 2, "as before");
+        let [required, waited, placed] = asked_for();
+        assert_eq!(enqueue_under(vec![placed], &queue, cap, || cap.room(6, Calm)), 1);
+        assert_eq!(enqueue_under(vec![waited, job(1)], &queue, cap, || cap.room(6, Calm)), 2, "counted anew: both asked for");
+        cap.active.store(3, Release);
+        assert_eq!(enqueue_under(vec![required.clone()], &queue, cap, || cap.room(6, Calm)), 3, "and no more than sleep");
+        cap.active.store(6, Release);
+        let own = [job(1), job(1)];
+        held(&queue).queue.extend(own.iter().cloned());
+        for by_size in [false, true] {
+            // Not marked (no early priority, which the cap needs): the cap keeps them.
+            let mut pending = own.clone();
+            held(&queue).queue.retain(|r| !r.demanded());
+            let (first, wake) = promote_pending_under(&mut pending, &queue, by_size, true, cap, || cap.room(6, Calm));
+            assert!(first.is_none());
+            assert_eq!(wake, 0);
+            assert_eq!(ids(&held(&queue).queue)[..2], own.each_ref().map(id));
+            let (_, wake) = promote_pending_under(&mut pending, &queue, by_size, true, off, || unreachable!());
+            assert_eq!(wake, 2, "as before");
+        }
+        own.iter().for_each(|r| r.required.store(true, Release));
+        let mut pending = own.clone();
+        let (first, wake) = promote_pending_under(&mut pending, &queue, true, true, cap, || cap.room(6, Calm));
+        assert!(first.is_none());
+        assert_eq!(wake, 2, "a submission's own, past the cap");
+        let (first, wake) = promote_pending_under(&mut pending, &queue, true, false, cap, || cap.room(6, Calm));
+        assert!(first.is_some());
+        assert_eq!(wake, 1, "one is the submitting thread's");
+    }
+
+    #[test]
+    fn a_worker_over_the_cap_gives_back_only_what_nothing_asks_for() {
+        use Pressure::*;
+        let never = || -> bool { unreachable!("with a cap, a waiting submission changes nothing") };
+        let queue = Mutex::new(ReadyQueue::new());
+        // Four workers, a cap of two; this worker and one more at speculative work.
+        let cap = reserve(2, 1, 4);
+        let recording = job(3);
+        let mut worker = ActiveWorker::admit_to(0, cap.active);
+        assert!(!recording.yields_excess(&mut worker, &queue, cap, 4, never, || Calm), "within the cap");
+        // Two more took what a submission asked for.
+        cap.active.store(4, Release);
+        for asked in asked_for() {
+            assert!(!asked.yields_excess(&mut worker, &queue, cap, 4, never, || Calm));
+        }
+        {
+            let _taken = held(&queue);
+            assert!(!recording.yields_excess(&mut worker, &queue, cap, 4, never, || Calm), "the queue is only tried");
+        }
+        assert_eq!(cap.active.load(Acquire), 4);
+        assert!(held(&queue).queue.is_empty());
+        assert!(recording.yields_excess(&mut worker, &queue, cap, 4, never, || Calm));
+        assert_eq!(cap.active.load(Acquire), 3);
+        assert!(!worker.counted);
+        assert_eq!(ids(&held(&queue).queue), [id(&recording)]);
+        assert!(held(&recording.inner).scheduled, "whoever takes it goes on with it");
+        // Not given back twice, nor its place twice.
+        let other = job(2);
+        assert!(!other.yields_excess(&mut worker, &queue, cap, 4, never, || Calm));
+        drop(worker);
+        assert_eq!(cap.active.load(Acquire), 3);
+        // The other speculative worker too, and then no more: two are left.
+        let mut worker = ActiveWorker { slot: 1, counted: true, count: cap.active };
+        assert!(other.yields_excess(&mut worker, &queue, cap, 4, never, || Calm));
+        let mut worker = ActiveWorker { slot: 2, counted: true, count: cap.active };
+        assert!(!job(2).yields_excess(&mut worker, &queue, cap, 4, never, || Calm));
+        assert_eq!(cap.active.load(Acquire), 2);
+        worker.counted = false;
+        assert_eq!(ids(&held(&queue).queue), [id(&recording), id(&other)]);
+        // A burst lowers what the cap allows: three of six.
+        let cap = reserve(4, 4, 6);
+        let mut worker = ActiveWorker { slot: 0, counted: true, count: cap.active };
+        assert!(!job(2).yields_excess(&mut worker, &queue, cap, 6, never, || Calm));
+        assert!(job(2).yields_excess(&mut worker, &queue, cap, 6, never, || Active));
+        assert_eq!(cap.active.load(Acquire), 3);
+
+        // Without a cap, as before: never while a submission waits, only in
+        // a burst, and whether its submission placed it is not looked at.
+        let queue = Mutex::new(ReadyQueue::new());
+        let off = reserve(0, 5, 6);
+        let mut worker = ActiveWorker { slot: 0, counted: true, count: off.active };
+        let [required, waited, placed] = asked_for();
+        held(&placed.inner).chunks.push(Vec::with_capacity(16 * CHUNK + 1));
+        assert!(!placed.yields_excess(&mut worker, &queue, off, 6, || true, || unreachable!()));
+        assert!(!placed.yields_excess(&mut worker, &queue, off, 6, || false, || Calm));
+        assert!(!required.yields_excess(&mut worker, &queue, off, 6, || unreachable!(), || unreachable!()));
+        assert!(!waited.yields_excess(&mut worker, &queue, off, 6, || unreachable!(), || unreachable!()));
+        assert!(placed.yields_excess(&mut worker, &queue, off, 6, || false, || Active));
+        assert_eq!(off.active.load(Acquire), 4);
+        assert_eq!(ids(&held(&queue).queue), [id(&placed)]);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Event {
+        /// A worker began this chunk of a recording.
+        Chunk(usize, u64),
+        Done(usize),
+    }
+
+    /// Where a chunk's translation stands still until the test lets it go on.
+    struct Gate {
+        /// The chunks still let through (none: all).
+        passes: Mutex<Option<usize>>,
+        moved: Condvar,
+    }
+
+    impl Gate {
+        fn new(shut: bool) -> Self {
+            Gate { passes: Mutex::new(shut.then_some(0)), moved: Condvar::new() }
+        }
+
+        fn pass(&self) {
+            let mut passes = held(&self.passes);
+            loop {
+                match *passes {
+                    None => return,
+                    Some(0) => passes = self.moved.wait(passes).unwrap_or_else(|e| e.into_inner()),
+                    Some(left) => {
+                        *passes = Some(left - 1);
+                        return;
+                    }
+                }
+            }
+        }
+
+        fn let_through(&self, chunks: usize) {
+            let mut passes = held(&self.passes);
+            *passes = Some(passes.unwrap_or(0) + chunks);
+            drop(passes);
+            self.moved.notify_all();
+        }
+
+        fn open(&self) {
+            *held(&self.passes) = None;
+            self.moved.notify_all();
+        }
+
+        fn shut(&self) {
+            *held(&self.passes) = Some(0);
+        }
+    }
+
+    /// Translating threads as [`start`] makes them, with a queue and counts
+    /// of their own. They look at the queue with [`look`], are given entries
+    /// with [`give`] and give them back with [`Recording::yields_excess`], as
+    /// the threads of ours do; a chunk's translation is a stop at a gate.
+    struct Pool {
+        queue: Mutex<ReadyQueue>,
+        work: Condvar,
+        reserve: Reserve,
+        /// The workers asked for.
+        n: usize,
+        submitting: AtomicUsize,
+        /// A streaming burst.
+        shed: AtomicBool,
+        stop: AtomicBool,
+        /// For chunks of speculative recordings, and of those asked for.
+        gates: [Gate; 2],
+        /// Workers inside a chunk of a speculative recording, and the most there were.
+        speculative: AtomicUsize,
+        most: AtomicUsize,
+        yields: AtomicUsize,
+        /// Sleeps with a time limit.
+        timed: AtomicUsize,
+        events: mpsc::Sender<Event>,
+    }
+
+    /// Ends the pool's workers when the test is through with them, or fails.
+    struct Ending<'a>(&'a Pool);
+
+    impl Drop for Ending<'_> {
+        fn drop(&mut self) {
+            let pool = self.0;
+            pool.stop.store(true, Release);
+            pool.gates.iter().for_each(Gate::open);
+            drop(held(&pool.queue));
+            pool.work.notify_all();
+        }
+    }
+
+    impl Pool {
+        fn new(n: usize, max: usize, shut: bool) -> (Self, mpsc::Receiver<Event>) {
+            let (events, seen) = mpsc::channel();
+            let pool = Pool {
+                queue: Mutex::new(ReadyQueue::new()),
+                work: Condvar::new(),
+                reserve: reserve(max, 0, 0),
+                n,
+                submitting: AtomicUsize::new(0),
+                shed: AtomicBool::new(false),
+                stop: AtomicBool::new(false),
+                gates: [Gate::new(shut), Gate::new(shut)],
+                speculative: AtomicUsize::new(0),
+                most: AtomicUsize::new(0),
+                yields: AtomicUsize::new(0),
+                timed: AtomicUsize::new(0),
+                events,
+            };
+            (pool, seen)
+        }
+
+        fn pressure(&self) -> Pressure {
+            if self.shed.load(Acquire) { Pressure::Active } else { Pressure::Calm }
+        }
+
+        fn room(&self) -> Room {
+            self.reserve.room(self.n, self.pressure())
+        }
+
+        /// Waits for what the workers count, without taking the queue's lock
+        /// (a worker at a chunk boundary only tries it).
+        fn counts(&self, what: &str, count: &AtomicUsize, expected: usize) {
+            let until = Instant::now() + LONG;
+            while count.load(Acquire) != expected {
+                assert!(Instant::now() < until, "never came: {what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        fn counts_at_least(&self, what: &str, count: &AtomicUsize, least: usize) {
+            let until = Instant::now() + LONG;
+            while count.load(Acquire) < least {
+                assert!(Instant::now() < until, "never came: {what}");
+                std::thread::yield_now();
+            }
+        }
+
+        fn active(&self) -> usize {
+            self.reserve.active.load(Acquire)
+        }
+
+        /// A translating thread ([`start`]).
+        fn worker(&self, slot: usize) {
+            self.reserve.live.fetch_add(1, AcqRel);
+            loop {
+                let (recording, mut active) = {
+                    let mut ready = held(&self.queue);
+                    loop {
+                        let submitting = self.submitting.load(Acquire) != 0;
+                        let found = look(&mut ready, self.reserve, self.n, submitting, true, || self.pressure());
+                        if let Some(recording) = found.taken {
+                            let active = ActiveWorker::admit_to(slot, self.reserve.active);
+                            if found.more {
+                                self.work.notify_one();
+                            }
+                            break (recording, active);
+                        }
+                        if self.stop.load(Acquire) {
+                            self.reserve.live.fetch_sub(1, Release);
+                            return;
+                        }
+                        ready.idle += 1;
+                        ready = if found.timed {
+                            self.timed.fetch_add(1, AcqRel);
+                            self.work.wait_timeout(ready, Duration::from_millis(20)).unwrap_or_else(|e| e.into_inner()).0
+                        } else {
+                            self.work.wait(ready).unwrap_or_else(|e| e.into_inner())
+                        };
+                        ready.idle -= 1;
+                    }
+                };
+                self.run(&recording, &mut active);
+            }
+        }
+
+        /// [`Recording::run_inner`]'s way through the chunks.
+        fn run(&self, recording: &Arc<Recording>, active: &mut ActiveWorker) {
+            let id = id(recording);
+            let mut prev: Option<Vec<u64>> = None;
+            loop {
+                let chunk = {
+                    let mut inner = held(&recording.inner);
+                    if let Some(done) = prev.take() {
+                        inner.finish_chunk(done);
+                        inner.advance(&recording.translated);
+                        if !inner.has_pending() {
+                            inner.scheduled = false;
+                            recording.done.store(true, Release);
+                            drop(inner);
+                            recording.moved.notify_all();
+                            let _ = self.events.send(Event::Done(id));
+                            return;
+                        }
+                        let submitting = || self.submitting.load(Acquire) != 0;
+                        if recording.yields_excess(active, &self.queue, self.reserve, self.n, submitting, || self.pressure()) {
+                            self.yields.fetch_add(1, AcqRel);
+                            return;
+                        }
+                    }
+                    inner.next_chunk().expect("a queued recording has a chunk to translate")
+                };
+                let speculative = !recording.demanded();
+                if speculative {
+                    let now = self.speculative.fetch_add(1, AcqRel) + 1;
+                    self.most.fetch_max(now, AcqRel);
+                }
+                let _ = self.events.send(Event::Chunk(id, chunk[0]));
+                self.gates[usize::from(!speculative)].pass();
+                if speculative {
+                    self.speculative.fetch_sub(1, AcqRel);
+                }
+                prev = Some(chunk);
+            }
+        }
+
+        /// [`Front::hand_over`]'s queueing.
+        fn give(&self, recording: &Arc<Recording>) {
+            if give(recording, &self.queue, self.reserve, || self.room()) {
+                self.work.notify_one();
+            }
+        }
+
+        /// What a submission does once it has marked its recordings ([`Batch::close`]).
+        fn wake_takers(&self) {
+            wake_takers(&self.queue, &self.work, || self.room());
+        }
+
+        /// Takes `recording` out of the queue, as its submission
+        /// ([`Batch::place`]) or a caller that translates it itself
+        /// ([`Recording::claim`]) does.
+        fn take_back(&self, recording: &Arc<Recording>) -> Arc<Recording> {
+            let mut ready = held(&self.queue);
+            let at = ready.queue.iter().position(|r| Arc::ptr_eq(r, recording)).expect("still queued");
+            ready.queue.remove(at).unwrap()
+        }
+
+        fn settle(&self, what: &str, settled: impl Fn(&ReadyQueue) -> bool) {
+            let until = Instant::now() + LONG;
+            while !settled(&held(&self.queue)) {
+                assert!(Instant::now() < until, "never came: {what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        /// All is translated: every worker sleeps, with no place taken.
+        fn rests(&self, workers: usize) {
+            self.settle("every worker asleep at an empty queue", |ready| ready.queue.is_empty() && ready.idle == workers);
+            assert_eq!(self.active(), 0);
+            assert_eq!(self.speculative.load(Acquire), 0);
+        }
+    }
+
+    fn next(seen: &mpsc::Receiver<Event>) -> Event {
+        seen.recv_timeout(LONG).expect("work was left behind with workers asleep")
+    }
+
+    /// Nothing happens: no worker began or ended anything.
+    fn nothing(seen: &mpsc::Receiver<Event>) {
+        assert_eq!(seen.recv_timeout(SHORT).ok(), None);
+    }
+
+    /// Each of `want` comes, in any order, and nothing else meanwhile.
+    fn expect(seen: &mpsc::Receiver<Event>, want: impl IntoIterator<Item = Event>) {
+        let mut want: Vec<Event> = want.into_iter().collect();
+        while !want.is_empty() {
+            let event = next(seen);
+            let Some(at) = want.iter().position(|w| *w == event) else {
+                panic!("{event:?} came while waiting for {want:?}")
+            };
+            want.swap_remove(at);
+        }
+    }
+
+    /// What is left of `recordings` of `chunks` chunks, `begun` of them
+    /// stopped inside their first chunk and the others still queued.
+    fn rest(recordings: &[Arc<Recording>], begun: usize, chunks: u64) -> Vec<Event> {
+        let mut events = Vec::new();
+        for (i, recording) in recordings.iter().enumerate() {
+            let from = u64::from(i < begun);
+            events.extend((from..chunks).map(|chunk| Event::Chunk(id(recording), chunk)));
+            events.push(Event::Done(id(recording)));
+        }
+        events
+    }
+
+    #[test]
+    fn pools_of_one_four_and_six_keep_to_the_cap_and_leave_nothing_behind() {
+        for workers in [1, 4, 6] {
+            for max in [1, 4, 6, 8] {
+                let limit = workers.min(max);
+                let (pool, seen) = Pool::new(6, max, true);
+                let pool = &pool;
+                std::thread::scope(|scope| {
+                    let _ending = Ending(pool);
+                    for slot in 0..workers {
+                        scope.spawn(move || pool.worker(slot));
+                    }
+                    // From an empty queue with every worker asleep to a full
+                    // one and back, three times.
+                    for burst in 0..3 {
+                        pool.rests(workers);
+                        let recordings: Vec<_> = (0..limit + 3).map(|_| job(2)).collect();
+                        recordings.iter().for_each(|r| pool.give(r));
+                        // The oldest begin, as many as the cap allows.
+                        expect(&seen, recordings[..limit].iter().map(|r| Event::Chunk(id(r), 0)));
+                        pool.settle("the rest waits", |ready| ready.queue.len() == 3 && ready.idle == workers - limit);
+                        assert_eq!(pool.active(), limit);
+                        if burst == 0 {
+                            nothing(&seen);
+                        }
+                        // Each place let go of goes to the next, with no one told.
+                        pool.gates[0].open();
+                        expect(&seen, rest(&recordings, limit, 2));
+                        pool.rests(workers);
+                        pool.gates[0].shut();
+                    }
+                });
+                assert_eq!(pool.most.load(Acquire), limit, "{workers} workers, a cap of {max}");
+                assert_eq!(pool.timed.load(Acquire), 0, "no sleep under the cap has a time limit");
+                assert_eq!(pool.reserve.live.load(Acquire), 0);
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Asked {
+        /// A thread waits for the oldest queued (a call made outside the
+        /// stream), with no submission at all.
+        Waited,
+        /// Its submission placed it: the first of a chain, which the others
+        /// of its list wait for. No submission waits yet.
+        Placed,
+        /// A waiting submission begins and marks one.
+        Required,
+        /// A waiting submission marks two and puts them first.
+        Promoted,
+    }
+
+    #[test]
+    fn workers_asleep_under_the_cap_are_told_at_once_of_what_is_asked_for() {
+        for asked in [Asked::Waited, Asked::Placed, Asked::Required, Asked::Promoted] {
+            let (pool, seen) = Pool::new(6, 4, true);
+            let pool = &pool;
+            std::thread::scope(|scope| {
+                let _ending = Ending(pool);
+                for slot in 0..6 {
+                    scope.spawn(move || pool.worker(slot));
+                }
+                pool.rests(6);
+                let recordings: Vec<_> = (0..8).map(|_| job(2)).collect();
+                recordings.iter().for_each(|r| pool.give(r));
+                expect(&seen, recordings[..4].iter().map(|r| Event::Chunk(id(r), 0)));
+                pool.settle("two workers sleep at a full queue", |ready| ready.queue.len() == 4 && ready.idle == 2);
+                nothing(&seen);
+                let targets: Vec<usize> = match asked {
+                    Asked::Waited => {
+                        recordings[4].waiters.fetch_add(1, AcqRel);
+                        pool.wake_takers();
+                        vec![4]
+                    }
+                    Asked::Placed => {
+                        let taken = pool.take_back(&recordings[5]);
+                        taken.planned.store(true, Release);
+                        let wake = enqueue_under(vec![taken], &pool.queue, pool.reserve, || pool.room());
+                        assert_eq!(wake, 1);
+                        wake_on(&pool.work, wake);
+                        vec![5]
+                    }
+                    Asked::Required => {
+                        pool.submitting.fetch_add(1, AcqRel);
+                        recordings[6].required.store(true, Release);
+                        pool.wake_takers();
+                        vec![6]
+                    }
+                    Asked::Promoted => {
+                        pool.submitting.fetch_add(1, AcqRel);
+                        let mut pending = vec![recordings[5].clone(), recordings[7].clone()];
+                        pending.iter().for_each(|r| r.required.store(true, Release));
+                        let (first, wake) =
+                            promote_pending_under(&mut pending, &pool.queue, true, true, pool.reserve, || pool.room());
+                        assert!(first.is_none());
+                        assert_eq!(wake, 2);
+                        wake_on(&pool.work, wake);
+                        vec![5, 7]
+                    }
+                };
+                // Taken past the cap, by workers that slept with no time limit.
+                expect(&seen, targets.iter().map(|&t| Event::Chunk(id(&recordings[t]), 0)));
+                let left = 4 - targets.len();
+                pool.settle("only what is asked for left the queue", |ready| {
+                    ready.queue.len() == left && ready.idle == 2 - targets.len()
+                });
+                assert_eq!(pool.active(), 4 + targets.len(), "{asked:?}");
+                nothing(&seen);
+                // It ends: its worker finds the cap full again and sleeps.
+                pool.gates[1].open();
+                expect(&seen, targets.iter().flat_map(|&t| [Event::Chunk(id(&recordings[t]), 1), Event::Done(id(&recordings[t]))]));
+                pool.settle("the speculative ones still wait", |ready| ready.queue.len() == left && ready.idle == 2);
+                assert_eq!(pool.active(), 4);
+                nothing(&seen);
+                pool.submitting.store(0, Release);
+                pool.gates[0].open();
+                let others: Vec<_> =
+                    recordings.iter().enumerate().filter(|(i, _)| !targets.contains(i)).map(|(_, r)| r.clone()).collect();
+                expect(&seen, rest(&others, 4, 2));
+                pool.rests(6);
+            });
+            assert_eq!(pool.most.load(Acquire), 4, "{asked:?}");
+            assert_eq!(pool.timed.load(Acquire), 0, "{asked:?}");
+        }
+    }
+
+    #[test]
+    fn a_place_let_go_of_goes_to_the_oldest_entry_with_no_one_told() {
+        let (pool, seen) = Pool::new(6, 2, true);
+        let pool = &pool;
+        std::thread::scope(|scope| {
+            let _ending = Ending(pool);
+            for slot in 0..6 {
+                scope.spawn(move || pool.worker(slot));
+            }
+            pool.rests(6);
+            let recordings: Vec<_> = (0..7).map(|_| job(1)).collect();
+            recordings.iter().for_each(|r| pool.give(r));
+            expect(&seen, recordings[..2].iter().map(|r| Event::Chunk(id(r), 0)));
+            pool.settle("four workers sleep at a full queue", |ready| ready.queue.len() == 5 && ready.idle == 4);
+            let mut running = vec![id(&recordings[0]), id(&recordings[1])];
+            for next_up in 2..9 {
+                // One ends, and nobody queues or tells anything.
+                pool.gates[0].let_through(1);
+                let Event::Done(ended) = next(&seen) else { panic!("a recording ends first") };
+                let at = running.iter().position(|&r| r == ended).expect("one that ran");
+                running.swap_remove(at);
+                if let Some(recording) = recordings.get(next_up) {
+                    assert_eq!(next(&seen), Event::Chunk(id(recording), 0));
+                    running.push(id(recording));
+                    assert_eq!(pool.active(), 2);
+                }
+            }
+            assert!(running.is_empty());
+            pool.rests(6);
+        });
+        assert_eq!(pool.most.load(Acquire), 2);
+        assert_eq!(pool.timed.load(Acquire), 0);
+    }
+
+    #[test]
+    fn at_a_chunk_boundary_speculative_work_makes_way_and_is_gone_on_with_in_order() {
+        let (pool, seen) = Pool::new(4, 2, true);
+        let pool = &pool;
+        let speculative = [job(3), job(3)];
+        // The chunks of each a worker began, in the order they came.
+        let chunks: Mutex<[Vec<u64>; 2]> = Mutex::default();
+        let began = |event: Event| match event {
+            Event::Chunk(recording, chunk) => {
+                let at = speculative.iter().position(|r| id(r) == recording).expect("a speculative one");
+                held(&chunks)[at].push(chunk);
+            }
+            Event::Done(recording) => assert!(speculative.iter().any(|r| id(r) == recording)),
+        };
+        std::thread::scope(|scope| {
+            let _ending = Ending(pool);
+            for slot in 0..4 {
+                scope.spawn(move || pool.worker(slot));
+            }
+            pool.rests(4);
+            speculative.iter().for_each(|r| pool.give(r));
+            (0..2).for_each(|_| began(next(&seen)));
+            pool.settle("two workers sleep", |ready| ready.queue.is_empty() && ready.idle == 2);
+            // A submission's recordings come: taken past the cap.
+            pool.submitting.fetch_add(1, AcqRel);
+            let required = [job(1), job(1)];
+            required.iter().for_each(|r| r.required.store(true, Release));
+            required.iter().for_each(|r| pool.give(r));
+            expect(&seen, required.iter().map(|r| Event::Chunk(id(r), 0)));
+            pool.settle("every worker at work", |ready| ready.queue.is_empty() && ready.idle == 0);
+            assert_eq!(pool.active(), 4);
+            // Each speculative one is given back at its next chunk boundary,
+            // submission or not, and its worker sleeps.
+            for gave in 1..=2 {
+                pool.gates[0].let_through(1);
+                pool.counts("given back", &pool.yields, gave);
+                pool.settle("its worker sleeps", |ready| ready.queue.len() == gave && ready.idle == gave);
+                assert_eq!(pool.active(), 4 - gave);
+            }
+            for recording in &speculative {
+                assert!(held(&recording.inner).scheduled && !recording.done());
+                assert_eq!(recording.translated.load(Acquire), 1);
+            }
+            nothing(&seen);
+            // The submission's end in sight: the workers that end its
+            // recordings go on with those given back, each where it stopped.
+            pool.gates[1].open();
+            for _ in 0..4 {
+                match next(&seen) {
+                    Event::Done(recording) if required.iter().any(|r| id(r) == recording) => {}
+                    event => began(event),
+                }
+            }
+            pool.submitting.fetch_sub(1, AcqRel);
+            pool.settle("two at work again", |ready| ready.queue.is_empty() && ready.idle == 2);
+            assert_eq!(pool.active(), 2);
+            assert_eq!(*held(&chunks), [[0, 1], [0, 1]]);
+            pool.gates[0].open();
+            (0..4).for_each(|_| began(next(&seen)));
+            pool.rests(4);
+        });
+        assert_eq!(*held(&chunks), [[0, 1, 2], [0, 1, 2]], "each chunk once, in order");
+        assert!(speculative.iter().all(|r| r.done() && r.translated.load(Acquire) == 3));
+        assert_eq!(pool.yields.load(Acquire), 2);
+        assert_eq!(pool.most.load(Acquire), 2);
+        assert_eq!(pool.timed.load(Acquire), 0);
+    }
+
+    /// Submissions begin and end while the title records on: none of their
+    /// recordings, and none of the others, is left behind, and each waits
+    /// for its own with no help from a time limit of the workers'.
+    #[test]
+    fn submissions_beginning_and_ending_leave_nothing_behind_under_the_cap() {
+        const RECORDINGS: usize = 600;
+        let (pool, seen) = Pool::new(6, 4, false);
+        let pool = &pool;
+        let recorded: Mutex<Vec<Arc<Recording>>> = Mutex::new(Vec::new());
+        let recording = AtomicBool::new(true);
+        let submissions = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let _ending = Ending(pool);
+            for slot in 0..6 {
+                scope.spawn(move || pool.worker(slot));
+            }
+            // The title's recording threads.
+            scope.spawn(|| {
+                for i in 0..RECORDINGS {
+                    let job = job(1 + (i % 3) as u64);
+                    held(&recorded).push(job.clone());
+                    pool.give(&job);
+                    spin_until((i % 7) as u32 * 4, || false);
+                    // A submission for every hundred at the least, however
+                    // the threads are scheduled: it takes what came since.
+                    if (i + 1) % 100 == 0 {
+                        pool.counts_at_least("a submission began", &submissions, (i + 1) / 100);
+                    }
+                }
+                recording.store(false, Release);
+            });
+            // Its submitting thread: what was recorded since the last time.
+            scope.spawn(|| {
+                let until = Instant::now() + LONG;
+                loop {
+                    let last = !recording.load(Acquire);
+                    let batch = std::mem::take(&mut *held(&recorded));
+                    if !batch.is_empty() {
+                        submissions.fetch_add(1, AcqRel);
+                        pool.submitting.fetch_add(1, AcqRel);
+                        batch.iter().filter(|r| !r.done()).for_each(|r| r.required.store(true, Release));
+                        pool.wake_takers();
+                        for job in &batch {
+                            loop {
+                                let inner = held(&job.inner);
+                                if job.done() {
+                                    break;
+                                }
+                                assert!(Instant::now() < until, "a submission's recording was left behind");
+                                job.wait_for_change(inner, true, Duration::from_millis(5));
+                            }
+                        }
+                        pool.submitting.fetch_sub(1, AcqRel);
+                    }
+                    if last {
+                        return;
+                    }
+                    spin_until(40, || false);
+                }
+            });
+            let mut done = 0;
+            while done < RECORDINGS {
+                done += usize::from(matches!(next(&seen), Event::Done(_)));
+            }
+            pool.rests(6);
+        });
+        assert!(submissions.load(Acquire) >= RECORDINGS / 100);
+        assert!(pool.most.load(Acquire) <= 4);
+        assert_eq!(pool.timed.load(Acquire), 0);
+        assert_eq!(pool.submitting.load(Acquire), 0);
+    }
+
+    #[test]
+    fn workers_that_start_late_or_never_keep_the_cap_to_the_live_pool() {
+        // Six asked for, a cap of four, and the queue full before the first is there.
+        let (pool, seen) = Pool::new(6, 4, true);
+        let pool = &pool;
+        let recordings: Vec<_> = (0..8).map(|_| job(1)).collect();
+        recordings.iter().for_each(|r| pool.give(r));
+        std::thread::scope(|scope| {
+            let _ending = Ending(pool);
+            for slot in 0..6 {
+                scope.spawn(move || pool.worker(slot));
+                if slot < 4 {
+                    // It takes the oldest as it comes: nobody tells it.
+                    assert_eq!(next(&seen), Event::Chunk(id(&recordings[slot]), 0));
+                    assert_eq!(pool.active(), slot + 1);
+                } else {
+                    pool.settle("kept out by the cap", |ready| ready.idle == slot - 3 && ready.queue.len() == 4);
+                }
+                assert_eq!(pool.reserve.live.load(Acquire), slot + 1);
+            }
+            nothing(&seen);
+            pool.gates[0].open();
+            expect(&seen, rest(&recordings, 4, 1));
+            pool.rests(6);
+        });
+        assert_eq!(pool.most.load(Acquire), 4);
+        assert_eq!(pool.timed.load(Acquire), 0);
+
+        // Three of the six started: a cap of four keeps none of them out.
+        let (pool, seen) = Pool::new(6, 4, true);
+        let pool = &pool;
+        std::thread::scope(|scope| {
+            let _ending = Ending(pool);
+            for slot in 0..3 {
+                scope.spawn(move || pool.worker(slot));
+            }
+            // (A thread that could not be started counts until it is known.)
+            pool.reserve.live.fetch_add(1, AcqRel);
+            pool.reserve.live.fetch_sub(1, AcqRel);
+            pool.rests(3);
+            let recordings: Vec<_> = (0..5).map(|_| job(1)).collect();
+            recordings.iter().for_each(|r| pool.give(r));
+            expect(&seen, recordings[..3].iter().map(|r| Event::Chunk(id(r), 0)));
+            pool.settle("all three at work", |ready| ready.queue.len() == 2 && ready.idle == 0);
+            nothing(&seen);
+            pool.gates[0].open();
+            expect(&seen, rest(&recordings, 3, 1));
+            pool.rests(3);
+        });
+        assert_eq!(pool.most.load(Acquire), 3);
+    }
+
+    #[test]
+    fn a_streaming_burst_lowers_the_cap_and_its_end_raises_it_with_no_event() {
+        let (pool, seen) = Pool::new(6, 4, true);
+        let pool = &pool;
+        std::thread::scope(|scope| {
+            let _ending = Ending(pool);
+            for slot in 0..6 {
+                scope.spawn(move || pool.worker(slot));
+            }
+            pool.rests(6);
+            // In a burst: three of six, less than the cap.
+            pool.shed.store(true, Release);
+            let recordings: Vec<_> = (0..8).map(|_| job(1)).collect();
+            recordings[..3].iter().for_each(|r| pool.give(r));
+            expect(&seen, recordings[..3].iter().map(|r| Event::Chunk(id(r), 0)));
+            pool.settle("three at work, three never needed", |ready| ready.queue.is_empty() && ready.idle == 3);
+            // The three that sleep went to sleep at an empty queue, with no
+            // time limit. An entry the burst keeps them from has one told all
+            // the same: it is to sleep with a time limit from here on.
+            recordings[3..].iter().for_each(|r| pool.give(r));
+            pool.settle("three sleep at a full queue", |ready| ready.queue.len() == 5 && ready.idle == 3);
+            pool.counts("active", pool.reserve.active, 3);
+            nothing(&seen);
+            assert!(pool.timed.load(Acquire) > 0);
+            // The burst's end tells nobody: the workers it kept out look
+            // again by themselves, and the cap allows one more.
+            pool.shed.store(false, Release);
+            assert_eq!(next(&seen), Event::Chunk(id(&recordings[3]), 0));
+            assert!(pool.timed.load(Acquire) > 0);
+            nothing(&seen);
+            assert_eq!(pool.active(), 4);
+            // What is asked for is taken at once, in a burst too.
+            pool.shed.store(true, Release);
+            recordings[7].waiters.fetch_add(1, AcqRel);
+            pool.wake_takers();
+            assert_eq!(next(&seen), Event::Chunk(id(&recordings[7]), 0));
+            pool.settle("one more at work", |ready| ready.queue.len() == 3 && ready.idle == 1);
+            assert_eq!(pool.active(), 5);
+            pool.gates.iter().for_each(Gate::open);
+            let mut left = rest(&recordings[..7], 4, 1);
+            left.push(Event::Done(id(&recordings[7])));
+            expect(&seen, left);
+            pool.rests(6);
+        });
+        assert_eq!(pool.most.load(Acquire), 4);
+    }
+
+    #[test]
+    fn recordings_let_go_of_or_taken_back_leave_no_place_taken_under_the_cap() {
+        let (pool, seen) = Pool::new(4, 2, true);
+        let pool = &pool;
+        let recordings: Vec<_> = (0..6).map(|_| job(2)).collect();
+        std::thread::scope(|scope| {
+            let _ending = Ending(pool);
+            for slot in 0..4 {
+                scope.spawn(move || pool.worker(slot));
+            }
+            pool.rests(4);
+            recordings.iter().for_each(|r| pool.give(r));
+            expect(&seen, recordings[..2].iter().map(|r| Event::Chunk(id(r), 0)));
+            pool.settle("two sleep at a full queue", |ready| ready.queue.len() == 4 && ready.idle == 2);
+            // The title resets lists whose recordings wait, and one being
+            // translated: they are let go of where they are (`Front::leave`).
+            for abandoned in [0, 2, 3] {
+                recordings[abandoned].abandoned.store(true, Release);
+            }
+            // A caller takes one out of the queue to translate it itself.
+            let claimed = pool.take_back(&recordings[4]);
+            nothing(&seen);
+            assert_eq!(pool.active(), 2);
+            pool.settle("nobody was told", |ready| ready.queue.len() == 3 && ready.idle == 2);
+            // Those let go of are cleared in their turn like any other.
+            pool.gates[0].open();
+            let mut left = rest(&recordings[..4], 2, 2);
+            left.extend(rest(&recordings[5..], 0, 2));
+            expect(&seen, left);
+            pool.rests(4);
+            assert!(!claimed.done() && held(&claimed.inner).scheduled);
+            assert_eq!(claimed.translated.load(Acquire), 0);
+        });
+        assert_eq!(pool.most.load(Acquire), 2);
+        assert_eq!(pool.timed.load(Acquire), 0);
+        assert_eq!(pool.yields.load(Acquire), 0);
     }
 }
 
