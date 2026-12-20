@@ -7,7 +7,7 @@ Every performance comparison needs a separate rendering check. Faster frames can
 Run from the intended checkout. Use its tracked scripts/virage/run-vodka-virage.ps1,
 visual-probe.py, record-session.py, review.py and compare-virage-runs.py for
 manual and unattended work. The external suite supplies tracks and zone data.
-The pinned recorder checkout supplies VIrage v0.7.0. External wrappers, old
+The pinned recorder checkout supplies VIrage v0.7.2. External wrappers, old
 settings manifests and PIX diagnostics cannot qualify a release. Re-collect
 pre-v1 baselines missing `profileLock` or `gameExit`. Never backfill either field.
 
@@ -93,7 +93,7 @@ for media checks and JSON Schema validation with the following command.
 python -I -B -m pip install --require-hashes -r scripts/evidence/requirements.lock
 ~~~
 
-Keep the private v0.7.0 checkout, five presets with their original relative
+Keep the private v0.7.2 checkout, five presets with their original relative
 includes, zone data and evidence off Git. Use an idle machine, extracted release
 packages outside the player install, a reviewed staged runtime directory and
 one frozen cache and title settings seed. The collector creates independent copies.

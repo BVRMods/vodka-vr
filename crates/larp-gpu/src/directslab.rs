@@ -415,8 +415,7 @@ unsafe fn zero_slice(data: *mut u8, len: usize) {
 }
 
 fn release_slabs(slabs: Vec<Slab>) {
-    let bytes = slabs.len() as u64 * SLAB_SIZE;
-    crate::host::release_later(slabs, bytes);
+    crate::host::release_each(slabs, |_| SLAB_SIZE);
 }
 
 /// Reclaims fence-completed retired slices and drops completely empty `4 MiB`

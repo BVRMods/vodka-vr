@@ -4973,8 +4973,7 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "buffer objects: released idle upload arenas");
         // SAFETY: plain queries of live buffers after unlocking OWNED_SENDS.
-        let bytes = released.iter().map(|arena| unsafe { arena.GetDesc() }.Width).sum();
-        crate::host::release_later(released, bytes);
+        crate::host::release_each(released, |arena| unsafe { arena.GetDesc() }.Width);
     }
 }
 /// `LARP_UNLOCK_SKIP_UNCHANGED=1` (opt-in, default off; needs

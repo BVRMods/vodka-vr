@@ -773,23 +773,33 @@ pub(crate) fn trim_idle_card_spare() {
     let Some(f) = crate::cardmem::figures() else { return };
     let Some(idle_ms) = card_spare_idle_ms(f, crate::cardmem::tight_budget()) else { return };
     let now = crate::host::now_ms();
-    let released = CARD_KINDS.map(|kind| {
+    // Start the worker outside the pool lock. Only a nonblocking offer
+    // happens under it, so a refused spare never disappears from the pool.
+    let Some(queue) = crate::host::release_queue() else { return };
+    for kind in CARD_KINDS {
         let mut pool = pool(kind);
         let growth = pool.growth;
-        let spare = pool.heaps.iter_mut()
-            .find(|h| h.as_ref().is_some_and(|h| trim_card_spare(growth, h.empty(), h.empty_since, now, idle_ms)))
-            .and_then(Option::take);
-        (kind, spare)
-    });
-    // Use the bounded release queue even under pressure. Offer each spare
-    // separately so a large heap can't force the smaller ones inline.
-    for (kind, spare) in released {
-        if let Some(heap) = spare {
+        offer_idle_card_spare(&mut pool.heaps, growth, now, idle_ms, |heap| {
             let bytes = heap.size;
-            // Keep hostmem charged until the batch is actually destroyed.
+            // Keep hostmem charged through destruction. On refusal remove
+            // the heap before ReleaseBatch::drop can uncharge or destroy it.
             let batch = ReleaseBatch { heaps: vec![(kind, heap)], reservation: None };
-            crate::host::release_later(vec![batch], bytes);
-        }
+            queue.offer(batch, bytes).map(|mut back| back.heaps.pop().unwrap().1)
+        });
+    }
+}
+
+fn offer_idle_card_spare<H>(
+    heaps: &mut [Option<Heap<H>>],
+    growth: Growth,
+    now: u64,
+    idle_ms: u64,
+    offer: impl FnOnce(Heap<H>) -> Option<Heap<H>>,
+) {
+    if let Some(slot) = heaps.iter_mut()
+        .find(|h| h.as_ref().is_some_and(|h| trim_card_spare(growth, h.empty(), h.empty_since, now, idle_ms)))
+    {
+        *slot = slot.take().and_then(offer);
     }
 }
 
@@ -1012,6 +1022,19 @@ mod tests {
             assert_eq!(card_spare_idle_ms(Figures { used: budget + 1, ..f }, tight), Some(OVER_BUDGET_IDLE_MS));
         }
         assert_eq!(card_spare_idle_ms(Figures { budget: 0, system: 0, used: 1 }, true), None);
+    }
+
+    #[test]
+    fn refused_card_spare_is_reusable_and_retried_next_tick() {
+        let size = SMALL_CARD_HEAP;
+        let mut heaps = [Some(Heap {
+            heap: (), size, free: BTreeMap::from([(0, size)]), free_bytes: size, empty_since: Some(0),
+        })];
+        offer_idle_card_spare(&mut heaps, Growth::Ready, 100, 100, Some);
+        assert_eq!(fullest_fit(&heaps, size), Some((0, 0, size)));
+        assert_eq!(heaps[0].as_ref().unwrap().empty_since, Some(0));
+        offer_idle_card_spare(&mut heaps, Growth::Ready, 101, 100, |_| None);
+        assert!(heaps[0].is_none());
     }
 
     #[test]

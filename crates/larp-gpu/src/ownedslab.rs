@@ -559,12 +559,10 @@ pub(crate) fn sweep() {
         // Only empty heaps cross threads. Slot returns stay synchronous,
         // and the Book stays with its heap through driver destruction.
         let gone = REUSE_SLABS.sweep(|stamp| f.over_budget() || idle(stamp));
-        let bytes = gone.iter().map(|h| h.size).sum();
-        crate::host::release_later(gone, bytes);
+        crate::host::release_each(gone, |h| h.size);
     } else {
         let gone = trim_idle(&SLABS, idle);
-        let bytes = gone.iter().map(|h| h.book.capacity).sum();
-        crate::host::release_later(gone, bytes);
+        crate::host::release_each(gone, |h| h.book.capacity);
     }
 }
 
