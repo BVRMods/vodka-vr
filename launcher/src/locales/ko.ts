@@ -1239,6 +1239,7 @@ export default {
   "Neural Rendering resolution": "뉴럴 렌더링 해상도",
   "Neural Rendering passes": "뉴럴 렌더링 패스 수",
   "Stacks multiple DLSS 5 passes per frame. 2× and 3× deepen the look but cost more GPU time and VRAM.": "프레임당 여러 DLSS 5 패스를 중첩합니다. 2× 및 3×는 표현을 깊게 하지만 GPU 시간과 VRAM 사용량이 늘어납니다.",
+  "Stacks multiple DLSS 5 passes per frame. 2× and 3× deepen the look but cost more GPU time and VRAM (capped at 1× on 8 GB GPUs).": "프레임당 여러 DLSS 5 패스를 중첩합니다. 2× 및 3×는 표현을 깊게 하지만 GPU 시간과 VRAM 사용량이 늘어납니다 (8GB GPU에서는 1×로 제한).",
   "Neural Rendering style": "뉴럴 렌더링 스타일",
   "Neural Rendering strength": "뉴럴 렌더링 강도",
   "Neural Rendering detail": "뉴럴 렌더링 디테일",

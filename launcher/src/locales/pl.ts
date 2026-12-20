@@ -1178,6 +1178,7 @@ export default {
   "Neural Rendering resolution": "Rozdzielczość renderowania neuronowego",
   "Neural Rendering passes": "Przebiegi Neural Renderingu",
   "Stacks multiple DLSS 5 passes per frame. 2× and 3× deepen the look but cost more GPU time and VRAM.": "Nakłada wiele przebiegów DLSS 5 na klatkę. 2× i 3× pogłębiają efekt kosztem większego czasu GPU i pamięci VRAM.",
+  "Stacks multiple DLSS 5 passes per frame. 2× and 3× deepen the look but cost more GPU time and VRAM (capped at 1× on 8 GB GPUs).": "Nakłada wiele przebiegów DLSS 5 na klatkę. 2× i 3× pogłębiają efekt kosztem większego czasu GPU i pamięci VRAM (na kartach z 8 GB ograniczone do 1×).",
   "Neural Rendering style": "Styl renderowania neuronowego",
   "Neural Rendering strength": "Siła renderowania neuronowego",
   "Neural Rendering detail": "Szczegółowość renderowania neuronowego",

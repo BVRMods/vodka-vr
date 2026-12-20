@@ -1080,6 +1080,7 @@ export default {
   "Neural Rendering resolution": "ニューラルレンダリングの解像度",
   "Neural Rendering passes": "ニューラルレンダリングのパス数",
   "Stacks multiple DLSS 5 passes per frame. 2× and 3× deepen the look but cost more GPU time and VRAM.": "1フレームあたり複数の DLSS 5 パスを重ねます。2× と 3× は表現を深めますが、GPU 時間と VRAM 消費が増えます。",
+  "Stacks multiple DLSS 5 passes per frame. 2× and 3× deepen the look but cost more GPU time and VRAM (capped at 1× on 8 GB GPUs).": "1フレームあたり複数の DLSS 5 パスを重ねます。2× と 3× は表現を深めますが、GPU 時間と VRAM 消費が増えます（8 GB の GPU では 1× まで）。",
   "Neural Rendering style": "ニューラルレンダリングのスタイル",
   "Neural Rendering strength": "ニューラルレンダリングの強度",
   "Neural Rendering detail": "ニューラルレンダリングのディテール",

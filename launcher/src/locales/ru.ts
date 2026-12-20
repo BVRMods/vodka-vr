@@ -1256,6 +1256,7 @@ export default {
   "Neural Rendering resolution": "Разрешение нейронного рендеринга",
   "Neural Rendering passes": "Проходы нейронного рендеринга",
   "Stacks multiple DLSS 5 passes per frame. 2× and 3× deepen the look but cost more GPU time and VRAM.": "Выполняет несколько проходов DLSS 5 на кадр. 2× и 3× усиливают эффект, но требуют больше времени GPU и VRAM.",
+  "Stacks multiple DLSS 5 passes per frame. 2× and 3× deepen the look but cost more GPU time and VRAM (capped at 1× on 8 GB GPUs).": "Выполняет несколько проходов DLSS 5 на кадр. 2× и 3× усиливают эффект, но требуют больше времени GPU и VRAM (на видеокартах с 8 ГБ — не выше 1×).",
   "Neural Rendering style": "Стиль нейронного рендеринга",
   "Neural Rendering strength": "Сила нейронного рендеринга",
   "Neural Rendering detail": "Детализация нейронного рендеринга",

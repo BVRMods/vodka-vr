@@ -1231,6 +1231,7 @@ export default {
   "Neural Rendering resolution": "神经渲染分辨率",
   "Neural Rendering passes": "神经渲染通道数",
   "Stacks multiple DLSS 5 passes per frame. 2× and 3× deepen the look but cost more GPU time and VRAM.": "每帧叠加多次 DLSS 5 通道。2× 和 3× 会增强效果，但会消耗更多 GPU 时间和显存。",
+  "Stacks multiple DLSS 5 passes per frame. 2× and 3× deepen the look but cost more GPU time and VRAM (capped at 1× on 8 GB GPUs).": "每帧叠加多次 DLSS 5 通道。2× 和 3× 会增强效果，但会消耗更多 GPU 时间和显存（8 GB 显卡上限为 1×）。",
   "Neural Rendering style": "神经渲染风格",
   "Neural Rendering strength": "神经渲染强度",
   "Neural Rendering detail": "神经渲染细节",

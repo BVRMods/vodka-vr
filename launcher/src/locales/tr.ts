@@ -1162,6 +1162,7 @@ export default {
   "Neural Rendering resolution": "Nöral işleme çözünürlüğü",
   "Neural Rendering passes": "Sinirsel İşleme geçişleri",
   "Stacks multiple DLSS 5 passes per frame. 2× and 3× deepen the look but cost more GPU time and VRAM.": "Kare başına birden fazla DLSS 5 geçişini üst üste uygular. 2× ve 3× görünümü derinleştirir ancak daha fazla GPU süresi ve VRAM kullanır.",
+  "Stacks multiple DLSS 5 passes per frame. 2× and 3× deepen the look but cost more GPU time and VRAM (capped at 1× on 8 GB GPUs).": "Kare başına birden fazla DLSS 5 geçişini üst üste uygular. 2× ve 3× görünümü derinleştirir ancak daha fazla GPU süresi ve VRAM kullanır (8 GB GPU'larda 1× ile sınırlıdır).",
   "Neural Rendering style": "Nöral işleme stili",
   "Neural Rendering strength": "Nöral işleme gücü",
   "Neural Rendering detail": "Nöral işleme detayı",
