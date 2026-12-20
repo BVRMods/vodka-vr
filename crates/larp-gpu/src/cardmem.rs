@@ -347,9 +347,9 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 /// [`LOWER_FRAMES`] frames without uncovered refusals above the card's
 /// floor. Emergency levels and pools at least 90% full need a valid
 /// card sample at or below target to recover. The calm doubles when a
-/// lowering is undone soon after ([`BOUNCE_FRAMES`]), up to
-/// [`MOST_BOUNCES`] doublings, and halves again
-/// for each [`BOUNCE_FRAMES`] a lowering holds. A card with room
+/// lowering is undone within its bounce window, up to [`MOST_BOUNCES`]
+/// doublings, and halves for each full window a lowering holds. Emergency
+/// levels use a longer window to cover sustained pressure. A card with room
 /// stays at level 0: nothing changes there.
 /// (LarpCity PR #5691.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -363,6 +363,8 @@ pub(crate) struct Pressure {
     /// Frames since the last lowering (saturating); `u32::MAX` once it was
     /// undone, or before the first.
     since_lower: u32,
+    /// Whether the last lowering stepped down from an emergency level.
+    lowered_emergency: bool,
 }
 
 /// One frame's figures for [`Pressure::step`].
@@ -385,6 +387,9 @@ const SUSTAINED_FRAMES: u64 = 300;
 const RAISE_FRAMES: u32 = 8;
 const LOWER_FRAMES: u32 = 150;
 const BOUNCE_FRAMES: u32 = 300;
+// Leaving level 3 resets the over-target streak. Returning on sustained
+// pressure takes SUSTAINED_FRAMES + RAISE_FRAMES - 1 frames (307).
+const EMERGENCY_BOUNCE_FRAMES: u32 = 600;
 const MOST_BOUNCES: u32 = 3;
 
 impl Default for Pressure {
@@ -395,14 +400,19 @@ impl Default for Pressure {
 
 impl Pressure {
     /// At level 0, with no lowering behind it.
-    const NEW: Pressure = Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX };
+    const NEW: Pressure = Pressure {
+        level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX, lowered_emergency: false,
+    };
 
     /// Steps by one frame's figures; the new level if it changed.
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
         self.since_lower = self.since_lower.saturating_add(1);
+        // The first raise undoes the last lowering. Use the same window for
+        // both decisions so an expired lowering cannot count on a later raise.
+        let bounce_frames = if self.lowered_emergency { EMERGENCY_BOUNCE_FRAMES } else { BOUNCE_FRAMES };
         // The lowering held: ask for less calm again, at any level. A small
         // card rarely reaches level 0.
-        if self.since_lower != u32::MAX && self.since_lower.is_multiple_of(BOUNCE_FRAMES) {
+        if self.since_lower != u32::MAX && self.since_lower.is_multiple_of(bounce_frames) {
             self.bounces = self.bounces.saturating_sub(1);
         }
         let floor = if s.refused > 0 { MOST_PRESSURE } else { s.card_floor.unwrap_or(0) };
@@ -411,7 +421,7 @@ impl Pressure {
             self.hot += 1;
             if self.hot >= RAISE_FRAMES {
                 self.hot = 0;
-                if self.since_lower < BOUNCE_FRAMES {
+                if self.since_lower < bounce_frames {
                     self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
                     // One lowering is undone once, and earns no decay.
                     self.since_lower = u32::MAX;
@@ -431,6 +441,7 @@ impl Pressure {
         self.calm += 1;
         if self.level > 0 && self.calm >= LOWER_FRAMES << self.bounces {
             self.calm = 0;
+            self.lowered_emergency = self.level >= EMERGENCY;
             self.level -= 1;
             self.since_lower = 0;
             return Some(self.level);
@@ -1476,6 +1487,40 @@ mod tests {
     }
 
     #[test]
+    fn sustained_level_3_reraise_damps_instead_of_cycling() {
+        // The first emergency sample also counts as the first hot frame.
+        let reraise = SUSTAINED_FRAMES as u32 - 1 + RAISE_FRAMES;
+        assert_eq!(reraise, 307);
+        let mut p = Pressure { level: 3, ..Pressure::default() };
+        let mut look = Look::default();
+        let mut f = Figures { budget: 8 * GIB, system: 8 * GIB, used: 0 };
+        f.used = f.target() + 1;
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES), [2]);
+        for bounce in 1..=2 {
+            look.record(look.frame + 1, Some(Figures { used: f.target(), ..f }));
+            assert_eq!(look.pressure_floor(), Some(0));
+            for frame in 1..=reraise {
+                look.record(look.frame + 1, Some(f));
+                let sample = Sample { card_floor: look.pressure_floor(), ..CALM };
+                assert_eq!(p.step(sample), (frame == reraise).then_some(3));
+            }
+            assert_eq!(p.bounces, bounce);
+            assert!(run(&mut p, CALM, (LOWER_FRAMES << bounce) - 1).is_empty());
+            assert_eq!(p.step(CALM), Some(2));
+        }
+
+        // #3040: a 2 -> 1 lowering held this long loses its previous bounce.
+        let mut p = Pressure { level: 2, bounces: 1, ..Pressure::default() };
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES * 2), [1]);
+        let hold = Sample { card_floor: None, ..FULL };
+        assert!(run(&mut p, hold, reraise - RAISE_FRAMES).is_empty());
+        assert_eq!(p.bounces, 1);
+        assert_eq!(run(&mut p, OVER_TARGET, RAISE_FRAMES), [2]);
+        assert_eq!(p.bounces, 0);
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES), [1]);
+    }
+
+    #[test]
     fn emergency_levels_hold_inside_the_margin() {
         for level in [3, 4] {
             let mut p = Pressure::default();
@@ -1597,8 +1642,9 @@ mod tests {
     #[test]
     fn a_full_pool_with_confirmed_room_recovers_faster_as_lowerings_hold() {
         let mut p = bounced();
-        // The first lowering waits out the longest calm, each later one less.
-        for (level, calm) in [(3, 1200), (2, 600), (1, 300), (0, 150)] {
+        // Both emergency lowerings need 600 frames to lose a bounce.
+        // After leaving level 2 the ordinary 300-frame window applies again.
+        for (level, calm) in [(3, 1200), (2, 600), (1, 600), (0, 300)] {
             assert!(run(&mut p, FULL, calm - 1).is_empty());
             assert_eq!(p.step(FULL), Some(level));
         }
@@ -1631,9 +1677,9 @@ mod tests {
         assert_eq!(p.bounces, MOST_BOUNCES);
         assert!(run(&mut p, FULL, (LOWER_FRAMES << MOST_BOUNCES) - 1).is_empty());
         assert_eq!(p.step(FULL), Some(3));
-        // Once it has held they still raise, but it is no bounce.
-        assert!(run(&mut p, FULL, BOUNCE_FRAMES).is_empty());
-        assert_eq!(p.bounces, MOST_BOUNCES - 1);
+        // A raise exactly at the end of the emergency window is no bounce.
+        assert!(run(&mut p, FULL, EMERGENCY_BOUNCE_FRAMES - RAISE_FRAMES).is_empty());
+        assert_eq!(p.bounces, MOST_BOUNCES);
         assert_eq!(run(&mut p, refusing, RAISE_FRAMES), [4]);
         assert_eq!(p.bounces, MOST_BOUNCES - 1);
     }

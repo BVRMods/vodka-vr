@@ -2843,7 +2843,8 @@ pub(crate) fn before_resize() {
     }
     *held(&SL_WARPED) = None;
     *held(&SL_EARLIER) = None;
-    // Every generator's, XeSS included: none has shown a frame at this size.
+    // Clear observed rates for all generators, including XeSS, while keeping
+    // the last healthy reserve across the resize.
     pause_streamline();
     crate::framewarp::clear_field_refused();
     if crate::streamline::active() && SL_EACH.load(Relaxed) != 0 {
