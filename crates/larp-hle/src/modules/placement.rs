@@ -61,7 +61,7 @@
 //!
 //! `LARP_PRIORITY_BOOST=title` limits the title's wake-boost requests to its
 //! main thread and threads it creates. The default keeps wake boosts enabled.
-//! `0`, `off` or `allow` forwards the request to Windows for the whole process.
+//! `0` or `allow` forwards the request to Windows for the whole process.
 #![allow(non_snake_case)]
 // Title code calls this through its import table, passing pointers the real
 // API would trust.
@@ -1073,7 +1073,7 @@ fn parse_priority_boost(value: Option<&str>) -> PriorityBoost {
     let value = value.unwrap_or_default().trim();
     if value.eq_ignore_ascii_case("title") {
         PriorityBoost::Title
-    } else if value == "0" || value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("allow") {
+    } else if value == "0" || value.eq_ignore_ascii_case("allow") {
         PriorityBoost::Allow
     } else {
         PriorityBoost::Keep
@@ -1105,17 +1105,14 @@ impl TitleBoost {
     }
 }
 
-fn apply_title_boost(thread: *mut c_void, disable: bool) {
+fn apply_title_boost(thread: *mut c_void, disable: bool) -> std::io::Result<()> {
     use windows_sys::Win32::System::Threading::SetThreadPriorityBoost;
     // SAFETY: a live borrowed handle during registration or an owned duplicate
     // protected by TITLE_BOOST. Windows never takes ownership.
     if unsafe { SetThreadPriorityBoost(thread, i32::from(disable)) } == 0 {
-        tracing::warn!(error = %std::io::Error::last_os_error(), "priority boost: title thread update failed");
-    } else if disable {
-        static LOGGED: OnceLock<()> = OnceLock::new();
-        LOGGED.get_or_init(|| {
-            tracing::info!("priority boost: disabled wake boosts on title threads only (LARP_PRIORITY_BOOST=title)")
-        });
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 
@@ -1124,18 +1121,21 @@ fn track_title_thread(thread: *mut c_void) {
     // SAFETY: either our own pseudo-handle or a newly created suspended
     // thread, before the caller can close its handle. Only keep a duplicate.
     let borrowed = unsafe { BorrowedHandle::borrow_raw(thread) };
+    let owned = borrowed.try_clone_to_owned();
     let mut state = TITLE_BOOST.lock().unwrap_or_else(|e| e.into_inner());
     state.prune();
-    if let Some(disable) = state.disable {
-        apply_title_boost(thread, disable);
+    let update = state.disable.map(|disable| apply_title_boost(thread, disable));
+    let tracked = owned.map(|owned| {
+        // SAFETY: the duplicate is valid and refers to this same thread.
+        let id = unsafe { GetThreadId(owned.as_raw_handle()) };
+        state.threads.insert(id, owned);
+    });
+    drop(state);
+    if let Some(Err(error)) = update {
+        tracing::warn!(%error, "priority boost: title thread update failed");
     }
-    match borrowed.try_clone_to_owned() {
-        Ok(owned) => {
-            // SAFETY: the duplicate is valid and refers to this same thread.
-            let id = unsafe { GetThreadId(owned.as_raw_handle()) };
-            state.threads.insert(id, owned);
-        }
-        Err(error) => tracing::warn!(%error, "priority boost: could not track title thread"),
+    if let Err(error) = tracked {
+        tracing::warn!(%error, "priority boost: could not track title thread");
     }
 }
 
@@ -1146,8 +1146,26 @@ pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i3
             let mut state = TITLE_BOOST.lock().unwrap_or_else(|e| e.into_inner());
             state.disable = Some(disable != 0);
             state.prune();
+            let count = state.threads.len();
+            let mut errors = Vec::new();
             for thread in state.threads.values() {
-                apply_title_boost(thread.as_raw_handle(), disable != 0);
+                if let Err(error) = apply_title_boost(thread.as_raw_handle(), disable != 0) {
+                    errors.push(error);
+                }
+            }
+            drop(state);
+            if disable != 0 && count > errors.len() {
+                static LOGGED: OnceLock<()> = OnceLock::new();
+                LOGGED.get_or_init(|| {
+                    tracing::info!(
+                        threads = count,
+                        failed = errors.len(),
+                        "priority boost: disabled wake boosts on title threads only (LARP_PRIORITY_BOOST=title)"
+                    )
+                });
+            }
+            for error in errors {
+                tracing::warn!(%error, "priority boost: title thread update failed");
             }
             1
         }
@@ -1373,10 +1391,10 @@ pub(crate) mod tests {
     #[test]
     fn priority_boost_modes_preserve_keep_and_allow() {
         use super::{PriorityBoost, parse_priority_boost};
-        for value in [None, Some("1"), Some(" keep "), Some(""), Some("unknown")] {
+        for value in [None, Some("1"), Some(" keep "), Some(" OFF "), Some(""), Some("unknown")] {
             assert_eq!(parse_priority_boost(value), PriorityBoost::Keep);
         }
-        for value in ["0", " OFF ", "allow"] {
+        for value in ["0", "allow"] {
             assert_eq!(parse_priority_boost(Some(value)), PriorityBoost::Allow);
         }
         assert_eq!(parse_priority_boost(Some(" Title ")), PriorityBoost::Title);
@@ -1395,7 +1413,7 @@ pub(crate) mod tests {
 
         // Isolate the cached mode and real process-wide policy from other tests.
         let Ok(mode) = std::env::var("VODKA_TEST_PRIORITY_BOOST") else {
-            for value in ["default", "0", "title"] {
+            for value in ["default", "off", "0", "title"] {
                 let mut child = std::process::Command::new(std::env::current_exe().unwrap());
                 child.args(["--exact", std::thread::current().name().unwrap()])
                     .env("VODKA_TEST_PRIORITY_BOOST", value)
@@ -1490,6 +1508,21 @@ pub(crate) mod tests {
         }
         join(worker(0), false);
         if mode == "title" {
+            // ExitThread bypasses title_start's normal deregistration. The
+            // next creation must prune its signalled handle, even without
+            // another process policy request.
+            extern "system" fn exit_early(_: *mut std::ffi::c_void) -> u32 {
+                // SAFETY: exit only this disposable worker, with no live guards.
+                unsafe { windows_sys::Win32::System::Threading::ExitThread(0) }
+            }
+            let thread = super::CreateThread(null(), 0, exit_early as *const _, null_mut(), 0, null_mut());
+            assert!(!thread.is_null());
+            // SAFETY: the successful creation transfers a fresh handle to us.
+            join(unsafe { OwnedHandle::from_raw_handle(thread) }, false);
+            assert_eq!(super::TITLE_BOOST.lock().unwrap().threads.len(), 2);
+            join(worker(0), false);
+            assert_eq!(super::TITLE_BOOST.lock().unwrap().threads.len(), 1);
+
             // A host policy change must survive the title's re-enable request.
             // SAFETY: this test runs alone in a disposable child process.
             assert_ne!(unsafe { SetProcessPriorityBoost(process, 1) }, 0);
