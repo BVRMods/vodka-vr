@@ -571,7 +571,7 @@ mod tests {
     fn disabled_pacing_matches_the_original_event_clock() {
         let ms = Duration::from_millis;
         let start = Instant::now();
-        for value in [None, Some("0"), Some("off"), Some("invalid")] {
+        for value in [Some("0"), Some("off"), Some("False"), Some(" no ")] {
             for rebase in [true, false] {
                 let mut timer = Timer::new(start, SIXTIETH, 0);
                 let mut original = timer.clocks[FLIP as usize];
