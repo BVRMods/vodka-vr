@@ -45,6 +45,7 @@
 //! Size translators against the frame CPU pool and yield to streaming bursts.
 
 use super::*;
+use crate::perf_flags::default_on_flag;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -1068,15 +1069,6 @@ static WORK: Condvar = Condvar::new();
 const WORKER_QUANTUM: usize = 1;
 static SUBMITTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-fn default_on_flag(asked: Option<&str>) -> bool {
-    !asked.map(str::trim).is_some_and(|v| {
-        v == "0"
-            || v.eq_ignore_ascii_case("off")
-            || v.eq_ignore_ascii_case("false")
-            || v.eq_ignore_ascii_case("no")
-    })
-}
-
 fn opt_in_flag(asked: Option<&str>) -> bool {
     asked.map(str::trim).is_some_and(|v| {
         v == "1"
@@ -1871,7 +1863,7 @@ fn tail_boost() -> Option<&'static TailBoost> {
 
 impl TailBoost {
     fn requested(asked: Option<&str>, mode: PriorityMode) -> bool {
-        mode == PriorityMode::Demand && opt_in_flag(asked)
+        mode == PriorityMode::Demand && default_on_flag(asked)
     }
 
     fn writer(&self) -> TailWriter<'_> {
@@ -6414,13 +6406,13 @@ mod scheduler_tests {
     }
 
     #[test]
-    fn only_demand_mode_can_opt_into_a_tail_boost() {
+    fn tail_boost_defaults_on_only_in_demand_mode() {
         for mode in [PriorityMode::Normal, PriorityMode::NormalUnthrottled, PriorityMode::AboveNormal, PriorityMode::Demand] {
-            for value in [None, Some(""), Some("0"), Some("2"), Some("off"), Some("invalid")] {
-                assert!(!TailBoost::requested(value, mode));
+            for value in ["0", "off", "false", "no", " NO "] {
+                assert!(!TailBoost::requested(Some(value), mode));
             }
-            for value in ["1", " on ", "True"] {
-                assert_eq!(TailBoost::requested(Some(value), mode), mode == PriorityMode::Demand);
+            for value in [None, Some(""), Some("1"), Some(" on "), Some("True"), Some("invalid")] {
+                assert_eq!(TailBoost::requested(value, mode), mode == PriorityMode::Demand);
             }
         }
         let value = std::env::var("LARP_THIN_TAIL_BOOST").ok();

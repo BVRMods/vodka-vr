@@ -1377,10 +1377,11 @@ mod tests {
             "LARP_SUBRENDER_TARGETED_WAKE",
             "LARP_SUBRENDER_LATE_PRODUCER",
         ] {
+            assert!(RUNTIME_ONLY.contains(&key), "{key}");
             for spelling in [key.to_owned(), key.replace("LARP_", "Larp_")] {
                 assert!(!affects_blobs(OsStr::new(&spelling)));
                 assert!(affects_blobs(OsStr::new(&format!("{spelling}_EXTRA"))));
-                for value in ["0", "1"] {
+                for value in ["0", "off", "false", "no", "1"] {
                     let mut changed = base.clone();
                     changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
                     assert_eq!(base.identity(), changed.identity());
@@ -1405,7 +1406,7 @@ mod tests {
             assert!(RUNTIME_ONLY.contains(&key));
             assert!(!affects_blobs(OsStr::new(key)));
             assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))));
-            for value in ["0", "1", "4", "50"] {
+            for value in ["0", "off", "false", "no", "1", "4", "50"] {
                 let mut changed = base.clone();
                 changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
                 assert_eq!(base.identity(), changed.identity());

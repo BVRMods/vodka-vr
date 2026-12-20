@@ -1098,10 +1098,12 @@ impl Default for DrawFlags {
         Self {
             carry_stream_isolate: *ISOLATE.get_or_init(|| opt_flag("LARP_CARRY_STREAM_ISOLATE")),
             transient_keep_on_stream: *KEEP_ON_STREAM.get_or_init(|| {
-                std::env::var("LARP_TRANSIENT_KEEP_ON_STREAM").is_ok_and(|s| s.trim() == "1")
+                crate::perf_flags::env_default_on("LARP_TRANSIENT_KEEP_ON_STREAM", "retain transient tables across streaming")
             }),
             #[cfg(target_arch = "x86_64")]
-            stand_prefetch: *PREFETCH.get_or_init(|| std::env::var("LARP_STAND_PREFETCH").is_ok_and(|s| s.trim() == "1")),
+            stand_prefetch: *PREFETCH.get_or_init(|| {
+                crate::perf_flags::env_default_on("LARP_STAND_PREFETCH", "prefetch staged descriptors")
+            }),
             promoted_stage_cache: promoted_stage_cache_enabled(),
             bundle_record_cache: bundle_record_cache_enabled(),
             bundle_runs: *RUNS.get_or_init(|| opt_flag("LARP_BUNDLE_RUNS")),
@@ -17417,10 +17419,18 @@ mod tests {
         assert_eq!(matches!(state.transient_tables.storage, TransientStorage::Compact(_)),
             opt_flag("LARP_COMPACT_TRANSIENT_CACHE"));
         assert_eq!(state.staged_memo.enabled, opt_flag("LARP_STAGED_MEMO"));
-        assert_eq!(state.flags.transient_keep_on_stream,
-            std::env::var("LARP_TRANSIENT_KEEP_ON_STREAM").is_ok_and(|s| s.trim() == "1"));
-        #[cfg(target_arch = "x86_64")]
-        assert_eq!(state.flags.stand_prefetch, std::env::var("LARP_STAND_PREFETCH").is_ok_and(|s| s.trim() == "1"));
+    }
+
+    #[test]
+    fn streaming_and_prefetch_default_on_with_independent_opt_outs() {
+        crate::perf_flags::check_default_on(
+            "draw::tests::streaming_and_prefetch_default_on_with_independent_opt_outs",
+            ["LARP_TRANSIENT_KEEP_ON_STREAM", #[cfg(target_arch = "x86_64")] "LARP_STAND_PREFETCH"],
+            || {
+                let flags = DrawFlags::default();
+                [flags.transient_keep_on_stream, #[cfg(target_arch = "x86_64")] flags.stand_prefetch]
+            },
+        );
     }
 
     #[cfg(target_arch = "x86_64")]

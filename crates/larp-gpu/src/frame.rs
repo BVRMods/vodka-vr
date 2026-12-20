@@ -35,7 +35,7 @@ const SIXTIETH: Duration = Duration::from_micros(16_667);
 /// Windows `sleep()` timer overshoot (~0.5-1.5 ms) for smooth 30/40/60/120 FPS
 /// cap frame pacing.
 const SPIN_MARGIN: Duration = Duration::from_micros(1500);
-/// Experimental final spin when reusing a Windows high-resolution timer.
+/// Final spin when reusing a Windows high-resolution timer.
 const TIMER_MARGIN: Duration = Duration::from_micros(600);
 
 fn opt_in(value: Option<&str>) -> bool {
@@ -75,7 +75,7 @@ mod waitable {
     pub(super) fn enabled() -> bool {
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| {
-            let enabled = opt_in(std::env::var("LARP_FRAME_WAITABLE_TIMER").ok().as_deref());
+            let enabled = crate::perf_flags::env_default_on("LARP_FRAME_WAITABLE_TIMER", "per-thread frame timers");
             if enabled {
                 tracing::info!(spin_us = TIMER_MARGIN.as_micros() as u64, "frame pacing: trying per-thread waitable timers");
             }
@@ -1080,14 +1080,28 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
-    fn timer_opt_in_and_relative_deadlines_are_bounded() {
+    fn waitable_timer_defaults_on_with_opt_out() {
+        crate::perf_flags::check_default_on(
+            "frame::tests::waitable_timer_defaults_on_with_opt_out",
+            ["LARP_FRAME_WAITABLE_TIMER"],
+            || [waitable::enabled()],
+        );
+    }
+
+    #[test]
+    fn flip_cap_only_requires_explicit_opt_in() {
         for value in [None, Some(""), Some("0"), Some("off"), Some("2"), Some("invalid")] {
             assert!(!opt_in(value));
         }
         for value in ["1", " ON ", "TrUe", "yes"] {
             assert!(opt_in(Some(value)));
         }
+    }
+
+    #[test]
+    fn relative_deadlines_are_bounded() {
         assert_eq!(timer_request(Duration::ZERO), None);
         for (ns, ticks) in [(1, -1), (99, -1), (100, -1), (101, -2), (999_999, -10_000)] {
             assert_eq!(timer_request(Duration::from_nanos(ns)), Some((ticks, 50)));

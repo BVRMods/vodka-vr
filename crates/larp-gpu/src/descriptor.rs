@@ -1513,7 +1513,7 @@ const COARSE_STRIPE_SHIFT: u32 = 3;
 fn stripe_shift() -> u32 {
     static SHIFT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *SHIFT.get_or_init(|| {
-        if std::env::var("LARP_DESCRIPTOR_COARSE_STRIPES").is_ok_and(|s| s.trim() == "1") {
+        if crate::perf_flags::env_default_on("LARP_DESCRIPTOR_COARSE_STRIPES", "group descriptor stripes") {
             COARSE_STRIPE_SHIFT
         } else {
             0
@@ -2955,9 +2955,18 @@ mod placed_view_tests {
     }
 
     #[test]
+    fn coarse_stripes_default_on_with_opt_out() {
+        crate::perf_flags::check_default_on(
+            "descriptor::placed_view_tests::coarse_stripes_default_on_with_opt_out",
+            ["LARP_DESCRIPTOR_COARSE_STRIPES"],
+            || [stripe_shift() == COARSE_STRIPE_SHIFT],
+        );
+    }
+
+    #[test]
     fn heap_offsets_and_old_two_kib_aliases_use_independent_stripes() {
         let base = 0x1234_0000;
-        let coarse = std::env::var("LARP_DESCRIPTOR_COARSE_STRIPES").is_ok_and(|s| s.trim() == "1");
+        let coarse = crate::perf_flags::default_on_flag(std::env::var("LARP_DESCRIPTOR_COARSE_STRIPES").ok().as_deref());
         assert_eq!(stripe_shift(), if coarse { 3 } else { 0 });
         for i in 1..8 {
             assert_eq!(std::ptr::eq(stripe(base), stripe(base + i * 32)), coarse);

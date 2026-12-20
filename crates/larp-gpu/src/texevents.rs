@@ -2000,6 +2000,13 @@ fn shard_index(address: u64, count: usize) -> usize {
     (x ^ (x >> 31)) as usize % count
 }
 
+fn init_reader_flags() -> bool {
+    REPORT_READ_WAITS.get_or_init(|| {
+        crate::perf_flags::env_default_on("LARP_TEXEVENTS_WAIT_LOG", "report long texture drain waits")
+    });
+    crate::perf_flags::env_default_on("LARP_TEXEVENTS_DEFER_BLOCKED", "defer blocked texture addresses independently")
+}
+
 /// Route only over successful starts. With no readers the drain still
 /// owns every pending upload and reads it inline.
 fn texture_shards() -> &'static [Arc<Shard>] {
@@ -2007,13 +2014,7 @@ fn texture_shards() -> &'static [Arc<Shard>] {
     POOL.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
         let count = texture_threads(logical, std::env::var("LARP_TEXEVENT_THREADS").ok().as_deref());
-        static DEFER: OnceLock<bool> = OnceLock::new();
-        let defer_blocked = crate::perf_flags::env_opt_in(
-            &DEFER, "LARP_TEXEVENTS_DEFER_BLOCKED", "defer blocked texture addresses independently",
-        );
-        crate::perf_flags::env_opt_in(
-            &REPORT_READ_WAITS, "LARP_TEXEVENTS_WAIT_LOG", "report long texture drain waits",
-        );
+        let defer_blocked = init_reader_flags();
         let mut shards = Vec::with_capacity(count);
         for i in 0..count {
             let shard = Arc::new(Shard::default());
@@ -7024,6 +7025,15 @@ pub mod mips {
 #[cfg(test)]
 mod registry_tests {
     use super::*;
+
+    #[test]
+    fn reader_flags_default_on_with_independent_opt_outs() {
+        crate::perf_flags::check_default_on(
+            "texevents::registry_tests::reader_flags_default_on_with_independent_opt_outs",
+            ["LARP_TEXEVENTS_DEFER_BLOCKED", "LARP_TEXEVENTS_WAIT_LOG"],
+            || [init_reader_flags(), *REPORT_READ_WAITS.get().unwrap()],
+        );
+    }
 
     #[test]
     fn first_drain_excludes_early_slots_and_partial_mip_drains() {
