@@ -497,7 +497,10 @@ def delta(base, candidate, policy):
 
 
 def artifact(root, path, role):
-    return proof.reference(root, path.resolve().relative_to(root).as_posix(), role)
+    # Run expands Windows short names. Match that spelling for the relative
+    # name, keeping the original root for proof.reference's reparse checks.
+    name = path.resolve().relative_to(root.resolve()).as_posix()
+    return proof.reference(root, name, role)
 
 
 def compare(a_path, b_path, review_path=None, root=None):
