@@ -6319,7 +6319,7 @@ fn record_jobs(
         // Materialize the inter-build waits only if ranges overlap or
         // the build level changes. Every title scratch came from COPIES.
         let inter_build = std::cell::OnceCell::new();
-        let mut batch = (descs.len() > 1).then(BuildBatch::default);
+        let mut batch = (descs.len() > 1).then(BuildBatch::configured);
         for ((desc, k, slot), (at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
             desc.ScratchAccelerationStructureData = match at {
                 Ok(title) => title,
@@ -6344,6 +6344,9 @@ fn record_jobs(
                 DestBuffer: post_gpu + 8 * u64::from(s.index),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
+            if build_log_take() {
+                tracing::info!("rt build: {}", describe_build(desc, scratch_size, result_size));
+            }
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
         // Also order the shared position/instance pool, counters, title scratch
@@ -6396,6 +6399,98 @@ impl InstanceBatch {
     }
 }
 
+/// `LARP_RT_SERIAL_BUILDS=1`: every structure build waits for the one
+/// before it (a UAV barrier between them, scoped or global as the other
+/// build barriers are, see `build_barriers`), a diagnostic for hangs
+/// in the first builds of a frame (#1568). Off by default.
+fn serial_builds() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_serial_builds(std::env::var("LARP_RT_SERIAL_BUILDS").ok().as_deref()))
+}
+
+fn parse_serial_builds(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+}
+
+/// The builds `LARP_RT_BUILD_LOG` logs: `1` the session's first
+/// [`BUILD_LOG_DEFAULT`], a larger number that many; unset or `0` none.
+fn parse_build_log(value: Option<&str>) -> u64 {
+    match value.map(str::trim) {
+        None | Some("" | "0" | "off" | "false") => 0,
+        Some("1" | "on" | "true") => BUILD_LOG_DEFAULT,
+        Some(n) => n.parse().unwrap_or(0),
+    }
+}
+
+const BUILD_LOG_DEFAULT: u64 = 256;
+
+/// Whether the next build is one `LARP_RT_BUILD_LOG` logs (counts it).
+fn build_log_take() -> bool {
+    static LEFT: OnceLock<AtomicU64> = OnceLock::new();
+    let left = LEFT.get_or_init(|| AtomicU64::new(parse_build_log(std::env::var("LARP_RT_BUILD_LOG").ok().as_deref())));
+    take_one(left)
+}
+
+/// Counts one build off `left`; false, without a write, once it is zero.
+fn take_one(left: &AtomicU64) -> bool {
+    left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok()
+}
+
+/// One line for a structure build as it is recorded: its level, flags,
+/// destination, scratch and their sizes, and each geometry's inputs (or
+/// the instance array of a top level), for `LARP_RT_BUILD_LOG` (#1568).
+fn describe_build(desc: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, scratch_size: u64, result_size: u64) -> String {
+    use std::fmt::Write as _;
+    let inputs = &desc.Inputs;
+    let top = inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+    let mut line = format!(
+        "{} flags={:#x} descs={} dest={:#x}+{:#x} scratch={:#x}+{:#x} source={:#x}",
+        if top { "top" } else { "bottom" },
+        inputs.Flags.0,
+        inputs.NumDescs,
+        desc.DestAccelerationStructureData,
+        result_size,
+        desc.ScratchAccelerationStructureData,
+        scratch_size,
+        desc.SourceAccelerationStructureData,
+    );
+    if top {
+        // SAFETY: a top level's inputs name the instance array.
+        let _ = write!(line, " instances={:#x}", unsafe { inputs.Anonymous.InstanceDescs });
+        return line;
+    }
+    // SAFETY: a bottom level names its geometry array in this field.
+    let descs = unsafe { inputs.Anonymous.pGeometryDescs };
+    if inputs.DescsLayout != D3D12_ELEMENTS_LAYOUT_ARRAY || inputs.NumDescs == 0 || descs.is_null() {
+        return line;
+    }
+    // SAFETY: a bottom level in array layout names `NumDescs` geometry
+    // descriptions, live through the build call this line is made for.
+    let geometries = unsafe { std::slice::from_raw_parts(descs, inputs.NumDescs as usize) };
+    for (g, geometry) in geometries.iter().enumerate() {
+        if geometry.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
+            let _ = write!(line, "; g{g} type={}", geometry.Type.0);
+            continue;
+        }
+        // SAFETY: a triangles geometry.
+        let t = unsafe { &geometry.Anonymous.Triangles };
+        let _ = write!(
+            line,
+            "; g{g} flags={} vb={:#x} stride={} vertices={} vfmt={} ib={:#x} indices={} ifmt={} transform={:#x}",
+            geometry.Flags.0,
+            t.VertexBuffer.StartAddress,
+            t.VertexBuffer.StrideInBytes,
+            t.VertexCount,
+            t.VertexFormat.0,
+            t.IndexBuffer,
+            t.IndexCount,
+            t.IndexFormat.0,
+            t.Transform3x4,
+        );
+    }
+    line
+}
+
 /// Builds at one level can overlap while both results and scratch are
 /// disjoint. Updates in this path read their own destination. A TLAS can
 /// read any mapped BLAS, so changing levels ends the batch.
@@ -6404,9 +6499,17 @@ struct BuildBatch {
     top: Option<bool>,
     results: BTreeMap<u64, u64>,
     scratch: BTreeMap<u64, u64>,
+    /// `LARP_RT_SERIAL_BUILDS=1`: a UAV barrier before every build after
+    /// the first, so no two builds of a batch overlap on the card (#1568).
+    serial: bool,
 }
 
 impl BuildBatch {
+    /// A batch for this session's setting of `LARP_RT_SERIAL_BUILDS`.
+    fn configured() -> Self {
+        Self { serial: serial_builds(), ..Self::default() }
+    }
+
     /// Adds a build and says whether a UAV barrier must precede it.
     fn push(&mut self, top: bool, dest: u64, result_size: u64, scratch: u64, scratch_size: u64) -> bool {
         let dest_end = dest.saturating_add(result_size.max(1));
@@ -6414,7 +6517,8 @@ impl BuildBatch {
         let overlaps = |ranges: &BTreeMap<u64, u64>, at, end| {
             ranges.range(..end).next_back().is_some_and(|(_, &last_end)| at < last_end)
         };
-        let barrier = self.top.is_some_and(|old| old != top)
+        let barrier = (self.serial && self.top.is_some())
+            || self.top.is_some_and(|old| old != top)
             || overlaps(&self.results, dest, dest_end)
             || overlaps(&self.scratch, scratch, scratch_end)
             || overlaps(&self.results, scratch, scratch_end)
@@ -6570,6 +6674,104 @@ mod build_batch_tests {
         assert_eq!(instance_table(&mut cached, &second, |_| None), None);
         assert_eq!(instance_table(&mut cached, &first, |_| panic!("failed upload did not replace it")), Some([16, 32]));
         assert_eq!(instance_table(&mut cached, &second, |_| Some([48, 64])), Some([48, 64]));
+    }
+
+    #[test]
+    fn serial_builds_put_a_barrier_before_every_build_after_the_first() {
+        let mut batch = BuildBatch { serial: true, ..BuildBatch::default() };
+        assert!(!batch.push(false, 0x1000, 0x100, 0x8000, 0x100));
+        // Disjoint ranges at the same level: no barrier unless serial.
+        assert!(batch.push(false, 0x1100, 0x100, 0x8100, 0x100));
+        assert!(batch.push(false, 0x1200, 0x100, 0x8200, 0x100));
+        let mut plain = BuildBatch::default();
+        assert!(!plain.push(false, 0x1000, 0x100, 0x8000, 0x100));
+        assert!(!plain.push(false, 0x1100, 0x100, 0x8100, 0x100));
+    }
+
+    #[test]
+    fn build_switches_parse_on_off_and_counts() {
+        use super::{BUILD_LOG_DEFAULT, parse_build_log, parse_serial_builds};
+        for v in [None, Some(""), Some("0"), Some("off"), Some("2")] {
+            assert!(!parse_serial_builds(v), "{v:?}");
+        }
+        for v in ["1", " on ", "true"] {
+            assert!(parse_serial_builds(Some(v)), "{v}");
+        }
+        for v in [None, Some(""), Some("0"), Some("off"), Some("junk")] {
+            assert_eq!(parse_build_log(v), 0, "{v:?}");
+        }
+        assert_eq!(parse_build_log(Some("1")), BUILD_LOG_DEFAULT);
+        assert_eq!(parse_build_log(Some(" 40 ")), 40);
+    }
+
+    #[test]
+    fn the_build_log_counts_down_and_stops_at_zero() {
+        use super::take_one;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let left = AtomicU64::new(2);
+        assert!(take_one(&left));
+        assert!(take_one(&left));
+        assert!(!take_one(&left));
+        assert!(!take_one(&left));
+        assert_eq!(left.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_build_line_names_each_geometrys_inputs() {
+        use super::describe_build;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32G32B32_FLOAT};
+        let geometries = [D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(1),
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: 0x30,
+                    IndexFormat: DXGI_FORMAT_R16_UINT,
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    IndexCount: 36,
+                    VertexCount: 24,
+                    IndexBuffer: 0x2000,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: 0x1000, StrideInBytes: 12 },
+                },
+            },
+        }];
+        let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            DestAccelerationStructureData: 0xA000,
+            Inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+                Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(2),
+                NumDescs: 1,
+                DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: geometries.as_ptr() },
+            },
+            SourceAccelerationStructureData: 0,
+            ScratchAccelerationStructureData: 0xB000,
+        };
+        assert_eq!(
+            describe_build(&desc, 0x400, 0x800),
+            "bottom flags=0x2 descs=1 dest=0xa000+0x800 scratch=0xb000+0x400 source=0x0; \
+             g0 flags=1 vb=0x1000 stride=12 vertices=24 vfmt=6 ib=0x2000 indices=36 ifmt=57 transform=0x30"
+        );
+        let top = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            Inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+                NumDescs: 5,
+                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: 0xC000 },
+                ..desc.Inputs
+            },
+            ..desc
+        };
+        assert!(describe_build(&top, 0, 0).ends_with("descs=5 dest=0xa000+0x0 scratch=0xb000+0x0 source=0x0 instances=0xc000"));
+        let no_array = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            Inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                NumDescs: 2,
+                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: std::ptr::null() },
+                ..desc.Inputs
+            },
+            ..desc
+        };
+        assert_eq!(describe_build(&no_array, 0x400, 0x800), "bottom flags=0x2 descs=2 dest=0xa000+0x800 scratch=0xb000+0x400 source=0x0");
     }
 
     #[test]
