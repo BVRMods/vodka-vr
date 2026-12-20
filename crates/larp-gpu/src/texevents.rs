@@ -1730,6 +1730,10 @@ impl Late {
             Ok(next) => (next, None),
             Err(error) => (Bytes::Waiting, Some(error)),
         };
+        // take() cannot advance the epoch while this read is pending.
+        // Sample before locking state to preserve QUEUE -> state ordering.
+        #[cfg(debug_assertions)]
+        let publication_epoch = charge.as_ref().map(|_| with_queue(|q| q.bytes_epoch));
         let mut state = self.state();
         if let Some(charge) = charge {
             if let Bytes::Read(_, counted) = &mut next
@@ -1737,6 +1741,8 @@ impl Late {
             {
                 // Transfer to the published event under the same lock as
                 // discard(). Release or take now owns the accounted bytes.
+                #[cfg(debug_assertions)]
+                debug_assert_eq!(publication_epoch, Some(charge.epoch));
                 *counted = charge.bytes;
             } else {
                 // Reading/Cancelled remains reader-owned until settlement.
@@ -2141,7 +2147,8 @@ impl Queue {
 
     fn refund(&mut self, charge: UploadCharge) {
         if charge.epoch == self.bytes_epoch {
-            self.bytes -= charge.bytes;
+            debug_assert!(self.bytes >= charge.bytes, "upload refund exceeds the queued bytes");
+            self.bytes = self.bytes.saturating_sub(charge.bytes);
         }
     }
 
@@ -7348,6 +7355,16 @@ mod registry_tests {
         }
         release(1, 1, RELEASES);
         assert_eq!(with_queue(|q| q.bytes), 0);
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "upload refund exceeds the queued bytes"))]
+    fn excessive_refund_asserts_in_debug_and_saturates_in_release() {
+        let mut queue = Queue::default();
+        let charge = queue.charge(64);
+        queue.bytes = 32;
+        queue.refund(charge);
+        assert_eq!(queue.bytes, 0);
     }
 
     #[test]

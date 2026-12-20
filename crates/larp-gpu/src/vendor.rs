@@ -452,6 +452,13 @@ pub fn stand_in_for(profile: TranslationProfile) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Whether this process runs under Wine, for callers outside this crate
+/// (the HLE exit path, #3842). Probes ntdll directly, so it holds before
+/// and after the host is selected.
+pub fn runs_under_wine() -> bool {
+    crate::host::on_wine()
+}
+
 /// Pre-device probes and offline WARP must not initialize or lock in a real host.
 pub(crate) fn policy() -> &'static HostPolicy {
     /// Offline/pre-init fallback only. Assume native execution (wine = false)

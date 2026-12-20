@@ -353,6 +353,14 @@ const UPLOAD_IDLE_MS: u64 = 10_000;
 static UPLOAD_SPARES: AtomicUsize = AtomicUsize::new(UPLOAD_LIMIT);
 static LOW_RAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+static ON_RAM_PRESSURE: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
+
+/// Report the current pressure state to storage once per second. The callback
+/// runs on the present thread and must neither wait nor release buffers.
+pub fn on_ram_pressure(report: fn(bool)) {
+    let _ = ON_RAM_PRESSURE.set(report);
+}
+
 pub(crate) fn low_ram() -> bool {
     LOW_RAM.load(Ordering::Relaxed)
 }
@@ -440,6 +448,9 @@ pub(crate) fn second() {
     let headroom = crate::pipeline::avail_memory_headroom();
     let ram = ram_pressure(low_ram(), headroom);
     LOW_RAM.store(ram, Ordering::Relaxed);
+    if let Some(report) = ON_RAM_PRESSURE.get() {
+        report(ram);
+    }
     if ram {
         crate::pager::reclaim_kept();
     }
