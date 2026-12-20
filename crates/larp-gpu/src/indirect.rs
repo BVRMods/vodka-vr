@@ -611,25 +611,69 @@ fn parts_for_groups(groups: u64) -> u32 {
     if parts == 0 { SPLIT } else { parts.min(u64::from(SPLIT)) as u32 }
 }
 
-pub(crate) fn active_parts(
-    enabled: bool,
-    hash: &str,
-    threads: Option<[u32; 3]>,
-    inspect: impl FnOnce(TileList) -> Option<u64>,
-) -> u32 {
-    if !enabled {
-        return SPLIT;
-    }
-    let layout = match (hash, threads) {
+fn tile_list(hash: &str, threads: Option<[u32; 3]>) -> Option<TileList> {
+    Some(match (hash, threads) {
         ("2dc364df5d3278b8" | "940c2635dc1312f4", Some([8, 4, 1])) => TileList::Gather,
         ("1f1fbd86759b3da2" | "b96880482a17f632", Some([64, 1, 1])) => TileList::DecalReduce,
         ("c4183d3cbee28e8e" | "e4a9f58e3acfcf7b", Some([64, 1, 1])) => TileList::DecalResolve,
         // The shadow counts depend on content. Neither a reflection
         // texture (possibly half size) nor Transmission establishes the
         // writer's grid. This also leaves redirected water unchanged.
-        _ => return SPLIT,
-    };
-    inspect(layout).map_or(SPLIT, parts_for_groups)
+        _ => return None,
+    })
+}
+
+/// Only immutable stage properties belong here. The group-base, dispatch
+/// shape, bound views, water grid and runtime switches still gate each use.
+pub(crate) struct PipelineFlags {
+    pub(crate) bound: Option<Bound>,
+    pub(crate) guarded: bool,
+    pub(crate) water_resolve: bool,
+    window_mask: bool,
+    pub(crate) writes_buffers: bool,
+    pub(crate) rr_view: bool,
+    pub(crate) rr_hit_distance: bool,
+    pub(crate) split_flags: SplitFlags,
+    layout: Option<TileList>,
+    #[cfg(feature = "diagnostics")]
+    pub(crate) check_tag: u32,
+}
+
+impl PipelineFlags {
+    pub(crate) fn new(stages: &[crate::pipeline::host::Stage]) -> Self {
+        let first = stages.first();
+        let hash = first.map_or("", |s| s.shader.hash.as_str());
+        Self {
+            bound: first.and_then(|_| bounded(hash)),
+            guarded: guarded(hash),
+            water_resolve: hash.eq_ignore_ascii_case("9a33a94e28209a2f"),
+            // PS_DistantWindowEmissivesDeferred reads arguments and instances
+            // written by window culling (#3340, #4360 by @BUZZARDGTA and @Obuk0).
+            window_mask: stages.iter().any(|s| s.shader.stage == "pixel" && s.shader.hash == "a09dcf112c9345a7"),
+            writes_buffers: stages.iter().any(|s| {
+                let t = s.translated();
+                t.stores || t.replaced
+            }),
+            rr_view: stages.iter().any(|s| s.shader.hash == "71883e40620a567a"),
+            rr_hit_distance: stages.iter().any(|s| s.shader.hash == "63381c3250b287fa"),
+            split_flags: split_flags(hash),
+            layout: tile_list(hash, first.and_then(|s| s.translated().threads)),
+            #[cfg(feature = "diagnostics")]
+            check_tag: hash.get(..8).and_then(|s| u32::from_str_radix(s, 16).ok()).unwrap_or(u32::MAX),
+        }
+    }
+
+    pub(crate) fn active_parts(&self, enabled: bool, inspect: impl FnOnce(TileList) -> Option<u64>) -> u32 {
+        if enabled {
+            self.layout.and_then(inspect).map_or(SPLIT, parts_for_groups)
+        } else {
+            SPLIT
+        }
+    }
+
+    pub(crate) fn needs_window_mask_wait(&self, enabled: impl FnOnce() -> bool) -> bool {
+        self.window_mask && enabled()
+    }
 }
 
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
@@ -642,13 +686,13 @@ pub(crate) fn active_parts(
 pub(crate) fn bound_split(
     list: &HostList,
     src: (&ID3D12Resource, u64),
-    hash: &str,
+    flags: SplitFlags,
 ) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, PART_BYTES as u32, 1);
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
     let (dst, at) = list.indirect_slot(SPLIT_BYTES)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, split_flags(hash)).then_some((dst, at))
+    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, flags.0).then_some((dst, at))
 }
 
 // A small bounded reservation in the existing 64 KiB indirect arena.
@@ -712,7 +756,7 @@ pub(crate) fn bound_run(
     list: &HostList,
     src: (&ID3D12Resource, u64),
     shadow: u64,
-    split: Option<&str>,
+    split: Option<SplitFlags>,
     can_extend: bool,
     run: &mut Option<ClampRun>,
 ) -> Option<(ID3D12Resource, u64, bool)> {
@@ -723,7 +767,7 @@ pub(crate) fn bound_run(
         shadow,
         resource: src.0.as_raw() as usize,
         offset: src.1,
-        flags: split.map_or(0, split_flags),
+        flags: split.map_or(0, |flags| flags.0),
     };
     if let Some(previous) = run.as_mut()
         && let Some(delta) = previous.key.next(key, previous.used)
@@ -758,12 +802,17 @@ const IN_PARTS: u32 = 4;
 /// Bit 6 in diagnostics builds. A zero mask compiles the probe out of HLSL.
 const FINAL_GATHER: u32 = if cfg!(feature = "diagnostics") { 64 } else { 0 };
 
-fn split_flags(hash: &str) -> u32 {
-    if FINAL_GATHER != 0 && matches!(hash, "2dc364df5d3278b8" | "940c2635dc1312f4") {
+/// Split scratch reservations must always use IN_PARTS, including on a
+/// hoist hit. Keep unrelated clamp flags out of these two recording paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SplitFlags(u32);
+
+fn split_flags(hash: &str) -> SplitFlags {
+    SplitFlags(if FINAL_GATHER != 0 && matches!(hash, "2dc364df5d3278b8" | "940c2635dc1312f4") {
         IN_PARTS | FINAL_GATHER
     } else {
         IN_PARTS
-    }
+    })
 }
 
 /// The check of a record executed as made ([`record_check`]).
@@ -1348,8 +1397,40 @@ mod tests {
         assert_eq!(decal_groups((u32::MAX, u32::MAX), 4, 16), None);
     }
 
+    fn dispatch_flags(hash: &str, threads: Option<[u32; 3]>) -> PipelineFlags {
+        PipelineFlags::new(&[crate::pipeline::host::Stage::test_stage("compute", hash, threads)])
+    }
+
+    #[test]
+    fn pipeline_flags_match_indirect_program_classification() {
+        let empty = PipelineFlags::new(&[]);
+        assert_eq!(empty.bound, None);
+        assert!(!empty.water_resolve && !empty.guarded && !empty.writes_buffers && !empty.window_mask);
+        for hash in OVER.iter().copied().chain(BOUNDED.iter().map(|s| s.0)).chain(GUARDED.iter().copied())
+            .chain(["9a33a94e28209a2f", "9A33A94E28209A2F", "63381c3250b287fa", "unknown"])
+        {
+            let flags = dispatch_flags(hash, None);
+            assert_eq!(flags.bound, bounded(hash), "{hash}");
+            assert_eq!(flags.guarded, guarded(hash), "{hash}");
+            assert_eq!(flags.split_flags, split_flags(hash), "{hash}");
+            assert_eq!(flags.water_resolve, hash.eq_ignore_ascii_case("9a33a94e28209a2f"));
+            assert_eq!(flags.rr_view, hash == "71883e40620a567a");
+            assert_eq!(flags.rr_hit_distance, hash == "63381c3250b287fa");
+            #[cfg(feature = "diagnostics")]
+            assert_eq!(flags.check_tag, hash.get(..8).and_then(|h| u32::from_str_radix(h, 16).ok()).unwrap_or(u32::MAX));
+        }
+    }
+
     #[test]
     fn adaptive_split_is_opt_in_and_requires_a_known_one_dimensional_list() {
+        fn active_parts(
+            enabled: bool,
+            hash: &str,
+            threads: Option<[u32; 3]>,
+            inspect: impl FnOnce(TileList) -> Option<u64>,
+        ) -> u32 {
+            dispatch_flags(hash, threads).active_parts(enabled, inspect)
+        }
         for &hash in OVER {
             let (shape, layout) = match hash {
                 "2dc364df5d3278b8" | "940c2635dc1312f4" => ([8, 4, 1], TileList::Gather),
@@ -1388,7 +1469,7 @@ mod tests {
         for hash in ["0f303afc7d91c03a", "1a90e86251be0059", "731a39171b568298"] {
             assert!(OVER.binary_search(&hash).is_ok(), "{hash}");
             assert_eq!(bounded(hash), None, "{hash}");
-            assert_eq!(split_flags(hash), IN_PARTS, "{hash}");
+            assert_eq!(split_flags(hash).0, IN_PARTS, "{hash}");
         }
     }
 
@@ -1397,11 +1478,11 @@ mod tests {
         assert!(OVER.windows(2).all(|pair| pair[0] < pair[1]));
         for hash in ["2dc364df5d3278b8", "940c2635dc1312f4"] {
             assert_eq!(bounded(hash), None, "{hash}");
-            assert_eq!(split_flags(hash), IN_PARTS | FINAL_GATHER);
+            assert_eq!(split_flags(hash).0, IN_PARTS | FINAL_GATHER);
         }
         for hash in OVER {
             if !matches!(*hash, "2dc364df5d3278b8" | "940c2635dc1312f4") {
-                assert_eq!(split_flags(hash), IN_PARTS);
+                assert_eq!(split_flags(hash).0, IN_PARTS);
             }
         }
         for (width, height, parts) in [
@@ -1512,7 +1593,7 @@ mod tests {
         } else {
             make_from(device, &clamp_source(N as u32))?
         };
-        clamp_readback(device, &clamp, groups, spent, split_flags("2dc364df5d3278b8"), None)
+        clamp_readback(device, &clamp, groups, spent, split_flags("2dc364df5d3278b8").0, None)
     }
 
     #[cfg(windows)]
@@ -1714,7 +1795,7 @@ mod tests {
         // SAFETY: the mapped upload buffer holds one dispatch record.
         unsafe { data.cast::<[u32; 3]>().write_unaligned(given) };
         let clamp = host.new_list().unwrap();
-        let (dst, at) = bound_split(&clamp, (&src, 0), hash).unwrap();
+        let (dst, at) = bound_split(&clamp, (&src, 0), split_flags(hash)).unwrap();
         clamp.close();
         host.execute(&[&clamp]);
 

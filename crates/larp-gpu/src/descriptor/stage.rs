@@ -1303,6 +1303,24 @@ fn entry_made(i: u32) -> Option<&'static Entry> {
     TABLE.made(i)
 }
 
+/// The same indexed entries as the quick path, without making a page or
+/// following an entry's revocable view pointer. Frame sets have no entry.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn prefetch_entry(r: &Record) {
+    use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+    let entry = match r.generation >> KIND_SHIFT {
+        0 => entry_made(r.i),
+        PLACED | MIP => carried_entry(r).and_then(|(i, _)| PLACED_TABLE.made(i)),
+        _ => None,
+    };
+    if let Some(entry) = entry {
+        // SAFETY: made() bounds-checks both indices and acquires a published,
+        // permanently owned page. The hint addresses the 64-byte Entry itself.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(entry).cast()) };
+    }
+}
+
 /// Whether the entry key `key` answers for records of `generation`.
 fn answers(key: u64, generation: u32) -> bool {
     key != 0 && (key >> 32) as u32 & !TEXTURE == generation
@@ -3572,6 +3590,36 @@ pub(crate) use tests::{framed_test_record, indexed_test_record, run_isolated};
 pub(super) mod tests {
     use super::*;
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn prefetch_skips_missing_pages_and_out_of_range_indices() {
+        if run_isolated("descriptor::stage::tests::prefetch_skips_missing_pages_and_out_of_range_indices") {
+            return;
+        }
+        let last = (PAGE * PAGES - 1) as u32;
+        let mut record = Record { i: last, generation: 5, carried: [0; 5] };
+        assert!(TABLE.made(last).is_none());
+        prefetch_entry(&record);
+        prefetch_entry(&Record { i: last + 1, ..record });
+        prefetch_entry(&Record { i: u32::MAX, ..record });
+        assert!(TABLE.made(last).is_none());
+        let entry = TABLE.entry(last).unwrap();
+        prefetch_entry(&record);
+        assert_eq!(entry.key.load(Relaxed), 0);
+        for kind in [PLACED, MIP] {
+            record.generation = kind << KIND_SHIFT;
+            record.carried = entry_words(&record, last, 1);
+            prefetch_entry(&record);
+            assert!(PLACED_TABLE.made(last).is_none());
+            record.carried = entry_words(&record, u32::MAX, 1);
+            prefetch_entry(&record);
+        }
+        record.carried = entry_words(&record, last, 1);
+        let placed = PLACED_TABLE.entry(last).unwrap();
+        prefetch_entry(&record);
+        assert_eq!(placed.version.load(Relaxed), 0);
+    }
+
     #[test]
     fn history_drops_whole_batches_and_bounds_range_checks() {
         let mut log = VecDeque::new();
@@ -4510,7 +4558,7 @@ pub(super) mod tests {
         run_isolated_with(test, |_| {})
     }
 
-    fn run_isolated_with(test: &str, configure: impl FnOnce(&mut std::process::Command)) -> bool {
+    pub(in crate::descriptor) fn run_isolated_with(test: &str, configure: impl FnOnce(&mut std::process::Command)) -> bool {
         const CHILD: &str = "TEST_LARP_STAGE_ISOLATED";
         if std::env::var_os(CHILD).is_none() {
             use std::io::Read;

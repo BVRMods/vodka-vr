@@ -1117,12 +1117,15 @@ pub(crate) struct BuiltPipeline {
 /// data volatility depending on the other stage.
 pub(crate) struct HostPipeline {
     built: BuiltPipeline,
+    /// Record-time decisions for the final selection of stages and translations.
+    pub(crate) indirect: crate::indirect::PipelineFlags,
     /// Whether any thread has finished binding the PSO yet ([`FirstBind`]).
     pub(crate) first_bind: FirstBind,
     pub(crate) static_data_params: u64,
     pub(crate) rtas_params: u64,
-    /// Parallel to built.stages, empty if there are no shared inputs.
+    /// Parallel to built.stages, empty unless sharing or content replay needs it.
     pub(crate) view_uses: Box<[StageViews]>,
+    pub(crate) share_inputs: bool,
 }
 
 /// Index into the finished stage's consumer arrays. They already carry
@@ -1151,9 +1154,15 @@ pub(crate) struct StageViews {
     /// Static list entries that also feed a promotion in this pipeline.
     pub(crate) list_sources: Box<[ViewUse]>,
     ends: [usize; 5],
+    content: bool,
 }
 
 impl StageViews {
+    /// Every promoted record, in consumer order. No inline or writable views.
+    pub(crate) fn content(&self) -> Option<&[ViewUse]> {
+        self.content.then_some(&self.uses)
+    }
+
     pub(crate) fn group(&self, group: ViewGroup) -> &[ViewUse] {
         let i = group as usize;
         let start = if i == 0 { 0 } else { self.ends[i - 1] };
@@ -1163,9 +1172,30 @@ impl StageViews {
 
 pub(crate) const VIEW_INPUTS: usize = 32;
 
+/// Only trust the final root layout. Another stage can make this stage's
+/// buffer and table data volatile even when this shader itself never writes.
+fn content_read_only(stage: &Stage, static_data: u64) -> bool {
+    let t = stage.translated();
+    let stable = |param| 1u64.checked_shl(param).is_some_and(|bit| static_data & bit != 0);
+    !t.stores && !t.stores_by_address && !t.stores_images && !t.replaced
+        && !t.used.iter().any(|r| r.kind == larp_shader::ResourceType::Uav)
+        && stage.root_uavs.is_empty() && stage.promoted_table_uavs.is_empty()
+        && stage.promoted_uav_bundle.is_none() && stage.plan.inline.is_none()
+        && stage.promoted_srvs.iter().all(|v| stable(v.4))
+        && stage.promoted_table_srvs.iter().all(|v| stable(v.4))
+        && stage.promoted_cbvs.iter().all(|v| stable(v.2))
+        && stage.promoted_bundle.as_ref().is_none_or(|b| {
+            stable(b.param) && !b.entries.is_empty() && b.entries.len() <= crate::draw::BUNDLE_RECORDS
+                && usize::from(b.count) <= crate::draw::BUNDLE_RECORDS
+        })
+}
+
 /// Called once after all fallback and root-budget retries. Each range is
 /// in exact consumer order. No new plan map or sorting on recording threads.
-fn derive_view_uses(stages: &[Stage]) -> Box<[StageViews]> {
+fn derive_view_uses(stages: &[Stage], unified: bool, content_static: Option<u64>) -> (Box<[StageViews]>, bool) {
+    if !unified && content_static.is_none() {
+        return (Box::default(), false);
+    }
     let mut sources = smallvec::SmallVec::<[(u8, u32); 16]>::new();
     let mut shared = false;
     let mut plans = Vec::new();
@@ -1205,13 +1235,16 @@ fn derive_view_uses(stages: &[Stage]) -> Box<[StageViews]> {
             uses.extend(plan.reads.iter().map(|v| input(v.slot, v.entry)));
         }
         ends[4] = uses.len();
-        plans.push(StageViews { uses: uses.into_boxed_slice(), ends, ..Default::default() });
+        let content = !uses.is_empty() && uses.len() <= VIEW_INPUTS
+            && content_static.is_some_and(|mask| content_read_only(stage, mask));
+        plans.push(StageViews { uses: uses.into_boxed_slice(), ends, content, ..Default::default() });
     }
-    if !shared || sources.len() > VIEW_INPUTS {
-        return Box::default();
+    let share_inputs = unified && shared;
+    if sources.len() > VIEW_INPUTS || (!share_inputs && !plans.iter().any(|p| p.content)) {
+        return (Box::default(), false);
     }
     for (stage, views) in stages.iter().zip(&mut plans) {
-        if stage.plan.lists {
+        if share_inputs && stage.plan.lists {
             views.list_sources = sources.iter().enumerate().filter_map(|(input, &(slot, entry))| {
                 let table = stage.plan.tables.iter().find(|p| p.slot == slot)?;
                 (entry < 64 && !table.every_slot && table.indexed.is_empty() && table.halves.is_empty())
@@ -1219,7 +1252,7 @@ fn derive_view_uses(stages: &[Stage]) -> Box<[StageViews]> {
             }).collect();
         }
     }
-    plans.into_boxed_slice()
+    (plans.into_boxed_slice(), share_inputs)
 }
 
 impl std::ops::Deref for HostPipeline {
@@ -1446,12 +1479,14 @@ impl HostPipeline {
             });
         }
         let (static_data_params, rtas_params) = derive_static_param_masks(&built.stages);
-        let view_uses = if crate::draw::bind_unified() {
-            derive_view_uses(&built.stages)
-        } else {
-            Box::default()
-        };
-        Some(HostPipeline { built, first_bind: FirstBind::default(), static_data_params, rtas_params, view_uses })
+        let (view_uses, share_inputs) = derive_view_uses(
+            &built.stages, crate::draw::bind_unified(),
+            crate::draw::promoted_content_replay_enabled().then_some(static_data_params),
+        );
+        let indirect = crate::indirect::PipelineFlags::new(&built.stages);
+        Some(HostPipeline {
+            built, indirect, first_bind: FirstBind::default(), static_data_params, rtas_params, view_uses, share_inputs,
+        })
     }
 }
 
@@ -2861,6 +2896,17 @@ pub(super) mod tests {
         })
     }
 
+    impl Stage {
+        pub(crate) fn test_stage(kind: &'static str, hash: &str, threads: Option<[u32; 3]>) -> Self {
+            let mut stage = binding_stage(false);
+            let shader = Arc::get_mut(&mut stage.shader).unwrap();
+            shader.stage = kind;
+            shader.hash = hash.to_owned();
+            shader.translated.get_mut().unwrap().as_mut().unwrap().threads = threads;
+            stage
+        }
+    }
+
     pub(in crate::pipeline) fn binding_stage(stores: bool) -> Stage {
         use larp_shader::emit::{SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, sites::SLOT_RTAS};
         let shader = guard_shader("pixel", "0000000000000000");
@@ -2926,13 +2972,94 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn indirect_buffer_writes_include_replacements_and_later_stages() {
+        use crate::indirect::PipelineFlags;
+        let mut stages = [binding_stage(false), binding_stage(false)];
+        assert!(!PipelineFlags::new(&stages).writes_buffers);
+        stages[1] = binding_stage(true);
+        assert!(PipelineFlags::new(&stages).writes_buffers);
+        let shader = Arc::get_mut(&mut stages[1].shader).unwrap();
+        let t = shader.translated.get_mut().unwrap().as_mut().unwrap();
+        t.stores = false;
+        t.replaced = true;
+        assert!(PipelineFlags::new(&stages).writes_buffers);
+    }
+
+    #[test]
+    fn content_plans_cover_static_reads_without_enabling_cross_stage_sharing() {
+        let mut s = binding_stage(false);
+        s.root_uavs.clear();
+        s.promoted_table_uavs.clear();
+        s.promoted_uav_bundle = None;
+        let stages = [s];
+        let (mask, _) = derive_static_param_masks(&stages);
+        let (plans, shared) = derive_view_uses(&stages, false, Some(mask));
+        assert!(!shared);
+        let views = plans[0].content().unwrap();
+        assert_eq!(views.len(), 4);
+        for (i, group) in [ViewGroup::RootSrv, ViewGroup::TableSrv, ViewGroup::BundleSrv, ViewGroup::Cbv]
+            .into_iter().enumerate()
+        {
+            assert_eq!(plans[0].group(group), &[views[i]]);
+        }
+        assert!(derive_view_uses(&stages, false, None).0.is_empty());
+        assert!(derive_view_uses(&stages, true, None).0[0].content().is_none());
+        // The same read-only shader under a different pipeline layout.
+        for param in [2, 9, 10, 11] {
+            assert!(!content_read_only(&stages[0], mask & !(1 << param)));
+        }
+        let mixed = [stages.into_iter().next().unwrap(), binding_stage(true)];
+        assert!(!content_read_only(&mixed[0], derive_static_param_masks(&mixed).0));
+    }
+
+    #[test]
+    fn content_plans_exclude_all_writing_and_uav_paths() {
+        let mut s = binding_stage(false);
+        s.root_uavs.clear();
+        s.promoted_table_uavs.clear();
+        s.promoted_uav_bundle = None;
+        let eligible = |s: &Stage| content_read_only(s, u64::MAX);
+        assert!(eligible(&s));
+        s.root_uavs.push((0, 1));
+        assert!(!eligible(&s));
+        s.root_uavs.clear();
+        s.promoted_table_uavs.push((0, 1, 2, 3, 4));
+        assert!(!eligible(&s));
+        s.promoted_table_uavs.clear();
+        s.promoted_uav_bundle = binding_stage(false).promoted_uav_bundle;
+        assert!(!eligible(&s));
+        s.promoted_uav_bundle = None;
+        let translation = |s: &mut Stage, edit: fn(&mut Translated)| {
+            let shader = Arc::get_mut(&mut s.shader).unwrap();
+            edit(shader.translated.get_mut().unwrap().as_mut().unwrap());
+        };
+        translation(&mut s, |t| t.stores = true);
+        assert!(!eligible(&s));
+        translation(&mut s, |t| { t.stores = false; t.stores_images = true });
+        assert!(!eligible(&s));
+        translation(&mut s, |t| { t.stores_images = false; t.stores_by_address = true });
+        assert!(!eligible(&s));
+        translation(&mut s, |t| { t.stores_by_address = false; t.replaced = true });
+        assert!(!eligible(&s));
+        translation(&mut s, |t| {
+            t.replaced = false;
+            t.used.push(larp_shader::UsedResource {
+                kind: larp_shader::ResourceType::Uav, root: larp_shader::RootType::Table, table_offset_dwords: 0,
+                lower_bound: 0, stride: 8, dwords: 8, user_data: 0, slot: 0,
+            });
+        });
+        assert!(!eligible(&s));
+    }
+
+    #[test]
     fn unified_view_uses_share_sources_across_final_stage_destinations() {
         let first = binding_stage(false);
         let mut next = binding_stage(false);
         next.promoted_srvs[0].4 = 20;
         next.promoted_table_srvs[0].3 = 7;
         next.promoted_cbvs[0].1 = 2;
-        let plans = derive_view_uses(&[first, next]);
+        let (plans, shared) = derive_view_uses(&[first, next], true, None);
+        assert!(shared);
         assert_eq!(plans.len(), 2);
         let source = plans[0].group(ViewGroup::RootSrv)[0];
         for plan in &plans {

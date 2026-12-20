@@ -116,6 +116,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // How a piece's system copy is read on its way up (`crate::pieces`).
     "LARP_PIECES_READ_IN_PLACE",
     "LARP_DESCRIPTOR_SINGLE_PASS",
+    "LARP_DESCRIPTOR_COARSE_STRIPES",
     "LARP_DSTORAGE_STARVATION_GUARD",
     "LARP_OPUS_AVX2_SILK",
     "LARP_HOT_FLAGS_CACHE",
@@ -318,6 +319,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_CARRY_STREAM_ISOLATE",
     "LARP_TRANSIENT_SKIP_RETIRED",
     "LARP_TRANSIENT_TABLE_CACHE",
+    "LARP_TRANSIENT_KEEP_ON_STREAM",
+    "LARP_STAND_PREFETCH",
     "LARP_BUNDLE_RECORD_CACHE",
     "LARP_DSP_SIMD",
     "LARP_OBJECT_DIRECT",
@@ -351,6 +354,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // CPU scheduling, audio, streaming and promoted-stage cache knobs.
     "LARP_DISABLE_ECOQOS",
     "LARP_PROMOTED_STAGE_CACHE",
+    "LARP_PROMOTED_CONTENT_REPLAY",
     // Which of a list's own slots show a view: the same descriptors.
     "LARP_VIEW_CACHE_HOST_KEY",
     "LARP_HEAP_PASS_DEFER_WAIT",
@@ -1365,6 +1369,10 @@ mod tests {
             "LARP_SAFECOPY_COMPACT",
             "LARP_DESCRIPTOR_SINGLE_PASS",
             "LARP_TRANSIENT_SKIP_RETIRED",
+            "LARP_DESCRIPTOR_COARSE_STRIPES",
+            "LARP_TRANSIENT_KEEP_ON_STREAM",
+            "LARP_STAND_PREFETCH",
+            "LARP_PROMOTED_CONTENT_REPLAY",
             "LARP_SUBRENDER_WAVE_BOOST",
             "LARP_SUBRENDER_TARGETED_WAKE",
             "LARP_SUBRENDER_LATE_PRODUCER",
