@@ -590,6 +590,7 @@ const MAX_BARRIER_OVERRIDES: u8 = 3;
 struct Scheduling {
     barrier_prio: bool,
     land_protect: bool,
+    topology_v2: bool,
 }
 
 fn storage_opt_in(value: Option<&str>) -> bool {
@@ -601,6 +602,7 @@ fn scheduling() -> &'static Scheduling {
     POLICY.get_or_init(|| Scheduling {
         barrier_prio: storage_opt_in(std::env::var("LARP_DSTORAGE_BARRIER_PRIO").ok().as_deref()),
         land_protect: storage_opt_in(std::env::var("LARP_DSTORAGE_LAND_PROTECT").ok().as_deref()),
+        topology_v2: storage_opt_in(std::env::var("LARP_DSTORAGE_TOPOLOGY_V2").ok().as_deref()),
     })
 }
 
@@ -718,30 +720,42 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
 }
 
-// On smaller CPUs a burst of ordinary reads can occupy every logical
-// processor alongside title recording and list translation. Leave dedicated E-core
-// placement and explicit worker overrides alone. Two workers on a 6C/12T
-// host kept the camera transition smooth even on the initial cache miss.
-fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
+// Primaries run ordinary reads. Keep up to two below-normal helpers
+// within the same RAM/CPU budget. Dedicated background pools and explicit
+// counts never gain helpers or change placement.
+fn worker_pool(
+    ram_gib: Option<u64>,
+    parallelism: usize,
+    ecores: usize,
+    explicit: Option<usize>,
+    topology_v2: bool,
+) -> (usize, usize) {
+    if let Some(n) = explicit {
+        return (n.clamp(1, 64), 0);
+    }
+    let base = dstorage_workers_for(ram_gib, parallelism);
     if ecores >= 4 {
-        base.min(ecores)
-    } else if parallelism <= 12 {
-        base.min(2)
+        return (base.min(ecores), 0);
+    }
+    let primary = if parallelism <= 12 {
+        base.min(if topology_v2 { 3 } else { 2 })
+    } else if topology_v2 && parallelism <= 16 {
+        base.min(4)
     } else {
         base
-    }
+    };
+    (primary, base.saturating_sub(primary).min(2))
 }
 
-/// Low-priority overflow workers on smaller non-hybrid CPUs (<=12 threads,
-/// e.g. 6C/12T) where `streaming_workers` caps primary workers to 2. They stay
-/// asleep during light streaming and only assist during
-/// cold-driving bursts or when High/Realtime lanes wait behind busy primaries.
-fn burst_workers_for(base: usize, primary: usize, ecores: usize) -> usize {
-    if ecores >= 4 {
-        0
+// Count pending reads, not commands or jobs already running. The earlier
+// admission in #3318 is for <=12 threads only. The 13-16T cap in #4268
+// keeps the original two reads per primary and the urgent-lane escape.
+fn burst_threshold(started: usize, helpers: usize, parallelism: usize, topology_v2: bool) -> Option<usize> {
+    (helpers != 0).then_some(if topology_v2 && parallelism <= 12 {
+        started.max(2)
     } else {
-        base.saturating_sub(primary).min(2)
-    }
+        (started * 2).max(4)
+    })
 }
 
 /// Opt in to matching the list translators on busy CPUs (@marquezinii, #1276).
@@ -778,15 +792,17 @@ fn scheduler() -> Option<&'static Scheduler> {
     static SCHEDULER: OnceLock<Scheduler> = OnceLock::new();
     static STARTED: OnceLock<Option<&'static Scheduler>> = OnceLock::new();
     *STARTED.get_or_init(|| {
+        let ram_gib = total_ram_gib();
+        let policy = scheduling();
         let scheduler = SCHEDULER.get_or_init(|| Scheduler {
             lanes: Mutex::new(Lanes {
-                barrier_prio: scheduling().barrier_prio,
+                barrier_prio: policy.barrier_prio,
                 barrier_overrides: 0,
                 lanes: HashMap::new(),
                 next_id: 0,
                 next_seq: 0,
                 staged: 0,
-                staging: staging_floor(total_ram_gib()),
+                staging: staging_floor(ram_gib),
                 starved: false,
                 clock: [0; 4],
                 now: 0,
@@ -805,14 +821,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
             .and_then(|n| n.trim().parse::<usize>().ok());
-        let (workers, burst) = match explicit {
-            Some(n) => (n.clamp(1, 64), 0),
-            None => {
-                let base = dstorage_workers_for(total_ram_gib(), parallelism);
-                let primary = streaming_workers(base, parallelism, ecores);
-                (primary, burst_workers_for(base, primary, ecores))
-            }
-        };
+        let (workers, burst) = worker_pool(ram_gib, parallelism, ecores, explicit, policy.topology_v2);
         let guard = starvation_guard(
             std::env::var("LARP_DSTORAGE_STARVATION_GUARD").ok().as_deref(),
             parallelism,
@@ -833,17 +842,21 @@ fn scheduler() -> Option<&'static Scheduler> {
             slot += usize::from(started);
             started
         })?;
+        let threshold = burst_threshold(started, burst_started, parallelism, policy.topology_v2);
         {
             let mut lanes = scheduler.lock();
             lanes.primary_workers = started;
-            lanes.burst_threshold = (burst_started > 0).then_some((started * 2).max(4));
+            lanes.burst_threshold = threshold;
         }
         tracing::info!(
             workers = started,
             requested = workers,
             burst = burst_started,
-            barrier_prio = scheduling().barrier_prio,
-            land_protect = scheduling().land_protect,
+            burst_pending_reads = ?threshold,
+            parallelism, ecores, ram_gib = ?ram_gib,
+            topology_v2 = policy.topology_v2,
+            barrier_prio = policy.barrier_prio,
+            land_protect = policy.land_protect,
             "dstorage: workers"
         );
         #[cfg(feature = "diagnostics")]
@@ -2412,12 +2425,6 @@ mod queue_tests {
 
     #[test]
     fn dstorage_workers_are_capped_by_installed_memory() {
-        assert_eq!(streaming_workers(12, 12, 0), 2);
-        assert_eq!(streaming_workers(4, 8, 0), 2);
-        assert_eq!(streaming_workers(1, 1, 0), 1);
-        assert_eq!(streaming_workers(2, 2, 0), 2);
-        assert_eq!(streaming_workers(12, 12, 6), 6);
-        assert_eq!(streaming_workers(12, 16, 0), 12);
         assert_eq!(dstorage_workers_for(Some(15), 16), 4);
         assert_eq!(dstorage_workers_for(Some(16), 16), 4);
         assert_eq!(dstorage_workers_for(Some(17), 16), 6);
@@ -2437,20 +2444,108 @@ mod queue_tests {
     }
 
     #[test]
-    fn streaming_keeps_the_full_ram_tier_above_twelve_threads() {
-        let pool = |ram, threads, ecores| {
-            let base = dstorage_workers_for(Some(ram), threads);
-            let primary = streaming_workers(base, threads, ecores);
-            (primary, burst_workers_for(base, primary, ecores))
-        };
-        assert_eq!(pool(32, 12, 0), (2, 2));
-        assert_eq!(pool(32, 13, 0), (12, 0));
-        assert_eq!(pool(32, 15, 0), (12, 0));
-        assert_eq!(pool(32, 16, 0), (12, 0));
-        assert_eq!(pool(64, 16, 0), (16, 0));
-        assert_eq!(pool(16, 16, 0), (4, 0));
-        assert_eq!(pool(32, 16, 6), (6, 0));
-        assert_eq!(pool(32, 17, 0), (12, 0));
+    fn streaming_topology_respects_ram_tiers_and_keeps_the_original_default() {
+        // (primaries, helpers, minimum pending reads to admit a helper)
+        for (threads, ram, original, v2) in [
+            (1, 16, (1, 0, None), (1, 0, None)),
+            (2, 32, (2, 0, None), (2, 0, None)),
+            (8, 16, (2, 2, Some(4)), (3, 1, Some(3))),
+            (8, 32, (2, 2, Some(4)), (3, 2, Some(3))),
+            (12, 16, (2, 2, Some(4)), (3, 1, Some(3))),
+            (12, 32, (2, 2, Some(4)), (3, 2, Some(3))),
+            (13, 32, (12, 0, None), (4, 2, Some(8))),
+            (15, 24, (6, 0, None), (4, 2, Some(8))),
+            (16, 16, (4, 0, None), (4, 0, None)),
+            (16, 32, (12, 0, None), (4, 2, Some(8))),
+            (16, 64, (16, 0, None), (4, 2, Some(8))),
+            (17, 32, (12, 0, None), (12, 0, None)),
+            (24, 16, (4, 0, None), (4, 0, None)),
+            (24, 32, (12, 0, None), (12, 0, None)),
+            (24, 64, (16, 0, None), (16, 0, None)),
+            (32, 128, (24, 0, None), (24, 0, None)),
+        ] {
+            for (enabled, expected) in [(false, original), (true, v2)] {
+                let (primary, helpers) = worker_pool(Some(ram), threads, 0, None, enabled);
+                let threshold = burst_threshold(primary, helpers, threads, enabled);
+                assert_eq!((primary, helpers, threshold), expected, "{threads}T, {ram} GiB, {enabled}");
+                assert!(primary + helpers <= dstorage_workers_for(Some(ram), threads));
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_topology_leaves_dedicated_and_explicit_workers_alone() {
+        for v2 in [false, true] {
+            for threads in [8, 12, 16, 24] {
+                assert_eq!(worker_pool(Some(32), threads, 6, None, v2), (6, 0));
+                assert_eq!(worker_pool(Some(16), threads, 6, None, v2), (4, 0));
+                for ecores in [0, 4] {
+                    for (n, clamped) in [(0, 1), (1, 1), (7, 7), (99, 64)] {
+                        assert_eq!(worker_pool(Some(16), threads, ecores, Some(n), v2), (clamped, 0));
+                    }
+                }
+            }
+        }
+        assert_eq!(worker_pool(None, 12, 0, None, true), (3, 2));
+        assert_eq!(worker_pool(None, 16, 0, None, true), (4, 2));
+    }
+
+    #[test]
+    fn topology_admits_helpers_by_pending_reads_and_actual_successful_spawns() {
+        for (threads, ram, expected) in [(8, 16, 3), (12, 32, 3), (16, 32, 8)] {
+            let (primary, helpers) = worker_pool(Some(ram), threads, 0, None, true);
+            let mut lanes = test_lanes(STAGING);
+            lanes.primary_workers = primary;
+            lanes.burst_threshold = burst_threshold(primary, helpers, threads, true);
+            lanes.lanes.insert(1, Lane::new(0, 32));
+            for _ in 1..expected {
+                push_read(&mut lanes, 1, 8);
+            }
+            assert!(!lanes.burst_needed());
+            let status = push_status(&mut lanes, 1);
+            assert!(!lanes.burst_needed(), "a pending status is not another read");
+            push_read(&mut lanes, 1, 8);
+            let helper = lanes.start_for(true, false, &Condvar::new()).unwrap();
+            assert!(!lanes.burst_needed());
+            lanes.finish(&helper, Ok(()));
+            assert!(!is_complete(status.array, 0));
+            let (started, burst) = spawn_workers(primary, helpers, |i, _| i < primary - 1).unwrap();
+            assert_eq!((started, burst), (primary - 1, 0));
+            assert_eq!(burst_threshold(started, burst, threads, true), None);
+        }
+    }
+
+    #[test]
+    fn ordinary_six_read_burst_and_urgent_escape_with_busy_primaries() {
+        for v2 in [false, true] {
+            let (primary, helpers) = worker_pool(Some(32), 12, 0, None, v2);
+            let mut lanes = test_lanes(STAGING);
+            lanes.primary_workers = primary;
+            lanes.burst_threshold = burst_threshold(primary, helpers, 12, v2);
+            lanes.lanes.insert(1, Lane::new(0, 16));
+            lanes.lanes.insert(2, Lane::new(2, 16));
+            for _ in 0..5 {
+                push_read(&mut lanes, 1, 8);
+            }
+            let mut running: Vec<_> = (0..primary).map(|_| lanes.start().unwrap()).collect();
+            assert!(!lanes.burst_needed());
+            push_read(&mut lanes, 1, 8);
+            assert!(lanes.burst_needed());
+            let helper = lanes.start_for(true, false, &Condvar::new()).unwrap();
+            assert!(!lanes.burst_needed());
+            // Let the remaining normal queue fall below the depth gate.
+            lanes.finish(&running.pop().unwrap(), Ok(()));
+            running.push(lanes.start().unwrap());
+            push_read(&mut lanes, 2, 8);
+            assert!(lanes.queued_pressure().0 < lanes.burst_threshold.unwrap());
+            let urgent = lanes.start_for(true, false, &Condvar::new()).unwrap();
+            assert_eq!(urgent.lane, 2);
+            lanes.finish(&urgent, Ok(()));
+            lanes.finish(&helper, Ok(()));
+            for job in running {
+                lanes.finish(&job, Ok(()));
+            }
+        }
     }
 
     fn test_lanes(staging: u64) -> Lanes {
@@ -2468,7 +2563,7 @@ mod queue_tests {
             lane_now: [0; 4],
             primary_workers: 2,
             busy_primaries: 0,
-            burst_threshold: Some(4),
+            burst_threshold: burst_threshold(2, 2, 12, false),
             finished_waiters: 0,
         }
     }
@@ -2553,11 +2648,6 @@ mod queue_tests {
 
     #[test]
     fn burst_workers_stay_idle_on_light_load_and_wake_on_backlog_or_urgent_lanes() {
-        assert_eq!(burst_workers_for(4, 2, 0), 2);
-        assert_eq!(burst_workers_for(12, 2, 0), 2);
-        assert_eq!(burst_workers_for(12, 12, 0), 0);
-        assert_eq!(burst_workers_for(12, 4, 4), 0);
-
         let mut lanes = test_lanes(STAGING);
         lanes.lanes.insert(1, Lane::new(0, 16)); // Normal
         lanes.lanes.insert(2, Lane::new(1, 16)); // High
