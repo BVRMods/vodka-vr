@@ -1480,9 +1480,9 @@ fn write_words_in_table(handle: u64, i: u32, generation: u32, carried: Option<[u
 /// A reader reads the stripe's word, the record, and the word again, and
 /// keeps what it read only if no write was under way and none finished
 /// meanwhile; else it reads again. The reader pays two loads and takes no
-/// lock; writers in a stripe count with no lock either, and the stripes
-/// are a line of memory each, so writers of slots apart do not share one
-/// (slots in a row lie in stripes in a row).
+/// lock. Writers in a stripe count with no lock either. Normally successive
+/// slots use separate counters. Coarse stripes share one counter among eight
+/// adjacent 32-byte slots, including when several writers overlap.
 ///
 /// The title's own stores into records are not counted: the pool's push
 /// of a freed slot (`crate::slotfree`) stores one word, the free list's
@@ -1505,11 +1505,27 @@ const STRIPE_PARKED: u64 = 1 << 16;
 const STRIPE_WRITERS: u64 = STRIPE_PARKED - 1;
 const STRIPE_DONE: u64 = STRIPE_PARKED << 1;
 
-/// The stripe of the record at `handle`: by its 32-byte slot.
+const COARSE_STRIPE_SHIFT: u32 = 3;
+
+// A single immutable choice for all producers and consumers, including
+// slot release, speculative batch reads and copy-header validation.
+#[inline(always)]
+fn stripe_shift() -> u32 {
+    static SHIFT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SHIFT.get_or_init(|| {
+        if std::env::var("LARP_DESCRIPTOR_COARSE_STRIPES").is_ok_and(|s| s.trim() == "1") {
+            COARSE_STRIPE_SHIFT
+        } else {
+            0
+        }
+    })
+}
+
+/// Mix heap offsets after grouping, so all slots in a group agree.
 #[inline(always)]
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
     const _: () = assert!(STRIPES.is_power_of_two());
-    let slot = (handle >> 5) as usize;
+    let slot = (handle >> (5 + stripe_shift())) as usize;
     &STRIPE[(slot ^ (slot >> 12) ^ (slot >> 24)) & (STRIPES - 1)].0
 }
 
@@ -2342,13 +2358,35 @@ fn copy_with_header(dst: u64, src: u64, step: u64) -> [u32; 3] {
     [head[0], head[1], head[2]]
 }
 
+/// One writer per contiguous group of view slots. Keep memmove order even
+/// within a group. The callback only copies bytes and captures headers,
+/// never a striped read, wait or mirror. The guard ends before the next
+/// group and every saved header expects the same completion for its group.
+#[inline]
+fn copy_view_runs(dst: u64, count: u32, back: bool, mut copy: impl FnMut(u32, u64)) {
+    const SLOTS: u32 = 1 << COARSE_STRIPE_SHIFT;
+    debug_assert_eq!(stripe_shift(), COARSE_STRIPE_SHIFT);
+    let mut left = count;
+    while left != 0 {
+        let first = if back { left - 1 } else { count - left };
+        let handle = dst + u64::from(first) * 32;
+        let within = (handle >> 5) as u32 & (SLOTS - 1);
+        let n = left.min(if back { within + 1 } else { SLOTS - within });
+        let (_writing, before) = begin_write(handle);
+        for k in 0..n {
+            copy(if back { first - k } else { first + k }, before);
+        }
+        left -= n;
+    }
+}
+
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     let _zone = larp_tracy::zone_fine!("views: the title copies views");
     let step = u64::from(increment(kind).unwrap_or(0));
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {
-        // Slot by slot, each write counted in its stripe ([`writing`]); from
+        // Slot by slot, each write covered by its stripe ([`writing`]); from
         // the last slot back where the destination overlaps the source past
         // its start, as a copy of the whole range would.
         let back = dst > src && dst < src + len;
@@ -2367,16 +2405,23 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         let mut hints = [MaybeUninit::uninit(); SHORT];
         let capture = count as usize <= SHORT
             && matches!(range, CopyRange::Shader(heap, _) if matches!(heap.host.get(), Some(Some(_))));
-        for k in 0..count {
-            let i = if back { count - 1 - k } else { k };
+        let mut copy = |i: u32, before: u64| {
             let at = u64::from(i) * step;
-            let (_writing, before) = begin_write(dst + at);
             if capture {
                 let words = copy_with_header(dst + at, src + at, step);
                 hints[i as usize].write((words, before.wrapping_add(STRIPE_DONE)));
             } else {
                 // SAFETY: both ranges are descriptor slots the title owns.
                 unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
+            }
+        };
+        if kind == VIEWS_KIND && count > 1 && stripe_shift() == COARSE_STRIPE_SHIFT {
+            copy_view_runs(dst, count, back, copy);
+        } else {
+            for k in 0..count {
+                let i = if back { count - 1 - k } else { k };
+                let (_writing, before) = begin_write(dst + u64::from(i) * step);
+                copy(i, before);
             }
         }
         match range {
@@ -2906,10 +2951,129 @@ mod placed_view_tests {
     #[test]
     fn heap_offsets_and_old_two_kib_aliases_use_independent_stripes() {
         let base = 0x1234_0000;
-        for step in [32, 2048, 4096, 131072, 1048576] {
+        let coarse = std::env::var("LARP_DESCRIPTOR_COARSE_STRIPES").is_ok_and(|s| s.trim() == "1");
+        assert_eq!(stripe_shift(), if coarse { 3 } else { 0 });
+        for i in 1..8 {
+            assert_eq!(std::ptr::eq(stripe(base), stripe(base + i * 32)), coarse);
+        }
+        for step in [256, 2048, 4096, 131072, 1048576] {
             assert!(!std::ptr::eq(stripe(base), stripe(base + step)));
         }
         assert!(std::ptr::eq(stripe(base), stripe(base + 16)));
+    }
+
+    fn run_coarse(test: &str) -> bool {
+        stage::tests::run_isolated_with(test, |cmd| {
+            cmd.env("LARP_DESCRIPTOR_COARSE_STRIPES", "1");
+        })
+    }
+
+    #[test]
+    fn coarse_runs_cover_each_slot_once_and_publish_one_completion_per_group() {
+        if run_coarse("descriptor::placed_view_tests::coarse_runs_cover_each_slot_once_and_publish_one_completion_per_group") {
+            return;
+        }
+        use std::sync::atomic::Ordering::Acquire;
+        for back in [false, true] {
+            for offset in 0..8 {
+                // Placed heaps need not begin at an aligned address.
+                let dst = 0x1234_0007 + offset * 32;
+                for count in 0..=33 {
+                    let mut order = Vec::with_capacity(count as usize);
+                    let mut hints = [0; 33];
+                    copy_view_runs(dst, count, back, |i, before| {
+                        let word = stripe(dst + u64::from(i) * 32);
+                        assert_eq!(word.load(Acquire), before + 1);
+                        assert_eq!(before & STRIPE_WRITERS, 0);
+                        hints[i as usize] = before + STRIPE_DONE;
+                        order.push(i);
+                    });
+                    let mut expected: Vec<_> = (0..count).collect();
+                    if back {
+                        expected.reverse();
+                    }
+                    assert_eq!(order, expected);
+                    for i in 0..count {
+                        // Any extra guard on the group would stale earlier hints.
+                        assert_eq!(stripe(dst + u64::from(i) * 32).load(Acquire), hints[i as usize]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coarse_neighbors_share_writer_counts_up_to_the_boundary() {
+        if run_coarse("descriptor::placed_view_tests::coarse_neighbors_share_writer_counts_up_to_the_boundary") {
+            return;
+        }
+        use std::sync::atomic::Ordering::Acquire;
+        use std::time::{Duration, Instant};
+        let base = 0x1234_0000;
+        let first = writing(base);
+        let last = writing(base + 7 * 32);
+        let shared = stripe(base + 3 * 32);
+        assert_eq!(shared.load(Acquire) & STRIPE_WRITERS, 2);
+        assert_eq!(stripe(base + 8 * 32).load(Acquire) & STRIPE_WRITERS, 0);
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| read_striped(base + 3 * 32, || 42));
+            let until = Instant::now() + Duration::from_secs(5);
+            while shared.load(Acquire) & STRIPE_PARKED == 0 && Instant::now() < until {
+                std::thread::yield_now();
+            }
+            let parked = shared.load(Acquire) & STRIPE_PARKED != 0;
+            drop(first);
+            let waiting = !reader.is_finished() && shared.load(Acquire) & STRIPE_WRITERS == 1;
+            drop(last);
+            assert!(parked && waiting);
+            assert_eq!(reader.join().unwrap(), 42);
+            assert_eq!(shared.load(Acquire) & (STRIPE_WRITERS | STRIPE_PARKED), 0);
+        });
+    }
+
+    #[test]
+    fn coarse_copy_retries_torn_records_on_both_sides_of_a_boundary() {
+        if run_coarse("descriptor::placed_view_tests::coarse_copy_retries_torn_records_on_both_sides_of_a_boundary") {
+            return;
+        }
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        #[repr(align(256))]
+        struct Slots([[AtomicU64; 4]; 16]);
+        for (target, back) in [(7, false), (8, true)] {
+            let slots = Slots([const { [const { AtomicU64::new(1) }; 4] }; 16]);
+            let base = slots.0.as_ptr() as u64;
+            let overlap = Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    overlap.wait();
+                    copy_view_runs(base + 6 * 32, 4, back, |i, _| {
+                        for word in &slots.0[6 + i as usize] {
+                            word.store(2, Relaxed);
+                        }
+                    });
+                    overlap.wait();
+                });
+                let mut attempts = 0;
+                let mut out = [[0; 4]; 4];
+                read_records_batch(&[6u64, 7, 8, 9], &mut out, |&i| base + i * 32, |handle| {
+                    let i = ((handle - base) / 32) as usize;
+                    if i == target {
+                        attempts += 1;
+                    }
+                    std::array::from_fn(|word| {
+                        if i == target && word == 2 && attempts == 1 {
+                            overlap.wait();
+                            overlap.wait();
+                        }
+                        slots.0[i][word].load(Relaxed)
+                    })
+                }, std::convert::identity);
+                assert!(attempts >= 2);
+                assert_eq!(out[target - 6], [2; 4]);
+                assert!(out.iter().all(|&w| w == [1; 4] || w == [2; 4]));
+            });
+        }
     }
 
     #[test]

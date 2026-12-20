@@ -114,6 +114,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // How a piece's system copy is read on its way up (`crate::pieces`).
     "LARP_PIECES_READ_IN_PLACE",
     "LARP_DESCRIPTOR_SINGLE_PASS",
+    "LARP_DESCRIPTOR_COARSE_STRIPES",
     "LARP_DSTORAGE_STARVATION_GUARD",
     "LARP_OPUS_AVX2_SILK",
     "LARP_HOT_FLAGS_CACHE",
@@ -1349,6 +1350,7 @@ mod tests {
             "LARP_FRAME_FLIP_CAP_ONLY",
             "LARP_SAFECOPY_COMPACT",
             "LARP_DESCRIPTOR_SINGLE_PASS",
+            "LARP_DESCRIPTOR_COARSE_STRIPES",
             "LARP_TRANSIENT_KEEP_ON_STREAM",
             "LARP_STAND_PREFETCH",
             "LARP_SUBRENDER_WAVE_BOOST",

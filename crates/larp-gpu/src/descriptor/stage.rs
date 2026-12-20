@@ -4558,7 +4558,7 @@ pub(super) mod tests {
         run_isolated_with(test, |_| {})
     }
 
-    fn run_isolated_with(test: &str, configure: impl FnOnce(&mut std::process::Command)) -> bool {
+    pub(in crate::descriptor) fn run_isolated_with(test: &str, configure: impl FnOnce(&mut std::process::Command)) -> bool {
         const CHILD: &str = "TEST_LARP_STAGE_ISOLATED";
         if std::env::var_os(CHILD).is_none() {
             use std::io::Read;
