@@ -68,9 +68,10 @@ pub(crate) fn isolated(setup: impl FnOnce(&mut Command, &Path), check: impl FnOn
 #[test]
 #[cfg(windows)]
 fn empty_config_has_the_windows_wire_defaults() {
-    let defaults: serde_json::Value = serde_json::from_str(
+    let mut defaults: serde_json::Value = serde_json::from_str(
         r#"{
         "activeProfile": "Default", "profiles": {},
+        "rainFixDefaultV090": true,
         "language": "auto",
         "rememberWindowState": true,
         "theme": {"preset": "ember", "colors": {}},
@@ -96,18 +97,12 @@ fn empty_config_has_the_windows_wire_defaults() {
     )
     .unwrap();
     assert_eq!(to_value(Config::default()).unwrap(), defaults);
+    // Deserializing a legacy file leaves the migration pending until Config::load.
+    defaults["rainFixDefaultV090"] = json!(false);
     assert_eq!(
         to_value(serde_json::from_str::<Config>("{}").unwrap()).unwrap(),
         defaults
     );
-}
-
-#[test]
-fn missing_rain_fix_defaults_on_and_saved_off_survives() {
-    let legacy: Config = serde_json::from_str(r#"{"launch":{"weatherFix":false}}"#).unwrap();
-    assert!(legacy.launch.rain_fix);
-    let saved: Config = serde_json::from_str(r#"{"launch":{"rainFix":false}}"#).unwrap();
-    assert!(!saved.launch.rain_fix);
 }
 
 #[cfg(windows)]
@@ -290,6 +285,7 @@ fn unknown_json_survives_a_clean_read_but_is_dropped_on_rewrite() {
     let exe = root.join("custom.exe");
     fs::write(&exe, "").unwrap();
     let mut input = json!({
+        "rainFixDefaultV090": true,
         "future": {"value": 1}, "launch": {"future": 2},
         "paths": {"larpExe": exe, "future": 3}, "theme": {"future": 4}
     });
