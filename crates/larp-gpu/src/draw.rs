@@ -484,7 +484,7 @@ static PROMOTED_TABLE_SRV_STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) };
 /// Bundles bound from the list's cache, bundles made, views copied into
 /// them; table UAVs bound, of those null (no view of the shader's kind);
 /// sampler tables bound, of those moved to stay inside the heap.
-static PROMOTED_MORE_STATS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static PROMOTED_MORE_STATS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
 const BUNDLE_HIT: usize = 0;
 const BUNDLE_MADE: usize = 1;
 const BUNDLE_VIEWS: usize = 2;
@@ -503,6 +503,9 @@ const UAV_NO_RECORD: usize = 12;
 const UAV_STAGE_FAILED: usize = 13;
 const UAV_NO_VIEW: usize = 14;
 const SRV_TYPED_RAW: usize = 15;
+const CONTENT_HIT: usize = 16;
+const CONTENT_MISS: usize = 17;
+const CONTENT_KEPT: usize = 18;
 
 fn contiguous_bundle(slots: &[u32]) -> Option<u32> {
     let &first = slots.first()?;
@@ -634,8 +637,14 @@ pub(crate) fn promoted_srv_report(frames: f64) {
             t[0], t[1], t[2], t[9], t[3], t[4], t[5], t[6], t[7], t[8]
         );
     }
-    let m: [f64; 16] = std::array::from_fn(|i| PROMOTED_MORE_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
-    if m.iter().sum::<f64>() > 0.0 {
+    let m: [f64; 19] = std::array::from_fn(|i| PROMOTED_MORE_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if m[CONTENT_HIT] + m[CONTENT_MISS] > 0.0 {
+        tracing::info!(
+            "promoted content replay (LARP_CARD_TIMES), per frame: content_hit={:.1} content_miss={:.1} content_kept={:.1}",
+            m[CONTENT_HIT], m[CONTENT_MISS], m[CONTENT_KEPT],
+        );
+    }
+    if m[..CONTENT_HIT].iter().sum::<f64>() > 0.0 {
         tracing::info!(
             "promoted bundles, table UAVs and sampler tables (LARP_CARD_TIMES), per frame: bundle_hit={:.1} \
              bundle_made={:.1} bundle_views_copied={:.1} uav_bound={:.1} uav_null={:.1} \
@@ -2371,7 +2380,7 @@ impl FlatBundleCache {
     }
 }
 
-const BUNDLE_RECORDS: usize = 16;
+pub(crate) const BUNDLE_RECORDS: usize = 16;
 const BUNDLE_SETS: usize = 64;
 
 /// Scope for [`BundleRecordCache`]: steady read-only SRV bundles depend on list,
@@ -2433,6 +2442,12 @@ struct BundleRecordCache {
     sets: Option<Box<[BundleRecordSet]>>,
 }
 
+#[inline]
+fn mix_promoted_record(hash: u64, [a, b, c, d]: [u64; 4]) -> u64 {
+    (hash ^ a ^ b.rotate_left(11) ^ c.rotate_left(23) ^ d.rotate_left(37))
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
 impl BundleRecordCache {
     fn clear(&mut self) {
         self.scope = None;
@@ -2453,9 +2468,8 @@ impl BundleRecordCache {
 
     fn set(plan: usize, heap: usize, records: &[[u64; 4]]) -> usize {
         let mut hash = (plan as u64) ^ (heap as u64).rotate_left(17);
-        for &[a, b, c, d] in records {
-            hash = (hash ^ a ^ b.rotate_left(11) ^ c.rotate_left(23) ^ d.rotate_left(37))
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for &record in records {
+            hash = mix_promoted_record(hash, record);
         }
         (hash >> (64 - BUNDLE_SETS.trailing_zeros())) as usize
     }
@@ -2660,6 +2674,80 @@ struct PromotedStageCache {
     epoch: PromotedStageEpoch,
     generation: u32,
     sets: Option<Box<[PromotedStageSet]>>,
+    content: Option<Box<[PromotedContentEntry]>>,
+}
+
+/// A small direct-mapped second level, allocated only on the first steady
+/// insertion. A content hit has the same two replay points as an address hit.
+const PROMOTED_CONTENT_SETS: usize = 16;
+
+#[derive(Clone, Default)]
+struct PromotedContentEntry {
+    stage: PromotedStageEntry,
+    layouts: [u64; PROMOTED_STAGE_MAX_TABLES],
+    count: usize,
+    records: [[u64; 4]; VIEW_INPUTS],
+}
+
+#[derive(Clone, Copy)]
+enum PromotedHit {
+    Address((usize, usize)),
+    Content(usize),
+}
+
+/// Borrow the pipeline's ordered input plan, not a second copy of descriptor
+/// memory. On a miss each consumer reads these same ordinals from ResolveOnce.
+struct PromotedContentProbe<'a> {
+    views: &'a [ViewUse],
+    layouts: [u64; PROMOTED_STAGE_MAX_TABLES],
+    generation: u32,
+    index: usize,
+}
+
+impl<'a> PromotedContentProbe<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn gather(
+        state: &State, compute: bool, heap: &crate::descriptor::Heap, stage_ptr: usize,
+        pending: &PendingStage, views: &'a [ViewUse], inputs: &mut ResolveOnce<'_>,
+        sample: impl Fn() -> PromotedStageEpoch,
+    ) -> Option<Self> {
+        // Never revive a snapshot invalidated by a conflicting list layout
+        // or relabel an earlier bind-local snapshot with a newer epoch.
+        if inputs.scope != Some(pending.epoch)
+            || views.is_empty() || views.len() > VIEW_INPUTS || pending.table_count == 0
+        {
+            return None;
+        }
+        let slots = &state.table_slots[usize::from(compute)];
+        let mut layouts = [0; PROMOTED_STAGE_MAX_TABLES];
+        let mut hash = stage_ptr as u64;
+        let tables = &pending.tables[..usize::from(pending.table_count)];
+        for (i, table) in tables.iter().enumerate() {
+            let slot = slots.get(usize::from(table.slot))?;
+            let Described::Transient(layout) = slot.described else { return None };
+            if table.persistent || table.table_addr != slot.table || layout == 0 {
+                return None;
+            }
+            // Do not treat a record beyond this fill (but still in the heap)
+            // as immutable transient data. The title owns the live layout.
+            let count = u32::from(crate::tablefill::transient_slots(layout)?);
+            if views.iter().any(|v| v.slot == table.slot && v.entry >= count) {
+                return None;
+            }
+            layouts[i] = layout;
+            hash = hash.rotate_left(17) ^ layout;
+        }
+        let batch = inputs.gather_with(state, compute, heap, views, sample)?;
+        if batch.partial {
+            return None;
+        }
+        const _: () = assert!(PROMOTED_CONTENT_SETS.is_power_of_two());
+        for view in views {
+            hash = mix_promoted_record(hash, batch.inputs.get(view)?.0);
+        }
+        let index = (hash >> (64 - PROMOTED_CONTENT_SETS.trailing_zeros())) as usize;
+        Some(Self { views, layouts, generation: state.promoted_stage_cache.generation, index })
+    }
 }
 
 #[derive(Clone, Default)]
@@ -2827,6 +2915,7 @@ impl PromotedStageCache {
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {
             self.generation = 1;
+            self.content = None;
             if let Some(sets) = self.sets.as_mut() {
                 for set in sets.iter_mut() {
                     for way in &mut set.ways {
@@ -2892,6 +2981,30 @@ impl PromotedStageCache {
         &self.sets.as_ref().expect("lookup hit guarantees sets")[set_idx].ways[way_idx]
     }
 
+    fn replay(&self, hit: PromotedHit) -> &PromotedStageEntry {
+        match hit {
+            PromotedHit::Address((set, way)) => self.entry(set, way),
+            PromotedHit::Content(i) => &self.content.as_ref().expect("content hit guarantees storage")[i].stage,
+        }
+    }
+
+    fn lookup_content(
+        &self, probe: &PromotedContentProbe<'_>, inputs: &ResolveOnce<'_>,
+        stage_ptr: usize, pso_raw: usize, compute: bool,
+    ) -> Option<PromotedHit> {
+        let entry = &self.content.as_ref()?[probe.index];
+        let bound = &entry.stage;
+        // Stage + retained PSO fix the roles, shapes, byte bounds and order.
+        // A hash only selects a candidate. Compare all 32 bytes of every use,
+        // including repeated ordinals, and even table-only indirect epochs.
+        (self.generation == probe.generation && inputs.scope == Some(self.epoch)
+            && bound.generation == self.generation && bound.indirect_epoch == self.epoch.indirect_epoch
+            && bound.stage_ptr == stage_ptr && bound.pso_raw == pso_raw && bound.compute == compute
+            && entry.layouts == probe.layouts && entry.count == probe.views.len()
+            && probe.views.iter().zip(&entry.records).all(|(v, r)| inputs.get(v).is_some_and(|i| i.0 == *r)))
+            .then_some(PromotedHit::Content(probe.index))
+    }
+
     /// Cache what a stage resolved, unless one of its arguments was not
     /// steady or something the snapshot depends on changed while resolving.
     /// Returns whether an entry was inserted.
@@ -2904,6 +3017,7 @@ impl PromotedStageCache {
         compute: bool,
         texture_writes_now: u64,
         stage_moved_now: u64,
+        content: Option<(&PromotedContentProbe<'_>, &ResolveOnce<'_>)>,
     ) -> bool {
         let tables = &pending.tables[..usize::from(pending.table_count)];
         if !pending.all_steady
@@ -2946,6 +3060,26 @@ impl PromotedStageCache {
         let args = pending.args_slice();
         dst.args[..args.len()].copy_from_slice(args);
         set.mru = way_idx as u8;
+        // Publish only through the same all-steady gate as the address cache.
+        // A reset or a revoked ResolveOnce snapshot during resolution cancels
+        // the offer, even when the final numeric epochs happen to match.
+        if let Some((probe, inputs)) = content
+            && probe.generation == generation && inputs.scope == Some(pending.epoch)
+            && args.iter().all(|a| matches!(a.kind, Arg::Srv | Arg::Table | Arg::Cbv))
+            && probe.views.iter().all(|v| inputs.get(v).is_some())
+        {
+            let entries = self.content.get_or_insert_with(|| {
+                vec![PromotedContentEntry::default(); PROMOTED_CONTENT_SETS].into_boxed_slice()
+            });
+            let entry = &mut entries[probe.index];
+            entry.stage.clone_from(dst);
+            entry.layouts = probe.layouts;
+            entry.count = probe.views.len();
+            for (to, view) in entry.records.iter_mut().zip(probe.views) {
+                *to = inputs.get(view).expect("checked all input ordinals").0;
+            }
+            inc_promoted_more(CONTENT_KEPT, 1);
+        }
         true
     }
 }
@@ -2953,6 +3087,12 @@ impl PromotedStageCache {
 fn promoted_stage_cache_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| opt_flag("LARP_PROMOTED_STAGE_CACHE"))
+}
+
+pub(crate) fn promoted_content_replay_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    promoted_stage_cache_enabled()
+        && *ON.get_or_init(|| std::env::var("LARP_PROMOTED_CONTENT_REPLAY").is_ok_and(|s| s.trim() == "1"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8579,12 +8719,14 @@ impl State {
         let promoted_cache_on = self.flags.promoted_stage_cache;
         let pso_raw = p.pso.as_raw() as usize;
         let mut writes_or_replaced = false;
-        let mut inputs = ResolveOnce::new((self.flags.unified && !p.view_uses.is_empty())
-            .then(|| ResolveOnce::scope(self, list)));
+        let mut inputs = ResolveOnce::new(p.share_inputs.then(|| ResolveOnce::scope(self, list)));
         let input_heap = list_ctx.map(|ctx| ctx.0).or_else(|| {
-            (inputs.scope.is_some() && self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This))
+            (!p.view_uses.is_empty() && self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This))
         });
         for (stage_index, stage) in p.stages.iter().enumerate() {
+            if !p.share_inputs && inputs.scope.is_some() {
+                inputs.invalidate();
+            }
             inputs.list_sources = p.view_uses.get(stage_index).map_or(&[], |v| &v.list_sources);
             let uses = |group| p.view_uses.get(stage_index).map_or(&[][..], |stage| stage.group(group));
             let t = stage.translated();
@@ -8690,8 +8832,9 @@ impl State {
             }
             let stage_ptr = std::ptr::from_ref(stage) as usize;
             let mut promoted_srv_shifts = 0u32;
-            let mut cached_promoted_slot: Option<(usize, usize)> = None;
+            let mut cached_promoted_slot = None;
             let mut pending_cache: Option<PendingStage> = None;
+            let mut pending_content = None;
             if stage_cache_eligible
                 && let Some((refresh_key, indirect_epoch, stage_seq)) = hoisted_epochs
             {
@@ -8709,10 +8852,40 @@ impl State {
                 });
                 let roots = if compute { &self.compute } else { &self.graphics };
                 let table_slots = &self.table_slots[usize::from(compute)];
-                if let Some((set_idx, way_idx)) =
-                    self.promoted_stage_cache.lookup(stage_ptr, pso_raw, compute, roots, table_slots)
+                cached_promoted_slot = self.promoted_stage_cache.lookup(stage_ptr, pso_raw, compute, roots, table_slots)
+                    .map(PromotedHit::Address);
+                if cached_promoted_slot.is_none()
+                    && let Some(slots) = stage.promoted_slots()
+                    && let Some((tables, table_count)) = snapshot_promoted_slots(
+                        slots, roots, table_slots, self.promoted_stage_cache.transient_fill_gen,
+                    )
                 {
-                    let entry = self.promoted_stage_cache.entry(set_idx, way_idx);
+                    let pending = PendingStage::new(epoch, tables, table_count);
+                    if let Some(views) = p.view_uses.get(stage_index).and_then(|v| v.content())
+                        && let Some(heap) = input_heap
+                    {
+                        if !p.share_inputs {
+                            // Local to this stage, even with unified input sharing disabled.
+                            inputs.scope = Some(epoch);
+                        }
+                        if let Some(probe) = PromotedContentProbe::gather(
+                            self, compute, heap, stage_ptr, &pending, views, &mut inputs, || ResolveOnce::scope(self, list),
+                        ) {
+                            cached_promoted_slot = self.promoted_stage_cache.lookup_content(
+                                &probe, &inputs, stage_ptr, pso_raw, compute,
+                            );
+                            inc_promoted_more(if cached_promoted_slot.is_some() { CONTENT_HIT } else { CONTENT_MISS }, 1);
+                            pending_content = Some(probe);
+                        } else if !p.share_inputs {
+                            inputs.invalidate();
+                        }
+                    }
+                    if cached_promoted_slot.is_none() {
+                        pending_cache = Some(pending);
+                    }
+                }
+                if let Some(hit) = cached_promoted_slot {
+                    let entry = self.promoted_stage_cache.replay(hit);
                     promoted_srv_shifts = entry.promoted_srv_shifts;
                     let srv_table_len = usize::from(entry.srv_table_len);
                     let args = &entry.args;
@@ -8720,13 +8893,6 @@ impl State {
                         // SAFETY: cached live GPU VA / descriptor table handle validated against current epochs.
                         unsafe { self.sent.set(list, compute, arg.param, arg.kind, arg.value) };
                     }
-                    cached_promoted_slot = Some((set_idx, way_idx));
-                } else if let Some(slots) = stage.promoted_slots()
-                    && let Some((tables, table_count)) = snapshot_promoted_slots(
-                        slots, roots, table_slots, self.promoted_stage_cache.transient_fill_gen,
-                    )
-                {
-                    pending_cache = Some(PendingStage::new(epoch, tables, table_count));
                 }
                 if counting && compute {
                     use crate::tablefill::{N, add};
@@ -9206,8 +9372,8 @@ impl State {
                 inputs.invalidate();
             }
             if !stage.promoted_cbvs.is_empty() {
-                if let Some((set_idx, way_idx)) = cached_promoted_slot {
-                    let entry = self.promoted_stage_cache.entry(set_idx, way_idx);
+                if let Some(hit) = cached_promoted_slot {
+                    let entry = self.promoted_stage_cache.replay(hit);
                     let start = usize::from(entry.srv_table_len);
                     let end = usize::from(entry.total_len);
                     let args = &entry.args;
@@ -9270,6 +9436,8 @@ impl State {
                 }
             }
             if let Some(pending) = &pending_cache {
+                let content = pending_content.as_ref().filter(|_| inputs.current(ResolveOnce::scope(self, list)))
+                    .map(|probe| (probe, &inputs));
                 self.promoted_stage_cache.finish(
                     pending,
                     promoted_srv_shifts,
@@ -9278,6 +9446,7 @@ impl State {
                     compute,
                     list.texture_writes(),
                     crate::descriptor::stage::moved(),
+                    content,
                 );
             }
             for &(slot, param) in &stage.root_uavs {
@@ -18618,7 +18787,7 @@ mod tests {
         let epoch = cache.begin_stage(PromotedStageEpoch { list_id: 1, ..Default::default() });
         let (tables, n) = snapshot_promoted_slots(&[0], &roots, &slots, cache.transient_fill_gen).unwrap();
         let pending = PendingStage::new(epoch, tables, n);
-        assert!(cache.finish(&pending, 0, 5, 6, true, epoch.texture_writes, epoch.stage_moved));
+        assert!(cache.finish(&pending, 0, 5, 6, true, epoch.texture_writes, epoch.stage_moved, None));
         assert!(cache.lookup(5, 6, true, &roots, &slots).is_some());
         cache.begin_stage(PromotedStageEpoch { list_id: 1, refresh_epoch: 1, ..Default::default() });
         assert!(cache.lookup(5, 6, true, &roots, &slots).is_none());
@@ -20689,6 +20858,216 @@ mod lasts_tests {
 mod promoted_stage_cache_tests {
     use super::*;
 
+    // The table SRV and bundle read the same source. The CBV is replayed
+    // later, after the stage's non-promoted root arguments.
+    const CONTENT_VIEWS: [ViewUse; 4] = [
+        ViewUse { slot: 0, entry: 0, input: 0 },
+        ViewUse { slot: 0, entry: 1, input: 1 },
+        ViewUse { slot: 0, entry: 1, input: 1 },
+        ViewUse { slot: 0, entry: 2, input: 2 },
+    ];
+
+    struct ContentFixture {
+        state: State,
+        heap: Box<crate::descriptor::Heap>,
+        records: Box<[[u64; 4]; 32]>,
+        layout: Box<[u16; 14]>,
+    }
+
+    impl ContentFixture {
+        fn new() -> Self {
+            let mut state = State::default();
+            let mut heap = crate::descriptor::test_view_heap();
+            let mut records = Box::new([[0u64; 4]; 32]);
+            heap.start = records.as_mut_ptr() as u64;
+            for (i, slot) in records[..3].iter_mut().enumerate() {
+                crate::descriptor::create_cbv(std::ptr::null_mut(), &[0x4000 + i as u32 * 256, 0, 256, 0], slot.as_mut_ptr() as u64);
+            }
+            records.copy_within(..3, 8);
+            let mut layout = Box::new([0u16; 14]);
+            layout[4] = 3;
+            state.set_table_noted(false, 0, heap.start, Some(layout.as_ptr() as u64));
+            state.promoted_stage_cache.sync_epoch(make_epoch());
+            Self { state, heap, records, layout }
+        }
+
+        fn pending(&self) -> PendingStage {
+            let cache = &self.state.promoted_stage_cache;
+            let (tables, n) = snapshot_promoted_slots(
+                &[0], &self.state.graphics, &self.state.table_slots[0], cache.transient_fill_gen,
+            ).unwrap();
+            PendingStage::new(cache.epoch, tables, n)
+        }
+
+        fn gather(&self) -> (PendingStage, ResolveOnce<'static>, PromotedContentProbe<'static>) {
+            let pending = self.pending();
+            let mut inputs = ResolveOnce::new(Some(pending.epoch));
+            let probe = PromotedContentProbe::gather(
+                &self.state, false, &self.heap, 5, &pending, &CONTENT_VIEWS, &mut inputs, || pending.epoch,
+            ).unwrap();
+            (pending, inputs, probe)
+        }
+
+        fn store(&mut self, steady: bool) -> usize {
+            let (mut pending, inputs, probe) = self.gather();
+            let index = probe.index;
+            for (param, kind) in [Arg::Srv, Arg::Table, Arg::Table, Arg::Cbv].into_iter().enumerate() {
+                pending.push(PromotedStageArg { value: 0x1000 + param as u64, kind, param: param as u32 }, steady || param != 1);
+            }
+            let e = pending.epoch;
+            assert_eq!(self.state.promoted_stage_cache.finish(
+                &pending, 0x33, 5, 6, false, e.texture_writes, e.stage_moved, Some((&probe, &inputs)),
+            ), steady);
+            index
+        }
+
+        fn lookup(&self) -> Option<&PromotedStageEntry> {
+            let (_, inputs, probe) = self.gather();
+            let cache = &self.state.promoted_stage_cache;
+            cache.lookup_content(&probe, &inputs, 5, 6, false).map(|hit| cache.replay(hit))
+        }
+    }
+
+    #[test]
+    fn content_replays_two_argument_ranges_after_a_transient_refill() {
+        let mut f = ContentFixture::new();
+        assert!(f.lookup().is_none());
+        f.store(true);
+        for at in [0, 8] {
+            f.state.set_table_noted(false, 0, f.heap.start + at * 32, Some(f.layout.as_ptr() as u64));
+            assert!(f.state.promoted_stage_cache.lookup(5, 6, false, &f.state.graphics, &f.state.table_slots[0]).is_none());
+            let entry = f.lookup().unwrap();
+            assert_eq!((entry.srv_table_len, entry.total_len, entry.promoted_srv_shifts), (3, 4, 0x33));
+            let args = &entry.args[..4];
+            assert_eq!(args.iter().map(|a| a.kind).collect::<Vec<_>>(), [Arg::Srv, Arg::Table, Arg::Table, Arg::Cbv]);
+            for (i, arg) in args.iter().enumerate() {
+                assert_eq!((arg.value, arg.param), (0x1000 + i as u64, i as u32));
+            }
+        }
+        let layout = Box::new(*f.layout);
+        f.state.set_table_noted(false, 0, f.heap.start, Some(layout.as_ptr() as u64));
+        assert!(f.lookup().is_none());
+    }
+
+    #[test]
+    fn content_requires_the_exact_records_stage_pso_and_bind_point_even_on_hash_collision() {
+        let mut f = ContentFixture::new();
+        let index = f.store(true);
+        let (_, inputs, probe) = f.gather();
+        let cache = &f.state.promoted_stage_cache;
+        assert!(cache.lookup_content(&probe, &inputs, 5, 6, false).is_some());
+        for (stage, pso, compute) in [(7, 6, false), (5, 7, false), (5, 6, true)] {
+            assert!(cache.lookup_content(&probe, &inputs, stage, pso, compute).is_none());
+        }
+        for r in 0..3 {
+            for word in 0..4 {
+                f.records[r][word] ^= 1;
+                let (_, inputs, mut collision) = f.gather();
+                collision.index = index;
+                assert!(cache.lookup_content(&collision, &inputs, 5, 6, false).is_none());
+                f.records[r][word] ^= 1;
+            }
+        }
+    }
+
+    #[test]
+    fn content_requires_every_epoch_and_is_revoked_on_release_and_generation_wrap() {
+        let base = make_epoch();
+        let mut f = ContentFixture::new();
+        for next in [
+            PromotedStageEpoch { list_id: 11, ..base }, PromotedStageEpoch { refresh_epoch: 2, ..base },
+            PromotedStageEpoch { indirect_epoch: 3, ..base }, PromotedStageEpoch { stage_seq: 4, ..base },
+            PromotedStageEpoch { stage_moved: 5, ..base }, PromotedStageEpoch { published: 9, ..base },
+            PromotedStageEpoch { texture_writes: 6, ..base }, PromotedStageEpoch { objects_emptied: 7, ..base },
+            PromotedStageEpoch { live_serial: 8, ..base }, PromotedStageEpoch { heap_key: 0, ..base },
+        ] {
+            f.state.promoted_stage_cache.sync_epoch(base);
+            f.store(true);
+            assert!(f.lookup().is_some());
+            f.state.promoted_stage_cache.sync_epoch(next);
+            assert!(f.lookup().is_none(), "{next:?}");
+        }
+        f.state.promoted_stage_cache.sync_epoch(base);
+        f.store(true);
+        f.state.invalidate_bundle_views();
+        f.state.promoted_stage_cache.sync_epoch(base);
+        assert!(f.lookup().is_none());
+        f.state.promoted_stage_cache.generation = 1;
+        f.store(true);
+        f.state.promoted_stage_cache.generation = u32::MAX;
+        f.state.promoted_stage_cache.bump_generation();
+        assert!(f.lookup().is_none());
+    }
+
+    #[test]
+    fn content_never_keeps_an_unsteady_revoked_or_writing_resolution() {
+        let mut f = ContentFixture::new();
+        f.store(false);
+        assert!(f.state.promoted_stage_cache.content.is_none());
+        for case in 0..4 {
+            let (mut pending, mut inputs, probe) = f.gather();
+            let kind = if case == 0 { Arg::Uav } else { Arg::Table };
+            pending.push(PromotedStageArg { value: 1, param: 3, kind }, true);
+            let e = pending.epoch;
+            match case {
+                0 => (),
+                1 => inputs.invalidate(),
+                2 => f.state.promoted_stage_cache.invalidate(),
+                _ => inputs.valid &= !(1 << 2),
+            }
+            f.state.promoted_stage_cache.finish(
+                &pending, 0, 5, 6, false, e.texture_writes, e.stage_moved, Some((&probe, &inputs)),
+            );
+            assert!(f.state.promoted_stage_cache.content.is_none());
+        }
+    }
+
+    #[test]
+    fn content_gather_rejects_cross_epoch_reads_unknown_or_persistent_tables_and_out_of_fill_views() {
+        let mut f = ContentFixture::new();
+        let pending = f.pending();
+        let scope = pending.epoch;
+        let mut inputs = ResolveOnce::new(Some(scope));
+        let reads = std::cell::Cell::new(0);
+        assert!(PromotedContentProbe::gather(
+            &f.state, false, &f.heap, 5, &pending, &CONTENT_VIEWS, &mut inputs, || {
+                let moved = scope.stage_moved + reads.get();
+                reads.set(1);
+                PromotedStageEpoch { stage_moved: moved, ..scope }
+            },
+        ).is_none());
+        assert!(inputs.scope.is_none() && inputs.valid == 0);
+        let rejected = |f: &ContentFixture, inputs: &mut ResolveOnce<'_>| {
+            PromotedContentProbe::gather(&f.state, false, &f.heap, 5, &pending, &CONTENT_VIEWS, inputs, || scope).is_none()
+        };
+        assert!(rejected(&f, &mut inputs), "a revoked snapshot cannot be revived");
+        f.layout[4] = 2;
+        assert!(rejected(&f, &mut ResolveOnce::new(Some(scope))));
+        f.layout[4] = 3;
+        for kind in [Described::Persistent(0), Described::None, Described::Transient(0)] {
+            f.state.table_slots[0][0].described = kind;
+            assert!(rejected(&f, &mut ResolveOnce::new(Some(scope))));
+        }
+    }
+
+    #[test]
+    fn content_churn_has_fixed_storage_and_reuses_the_exact_batch_on_resolution() {
+        let mut f = ContentFixture::new();
+        for word in 0..(PROMOTED_CONTENT_SETS * 8) {
+            f.records[1][3] = word as u64;
+            f.store(true);
+            assert!(f.lookup().is_some());
+            assert_eq!(f.state.promoted_stage_cache.content.as_ref().unwrap().len(), PROMOTED_CONTENT_SETS);
+        }
+        let (pending, mut inputs, _) = f.gather();
+        let original = f.records[1];
+        f.records[1][3] ^= 3;
+        // Like the real consumers on a miss, use the already sampled ordinal.
+        let batch = inputs.gather_with(&f.state, false, &f.heap, &CONTENT_VIEWS[1..3], || pending.epoch).unwrap();
+        assert_eq!(batch.inputs.get(&CONTENT_VIEWS[1]).unwrap().0, original);
+        assert_eq!(batch.inputs.get(&CONTENT_VIEWS[2]).unwrap().0, original);
+    }
+
     #[test]
     fn precomputed_slots_equal_collected_slots() {
         use crate::pipeline::host::{BundlePlan, promoted_slots};
@@ -20760,7 +21139,7 @@ mod promoted_stage_cache_tests {
         let mut pending = PendingStage::new(epoch, tables, 1);
         pending.push(PromotedStageArg { value: srv_val, param: 1, kind: Arg::Srv }, true);
         pending.push(PromotedStageArg { value: cbv_val, param: 2, kind: Arg::Cbv }, true);
-        assert!(cache.finish(&pending, shifts, stage_ptr, pso_raw, compute, epoch.texture_writes, epoch.stage_moved));
+        assert!(cache.finish(&pending, shifts, stage_ptr, pso_raw, compute, epoch.texture_writes, epoch.stage_moved, None));
         snap
     }
 
@@ -21218,6 +21597,7 @@ mod promoted_stage_cache_tests {
             false,
             epoch.texture_writes,
             epoch.stage_moved,
+            None,
         );
         (value, false, inserted)
     }
@@ -21525,9 +21905,9 @@ mod promoted_stage_cache_tests {
         tables[0] = snap;
         let pending = PendingStage::new(epoch, tables, 1);
         let cache = &mut state.promoted_stage_cache;
-        assert!(!cache.finish(&pending, 0, 0x5000, 0x9000, false, epoch.texture_writes + 1, epoch.stage_moved));
-        assert!(!cache.finish(&pending, 0, 0x5000, 0x9000, false, epoch.texture_writes, epoch.stage_moved + 1));
-        assert!(cache.finish(&pending, 0, 0x5000, 0x9000, false, epoch.texture_writes, epoch.stage_moved));
+        assert!(!cache.finish(&pending, 0, 0x5000, 0x9000, false, epoch.texture_writes + 1, epoch.stage_moved, None));
+        assert!(!cache.finish(&pending, 0, 0x5000, 0x9000, false, epoch.texture_writes, epoch.stage_moved + 1, None));
+        assert!(cache.finish(&pending, 0, 0x5000, 0x9000, false, epoch.texture_writes, epoch.stage_moved, None));
     }
 
     #[test]
@@ -21542,7 +21922,7 @@ mod promoted_stage_cache_tests {
         pending.push(arg, steady);
         let epoch = pending.epoch;
         assert!(!state.promoted_stage_cache.finish(
-            &pending, 0, 0x5000, 0x9000, false, epoch.texture_writes, epoch.stage_moved,
+            &pending, 0, 0x5000, 0x9000, false, epoch.texture_writes, epoch.stage_moved, None,
         ));
 
         let slot = state.table_srv_slot_cache.get_mut(&key).unwrap();
@@ -21727,7 +22107,7 @@ mod promoted_stage_cache_tests {
         table_only.push(PromotedStageArg { value: 0xAAA0, param: 1, kind: Arg::Table }, true);
         assert!(!table_only.tracks_indirect_epoch);
         assert!(state.promoted_stage_cache.finish(
-            &table_only, 0, 0x5000, 0x9000, false, base.texture_writes, base.stage_moved,
+            &table_only, 0, 0x5000, 0x9000, false, base.texture_writes, base.stage_moved, None,
         ));
 
         // Stage B: includes a CBV -> `tracks_indirect_epoch == true`.
@@ -21736,7 +22116,7 @@ mod promoted_stage_cache_tests {
         with_cbv.push(PromotedStageArg { value: 0xCCC0, param: 2, kind: Arg::Cbv }, true);
         assert!(with_cbv.tracks_indirect_epoch);
         assert!(state.promoted_stage_cache.finish(
-            &with_cbv, 0, 0x6000, 0x9000, false, base.texture_writes, base.stage_moved,
+            &with_cbv, 0, 0x6000, 0x9000, false, base.texture_writes, base.stage_moved, None,
         ));
 
         // Advancing `indirect_epoch` invalidates Stage B (CBV) while keeping Stage A (table-only) warm.
