@@ -613,8 +613,14 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
     let [ram_mb, committed_mb, pc_ram_free_mb, pc_commit_free_mb] = host_memory_mb();
     #[cfg(not(windows))]
     let [ram_mb, committed_mb, pc_ram_free_mb, pc_commit_free_mb] = [None::<u64>; 4];
+    let [live, placed_count, placed, held_count, held] = crate::resource::texture_memory_summary();
     tracing::info!(
         pools = %pools,
+        host_textures_mb = mb(live),
+        placed_textures = placed_count,
+        placed_textures_mb = mb(placed),
+        evicted_held = held_count,
+        evicted_held_mb = mb(held),
         ram_mb,
         committed_mb,
         pc_ram_free_mb,
