@@ -4038,11 +4038,11 @@ fn subrender_skip_yield_enabled() -> bool {
     *ON.get_or_init(|| default_off(std::env::var("LARP_SUBRENDER_SKIP_YIELD").ok().as_deref()))
 }
 
-/// `LARP_SUBRENDER_DEFER_WAKE` (off unless `1`): a wave's workers are woken
+/// `LARP_SUBRENDER_DEFER_WAKE` (on unless `0` / `off`): a wave's workers are woken
 /// after its sentinels are queued, outside the queue mutex (`lpt_wake_wave`).
 fn subrender_defer_wake_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| default_off(std::env::var("LARP_SUBRENDER_DEFER_WAKE").ok().as_deref()))
+    *ON.get_or_init(|| default_on(std::env::var("LARP_SUBRENDER_DEFER_WAKE").ok().as_deref()))
 }
 
 fn lighting_split_enabled() -> bool {

@@ -2814,7 +2814,10 @@ fn start() {
     let prio_mode = priority_mode();
     let fast_cores = fast_cores_enabled();
     let by_size = largest_first();
-    let early_large = by_size && opt_in_flag(std::env::var("LARP_THIN_EARLY_LARGE").ok().as_deref());
+    let early_large = by_size && !matches!(
+        std::env::var("LARP_THIN_EARLY_LARGE").ok().as_deref().map(str::trim),
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
+    );
     if early_large {
         held(&READY).early_large = EarlyLarge::Scan;
     }

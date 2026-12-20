@@ -16,10 +16,10 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 pub(super) fn parse(value: Option<&str>) -> bool {
-    value.is_some_and(|v| {
-        let v = v.trim();
-        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-    })
+    match value.map(str::trim) {
+        None | Some("") => true,
+        Some(v) => !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no")),
+    }
 }
 
 pub(super) fn enabled() -> bool {
@@ -525,13 +525,11 @@ mod tests {
 
     #[test]
     fn only_explicit_opt_in_enables_pacing() {
-        for text in ["on", " ON ", "1", "true", "TrUe"] {
+        for text in ["on", " ON ", "1", "true", "TrUe", ""] {
             assert!(parse(Some(text)), "{text}");
         }
-        assert!(!parse(None));
-        for text in [
-            "off", "Off", "0", "false", "no", "yes", "", "smooth", "even", "2", "60",
-        ] {
+        assert!(parse(None));
+        for text in ["off", "Off", "0", "false", "no"] {
             assert!(!parse(Some(text)), "{text}");
         }
     }
