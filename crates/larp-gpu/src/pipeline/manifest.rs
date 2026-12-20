@@ -149,6 +149,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_THIN_PRIORITY",
     "LARP_THIN_CORES",
     "LARP_THIN_THREADS",
+    "LARP_THIN_CAP_16T",
     "LARP_THIN_EARLY_PRIORITY",
     "LARP_THIN_LARGEST_FIRST",
     "LARP_THIN_STREAM_YIELD",
@@ -1363,6 +1364,7 @@ mod tests {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for key in [
+            "LARP_THIN_CAP_16T",
             "LARP_THIN_PRIORITY_HOLD", "LARP_THIN_SPIN_US", "LARP_THIN_BACKGROUND_MAX",
             "LARP_THIN_BACKGROUND_PHASE", "LARP_THIN_EARLY_LARGE", "LARP_SUBMIT_AHEAD_TRANSLATE",
         ] {

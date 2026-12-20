@@ -2780,13 +2780,23 @@ pub fn set_stream_topology(physical: usize, background: usize) {
     let _ = TOPOLOGY.set((physical, background));
 }
 
-fn threads_for(logical: usize, physical: usize, explicit: Option<usize>) -> usize {
+fn cap_16t() -> bool {
+    static CAP: OnceLock<bool> = OnceLock::new();
+    *CAP.get_or_init(|| opt_in_flag(std::env::var("LARP_THIN_CAP_16T").ok().as_deref()))
+}
+
+fn threads_for(logical: usize, physical: usize, explicit: Option<usize>, cap_16t: bool) -> usize {
     if let Some(n) = explicit.filter(|&n| n != 0) {
         n.min(MOST_THREADS)
     } else if logical <= 6 || (1..=4).contains(&physical) {
         2
     } else if logical <= 8 {
         3
+    } else if cap_16t && logical <= 16 {
+        // @amazedturnip (#3633): leave room beside the 7-8 recording
+        // threads on 14-16T. Larger pools can already fit both sets of
+        // eight, and a 12T pool still gets its usual six translators.
+        (logical / 2).min(6)
     } else {
         (logical / 2).min(8)
     }
@@ -2796,7 +2806,7 @@ fn threads() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
     *COUNT.get_or_init(|| {
         let explicit = std::env::var("LARP_THIN_THREADS").ok().and_then(|s| s.trim().parse().ok());
-        threads_for(crate::host::effective_frame_threads(), TOPOLOGY.get().map_or(0, |t| t.0), explicit)
+        threads_for(crate::host::effective_frame_threads(), TOPOLOGY.get().map_or(0, |t| t.0), explicit, cap_16t())
     })
 }
 
@@ -2944,6 +2954,7 @@ fn start() {
     }
     tracing::info!(
         threads = n,
+        cap_16t = cap_16t(),
         early_priority = early_priority(),
         largest_first = by_size,
         early_large,
@@ -5312,12 +5323,20 @@ mod scheduler_tests {
 
     #[test]
     fn frame_pool_sizing_honours_physical_cores_and_overrides() {
-        for (logical, physical, expected) in [(6, 6, 2), (8, 4, 2), (8, 8, 3), (12, 6, 6),
-            (16, 8, 8), (24, 12, 8)]
-        {
-            assert_eq!(threads_for(logical, physical, None), expected);
-            assert_eq!(threads_for(logical, physical, Some(7)), 7);
+        for (logical, physical, expected, capped) in [
+            (6, 6, 2, 2), (8, 4, 2, 2), (8, 8, 3, 3), (10, 5, 5, 5), (12, 6, 6, 6),
+            (14, 7, 7, 6), (15, 0, 7, 6), (16, 8, 8, 6), (16, 4, 2, 2), (17, 0, 8, 8),
+            (24, 12, 8, 8), (32, 16, 8, 8),
+        ] {
+            for (cap, count) in [(false, expected), (true, capped)] {
+                assert_eq!(threads_for(logical, physical, None, cap), count);
+                assert_eq!(threads_for(logical, physical, Some(0), cap), count);
+                for n in [1, 7, 8, 12, usize::MAX] {
+                    assert_eq!(threads_for(logical, physical, Some(n), cap), n.min(MOST_THREADS));
+                }
+            }
         }
+        assert_eq!(cap_16t(), opt_in_flag(std::env::var("LARP_THIN_CAP_16T").ok().as_deref()));
         assert!(can_shed(12, 6, 0));
         assert!(!can_shed(16, 8, 0));
         assert!(!can_shed(12, 6, 2));
