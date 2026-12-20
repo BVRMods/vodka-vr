@@ -3141,15 +3141,16 @@ pub(super) fn priority() -> i32 {
     priority_mode().peak_priority()
 }
 
+fn early_large_enabled(by_size: bool, asked: Option<&str>) -> bool {
+    by_size && default_on_flag(asked)
+}
+
 fn start() {
     let n = threads();
     let prio_mode = priority_mode();
     let fast_cores = fast_cores_enabled();
     let by_size = largest_first();
-    let early_large = by_size && !matches!(
-        std::env::var("LARP_THIN_EARLY_LARGE").ok().as_deref().map(str::trim),
-        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
-    );
+    let early_large = early_large_enabled(by_size, std::env::var("LARP_THIN_EARLY_LARGE").ok().as_deref());
     if early_large {
         held(&READY).early_large = EarlyLarge::Scan;
     }
@@ -5403,6 +5404,17 @@ mod scheduler_tests {
         for asked in ["1", "on", "true", "above", "above_normal", "always", " ABOVE "] {
             assert_eq!(priority_for(Some(asked)), 1);
             assert_eq!(PriorityMode::parse(Some(asked)), PriorityMode::AboveNormal);
+        }
+    }
+
+    #[test]
+    fn early_large_requires_size_ordering_and_honors_default_on_opt_outs() {
+        for asked in [None, Some(""), Some("yes"), Some("unknown")] {
+            assert!(early_large_enabled(true, asked));
+            assert!(!early_large_enabled(false, asked));
+        }
+        for asked in ["0", "OFF", "false", "no", " No "] {
+            assert!(!early_large_enabled(true, Some(asked)));
         }
     }
 
