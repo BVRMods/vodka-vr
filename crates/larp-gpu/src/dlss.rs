@@ -1622,6 +1622,25 @@ const SR_HOLD_MOST: Duration = Duration::from_secs(600);
 
 static SR_BACKOFF: Mutex<SrBackoff> = Mutex::new(SrBackoff::Armed);
 
+#[derive(Clone, Copy)]
+struct SrMemory {
+    figures: Option<crate::cardmem::Figures>,
+    pressure: u32,
+}
+
+impl SrMemory {
+    fn fresh() -> Self {
+        Self {
+            figures: crate::cardmem::fresh_figures(),
+            pressure: crate::cardmem::pressure_level(),
+        }
+    }
+
+    fn valid(self) -> Option<crate::cardmem::Figures> {
+        crate::cardmem::pressure_figures(self.figures)
+    }
+}
+
 impl SrBackoff {
     const RECREATE_WINDOW: Duration = Duration::from_secs(15);
 
@@ -1631,7 +1650,7 @@ impl SrBackoff {
                 *self = Self::Held { since: started, hold };
                 tracing::info!(
                     hold_s = hold.as_secs(),
-                    "DLSS: SR needed again soon after release, keeping it resident for {} s",
+                    "DLSS: SR needed again soon after release, holding it for up to {} s",
                     hold.as_secs()
                 );
             } else {
@@ -1640,17 +1659,27 @@ impl SrBackoff {
         }
     }
 
-    /// Severe pressure may shorten a hold, but detaching SR inside the
-    /// recreation window would let brief fades repeatedly recreate it.
-    fn next_hold(&self, now: Instant, pressure: u32) -> Option<Duration> {
+    /// Return the next hold only if this sample warrants releasing SR.
+    fn next_hold(&self, now: Instant, memory: SrMemory) -> Option<Duration> {
+        let figures = memory.valid();
+        if memory.pressure >= crate::cardmem::MOST_PRESSURE || figures.is_some_and(|m| m.used > m.target()) {
+            // Protect quick recreations through brief fades. A pressure-driven
+            // eviction must not lengthen the next hold.
+            if let Self::Held { since, .. } = *self
+                && now.saturating_duration_since(since) < Self::RECREATE_WINDOW
+            {
+                return None;
+            }
+            return Some(SR_HOLD_LEAST);
+        }
+        // Without a usable budget, wait for the next sample.
+        let m = figures?;
+        if keep_sr_room(m.budget, m.used) {
+            return None;
+        }
         match *self {
             Self::Held { since, hold } => {
-                let elapsed = now.saturating_duration_since(since);
-                if pressure >= crate::cardmem::MOST_PRESSURE {
-                    (elapsed >= Self::RECREATE_WINDOW).then_some(SR_HOLD_LEAST)
-                } else {
-                    (elapsed >= hold).then_some((hold * 2).min(SR_HOLD_MOST))
-                }
+                (now.saturating_duration_since(since) >= hold).then_some((hold * 2).min(SR_HOLD_MOST))
             }
             Self::Released { hold, .. } => Some(hold),
             Self::Armed => Some(SR_HOLD_LEAST),
@@ -1674,7 +1703,7 @@ impl SrIdle {
         keep: Option<bool>,
         now: Instant,
         backoff: &Mutex<SrBackoff>,
-        room: impl FnOnce() -> bool,
+        sample: impl FnOnce() -> SrMemory,
     ) -> bool {
         if let Some(keep) = keep {
             return !keep;
@@ -1690,13 +1719,11 @@ impl SrIdle {
         }
         // Recheck a retained feature at most once per grace interval.
         *self = Self::default();
+        let memory = sample();
         let mut backoff = backoff.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(hold) = backoff.next_hold(now, crate::cardmem::pressure_level()) else {
+        let Some(hold) = backoff.next_hold(now, memory) else {
             return false;
         };
-        if room() {
-            return false;
-        }
         *backoff = SrBackoff::Released { at: now, hold };
         true
     }
@@ -1723,8 +1750,9 @@ fn prewarm_room(budget: u64, used: u64) -> bool {
 // A fresh RR context can briefly have room for a standby just after we
 // released SR. Speculative creation must not trigger a hold without a
 // real fallback. Real SR requests bypass this gate.
-fn should_prewarm_sr(budget: u64, used: u64, now: Instant, backoff: &Mutex<SrBackoff>) -> bool {
-    if !prewarm_room(budget, used) {
+fn should_prewarm_sr(memory: SrMemory, now: Instant, backoff: &Mutex<SrBackoff>) -> bool {
+    let Some(m) = memory.valid() else { return false };
+    if memory.pressure != 0 || m.used > m.target() || !prewarm_room(m.budget, m.used) {
         return false;
     }
     let state = backoff.lock().unwrap_or_else(|e| e.into_inner());
@@ -2244,17 +2272,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 if evaluated_reset.is_some() {
                     let keep = keep_sr_with_rr();
                     if keep != Some(true) && release_idle(&ctx.feature, |idle| {
-                        idle.after_rr(dispatch, keep, Instant::now(), &SR_BACKOFF, || {
-                            crate::cardmem::fresh_figures().is_some_and(|m| keep_sr_room(m.budget, m.used))
-                        })
+                        idle.after_rr(dispatch, keep, Instant::now(), &SR_BACKOFF, SrMemory::fresh)
                     }) {
                         tracing::info!("DLSS: released idle SR while RR is active");
                     } else if keep != Some(false) && made && crate::enabled_by_default("LARP_RR_PREWARM_SR") {
                         let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(sr) = standby_request(request, slot.feature.is_some(), slot.refused)
-                            && crate::cardmem::fresh_figures().is_some_and(|m| {
-                                should_prewarm_sr(m.budget, m.used, Instant::now(), &SR_BACKOFF)
-                            })
+                            && should_prewarm_sr(SrMemory::fresh(), Instant::now(), &SR_BACKOFF)
                         {
                             let standby = {
                                 let _held = lock();
@@ -2439,7 +2463,7 @@ mod tests {
     }
 
     use super::{
-        Console, DLSS, Duration, FSR, Instant, Mutex, OWN, QUALITY, SR_HOLD_MOST, SrBackoff, SrIdle, XESS,
+        Console, DLSS, Duration, FSR, Instant, Mutex, OWN, QUALITY, SR_HOLD_MOST, SrBackoff, SrIdle, SrMemory, XESS,
         feature_request, scaled_size, native_allowed, perf_quality,
         resolved_scale, sanitize_pre_exposure,
     };
@@ -2816,16 +2840,23 @@ mod tests {
         }
     }
 
+    fn sr_memory(budget: u64, used: u64, pressure: u32) -> SrMemory {
+        SrMemory {
+            figures: Some(crate::cardmem::Figures { budget, system: budget.max(16 << 30), used }),
+            pressure,
+        }
+    }
+
     #[test]
     fn sr_on_8gb_requires_three_seconds_of_consecutive_rr_before_release() {
-        use super::{Arc, FeatureSlot, keep_sr_room, release_idle};
+        use super::{Arc, FeatureSlot, release_idle};
         let in_flight = Arc::new(());
         let slot = Mutex::new(FeatureSlot { feature: Some(in_flight.clone()), ..Default::default() });
         let backoff = Mutex::new(SrBackoff::Armed);
         let start = Instant::now();
         let rr = |dispatch, ms| {
             release_idle(&slot, |idle| {
-                idle.after_rr(dispatch, None, start + Duration::from_millis(ms), &backoff, || keep_sr_room(7 << 30, 5 << 30))
+                idle.after_rr(dispatch, None, start + Duration::from_millis(ms), &backoff, || sr_memory(7 << 30, 5 << 30, 0))
             })
         };
         assert!(!rr(1, 0));
@@ -2860,63 +2891,112 @@ mod tests {
             let now = start + Duration::from_millis(dispatch * 100);
             assert!(!idle.after_rr(dispatch + 1, None, now, &backoff, || {
                 queries += 1;
-                keep_sr_room(budget, used)
+                sr_memory(budget, used, 0)
             }));
         }
         assert_eq!(queries, 1);
         assert!(idle.after_rr(62, None, start + Duration::from_millis(6100), &backoff, || {
-            keep_sr_room(budget, budget - gb + 1)
+            sr_memory(budget, budget - gb + 1, 0)
         }));
     }
 
-    /// Four clean RR dispatches a second apart from `now`, with `room`: whether
-    /// SR was released (at `now` + 3 s).
-    fn sr_run(now: Instant, backoff: &Mutex<SrBackoff>, room: bool) -> bool {
+    /// Four clean RR dispatches, with the release decision at `now` + 3 s.
+    fn sr_run(now: Instant, backoff: &Mutex<SrBackoff>, memory: SrMemory) -> bool {
         let mut idle = SrIdle::default();
-        (1..=4).any(|n| idle.after_rr(n, None, now + Duration::from_secs(n - 1), backoff, || room))
+        (1..=4).any(|n| idle.after_rr(n, None, now + Duration::from_secs(n - 1), backoff, || memory))
     }
 
     #[test]
     fn quick_sr_recreation_holds_sr_for_a_while_not_the_session() {
         let start = Instant::now();
+        let tight = sr_memory(11 << 30, (10 << 30) + 1, 0);
         for (delay_ms, held) in [(14_999, true), (15_000, false)] {
             let mut backoff = Mutex::new(SrBackoff::Armed);
-            assert!(sr_run(start, &backoff, false));
+            assert!(sr_run(start, &backoff, tight));
             let made = start + Duration::from_secs(3) + Duration::from_millis(delay_ms);
             backoff.get_mut().unwrap().created(made);
-            assert_eq!(sr_run(made + Duration::from_secs(10), &backoff, false), !held);
+            assert_eq!(sr_run(made + Duration::from_secs(10), &backoff, tight), !held);
         }
         // Each quick return doubles the hold up to ten minutes, and SR is
         // released once a hold has passed with the card short of room.
         let mut backoff = Mutex::new(SrBackoff::Armed);
         let mut now = start;
-        assert!(sr_run(now, &backoff, false));
+        assert!(sr_run(now, &backoff, tight));
         for hold in [60, 120, 240, 480, 600, 600] {
             let made = now + Duration::from_secs(4);
             backoff.get_mut().unwrap().created(made);
-            assert!(!sr_run(made + Duration::from_secs(hold - 4), &backoff, false), "hold {hold} s ended early");
+            assert!(!sr_run(made + Duration::from_secs(hold - 4), &backoff, tight), "hold {hold} s ended early");
             now = made + Duration::from_secs(hold);
-            assert!(sr_run(now, &backoff, false), "hold {hold} s never ended");
+            assert!(sr_run(now, &backoff, tight), "hold {hold} s never ended");
         }
         // With room, a passed hold still keeps SR.
         let made = now + Duration::from_secs(4);
         backoff.get_mut().unwrap().created(made);
-        assert!(!sr_run(made + Duration::from_secs(700), &backoff, true));
-        assert!(sr_run(made + Duration::from_secs(710), &backoff, false));
+        assert!(!sr_run(made + Duration::from_secs(700), &backoff, sr_memory(11 << 30, 9 << 30, 0)));
+        assert!(sr_run(made + Duration::from_secs(710), &backoff, tight));
     }
 
     #[test]
-    fn severe_pressure_keeps_recreated_sr_for_at_least_the_recreation_window() {
+    fn sr_pressure_breaks_a_hold_only_after_the_recreation_window() {
         let released = Instant::now();
-        let made = released + Duration::from_secs(1);
-        let mut backoff = SrBackoff::Released { at: released, hold: SR_HOLD_MOST };
-        backoff.created(made);
-        let pressure = crate::cardmem::MOST_PRESSURE;
-        let earliest = made + SrBackoff::RECREATE_WINDOW;
-        assert_eq!(backoff.next_hold(made + Duration::from_secs(3), pressure), None);
-        assert_eq!(backoff.next_hold(earliest - Duration::from_millis(1), pressure), None);
-        assert_eq!(backoff.next_hold(earliest, pressure - 1), None);
-        assert_eq!(backoff.next_hold(earliest, pressure), Some(super::SR_HOLD_LEAST));
+        // #4575: real fallback 10.64 s after releasing SR during RR.
+        let made = released + Duration::from_millis(10_640);
+        let budget = 15 << 30;
+        let target = sr_memory(budget, 0, 0).valid().unwrap().target();
+        for memory in [
+            sr_memory(budget, target + 1, 2),
+            sr_memory(budget, target + 1, 0),
+            sr_memory(budget, 10 << 30, 4),
+            SrMemory { figures: None, pressure: 4 },
+            sr_memory(0, 0, 4),
+        ] {
+            let mut backoff = Mutex::new(SrBackoff::Released { at: released, hold: SR_HOLD_MOST });
+            backoff.get_mut().unwrap().created(made);
+            let earliest = made + SrBackoff::RECREATE_WINDOW;
+            let held = backoff.get_mut().unwrap();
+            assert!(matches!(held, SrBackoff::Held { hold: SR_HOLD_MOST, .. }));
+            assert_eq!(held.next_hold(earliest - Duration::from_millis(1), memory), None);
+            assert_eq!(held.next_hold(earliest, sr_memory(budget, target, 2)), None);
+            assert!(sr_run(made + Duration::from_secs(12), &backoff, memory));
+            let state = backoff.get_mut().unwrap();
+            assert!(matches!(state, SrBackoff::Released { hold: super::SR_HOLD_LEAST, .. }));
+            state.created(earliest + Duration::from_secs(1));
+            assert!(matches!(state, SrBackoff::Held { hold: super::SR_HOLD_LEAST, .. }));
+        }
+    }
+
+    #[test]
+    fn sr_samples_during_a_hold_and_defers_eviction_without_a_budget() {
+        let start = Instant::now();
+        let backoff = Mutex::new(SrBackoff::Held { since: start, hold: SR_HOLD_MOST });
+        let mut idle = SrIdle::default();
+        let mut queries = 0;
+        for n in 0..=7 {
+            assert!(!idle.after_rr(n + 1, None, start + Duration::from_secs(n), &backoff, || {
+                queries += 1;
+                sr_memory(15 << 30, 10 << 30, 0)
+            }));
+        }
+        assert_eq!(queries, 2);
+        let expired = start + SR_HOLD_MOST;
+        assert!(!sr_run(expired, &backoff, SrMemory { figures: None, pressure: 0 }));
+        assert!(!sr_run(expired + Duration::from_secs(4), &backoff, sr_memory(0, 1, 2)));
+        assert!(sr_run(expired + Duration::from_secs(8), &backoff, sr_memory(11 << 30, (10 << 30) + 1, 0)));
+    }
+
+    #[test]
+    fn sr_prewarm_requires_calm_streaming_and_usage_within_target() {
+        let now = Instant::now();
+        let backoff = Mutex::new(SrBackoff::Armed);
+        assert!(!super::should_prewarm_sr(SrMemory { figures: None, pressure: 0 }, now, &backoff));
+        assert!(!super::should_prewarm_sr(sr_memory(0, 0, 0), now, &backoff));
+        for level in 1..=4 {
+            assert!(!super::should_prewarm_sr(sr_memory(15 << 30, 10 << 30, level), now, &backoff));
+        }
+        // On a large budget the target margin can exceed the 2 GiB prewarm threshold.
+        let budget = 96 << 30;
+        assert!(super::should_prewarm_sr(sr_memory(budget, 93 << 30, 0), now, &backoff));
+        assert!(!super::should_prewarm_sr(sr_memory(budget, 94 << 30, 0), now, &backoff));
     }
 
     #[test]
@@ -2929,7 +3009,7 @@ mod tests {
         for n in 1..=4 {
             let now = start + Duration::from_secs(n - 1);
             let released = idle.after_rr(n, None, now, &backoff, || {
-                super::keep_sr_room(11 * gb, 10 * gb + 1)
+                sr_memory(11 * gb, 10 * gb + 1, 0)
             });
             assert_eq!(released, n == 4);
         }
@@ -2937,7 +3017,7 @@ mod tests {
         // Replacing the RR context briefly restores 2 GiB of headroom.
         // No frame has actually needed SR since the release.
         let reset = released + Duration::from_secs(1);
-        if super::should_prewarm_sr(11 * gb, 9 * gb, reset, &backoff) {
+        if super::should_prewarm_sr(sr_memory(11 * gb, 9 * gb, 0), reset, &backoff) {
             backoff.get_mut().unwrap().created(reset);
         }
         assert!(matches!(backoff.get_mut().unwrap(), SrBackoff::Released { .. }));
@@ -2948,7 +3028,7 @@ mod tests {
         let start = Instant::now();
         let gb = 1u64 << 30;
         let allowed = |state, ms, used| {
-            super::should_prewarm_sr(11 * gb, used, start + Duration::from_millis(ms), &Mutex::new(state))
+            super::should_prewarm_sr(sr_memory(11 * gb, used, 0), start + Duration::from_millis(ms), &Mutex::new(state))
         };
         assert!(allowed(SrBackoff::Armed, 0, 9 * gb));
         assert!(allowed(SrBackoff::Held { since: start, hold: super::SR_HOLD_LEAST }, 0, 9 * gb));
@@ -2962,7 +3042,7 @@ mod tests {
         let released = Instant::now();
         let mut backoff = Mutex::new(SrBackoff::Released { at: released, hold: super::SR_HOLD_LEAST });
         let now = released + Duration::from_millis(14_999);
-        assert!(!super::should_prewarm_sr(11 << 30, 9 << 30, now, &backoff));
+        assert!(!super::should_prewarm_sr(sr_memory(11 << 30, 9 << 30, 0), now, &backoff));
         // A successful real SR request still reports creation directly: a
         // quick return holds SR (for a while, not the session).
         backoff.get_mut().unwrap().created(now);
