@@ -320,8 +320,10 @@ pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(C
     };
     let mut values = settings::parse(original.as_deref().unwrap_or_default());
     // F10 writes settings.ini itself, so Default can hold changes that the launcher
-    // never forked. Leaving it for another profile keeps them under a new name.
-    let switch = |config: &mut Config, name, keep_default: bool| {
+    // never forked. Leaving it for another profile keeps them under a new name,
+    // unless the incoming profile or a kept one already holds the same choices.
+    // `incoming` is None on Create, where the new profile copies them.
+    let switch = |config: &mut Config, name, incoming: Option<&SettingsProfile>| {
         let outgoing = std::mem::replace(&mut config.active_profile, name);
         let profile = SettingsProfile {
             launch: config.launch.portable(),
@@ -329,8 +331,10 @@ pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(C
         };
         let kept = if outgoing != "Default" {
             outgoing
-        } else if keep_default
+        } else if let Some(incoming) = incoming
             && (!profile.settings.is_empty() || profile.launch != LaunchOptions::default())
+            && *incoming != profile
+            && !config.profiles.values().any(|other| *other == profile)
         {
             // After the switch, so the incoming name is already taken.
             (1..)
@@ -373,16 +377,17 @@ pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(C
                     .find(|candidate| available_name(&config, candidate).is_ok())
                     .expect("a free profile name")
             };
-            switch(&mut config, name, true);
-            Some(SettingsProfile {
+            let incoming = SettingsProfile {
                 launch: imported.launch,
                 settings: imported.settings,
-            })
+            };
+            switch(&mut config, name, Some(&incoming));
+            Some(incoming)
         }
         Action::Create(name) => {
             let name = available_name(&config, &name)?.to_owned();
             // The new profile already copies them.
-            switch(&mut config, name, false);
+            switch(&mut config, name, None);
             None
         }
         Action::Rename(name) => {
@@ -407,7 +412,7 @@ pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(C
                     .remove(&name)
                     .context("Profile not found.")?
             };
-            switch(&mut config, name, true);
+            switch(&mut config, name, Some(&selected));
             Some(selected)
         }
         Action::Delete => {
@@ -624,6 +629,51 @@ mod tests {
         let (config, values) = edit(base, config, Action::Create("Mine".into())).unwrap();
         assert_eq!(values["frame_rate"], "40");
         assert_eq!(config.profiles.keys().collect::<Vec<_>>(), ["Shared"]);
+    }
+
+    #[test]
+    fn leaving_default_again_with_the_same_changes_adds_no_second_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let mut config = Config::default();
+        config.paths.data_dir = base.join("data");
+        let ini = settings::path(&config.paths.data_dir);
+        let (mut config, _) = edit(base, config, Action::Create("Quality".into())).unwrap();
+        // Select Default, change the frame rate as F10 does, then leave.
+        let round_trip = |config: Config, frame_rate: &str, leave: Action| {
+            let (config, _) = edit(base, config, Action::Select("Default".into())).unwrap();
+            let change = format!("[picture]\nframe_rate = {frame_rate}\n");
+            settings::atomic_write(&ini, change.as_bytes()).unwrap();
+            edit(base, config, leave).unwrap().0
+        };
+        let quality = || Action::Select("Quality".into());
+        let names = |config: &Config| config.profiles.keys().cloned().collect::<Vec<_>>();
+
+        // The copy from the first trip already holds the same change.
+        for _ in 0..3 {
+            config = round_trip(config, "40", quality());
+            assert_eq!(names(&config), ["Profile 1"]);
+        }
+        assert_eq!(config.profiles["Profile 1"].settings["frame_rate"], "40");
+        // A different change still gets its own copy.
+        config = round_trip(config, "30", quality());
+        assert_eq!(names(&config), ["Profile 1", "Profile 2"]);
+
+        // The selected profile holds them, though it is out of the map during the switch.
+        config = round_trip(config, "30", Action::Select("Profile 2".into()));
+        assert_eq!(config.active_profile, "Profile 2");
+        assert_eq!(names(&config), ["Profile 1", "Quality"]);
+
+        // So does an imported one.
+        let file = base.join("Shared.json");
+        fs::write(
+            &file,
+            r#"{"name":"Shared","launch":{},"settings":{"frame_rate":"60"}}"#,
+        )
+        .unwrap();
+        config = round_trip(config, "60", Action::Import(file));
+        assert_eq!(config.active_profile, "Shared");
+        assert_eq!(names(&config), ["Profile 1", "Profile 2", "Quality"]);
     }
 
     #[test]
