@@ -182,6 +182,13 @@ pub fn first_person_fov() -> Option<f32> {
 static RAIN_FIX: AtomicU8 = AtomicU8::new(0);
 static RAIN_HOOK: AtomicBool = AtomicBool::new(false);
 
+/// Interpret LARP_RAIN_FIX the same way at hook installation and in F10.
+pub fn rain_fix_default(value: Option<&str>) -> bool {
+    !value.map(str::trim).is_some_and(|v| {
+        v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
+    })
+}
+
 /// None follows the launcher, so its environment value never locks F10.
 pub fn rain_fix() -> Option<bool> {
     match RAIN_FIX.load(Ordering::Relaxed) {

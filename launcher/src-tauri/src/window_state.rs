@@ -765,13 +765,14 @@ mod tests {
         assert!(config.remember_window_state);
         config.remember_window_state = false;
         config.save(base).unwrap();
+        // Loading a legacy config can persist migrations before geometry is saved.
+        assert!(!Config::load(base).unwrap().remember_window_state);
         let path = base.join("launcher-config.json");
         let bytes = fs::read(&path).unwrap();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["rememberWindowState"],
             false
         );
-        assert!(!Config::load(base).unwrap().remember_window_state);
         fs::write(base.join(FILE), "{invalid").unwrap();
         assert_eq!(read_saved(base), None);
         let mut cache = Cache {
