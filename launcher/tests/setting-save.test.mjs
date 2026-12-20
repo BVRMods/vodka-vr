@@ -308,6 +308,7 @@ test('Neural Rendering recognizes only explicitly branded RTX workstation models
     'RTX PRO 3000 Blackwell Laptop GPU', 'RTX PRO 4000 Blackwell SFF Edition', 'RTX PRO 4500 Blackwell',
     ' nvidia RTX pro  5000 Blackwell Generation Laptop GPU ', 'NVIDIA RTX PRO 6000 Blackwell Workstation Edition',
     'RTX PRO 6000 Blackwell Max-Q Workstation Edition',
+    'NVIDIA RTX PRO 5000 48GB Blackwell', 'NVIDIA RTX PRO 5000 72GB Blackwell',
   ]) assert.equal(app.neuralRenderingGpu(name), true, name)
   for (const name of [
     'GeForce RTX 5000', 'RTX 5000', 'RTX 4000 SFF', 'GeForce RTX 5000 Ada', 'NVIDIA Quadro RTX 5000',
@@ -315,7 +316,8 @@ test('Neural Rendering recognizes only explicitly branded RTX workstation models
     'RTX A4500 Blackwell', 'RTX 5000 SFF Ada Generation', 'RTX 5000 AdaFake', 'RTX 5000 Ada GenerationX',
     'RTX 9000 Ada Generation', 'RTX PRO 6000', 'RTX PRO 6000 Ada Generation', 'RTX PRO 6000 BlackwellFake',
     'RTX PRO 6000 Blackwell Server Edition', 'RTX PRO 6000 Blackwell Workstation Edition Laptop GPU',
-    'RTX PRO 60000 Blackwell', 'RTX PRO 7000 Blackwell', 'RTX 5000 Blackwell', '',
+    'RTX PRO 60000 Blackwell', 'RTX PRO 7000 Blackwell', 'RTX 5000 Blackwell',
+    'RTX PRO 5000 72 GB Blackwell', 'RTX PRO 5000 96GB Blackwell', 'RTX PRO 4000 72GB Blackwell', '',
   ]) assert.equal(app.neuralRenderingGpu(name), false, name)
 })
 
