@@ -14446,6 +14446,7 @@ impl Host {
             if !seen.insert(std::sync::Arc::as_ptr(&u.host) as usize) {
                 continue;
             }
+            u.host.note_drawn();
             crate::barriers::append_bracket(&u.host, crate::barriers::ACCESS_COPY_DEST, &mut to_copy, &mut back);
         }
         let coalesce = coalesce.filter(|_| {
@@ -18365,6 +18366,7 @@ impl HostList {
 
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
+        copy.note_drawn();
         let write = wanted & WRITE_STATES != 0;
         let legal = legal_for(copy.flags(), wanted);
         let copy_ptr = std::sync::Arc::as_ptr(copy) as usize;
