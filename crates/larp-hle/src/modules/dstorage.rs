@@ -582,7 +582,7 @@ const STAGING: u64 = 32 << 20;
 const MAX_HOL_BYPASS: usize = 4;
 
 // Only favor the tail of an already-polled realtime barrier (#3791).
-// Give every fourth consecutive turn back to normal weighted scheduling.
+// Give the weighted realtime winner at least every fourth realtime turn.
 const BARRIER_AGE_US: u64 = 50_000;
 const BARRIER_TAIL: usize = 32;
 const MAX_BARRIER_OVERRIDES: u8 = 3;
@@ -720,7 +720,8 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
 }
 
-// Primaries run ordinary reads. Keep up to two below-normal helpers
+// Two primaries by default kept camera transitions smooth on 6C/12T
+// even on the first cache miss. Keep up to two below-normal helpers
 // within the same RAM/CPU budget. Dedicated background pools and explicit
 // counts never gain helpers or change placement.
 fn worker_pool(
@@ -827,6 +828,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             parallelism,
             ecores,
             explicit.is_some(),
+            policy.topology_v2,
         );
         let mut slot = 0;
         let (started, burst_started) = spawn_workers(workers, burst, |i, helper| {
@@ -913,8 +915,8 @@ enum ReadBoost {
 
 // The automatic shared-core pool alone needs a priority escape. Respect
 // configured worker counts and dedicated background placement.
-fn starvation_guard(value: Option<&str>, threads: usize, ecores: usize, explicit: bool) -> bool {
-    !explicit && threads <= 12 && ecores == 0
+fn starvation_guard(value: Option<&str>, threads: usize, ecores: usize, explicit: bool, topology_v2: bool) -> bool {
+    !explicit && (threads <= 12 || (topology_v2 && threads <= 16)) && ecores == 0
         && !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
@@ -1229,7 +1231,7 @@ impl Lanes {
                 id = candidate;
                 arrival_floor = Some(self.lanes[&ordinary].clock);
                 self.barrier_overrides += 1;
-            } else {
+            } else if ordinary == winner && self.lanes[&ordinary].class == 3 {
                 self.barrier_overrides = 0;
             }
         }
@@ -2855,10 +2857,28 @@ mod queue_tests {
     }
 
     #[test]
+    fn interleaved_high_reads_do_not_reset_the_realtime_override_limit() {
+        let (mut lanes, status) = realtime_barrier(8, true);
+        assert_eq!(status.state().result(0, || 20), E_PENDING);
+        lanes.lanes.insert(3, Lane::new(1, 8));
+        // High reads cost 30 ticks each, just under the 32-tick realtime reads.
+        for _ in 0..4 {
+            push_read(&mut lanes, 3, 3);
+        }
+        for expected in [3, 2, 3, 2, 3, 2, 3, 1] {
+            let job = lanes.start_read_with_clock(true, false, || 50_020).unwrap();
+            assert_eq!(job.lane, expected);
+            lanes.finish(&job, Ok(()));
+        }
+        assert_eq!(lanes.barrier_overrides, 0);
+    }
+
+    #[test]
     fn barrier_priority_never_replaces_staging_bypasses_or_admits_nonfitting_reads() {
         for (sizes, expected) in [([64, 16, 16], 2), ([16, 16, 64], 1)] {
             let mut lanes = test_lanes(64);
             lanes.barrier_prio = true;
+            lanes.barrier_overrides = 2;
             lanes.staged = 32;
             for (id, size) in [1, 2, 3].into_iter().zip(sizes) {
                 lanes.lanes.insert(id, Lane::new(2, 8));
@@ -2870,7 +2890,7 @@ mod queue_tests {
             assert_eq!(job.lane, expected);
             assert_eq!(lanes.staged, 48);
             assert_eq!(lanes.lanes[&1].bypasses, usize::from(expected == 2));
-            assert_eq!(lanes.barrier_overrides, 0);
+            assert_eq!(lanes.barrier_overrides, if expected == 2 { 2 } else { 0 });
         }
     }
 
@@ -3016,14 +3036,20 @@ mod queue_tests {
 
     #[test]
     fn priority_guard_is_limited_to_the_automatic_shared_pool() {
-        assert!(starvation_guard(None, 12, 0, false));
-        assert!(starvation_guard(Some("1"), 8, 0, false));
-        for off in ["0", " off ", "FALSE", "no"] {
-            assert!(!starvation_guard(Some(off), 12, 0, false));
+        for topology_v2 in [false, true] {
+            assert!(starvation_guard(None, 12, 0, false, topology_v2));
+            assert!(starvation_guard(Some("1"), 8, 0, false, topology_v2));
+            for threads in 13..=16 {
+                assert_eq!(starvation_guard(None, threads, 0, false, topology_v2), topology_v2);
+            }
+            assert!(!starvation_guard(None, 17, 0, false, topology_v2));
+            let limit = if topology_v2 { 16 } else { 12 };
+            for off in ["0", " off ", "FALSE", "no"] {
+                assert!(!starvation_guard(Some(off), limit, 0, false, topology_v2));
+            }
+            assert!(!starvation_guard(None, limit, 4, false, topology_v2));
+            assert!(!starvation_guard(None, limit, 0, true, topology_v2));
         }
-        assert!(!starvation_guard(None, 13, 0, false));
-        assert!(!starvation_guard(None, 12, 4, false));
-        assert!(!starvation_guard(None, 12, 0, true));
         for (class, ms, urgent) in [(1, 24, false), (1, 25, true), (2, 7, false), (2, 8, true), (3, 8, true)] {
             let age = Duration::from_millis(ms);
             for reader in 0..4 {

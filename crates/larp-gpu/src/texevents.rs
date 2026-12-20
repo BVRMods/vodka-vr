@@ -1943,7 +1943,8 @@ impl Shard {
                 }
                 ShardWork::Resume(address) => {
                     let Some(followers) = blocked.get_mut(&address) else {
-                        unreachable!("only a blocked head may resume its address");
+                        debug_assert!(false, "only a blocked head may resume its address");
+                        continue;
                     };
                     while let Some(item) = followers.pop_front() {
                         if !try_read(item) {
