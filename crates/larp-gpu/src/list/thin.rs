@@ -1700,6 +1700,56 @@ fn background_max_from(asked: Option<&str>, early_priority: bool) -> usize {
     if early_priority { max } else { 0 }
 }
 
+/// With LARP_THIN_BACKGROUND_PHASE the cap only protects active title
+/// recording work. Without the execution hook the count stays zero.
+struct Phase {
+    recording: AtomicUsize,
+    submitting: &'static AtomicUsize,
+}
+
+impl Phase {
+    fn active(&self) -> bool {
+        self.recording.load(Acquire) != 0 && self.submitting.load(Acquire) == 0
+    }
+
+    fn enter(&self, wake: impl Fn()) -> impl Drop {
+        self.recording.fetch_add(1, AcqRel);
+        RecordingTask { phase: self, wake }
+    }
+}
+
+struct RecordingTask<'a, F: Fn()> {
+    phase: &'a Phase,
+    wake: F,
+}
+
+impl<F: Fn()> Drop for RecordingTask<'_, F> {
+    fn drop(&mut self) {
+        // Publish first. Whoever went to sleep under the old cap held
+        // READY until parking, so this recount cannot miss that sleeper.
+        if self.phase.recording.fetch_sub(1, AcqRel) == 1 {
+            (self.wake)();
+        }
+    }
+}
+
+fn background_phase() -> Option<&'static Phase> {
+    static PHASE: OnceLock<Option<Phase>> = OnceLock::new();
+    PHASE.get_or_init(|| {
+        (background_max() != 0 && opt_in_flag(std::env::var("LARP_THIN_BACKGROUND_PHASE").ok().as_deref()))
+            .then(|| Phase { recording: AtomicUsize::new(0), submitting: &SUBMITTING })
+    }).as_ref()
+}
+
+/// Hold for the duration of a title recording task, irrespective of yield
+/// suppression. With phase scheduling off there is no counter or queue access.
+#[must_use]
+pub fn enter_recording_task() -> Option<impl Drop> {
+    background_phase().map(|phase| phase.enter(|| {
+        wake_takers(&READY, &WORK, || Reserve::ours().room_now());
+    }))
+}
+
 /// The cap on speculative translation ([`background_max`]) and the counts it
 /// is held against.
 ///
@@ -1711,6 +1761,8 @@ fn background_max_from(asked: Option<&str>, early_priority: bool) -> usize {
 /// - queued recordings become asked for: a submission marks its own
 ///   ([`Batch::close`]) and puts them first ([`promote_pending`]), both by a
 ///   count made anew from the queue ([`ReadyQueue::takers`]);
+/// - in phase mode the last recording task exits or a submission starts
+///   (after marking, in [`Batch::close`] or [`Batch::finish`]);
 /// - a worker lets go of its place: it looks at the queue itself right after,
 ///   and wakes one more if more can be taken ([`Look::more`]).
 ///
@@ -1724,6 +1776,7 @@ fn background_max_from(asked: Option<&str>, early_priority: bool) -> usize {
 struct Reserve {
     /// [`background_max`] (0: no cap).
     max: usize,
+    phase: Option<&'static Phase>,
     /// [`ACTIVE_WORKERS`] and [`LIVE_WORKERS`] (a test's own in a test).
     active: &'static AtomicUsize,
     live: &'static AtomicUsize,
@@ -1749,7 +1802,7 @@ impl Room {
 
 impl Reserve {
     fn ours() -> Self {
-        Reserve { max: background_max(), active: &ACTIVE_WORKERS, live: &LIVE_WORKERS }
+        Reserve { max: background_max(), phase: background_phase(), active: &ACTIVE_WORKERS, live: &LIVE_WORKERS }
     }
 
     fn on(&self) -> bool {
@@ -1760,7 +1813,11 @@ impl Reserve {
     /// begins nor goes on, where a streaming burst allows `pressure_limit`
     /// ([`background_limit`]). Without the cap that is the limit, as before.
     fn limit(&self, pressure_limit: usize) -> usize {
-        if self.max == 0 { pressure_limit } else { pressure_limit.min(self.max).min(self.live.load(Acquire)) }
+        if self.max == 0 {
+            return pressure_limit;
+        }
+        let available = pressure_limit.min(self.live.load(Acquire));
+        if self.phase.is_some_and(|phase| !phase.active()) { available } else { available.min(self.max) }
     }
 
     /// [`Room`], of `n` workers asked for.
@@ -2172,7 +2229,7 @@ impl Recording {
         reserve: Reserve,
         n: usize,
         submitting: impl FnOnce() -> bool,
-        pressure: impl FnOnce() -> Pressure,
+        pressure: impl Fn() -> Pressure,
     ) -> bool {
         if self.required.load(Acquire) || self.waiters.load(Acquire) != 0 {
             return false;
@@ -2194,6 +2251,9 @@ impl Recording {
         if reserve.on() && self.demanded() {
             return false;
         }
+        // A wave exit or submission may already have woken all takers
+        // before we got READY. Never requeue against that obsolete cap.
+        let limit = if reserve.phase.is_some() { reserve.limit(background_limit(n, pressure())) } else { limit };
         if !active.yield_excess(limit) {
             return false;
         }
@@ -2825,6 +2885,7 @@ fn start() {
         priority_hold = priority_hold(),
         spin_us = spin_us(),
         background_max = reserve.max,
+        background_phase = reserve.phase.is_some(),
         disable_throttling = prio_mode.disable_throttling(),
         cores = if fast_cores { "fast" } else { "all" },
         "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)"
@@ -3374,6 +3435,7 @@ impl Batch {
                 wake_takers(&READY, &WORK, || reserve.room_now());
             }
         }
+        let premarked = priority.is_some();
         for &l in lists {
             if !is_front(l) {
                 out.push(l);
@@ -3395,6 +3457,11 @@ impl Batch {
                 out.push(std::ptr::null());
                 slots.push(Some(recording));
             }
+        }
+        // A single list skips the pre-mark pass. Recount for the newly
+        // uncapped queue only after dropping the last front lock.
+        if !premarked && priority.is_some() && background_phase().is_some() {
+            wake_takers(&READY, &WORK, || Reserve::ours().room_now());
         }
         // Its order is known from here: which of its recordings share lists.
         let (placer, placed) = if carriers::on() {
@@ -3610,8 +3677,9 @@ impl Batch {
                     inline_lists += 1;
                 }
             };
-            // Wake the pool with the entire promoted batch before considering
-            // an inline claim. Rollback retains the original eager first claim.
+            // Promotion recounts the whole queue under READY after marking,
+            // including speculative work uncapped by this deferred submission.
+            // Rollback retains the original eager first claim.
             let smallest = steal_smallest();
             let (mut first, wake) = promote_pending(pending, &READY, by_size, smallest || !steal);
             wake_workers(wake);
@@ -5529,7 +5597,10 @@ mod scheduler_tests {
 
     #[test]
     fn promotion_orders_only_pending_work_and_claims_each_recording_once() {
-        let [small, big, tie, running, other] = std::array::from_fn(|_| job(false));
+        // As in Batch::finish, only the pending lists are required. This
+        // also makes the wake count independent of the runtime cap.
+        let [small, big, tie, running] = std::array::from_fn(|_| job(true));
+        let other = job(false);
         small.handed.store(10, Release);
         small.translated.store(9, Release);
         big.handed.store(5, Release);
@@ -5574,6 +5645,11 @@ mod scheduler_tests {
                         r
                     }).collect();
                     let mut pending: Vec<_> = (0..n).map(|_| jobs[random() % 60].clone()).collect();
+                    // Match the submission's pre-marking even with a cap
+                    // configured and no live workers in this fixture.
+                    for r in pending.iter().filter(|r| !r.done()) {
+                        r.required.store(true, Release);
+                    }
                     let mut expected = VecDeque::from(jobs[8..].to_vec());
                     expected.rotate_left(random() % 60);
                     let queue = Mutex::new(ReadyQueue { queue: expected.clone(), idle, spinning: 0 });
@@ -6213,7 +6289,7 @@ mod reserve_tests {
     }
 
     fn reserve(max: usize, active: usize, live: usize) -> Reserve {
-        Reserve { max, active: leaked(active), live: leaked(live) }
+        Reserve { max, phase: None, active: leaked(active), live: leaked(live) }
     }
 
     /// Room for `now` more, in no burst.
@@ -6295,6 +6371,46 @@ mod reserve_tests {
         assert_eq!(reserve(4, 0, 6).limit(background_limit(6, Active)), 3);
         assert_eq!(reserve(2, 0, 6).limit(background_limit(6, Active)), 2);
         assert_eq!(reserve(4, 0, 6).limit(background_limit(6, Calm)), 4);
+    }
+
+    #[test]
+    fn only_an_active_wave_without_a_submission_applies_the_phase_cap() {
+        let phase = Box::leak(Box::new(Phase { recording: AtomicUsize::new(0), submitting: leaked(0) }));
+        let fixed = reserve(2, 0, 5);
+        let dynamic = Reserve { phase: Some(phase), ..fixed };
+        for (recording, submitting, expected) in [(0, 0, 5), (2, 0, 2), (1, 1, 5), (0, 1, 5)] {
+            phase.recording.store(recording, Release);
+            phase.submitting.store(submitting, Release);
+            assert_eq!(dynamic.room(6, Pressure::Calm).now, expected);
+            assert_eq!(dynamic.room(6, Pressure::Active).now, expected.min(3));
+            assert_eq!(fixed.room(6, Pressure::Calm).now, 2);
+            assert_eq!(fixed.room(6, Pressure::Active).now, 2);
+        }
+    }
+
+    #[test]
+    fn a_worker_rechecks_the_phase_under_ready_before_yielding() {
+        for submission in [false, true] {
+            let phase = Box::leak(Box::new(Phase { recording: AtomicUsize::new(1), submitting: leaked(0) }));
+            let cap = Reserve { phase: Some(phase), ..reserve(1, 1, 4) };
+            let queue = Mutex::new(ReadyQueue::new());
+            let mut worker = ActiveWorker::admit_to(0, cap.active);
+            // Publish the transition between the initial decision and the
+            // second limit read. Only the latter holds the queue.
+            let pressure = || {
+                if queue.try_lock().is_err() {
+                    if submission {
+                        phase.submitting.store(1, Release);
+                    } else {
+                        phase.recording.store(0, Release);
+                    }
+                }
+                Pressure::Calm
+            };
+            assert!(!job(2).yields_excess(&mut worker, &queue, cap, 4, || unreachable!(), pressure));
+            assert!(!phase.active());
+            assert!(worker.counted && held(&queue).queue.is_empty());
+        }
     }
 
     /// Each of the three ways a recording is asked for.
@@ -6674,7 +6790,7 @@ mod reserve_tests {
         reserve: Reserve,
         /// The workers asked for.
         n: usize,
-        submitting: AtomicUsize,
+        submitting: &'static AtomicUsize,
         /// A streaming burst.
         shed: AtomicBool,
         stop: AtomicBool,
@@ -6710,7 +6826,7 @@ mod reserve_tests {
                 work: Condvar::new(),
                 reserve: reserve(max, 0, 0),
                 n,
-                submitting: AtomicUsize::new(0),
+                submitting: leaked(0),
                 shed: AtomicBool::new(false),
                 stop: AtomicBool::new(false),
                 gates: [Gate::new(shut), Gate::new(shut)],
@@ -6895,6 +7011,60 @@ mod reserve_tests {
             events.push(Event::Done(id(recording)));
         }
         events
+    }
+
+    #[test]
+    fn wave_exit_and_submission_wake_sleepers_without_another_enqueue() {
+        // Wave exit alone, submission alone, and both racing for READY.
+        for (exit, submit) in [(true, false), (false, true), (true, true)] {
+            let (mut pool, seen) = Pool::new(4, 1, true);
+            let phase = Box::leak(Box::new(Phase { recording: AtomicUsize::new(0), submitting: pool.submitting }));
+            pool.reserve.phase = Some(phase);
+            let pool = &pool;
+            std::thread::scope(|scope| {
+                let _ending = Ending(pool);
+                for slot in 0..4 {
+                    scope.spawn(move || pool.worker(slot));
+                }
+                pool.rests(4);
+                let wave = phase.enter(|| pool.wake_takers());
+                let nested = phase.enter(|| panic!("only the last task should wake workers"));
+                let jobs = [job(1), job(1), job(1), job(1)];
+                jobs.iter().for_each(|r| pool.give(r));
+                assert_eq!(next(&seen), Event::Chunk(id(&jobs[0]), 0));
+                drop(nested);
+                pool.settle("three sleepers behind the cap", |ready| ready.idle == 3 && ready.queue.len() == 3);
+                assert_eq!(pool.active(), 1);
+
+                let mut wave = Some(wave);
+                let barrier = std::sync::Barrier::new(2);
+                std::thread::scope(|race| {
+                    let submitter = || {
+                        barrier.wait();
+                        if submit {
+                            pool.submitting.fetch_add(1, AcqRel);
+                            jobs[3].required.store(true, Release);
+                            pool.wake_takers();
+                        }
+                    };
+                    race.spawn(submitter);
+                    barrier.wait();
+                    if exit {
+                        drop(wave.take());
+                    }
+                });
+                // The first worker is still blocked. All three sleepers
+                // must start, even when only one entry became required.
+                expect(&seen, jobs[1..].iter().map(|r| Event::Chunk(id(r), 0)));
+                assert_eq!(pool.active(), 4);
+                assert_eq!(pool.timed.load(Acquire), 0);
+                pool.submitting.store(0, Release);
+                drop(wave);
+                pool.gates.iter().for_each(Gate::open);
+                expect(&seen, rest(&jobs, 4, 1));
+                pool.rests(4);
+            });
+        }
     }
 
     #[test]

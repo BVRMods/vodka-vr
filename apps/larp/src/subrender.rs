@@ -5894,6 +5894,7 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
     let res = {
         // The scope in which `waits` skips the task's `Sleep(0)`.
         let _task = SKIP_YIELD_ARMED.load(Ordering::Relaxed).then(larp_hle::modules::waits::RecordingTask::enter);
+        let _recording = larp_gpu::list::enter_recording_task();
         exec(task, gctx, async_ctx)
     };
 

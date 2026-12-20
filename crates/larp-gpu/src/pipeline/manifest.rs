@@ -124,6 +124,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_THIN_PRIORITY_HOLD",
     "LARP_THIN_SPIN_US",
     "LARP_THIN_BACKGROUND_MAX",
+    "LARP_THIN_BACKGROUND_PHASE",
     "LARP_STAGE_QUICK_META",
     "LARP_COPY_SIMPLE_FAST_WRITE",
     "LARP_COMPACT_TRANSIENT_CACHE",
@@ -1359,9 +1360,10 @@ mod tests {
     fn list_scheduling_switches_preserve_blob_and_manifest_identity() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for key in
-            ["LARP_THIN_PRIORITY_HOLD", "LARP_THIN_SPIN_US", "LARP_THIN_BACKGROUND_MAX", "LARP_SUBMIT_AHEAD_TRANSLATE"]
-        {
+        for key in [
+            "LARP_THIN_PRIORITY_HOLD", "LARP_THIN_SPIN_US", "LARP_THIN_BACKGROUND_MAX",
+            "LARP_THIN_BACKGROUND_PHASE", "LARP_SUBMIT_AHEAD_TRANSLATE",
+        ] {
             assert!(RUNTIME_ONLY.contains(&key));
             assert!(!affects_blobs(OsStr::new(key)));
             assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))));
