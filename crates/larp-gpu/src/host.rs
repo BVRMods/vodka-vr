@@ -11691,6 +11691,104 @@ fn late_blocked(copies: &SubmitCopies) -> Option<usize> {
     blocked_by(&copies.written, &copies.by_copy, &copies.items, true)
 }
 
+/// Pure step check for [`coalesce_blocked`]: returns `true` when `next_steps`
+/// contains an opaque [`Step::Run`] or when any CPU read in `next_steps` /
+/// `next_at_close` overlaps `earlier_writes` (sorted, merged half-open ranges).
+fn coalesce_steps_blocked(
+    earlier_writes: &[(usize, usize)],
+    next_steps: &[Step],
+    next_at_close: impl IntoIterator<Item = (usize, usize)>,
+) -> bool {
+    let has_writes = !earlier_writes.is_empty();
+    for step in next_steps {
+        match step {
+            Step::Run(_) => return true,
+            Step::Copy(dst, src, len, _) if has_writes && *len > 0 => {
+                if touches(earlier_writes, *src, src.saturating_add(*len))
+                    || touches(earlier_writes, *dst, dst.saturating_add(*len))
+                {
+                    return true;
+                }
+            }
+            Step::Fill(_, src, len, _) if has_writes && *len > 0 => {
+                if touches(earlier_writes, *src, src.saturating_add(*len)) {
+                    return true;
+                }
+            }
+            Step::HostRead(src, len, _) if has_writes && *len > 0 => {
+                if touches(earlier_writes, *src, src.saturating_add(*len)) {
+                    return true;
+                }
+            }
+            Step::Exact(_, addr, len, _) | Step::Refresh(_, addr, len, _) if has_writes && *len > 0 => {
+                if touches(earlier_writes, *addr, addr.saturating_add(*len)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if has_writes {
+        for (from, to) in next_at_close {
+            if from < to && touches(earlier_writes, from, to) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether coalescing `next` behind `earlier` into a single `execute_late`
+/// submission must be refused to preserve CPU-preparation vs GPU-write
+/// ordering: if `earlier` writes bytes that `next` reads during CPU
+/// preparation (or if `next` has an opaque [`Step::Run`]), merging them would
+/// let `next` prepare before `earlier` executes (`late_blocked` only sees
+/// flights already in `LINE`).
+pub(crate) fn coalesce_blocked<'a>(
+    earlier: impl Iterator<Item = &'a HostList>,
+    next: impl Iterator<Item = &'a HostList>,
+) -> bool {
+    let mut ranges = Vec::new();
+    for list in earlier {
+        {
+            let deferred = list.deferred();
+            // Recording already maintains the union of Step::GpuWrite ranges.
+            ranges.extend_from_slice(&deferred.gpu_writes);
+            for &(at, _, bytes) in &deferred.writes {
+                ranges.push((at, at.saturating_add(bytes)));
+            }
+            for &(_, at, [row, rows, pitch]) in &deferred.backs {
+                if row > 0 && rows > 0 {
+                    let span = (rows - 1).saturating_mul(pitch).saturating_add(row);
+                    ranges.push((at, at.saturating_add(span)));
+                }
+            }
+            for rb in &deferred.readbacks {
+                ranges.extend_from_slice(&rb.ranges);
+            }
+        }
+        if list.has_dirty(DIRTY_CARD_DECLARED) {
+            for (_, addr, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                ranges.push((*addr, addr.saturating_add(*len)));
+            }
+        }
+        if list.has_dirty(DIRTY_CARD_CLOSED) {
+            for (_, addr, len, _) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                ranges.push((*addr, addr.saturating_add(*len)));
+            }
+        }
+    }
+    let mut written = Vec::new();
+    join_ranges(&mut written, ranges);
+    for list in next {
+        let deferred = list.deferred();
+        if coalesce_steps_blocked(&written, &deferred.copies, deferred.at_close.pending_reads()) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Pending writes can land between planning and the write-watch asking.
 /// Check them here, after any wait, using the original merge budget.
 fn stale_under_flights(spans: &[RefreshSpan]) -> bool {
@@ -25220,6 +25318,41 @@ mod lazy_touch_and_submit_tests {
             copies.reset();
             assert!(copies.items.is_empty() && !copies.has_run);
         }
+    }
+
+    #[test]
+    fn coalesce_steps_blocks_overlapping_reads_and_opaque_run_but_allows_disjoint() {
+        let mut earlier_writes = Vec::new();
+        join_ranges(&mut earlier_writes, [(0x1000, 0x1040)]);
+
+        // Overlapping Fill, Copy (src or dst), HostRead, and AtClose pending reads must block coalescing.
+        let fill_overlap = [Step::Fill(0x5000, 0x1020, 0x10, StepFrom::FillTable)];
+        assert!(coalesce_steps_blocked(&earlier_writes, &fill_overlap, []));
+
+        let copy_src_overlap = [Step::Copy(0x6000, 0x1038, 0x10, StepFrom::CopyRegion)];
+        assert!(coalesce_steps_blocked(&earlier_writes, &copy_src_overlap, []));
+
+        let copy_dst_overlap = [Step::Copy(0x0FF0, 0x6000, 0x20, StepFrom::CopyRegion)];
+        assert!(coalesce_steps_blocked(&earlier_writes, &copy_dst_overlap, []));
+
+        let host_read_overlap = [Step::HostRead(0x1000, 4, Box::new(|| {}))];
+        assert!(coalesce_steps_blocked(&earlier_writes, &host_read_overlap, []));
+
+        assert!(coalesce_steps_blocked(&earlier_writes, &[], [(0x1010, 0x1020)]));
+
+        // Opaque Step::Run must always keep the submission boundary, even with no earlier writes.
+        let opaque_run = [Step::Run(Box::new(|| {}))];
+        assert!(coalesce_steps_blocked(&[], &opaque_run, []));
+        assert!(coalesce_steps_blocked(&earlier_writes, &opaque_run, []));
+
+        // Disjoint control: B reads only outside A's written range -> coalescing allowed.
+        let disjoint = [
+            Step::Host(Box::new(|| {})),
+            Step::Fill(0x5000, 0x2000, 0x40, StepFrom::FillTable),
+            Step::Copy(0x6000, 0x3000, 0x40, StepFrom::CopyRegion),
+            Step::HostRead(0x4000, 0x10, Box::new(|| {})),
+        ];
+        assert!(!coalesce_steps_blocked(&earlier_writes, &disjoint, [(0x7000, 0x7020)]));
     }
 
     #[test]
