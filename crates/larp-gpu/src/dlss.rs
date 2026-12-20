@@ -2380,6 +2380,29 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     return;
                 }
             }
+            // A brief hold has first refusal. For longer menu gaps write a
+            // fresh picture into the same target as NGX, keeping RR history
+            // untouched and sharing sharpening and frame generation below.
+            if last_rr.is_some() && crate::rr::menu_frame()
+                && ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).feature.is_none()
+                && let Some(color) = color_res.as_ref()
+            {
+                // SAFETY: the list holds the colour input throughout dispatch.
+                let own = unsafe { color.GetDesc() }.Format;
+                let format = if crate::rr::typeless(own.0 as u32) {
+                    crate::resource::view_format(title_color)
+                        .map_or(own, |f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32))
+                } else {
+                    own
+                };
+                if crate::sharpen::plain_upscale(list, color, format, dlss_out, render, upscale) {
+                    state.after_foreign(list);
+                    evaluated_reset = Some(reset);
+                }
+            }
+        }
+
+        if evaluated_reset.is_none() {
             if !crate::rr::ready() && release_idle(&ctx.rr_feature, |_| true) {
                 crate::rr::release_guides();
             }
