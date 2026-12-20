@@ -8,7 +8,7 @@ import { confirmAction } from '../confirm'
 import { icons } from '../controls'
 import { flushPendingWrites } from '../flush'
 import { getLanguage, t } from '../i18n'
-import { el, formatChoiceLabel, isBusyProcess, tx } from '../render'
+import { el, formatChoiceLabel, isBusyProcess, resolutionOptions, tx } from '../render'
 import { shadersReady } from '../preparation'
 import { state } from '../state'
 import { esc } from '../ui'
@@ -215,12 +215,16 @@ function chevron(open: boolean): string {
 
 function select(field: (typeof FIELDS)[number], variant: BenchmarkVariant, index: number, disabled: boolean): string {
   const id = `bench-${index}-${field.key}`
-  const options = [['current', t('Current')], ...choices(field.key).map(value => [value, displayValue(field.setting, value)])]
+  const option = (value: string, label: string) =>
+    `<option value="${esc(value)}"${variant[field.key] === value ? ' selected' : ''}>${esc(label)}</option>`
+  const options = field.key === 'resolution'
+    ? resolutionOptions(variant.resolution)
+    : choices(field.key).map(value => option(value, displayValue(field.setting, value))).join('')
   return `<div class="setting-row">
     <label class="setting-label" for="${id}">${tx(field.label)}</label>
     <div class="select-wrap">
       <select id="${id}" class="select-native" data-bench-field="${field.key}" data-bench-index="${index}"${disabled ? ' disabled' : ''}>
-        ${options.map(([value, label]) => `<option value="${esc(value)}"${variant[field.key] === value ? ' selected' : ''}>${esc(label)}</option>`).join('')}
+        ${option('current', t('Current'))}${options}
       </select>
       <span class="select-chevron">${icons.chevron}</span>
     </div>

@@ -4,6 +4,7 @@ import { registerHooks } from 'node:module'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
+import * as controls from '../src/controls.ts'
 import { launcherScript, statements } from './launcher-source.mjs'
 import {
   autoPadLayoutControl, dualsenseFields, friendlyDescriptions, launchFields, pathFields, percentageKeys, percentageSlider, segmentedTitleControls, sprintModeOptions,
@@ -37,6 +38,65 @@ function runHandlers(context, ...names) {
   runInNewContext(launcherScript(handlers.map(node => node.getText().replace(/^export /, '')).join('\n')), context)
 }
 
+test('Resolution fallback matches the native catalog and prefers the live definitions', () => {
+  const native = title.split('key: "resolution"')[1].split('when: When::')[0]
+  const sizes = [...native.matchAll(/c\("(\d+x\d+)"/g)].map(m => m[1])
+  assert.equal(sizes.length, 24)
+  assert.deepEqual(controls.resolutionChoices(new Map()), sizes)
+  const definitions = new Map([['resolution', { choices: ['1920x1080'] }]])
+  assert.deepEqual(controls.resolutionChoices(definitions), ['1920x1080'])
+  const groups = controls.resolutionGroups(sizes)
+  assert.deepEqual(groups.map(group => group.aspect), controls.aspectRatios)
+  assert.deepEqual(groups.map(group => group.sizes.length), [6, 7, 4, 2, 2, 3])
+  assert.equal(controls.aspectGroup(1366, 768), '16:9')
+  assert.equal(controls.aspectGroup(1920, 1920), undefined)
+  assert.equal(controls.aspectGroup(0, 0), undefined)
+})
+
+test('Aspect edits persist only resolution, keep the toggle and update grouped choices and hints', () => {
+  const launch = { console: 'series-x', resolution: 'default', ultrawide: true }
+  const saves = []
+  const app = {
+    ...controls, config: { launch }, hardware: { displayWidth: 3440, displayHeight: 1440 },
+    definitions: new Map(), settingValue: () => 'default', isNvidiaGpu: () => true,
+    t, tx: t, esc: String, formatChoiceLabel: String, HTMLInputElement: class {},
+    saveConfig: async () => saves.push({ ...launch }), refreshSettingsViewPreservingFocus() {},
+  }
+  runHandlers(app, 'handleLaunchInput', 'setLaunchOptionValue', 'getFieldDimState', 'renderAspectRatioRow',
+    'renderResolutionSelectHtml', 'defaultResolutionLabel', 'resolutionHints', 'resolutionOptions')
+  const change = (value, key = 'aspectRatio') => app.handleLaunchInput({ reportValidity: () => true, value }, key)
+  const select = () => app.renderResolutionSelectHtml('size')
+  assert.match(app.renderAspectRatioRow(), /value="default" selected>Auto \(21:9\)/)
+  assert.match(select(), /<optgroup label="21:9">/)
+  assert.equal(select().match(/<option /g).length, 25)
+  assert.equal(app.getFieldDimState('ultrawide').disabled, false)
+  change('16:9')
+  assert.deepEqual(saves[0], { console: 'series-x', resolution: '2560x1440', ultrawide: true })
+  assert.equal(app.getFieldDimState('ultrawide').disabled, true)
+  assert.match(app.renderAspectRatioRow(), /value="16:9" selected/)
+  assert.doesNotMatch(select(), /optgroup|3440x1440|default/)
+  assert.equal(select().match(/<option /g).length, 6)
+  change('3840x2160', 'resolution')
+  assert.match(app.resolutionHints(launch.resolution), /Black bars: 16:9 picture on a 21:9 display.*Larger than display/)
+  change('16:9')
+  assert.equal(launch.resolution, '3840x2160')
+  change('21:9')
+  assert.equal(launch.resolution, '3440x1440')
+  assert.equal(app.resolutionHints(launch.resolution), '')
+  change('1280x720', 'resolution')
+  change('32:9')
+  assert.equal(launch.resolution, '3840x1080')
+  change('default')
+  assert.equal(launch.resolution, 'default')
+  assert.equal(app.getFieldDimState('ultrawide').disabled, false)
+  assert.equal(app.resolutionHints(launch.resolution), '')
+  app.hardware = undefined
+  assert.match(app.renderAspectRatioRow(), /value="default" selected>Auto<\/option>/)
+  change('3:2')
+  assert.equal(launch.resolution, '2880x1920')
+  assert.equal(app.resolutionHints(launch.resolution), '')
+})
+
 test('Arabic VRAM ranges isolate both ends together while each value stays isolated', async () => {
   globalThis.document = { documentElement: {} }
   const key = 'About {0}-{1} GB of ~{2} GB'
@@ -68,7 +128,7 @@ test('each editable launcher, title, path and binding setting has exactly one se
     ...[...launchFields, ...pathFields, ...definitions].map(f => f.key),
     ...actions, ...Object.keys(bindingDefaults),
     'theme', 'palette', 'language', 'uiScale', 'version', 'experimental', 'keybinds', 'preset', 'driverProfile',
-    'rememberWindowState', 'desktopShortcut',
+    'rememberWindowState', 'desktopShortcut', 'aspectRatio',
   ]
   const keys = sections.flatMap(s => s.keys)
   assert.equal(keys.length, new Set(keys).size)

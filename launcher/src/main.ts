@@ -298,7 +298,7 @@ function wireEvents(): void {
       saveTitleSetting(target.dataset.setting, target.value)
       refreshSettingsViewPreservingFocus()
     } else if (target.dataset.option) {
-      handleLaunchInput(target, target.dataset.option as keyof LaunchOptions)
+      handleLaunchInput(target, target.dataset.option as keyof LaunchOptions | 'aspectRatio')
     } else if (handleBindingChange(target)) {
       if (target.dataset.kbBool === 'nativeAim') drawSettingsTabContent()
       else syncSettingsCounts()

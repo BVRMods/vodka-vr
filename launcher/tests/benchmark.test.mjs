@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
+import { resolutionChoices, resolutionGroups } from '../src/controls.ts'
 import { launcherScript, modules } from './launcher-source.mjs'
 
 function load(file, bindings, result) {
@@ -14,7 +15,13 @@ function load(file, bindings, result) {
 function fixture(overrides = {}) {
   const calls = []
   const idle = { active: false, cacheReady: false, downloading: false, virageInstalled: false, virageVersion: '0.7.2', runs: [] }
+  const options = modules.find(module => module.fileName === 'render.ts').statements
+    .find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'resolutionOptions')
+  const resolutionOptions = runInNewContext(launcherScript(options.getText() + '\n;resolutionOptions'), {
+    definitions: new Map(), resolutionChoices, resolutionGroups, esc: String, formatChoiceLabel: String, ...overrides,
+  })
   const api = load('pages/benchmark.ts', {
+    resolutionOptions,
     esc: String, t: String, tx: String, formatChoiceLabel: String, getLanguage: () => 'en',
     isBusyProcess: () => false, shadersReady: () => true, icons: {}, virageIcon: '',
     config: { paths: { gameDir: 'game', larpExe: 'core', dataDir: 'data', cacheDir: 'cache' }, launch: { console: 'series-x' } },
@@ -28,6 +35,16 @@ function fixture(overrides = {}) {
   api.page.history = { ...idle }
   return { ...api, calls }
 }
+
+test('Benchmark variants show all output groups and keep the selected size', () => {
+  const { page, renderBenchmark } = fixture({ hardware: { displayWidth: 5120, displayHeight: 1440 } })
+  page.variants.push({ resolution: '2160x1440', profile: 'current', upscaler: 'current', upscalerMode: 'current', textureDetail: 'current' })
+  const select = renderBenchmark().match(/data-bench-field="resolution"[^>]*>([\s\S]*?)<\/select>/)[1]
+  assert.equal(select.match(/<optgroup/g).length, 6)
+  assert.equal(select.match(/<option /g).length, 25)
+  assert.match(select, /value="current">Current<\/option><optgroup label="32:9">/)
+  assert.match(select, /value="2160x1440" selected/)
+})
 
 test('Benchmark explains the initial download and distinguishes it from running and stopping', () => {
   const { page, renderBenchmark } = fixture()
