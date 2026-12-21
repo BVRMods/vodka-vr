@@ -1,6 +1,9 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "shader-replace uses 9-bit tiles (build {0}). The selected vodka.exe is {1}. Mixing formats causes horizontal shadow striping and broken lighting. Use both from the same release.": "shader-replace 使用 9 位元圖塊（組建 {0}）。所選的 vodka.exe 為 {1}。混用格式會導致陰影出現橫紋和光照異常。請使用同一發行版本中的兩者。",
+  "shader-replace uses 9-bit tiles (build {0}). This custom/dev vodka.exe has no matching stamp. Builds based on v0.8.1 or older cause horizontal shadow striping. If lighting looks wrong, restore the official vodka.exe from this release.": "shader-replace 使用 9 位元圖塊（組建 {0}）。此自訂或開發版 vodka.exe 缺少相符的組建標記。以 v0.8.1 或更早版本為基礎的程式會導致陰影出現橫紋。若光照異常，請還原本發行版本的官方 vodka.exe。",
+  "Incompatible lighting-tile shaders: pre-v0.9.0 shaders use an 8-bit tile layout. This v0.9.0+ vodka.exe uses a 9-bit wide-tile layout. Mixing them causes horizontal shadow striping and broken lighting. Restore vodka.exe and shader-replace/ together from the same complete VODKA release.": "v0.9.0 之前的著色器使用 8 位元圖塊，與此 vodka.exe 的 9 位元圖塊不相容。混用會導致陰影出現橫紋和光照異常。請從同一個完整的 VODKA 發行套件還原 vodka.exe 和 shader-replace/。",
   "Aircraft Tenkeyless": "無數字鍵盤飛行操控",
   "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).": "駕駛飛行器時，使用鍵盤視角鍵控制俯仰和橫滾（預設為 I/K 和 J/L）。",
   "Aircraft Bumper Yaw": "肩鍵控制飛行器偏航",

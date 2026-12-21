@@ -38,6 +38,12 @@ pub(super) fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Ou
     ));
 }
 
+fn warn_shader_pack_mismatch(config: &Config, root: &Path, output: &mut Output) {
+    if let Some(detail) = crate::pcsetup::shader_pack_warning(config, root, env!("VODKA_BUILD_ID")) {
+        output.note(format!("Warning: {detail}"));
+    }
+}
+
 pub(super) struct RunReport {
     pub(super) exit: ExitStatus,
     pub(super) pid: u32,
@@ -374,27 +380,23 @@ impl Runner {
                 .unwrap()
                 .adjusted(output.attempt, "LARP_MOUSE_RAW_THREAD=0 (TrueKeys)");
         }
-        match kind {
-            Kind::Play => {
-                let bindings = &config.paths.bindings;
-                if !bindings.as_os_str().is_empty() && !bindings.exists() {
-                    output.note(format!(
-                        "Saved key bindings file {} is missing. Using default bindings location.",
-                        bindings.display()
-                    ));
-                }
-                crate::pcsetup::repair_bundled_promoted_sidecars(config, root);
-                warn_foreign_shaders(config, root, output);
-                if nvidia {
-                    ensure_nvprofile(&config.paths.larp_exe, root, output);
-                }
+        if matches!(kind, Kind::Play | Kind::Shaders) {
+            crate::pcsetup::repair_bundled_promoted_sidecars(config, root);
+            warn_foreign_shaders(config, root, output);
+            warn_shader_pack_mismatch(config, root, output);
+        }
+        if kind == Kind::Play {
+            let bindings = &config.paths.bindings;
+            if !bindings.as_os_str().is_empty() && !bindings.exists() {
+                output.note(format!(
+                    "Saved key bindings file {} is missing. Using default bindings location.",
+                    bindings.display()
+                ));
             }
-            Kind::Shaders => {
-                crate::pcsetup::repair_bundled_promoted_sidecars(config, root);
-                warn_foreign_shaders(config, root, output);
+            if nvidia {
+                ensure_nvprofile(&config.paths.larp_exe, root, output);
             }
-            Kind::Profile => {}
-        };
+        }
         let report = self.execute(
             first,
             output,

@@ -67,6 +67,14 @@ pub(super) fn diagnose_exit(
     vendor: Option<u32>,
 ) -> (String, Option<StartupError>, Option<crash::Crash>) {
     let (tail, stack) = crash_evidence(report, root, data_dir);
+    if matches!(kind, Kind::Play | Kind::Shaders)
+        && report.exit.code() == Some(1)
+        && tail.is_empty()
+        && report.diagnostics.panic.is_none()
+        && let Some(message) = &report.diagnostics.shader_pack_error
+    {
+        return (message.clone(), None, None);
+    }
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::ExitStatusExt;
