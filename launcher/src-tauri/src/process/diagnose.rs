@@ -335,7 +335,7 @@ pub(super) fn diagnose_run(
                 "Game Assertion (0x80000003): Missing or corrupted appdata0.rpf. Ensure game_scarlett_master.exe is in the same folder as your .rpf files.".into()
             } else if game_offset == Some(0x2219650) {
                 "Game assertion at +0x2219650 (0x80000003). If you use Native/DLAA on Series S, try Quality or Performance. Otherwise check crashes.log for details.".into()
-            } else if matches!(game_offset, Some(0x1ce6e13 | 0x29defb1)) {
+            } else if matches!(game_offset, Some(0x1ce6e13 | 0x29defb1 | 0x1330a44 | 0x1330a4a)) {
                 "Game Assertion (0x80000003): Corrupted or truncated .rpf archive in your game folder. Re-copy your game files.".into()
             } else if matches!(game_offset, Some(0x2215c35 | 0x23cf683)) {
                 "30-Second Hang Watchdog (0x80000003): First-time shader/pipeline compile took over 30s. Simply click Play again — compiled shaders are already saved!".into()

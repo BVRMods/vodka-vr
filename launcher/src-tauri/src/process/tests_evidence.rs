@@ -1022,3 +1022,35 @@ fn rtss_fallback_requires_same_child_fault_and_prefix() {
     .unwrap();
     assert!(!classify(&[]));
 }
+
+#[test]
+fn rtss_short_stack_stops_collecting_at_first_non_frame_line() {
+    let lines = [
+        RTSS_AV[0],
+        RTSS_AV[1],
+        RTSS_AV[2],
+        RTSS_AV[3],
+        RTSS_AV[4],
+        RTSS_AV[5],
+        "other thread dump:",
+        RTSS_AV[6],
+        RTSS_AV[7],
+    ];
+    let d = diagnostics(&lines);
+    assert_eq!(d.stack.frames.len(), 3);
+    assert!(!d.stack.rtss_dlss_fg());
+}
+
+#[test]
+fn zlib_rpf_assert_offsets_diagnose_as_corrupted_rpf() {
+    for offset in ["0x1330a44", "0x1330a4a"] {
+        let tail = format!(
+            "unhandled exception 0x80000003 at larp-image-b99f876b74d4a77f.dll+{offset}"
+        );
+        let message = diagnose_run(Kind::Play, Some(0x8000_0003u32 as i32), None, &tail);
+        assert!(
+            message.contains("Corrupted or truncated .rpf archive"),
+            "{offset}: {message}"
+        );
+    }
+}

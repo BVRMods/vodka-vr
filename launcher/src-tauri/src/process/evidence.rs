@@ -130,37 +130,60 @@ impl FaultStack {
         let header = line.strip_prefix("larp: ").unwrap_or(line);
         if header.starts_with("first-chance exception ") || line.starts_with("title said:") {
             self.collecting = false;
-        } else if self.collecting
-            && let Some(frame) = line.strip_prefix('#')
+            return;
+        }
+        if !self.collecting {
+            return;
+        }
+        let Some(frame) = line.strip_prefix('#') else {
+            // Once the stack starts, any non-frame line ends it so later dumps
+            // (such as LARP_STACKS thread traces) cannot append to a short stack.
+            if !self.frames.is_empty() {
+                self.collecting = false;
+            }
+            return;
+        };
+        let Some((index, location)) = frame.split_once(' ') else {
+            if !self.frames.is_empty() {
+                self.collecting = false;
+            }
+            return;
+        };
+        let location = location.trim_start();
+        if index.len() != 1
+            || index.parse::<usize>().ok() != Some(self.frames.len())
+            || location.len() > 120
         {
-            let Some((index, location)) = frame.split_once(' ') else {
-                return;
-            };
-            let location = location.trim_start();
-            if index.len() != 1
-                || index.parse::<usize>().ok() != Some(self.frames.len())
-                || location.len() > 120
+            if !self.frames.is_empty() {
+                self.collecting = false;
+            }
+            return;
+        }
+        let hex = if let Some((module, offset)) = location.split_once("+0x") {
+            if module.is_empty()
+                || !module
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
             {
-                return;
-            }
-            let hex = if let Some((module, offset)) = location.split_once("+0x") {
-                if module.is_empty()
-                    || !module
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-                {
-                    return;
+                if !self.frames.is_empty() {
+                    self.collecting = false;
                 }
-                offset
-            } else if let Some(address) = location.strip_prefix("0x") {
-                address
-            } else {
                 return;
-            };
-            if (1..=16).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                self.frames.push(location.to_owned());
-                self.collecting = self.frames.len() < Self::LIMIT;
             }
+            offset
+        } else if let Some(address) = location.strip_prefix("0x") {
+            address
+        } else {
+            if !self.frames.is_empty() {
+                self.collecting = false;
+            }
+            return;
+        };
+        if (1..=16).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            self.frames.push(location.to_owned());
+            self.collecting = self.frames.len() < Self::LIMIT;
+        } else if !self.frames.is_empty() {
+            self.collecting = false;
         }
     }
 
