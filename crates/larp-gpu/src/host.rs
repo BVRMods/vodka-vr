@@ -3406,6 +3406,8 @@ pub fn on_frame_thread(start: fn()) {
 
 static ON_BACKGROUND_THREAD: OnceLock<fn(bool)> = OnceLock::new();
 static FRAME_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Physical frame cores and logical background processors reported by placement.
+pub(crate) static STREAM_TOPOLOGY: OnceLock<(usize, usize)> = OnceLock::new();
 
 // Scheduling and hitch counters adapted from recompdev/tequila v0.1.0
 // (GPL-3.0). Keep the callbacks here so the GPU crate stays independent of HLE.
@@ -3428,6 +3430,27 @@ pub(crate) fn effective_frame_threads() -> usize {
         bound
     } else {
         std::thread::available_parallelism().map_or(8, |n| n.get())
+    }
+}
+
+/// Only expand a worker pool when placement found a separate background mask.
+/// In particular, preserve primary-core placement on homogeneous SMT machines.
+pub(crate) struct WorkerCpus {
+    pub frame: usize,
+    pub unbound: usize,
+}
+
+impl WorkerCpus {
+    pub(crate) fn current() -> Self {
+        let frame = effective_frame_threads();
+        let background = STREAM_TOPOLOGY.get().map_or(0, |t| t.1);
+        let available = std::thread::available_parallelism().map_or(frame, |n| n.get());
+        Self::new(frame, background, available)
+    }
+
+    pub(crate) fn new(frame: usize, background: usize, available: usize) -> Self {
+        let unbound = if background == 0 { frame } else { frame.saturating_add(background).min(available) };
+        Self { frame, unbound }
     }
 }
 
@@ -3500,7 +3523,7 @@ fn hitch_threshold_us() -> u64 {
 }
 
 /// Called first by each of the layer's frame threads: the relay, its
-/// helper and the lander, the memory value watcher, the shadow refresh
+/// helper and the lander, the memory value watcher, the frame-bound shadow
 /// workers, the texture thread, the frame pacer. The layer's other
 /// threads (pipeline compiles, writers, watchers, the window) do not call
 /// it.
