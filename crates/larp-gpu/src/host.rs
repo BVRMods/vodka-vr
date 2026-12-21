@@ -19289,6 +19289,11 @@ impl HostList {
         if src == original { FillDisposition::DeferredOriginal } else { FillDisposition::Redirected }
     }
 
+    /// Snapshot an upload whose source the title may reuse before submission.
+    pub(crate) fn fill_now(&self, dst: *mut u8, src: *const u8, len: usize) {
+        fill_at_recording(dst, src, len);
+    }
+
     /// Diagnostics: a bind of `pipeline` names `size` bytes of constants at
     /// title address `address` that the card reads in the heap view
     /// (`crate::constcheck`).
@@ -20490,6 +20495,32 @@ impl Batch {
         if ahead {
             crate::watch::ask_ahead_done();
         }
+    }
+}
+
+/// Use the same mapped read and diagnostics as a deferred footprint fill.
+/// The list owns the upload memory, so this stays in the recording phase
+/// and needs no title-memory write notification.
+pub(crate) fn fill_at_recording(dst: *mut u8, src: *const u8, len: usize) {
+    let src = crate::pieces::readable(src as u64, len as u64, crate::pieces::Reader::Fill) as *const u8;
+    // Read as the step at submission reads it (`crate::safecopy::read`).
+    let read = crate::safecopy::step();
+    copy_mapped(dst, src, len, false);
+    #[cfg(feature = "diagnostics")]
+    crate::safecopy::count_step(StepFrom::FillFootprint, read.how(), len);
+    drop(read);
+}
+
+#[test]
+fn fill_at_recording_preserves_recorded_rows_after_source_reuse() {
+    for len in [1, 31, 256, 4096, 8193] {
+        let mut source = vec![0x35u8; len];
+        let mut staging = vec![0xa5u8; len + 2];
+        fill_at_recording(staging[1..].as_mut_ptr(), source.as_ptr(), len);
+        source.fill(0x88);
+        assert_eq!(staging[0], 0xa5);
+        assert_eq!(staging[len + 1], 0xa5);
+        assert!(staging[1..=len].iter().all(|&v| v == 0x35));
     }
 }
 

@@ -3022,6 +3022,7 @@ impl Drop for Resource {
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        crate::hairtables::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
@@ -4133,6 +4134,25 @@ pub(crate) mod placed_unmap_tests {
         let r = new_address_resource(at, desc, 0, std::ptr::null());
         assert_eq!(register_resource(r, &RESOURCE_IIDS[0], &mut out), S_OK);
         Held(out)
+    }
+
+    #[test]
+    fn hairtables_forget_on_final_texture_release() {
+        if crate::descriptor::stage::run_isolated(
+            "resource::placed_unmap_tests::hairtables_forget_on_final_texture_release",
+        ) {
+            return;
+        }
+        let memory = Box::new([0u8; 256]);
+        let owner = anchor(memory.as_ptr() as u64);
+        let id = owner.get() as usize;
+        let pin = held_texture(id).unwrap();
+        crate::hairtables::note([Some(crate::descriptor::View::Shader(id, None)), None]);
+        drop(owner);
+        assert!(crate::hairtables::read_at_recording(false, id));
+        drop(pin);
+        assert!(held_texture(id).is_none());
+        assert!(!crate::hairtables::read_at_recording(false, id));
     }
 
     #[test]
