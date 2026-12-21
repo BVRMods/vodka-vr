@@ -375,7 +375,7 @@ fn fsr_version() -> String {
 }
 
 /// What was asked for.
-fn asked() -> u32 {
+pub(crate) fn asked() -> u32 {
     ASKED.load(Relaxed)
 }
 
@@ -1635,8 +1635,11 @@ impl Presenting {
         let reflex_frame = reflex_present_frame(mark_reflex, crate::reflex::presenting_frame());
         crate::reflex::present_call_begin(reflex_frame);
         let entered = Instant::now();
-        // SAFETY: the submitted list fills the current buffer of this swap chain.
-        let hr = unsafe { self.swap_chain.Present(sync_interval, flags) };
+        let hr = {
+            let _guard = host.present_lock.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: the submitted list fills the current buffer of this swap chain.
+            unsafe { self.swap_chain.Present(sync_interval, flags) }
+        };
         let returned = Instant::now();
         crate::reflex::present_call_end(reflex_frame);
         crate::host::presented(hr);

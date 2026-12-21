@@ -273,6 +273,8 @@ pub(crate) struct Host {
     /// With `LARP_D3D12_DEBUG` set: the debug layer's messages.
     messages: Option<ID3D12InfoQueue>,
     presenter: Mutex<Option<Presenter>>,
+    /// Shared only by the direct presenter and the FSR pacer, never by submission.
+    pub(crate) present_lock: Mutex<()>,
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
@@ -4447,6 +4449,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             dsv_size,
             messages,
             presenter: Mutex::new(None),
+            present_lock: Mutex::new(()),
             adapter,
             adapter_memory: OnceLock::new(),
             shadow_od: policy.shadow_od,
@@ -21132,14 +21135,24 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+const ASKED_BY_DEFAULT: u32 = 3;
+
+fn parse_swapchain_buffers(raw: Option<&str>) -> u32 {
+    raw.and_then(|v| v.trim().parse::<u32>().ok()).map_or(ASKED_BY_DEFAULT, |n| n.clamp(2, 4))
+}
 
 fn buffers() -> u32 {
+    static NATIVE: OnceLock<u32> = OnceLock::new();
     if !crate::xefg::on() && crate::streamline::active() {
+        // Preserve RTX 50 flip metering and the existing Streamline diagnostic override.
         crate::streamline::buffers()
     } else {
-        BUFFERS
+        *NATIVE.get_or_init(|| parse_swapchain_buffers(std::env::var("LARP_SWAPCHAIN_BUFFERS").ok().as_deref()))
     }
+}
+
+fn frame_generation_off() -> bool {
+    crate::dlssfg::asked() == 0 && !crate::xefg::on()
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -21206,11 +21219,41 @@ fn parse_present_max_inflight(value: &str) -> usize {
     }
 }
 
-fn present_max_inflight() -> usize {
-    static LIMIT: OnceLock<usize> = OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        std::env::var_os("LARP_PRESENT_MAX_INFLIGHT").map_or(0, |value| parse_present_max_inflight(&value.to_string_lossy()))
+fn paced_in_flight(explicit: Option<usize>, streamline: bool, fg_off: bool, reflex_frame: u64, asked: u32) -> usize {
+    // One queue and one wait. An explicit zero still disables the limit.
+    explicit.unwrap_or_else(|| {
+        if !streamline && fg_off && reflex_frame == 0 { asked.saturating_sub(2) as usize } else { 0 }
     })
+}
+
+fn present_max_inflight() -> usize {
+    static LIMIT: OnceLock<Option<usize>> = OnceLock::new();
+    let explicit = *LIMIT.get_or_init(|| {
+        std::env::var_os("LARP_PRESENT_MAX_INFLIGHT").map(|value| parse_present_max_inflight(&value.to_string_lossy()))
+    });
+    paced_in_flight(explicit, crate::streamline::active(), frame_generation_off(), crate::reflex::presenting_frame(), buffers())
+}
+
+#[test]
+fn present_native_buffer_count_defaults_to_three_and_clamps() {
+    assert_eq!(parse_swapchain_buffers(None), 3);
+    assert_eq!(parse_swapchain_buffers(Some("invalid")), 3);
+    assert_eq!(parse_swapchain_buffers(Some("1")), 2);
+    assert_eq!(parse_swapchain_buffers(Some(" 3 ")), 3);
+    assert_eq!(parse_swapchain_buffers(Some("8")), 4);
+}
+
+#[test]
+fn present_max_inflight_overrides_the_native_pacing_default() {
+    for asked in 2..=4 {
+        assert_eq!(paced_in_flight(None, false, true, 0, asked), (asked - 2) as usize);
+        for (sl, off, frame) in [(true, true, 0), (false, false, 0), (false, true, 42)] {
+            assert_eq!(paced_in_flight(None, sl, off, frame, asked), 0);
+            assert_eq!(paced_in_flight(Some(3), sl, off, frame, asked), 3);
+        }
+        assert_eq!(paced_in_flight(Some(0), false, true, 0, asked), 0);
+        assert_eq!(paced_in_flight(Some(4), false, true, 0, asked), 4);
+    }
 }
 
 /// Slots are reused out of order. Wait only for the oldest outstanding
@@ -22269,7 +22312,10 @@ impl Host {
                 let reflex_frame = crate::reflex::presenting_frame();
                 let present_t0 = std::time::Instant::now();
                 crate::reflex::present_call_begin(reflex_frame);
-                let hr = p.swap_chain.Present(sync_interval, flags);
+                let hr = {
+                    let _guard = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    p.swap_chain.Present(sync_interval, flags)
+                };
                 crate::reflex::present_call_end(reflex_frame);
                 presented(hr);
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
