@@ -1222,8 +1222,10 @@ impl PostBuildOutput {
         l.keep(&self.mapped.resource);
         if let Some(staging) = &self.staging {
             l.keep(staging);
-            // SAFETY: both buffers cover the published prefix and are held by the list.
-            unsafe { l.list.CopyBufferRegion(&self.mapped.resource, 0, staging, 0, 8 * u64::from(slots)) };
+            if slots > 0 {
+                // SAFETY: both buffers cover the published prefix and are held by the list.
+                unsafe { l.list.CopyBufferRegion(&self.mapped.resource, 0, staging, 0, 8 * u64::from(slots)) };
+            }
         }
     }
 }

@@ -130,7 +130,8 @@ pub(crate) fn preset() -> u32 {
     static PRESET: OnceLock<u32> = OnceLock::new();
     *PRESET.get_or_init(|| {
         let raw = std::env::var("LARP_RR_PRESET").unwrap_or_default();
-        let (preset, fallback) = preset_for(&raw, crate::host::on_wine(), crate::dlss::driver_version);
+        let (preset, fallback) =
+            preset_for(&raw, !crate::vendor::policy().rr_preset_f_driver_check, crate::dlss::driver_version);
         if let Some(version) = fallback {
             tracing::warn!(
                 "DLSS RR: NVIDIA driver {}.{:02} is below 580.00, using preset E instead of F",
@@ -144,25 +145,27 @@ pub(crate) fn preset() -> u32 {
 /// Return the chosen hint and the driver release if it forced a downgrade.
 /// Wine's emulated NVAPI release cannot establish support for the Windows model.
 fn preset_for(raw: &str, wine: bool, driver: impl FnOnce() -> Option<u32>) -> (u32, Option<u32>) {
-    let requested = match raw.trim().to_ascii_lowercase().as_str() {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let requested = match trimmed.as_str() {
+        "default" => return (0, None),
         "a" => 1,
         "b" => 2,
         "c" => 3,
         "d" => 4,
         "e" => PRESET_E,
-        "f" => PRESET_F,
+        "f" | "" => PRESET_F,
         "g" => 7,
         "j" => 10,
         "k" => 11,
         "l" => 12,
         "m" => 13,
-        _ => 0,
+        _ => PRESET_F,
     };
-    if requested != 0 && requested != PRESET_F {
+    if requested != PRESET_F {
         return (requested, None);
     }
     match (!wine).then(driver).flatten() {
-        None | Some(0) => (requested, None),
+        None | Some(0) => (PRESET_F, None),
         Some(v) if v < PRESET_F_MIN_DRIVER => (PRESET_E, Some(v)),
         Some(_) => (PRESET_F, None),
     }
@@ -764,7 +767,7 @@ mod tests {
 
     #[test]
     fn rr_preset_f_requires_580_on_known_native_drivers() {
-        for raw in ["", "default", " F "] {
+        for raw in ["", " F "] {
             for version in [57216, 57999] {
                 assert_eq!(preset_for(raw, false, || Some(version)), (5, Some(version)));
             }
@@ -772,14 +775,14 @@ mod tests {
                 assert_eq!(preset_for(raw, false, || Some(version)), (6, None));
             }
         }
-        for (raw, hint) in [("d", 4), ("E", 5), ("k", 11)] {
+        for (raw, hint) in [("default", 0), ("d", 4), ("E", 5), ("k", 11)] {
             assert_eq!(preset_for(raw, false, || panic!("no probe needed")), (hint, None));
         }
     }
 
     #[test]
-    fn rr_unknown_driver_and_vkd3d_leave_auto_to_ngx_and_keep_explicit_f() {
-        for (raw, hint) in [("", 0), ("default", 0), ("f", 6)] {
+    fn rr_unknown_driver_and_vkd3d_keep_preset_f_and_respect_explicit_default() {
+        for (raw, hint) in [("", 6), ("default", 0), ("f", 6)] {
             assert_eq!(preset_for(raw, false, || None), (hint, None));
             assert_eq!(preset_for(raw, false, || Some(0)), (hint, None));
             assert_eq!(preset_for(raw, true, || panic!("emulated NVAPI")), (hint, None));

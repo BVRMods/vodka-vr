@@ -11823,7 +11823,11 @@ impl State {
         if let Some(gpu) = self.cached_cbv(range, CbvFill::Fed, || false) {
             return Some(gpu);
         }
-        let gpu = if copy == FedCbvCopy::FrameSnapshot { card()? } else { transient()? };
+        let gpu = if copy == FedCbvCopy::FrameSnapshot {
+            card().or_else(transient)?
+        } else {
+            transient()?
+        };
         self.cache_cbv(range, gpu, None);
         Some(gpu)
     }
@@ -11924,7 +11928,13 @@ impl State {
                 range,
                 copy,
                 steady_out,
-                || list.card_constants(shadow, address, len),
+                || {
+                    if len.is_multiple_of(256) || len > 0x1_0000 {
+                        list.card_constants(shadow, address, len)
+                    } else {
+                        list.card_srv_padded(shadow, address, len, len.next_multiple_of(256))
+                    }
+                },
                 || {
                     let (gpu, to) = cbv_scratch(list, len, len)?;
                     list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);

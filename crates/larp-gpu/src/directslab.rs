@@ -334,7 +334,8 @@ fn enabled(host: &crate::host::Host) -> bool {
 }
 
 fn enabled_for(asked: Option<bool>, dedicated: u64) -> bool {
-    asked.unwrap_or(dedicated != 0 && dedicated < (16 << 30))
+    // Cover 8 GB and 12 GB cards without pulling in 16 GB cards that report ~15.7-15.9 GiB.
+    asked.unwrap_or(dedicated != 0 && dedicated < (14 << 30))
 }
 
 /// Rounded slice length for a title buffer of `len` bytes, or `None` if it
@@ -589,7 +590,9 @@ pub(crate) mod tests {
         assert!(enabled_for(None, 8 << 30));
         assert!(enabled_for(None, 10 << 30));
         assert!(enabled_for(None, 12 << 30));
-        assert!(enabled_for(None, (16 << 30) - 1));
+        assert!(enabled_for(None, (14 << 30) - 1));
+        assert!(!enabled_for(None, 14 << 30));
+        assert!(!enabled_for(None, (16 << 30) - (256 << 20)));
         assert!(!enabled_for(None, 16 << 30));
         assert!(!enabled_for(None, 0));
         assert!(enabled_for(Some(true), 24 << 30));

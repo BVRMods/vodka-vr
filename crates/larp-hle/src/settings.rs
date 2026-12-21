@@ -390,13 +390,20 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelKey => {
-            let pick = parse(s, text.trim()).unwrap_or_else(|| {
-                tracing::warn!("settings: {var}={text} is not a supported overlay key (F10 is reserved), using F9");
-                None
-            });
-            let index = pick.or_else(|| s.choice_index(layer_default(s)?))?;
-            let choice = s.choices[index];
-            return Some((choice.text.to_owned(), choice.value));
+            let trimmed = text.trim();
+            match parse(s, trimmed) {
+                Some(Some(index)) => {
+                    let choice = s.choices[index];
+                    return Some((choice.text.to_owned(), choice.value));
+                }
+                Some(None) => return None,
+                None => {
+                    tracing::warn!(
+                        "settings: ignoring {var}={text} (not a supported overlay key; F10 is reserved)"
+                    );
+                    return None;
+                }
+            }
         }
         Target::PanelScale => match s.key {
             "panel_position" => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),

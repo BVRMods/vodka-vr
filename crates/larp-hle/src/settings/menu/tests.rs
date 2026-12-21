@@ -1001,7 +1001,8 @@ fn f10_cannot_be_overridden_by_a_panel_key_in_the_environment() {
     if !isolated(&[("LARP_PANEL_KEY", "F10")]) { return }
     let opts = crate::settings::options(std::path::Path::new(""), &file::File::parse("panel_key = f12"));
     let opt = opts.iter().find(|o| o.def.key == "panel_key").unwrap();
-    assert_eq!(opt.written(), Some(0x78 as f64));
+    assert!(opt.env.is_none());
+    assert_eq!(opt.written(), Some(0x7B as f64));
 }
 
 #[test]

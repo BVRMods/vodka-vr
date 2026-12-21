@@ -199,6 +199,7 @@ pub(crate) struct HostPolicy {
     /// Maximum builds between UAV barriers, or zero for hazard-based ordering only.
     pub rt_max_concurrent_builds: u32,
     pub stage_post_build_in_vram: bool,
+    pub rr_preset_f_driver_check: bool,
     // Snapshot for reporting. The translator owns this switch and its override.
     pub bvh_fences: bool,
 }
@@ -300,6 +301,7 @@ impl HostPolicy {
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(if family == GpuFamily::Rdna2 { 4 } else { 0 }),
             stage_post_build_in_vram: amd,
+            rr_preset_f_driver_check: native_nvidia,
             bvh_fences: amd,
         }
     }
@@ -1418,10 +1420,7 @@ mod tests {
             ("host.rs", "let wine = on_wine();"),
             ("nvprofile.rs", "if crate::host::on_wine() {"),
             ("pipeline/blobs.rs", "if !crate::host::on_wine() {"),
-            (
-                "pipeline/blobs.rs",
-                "if DIR.get().is_none() || !crate::host::on_wine() {",
-            ),
+            ("pipeline/blobs.rs", "if !crate::host::on_wine() {"),
             (
                 "pipeline/make.rs",
                 "fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDepthMode {",
