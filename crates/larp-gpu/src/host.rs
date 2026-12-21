@@ -21232,8 +21232,18 @@ fn buffers() -> u32 {
     }
 }
 
+/// Effective swap-chain buffer depth shared with descriptor retirement and
+/// texture lingering so `LARP_SWAPCHAIN_BUFFERS=4` gets matching depth+1 frames.
+pub(crate) fn swap_chain_buffers() -> u32 {
+    buffers()
+}
+
 fn frame_generation_off() -> bool {
-    crate::dlssfg::asked() == 0 && !crate::xefg::on()
+    frame_generation_off_for(crate::dlssfg::generator_effective(), crate::xefg::presents())
+}
+
+fn frame_generation_off_for(layer_effective: bool, xess_presents: bool) -> bool {
+    !layer_effective && !xess_presents
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -21366,6 +21376,17 @@ fn present_native_buffer_count_defaults_to_three_and_clamps() {
     assert_eq!(parse_swapchain_buffers(Some("1")), 2);
     assert_eq!(parse_swapchain_buffers(Some(" 3 ")), 3);
     assert_eq!(parse_swapchain_buffers(Some("8")), 4);
+}
+
+#[test]
+fn native_pacing_follows_effective_generator_availability() {
+    // No active or available generator (including blocked/restart-pending DLSS
+    // or plain fallback after failed XeSS startup): native pacing stays eligible.
+    assert!(frame_generation_off_for(false, false));
+    // Active or temporarily paused layer generator, or active XeSS swap chain:
+    // keep generator-owned pacing.
+    assert!(!frame_generation_off_for(true, false));
+    assert!(!frame_generation_off_for(false, true));
 }
 
 #[test]
@@ -22928,10 +22949,18 @@ fn leave_dxgi_fullscreen(swap_chain: &IDXGISwapChain3) {
     }
 }
 
+static LAST_PRESENT_ACCEPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether the preceding swap-chain `Present` plainly succeeded (`S_OK`).
+pub(crate) fn last_present_accepted() -> bool {
+    LAST_PRESENT_ACCEPTED.load(Ordering::Relaxed)
+}
+
 /// The result of a swap chain's Present: one other than plain success is
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.
 pub(crate) fn presented(result: windows::core::HRESULT) {
+    LAST_PRESENT_ACCEPTED.store(result.0 == 0, Ordering::Relaxed);
     record_present(result, crate::overlay::perf::presented);
 }
 
@@ -24236,8 +24265,19 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         message,
         WM_ACTIVATE | WM_SIZE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_WINDOWPOSCHANGED
     );
-    if shown != 0 && hwnd as usize == shown && matches!(message, WM_DISPLAYCHANGE | WM_DPICHANGED | WM_WINDOWPOSCHANGED) {
-        crate::outputrate::display_changed();
+    if shown != 0 && hwnd as usize == shown {
+        if matches!(message, WM_DISPLAYCHANGE | WM_DPICHANGED) {
+            crate::outputrate::display_changed();
+        } else if message == WM_WINDOWPOSCHANGED {
+            use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+            static LAST_MONITOR: AtomicUsize = AtomicUsize::new(0);
+            // SAFETY: live window handle on its own message thread.
+            let monitor = unsafe { MonitorFromWindow(HWND(hwnd), MONITOR_DEFAULTTONEAREST).0 as usize };
+            let previous = LAST_MONITOR.swap(monitor, Ordering::Relaxed);
+            if previous != 0 && previous != monitor {
+                crate::outputrate::display_changed();
+            }
+        }
     }
     let borderless = if watched && hwnd as usize == shown {
         WINDOWED

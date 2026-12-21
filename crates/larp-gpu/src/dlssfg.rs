@@ -441,6 +441,13 @@ pub fn running() -> Option<Generator> {
     Generator::BOTH.into_iter().find(|g| g.index() as u32 + 1 == RUNNING.load(Relaxed))
 }
 
+/// Whether a layer-managed generator (DLSS or FSR) is currently running or
+/// actually available to run (including across temporary pauses). Blocked or
+/// restart-pending requests return `false` so native pacing stays eligible.
+pub(crate) fn generator_effective() -> bool {
+    running().is_some() || wanted().1 != 0
+}
+
 fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -2778,16 +2785,20 @@ fn streamline_frame(
         // The panel's shown rate (F9) counts only the frames Streamline actually
         // generated. Allow a brief post-rearm grace window (5 presents) so
         // Alt-Tab recovery does not flicker to 1x, but never fabricate generated
-        // frames when DLSS-G has genuinely stopped (#157).
+        // frames when DLSS-G has genuinely stopped (#157) or when the preceding
+        // swap-chain Present was not accepted (e.g. DXGI_STATUS_OCCLUDED).
         let grace = REARM_GRACE.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1))).unwrap_or(0);
-        let extra = if presented >= 2 {
+        if presented >= 2 {
             REARM_GRACE.store(0, Relaxed);
-            presented - 1
-        } else if status == 0 && focused && grace > 0 {
-            active_count
-        } else {
-            0
-        };
+        }
+        let extra = shown_extra(
+            crate::host::last_present_accepted(),
+            status,
+            presented,
+            focused,
+            grace,
+            active_count,
+        );
         crate::overlay::perf::presented_more(u64::from(extra));
         // What the menu offers and a count asked for is held to (monotonic: a
         // transient 1 on resume never downgrades an offered 4x).
@@ -3704,6 +3715,28 @@ mod tests {
         assert_eq!(super::reflex_present_frame(true, 42), 42);
         assert_eq!(super::reflex_present_frame(false, 42), 0);
         assert_eq!(super::reflex_present_frame(true, 0), 0);
+    }
+
+    #[test]
+    fn shown_extra_requires_an_accepted_base_present() {
+        assert_eq!(super::shown_extra(true, 0, 2, true, 0, 1), 1);
+        assert_eq!(super::shown_extra(true, 0, 1, true, 3, 2), 2);
+        assert_eq!(super::shown_extra(true, 0, 1, false, 3, 2), 0);
+        // Occluded or failed base Present must never fabricate generated frames on F9.
+        assert_eq!(super::shown_extra(false, 0, 2, true, 0, 1), 0);
+        assert_eq!(super::shown_extra(false, 0, 1, true, 3, 2), 0);
+    }
+}
+
+fn shown_extra(accepted: bool, status: u32, presented: u32, focused: bool, grace: u32, active_count: u32) -> u32 {
+    if !accepted {
+        0
+    } else if presented >= 2 {
+        presented - 1
+    } else if status == 0 && focused && grace > 0 {
+        active_count
+    } else {
+        0
     }
 }
 
