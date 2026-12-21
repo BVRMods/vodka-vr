@@ -3252,6 +3252,46 @@ pub(crate) fn check_fed_cbv_epochs(list: &HostList, shadow: &std::sync::Arc<crat
     assert!(!steady);
 }
 
+// Publish a real fed heap only in the isolated WARP child. The feed retains
+// its source address for the rest of the process.
+#[cfg(all(test, windows))]
+pub(crate) fn check_fed_cbv_scaling(list: &HostList) {
+    use crate::host::{inline_card_barriers, inline_card_copies};
+
+    static HEAP: [u8; 65 * 256] = [0x5a; 65 * 256];
+    let base = HEAP.as_ptr() as usize;
+    let mut shadow = crate::shadow::Shadow::fed_for_test(base as u64, HEAP.len() as u64);
+    crate::heapfeed::cards_own(&[(base + 64 * 256 + 4, base + HEAP.len())]);
+    assert!(crate::heapfeed::fill(&mut shadow));
+
+    let mut state = State::default();
+    state.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), 0);
+    let mut bind = |address: usize| {
+        let input = ResolvedInput { decoded: Some(DecodedRecord::Constant(address as u64, 256)), bytes: None };
+        let mut steady = true;
+        let gpu = state.promoted_cbv_gpu_tracked(list, false, 0, 0, Some(input), &mut steady).unwrap();
+        assert_ne!(gpu, 0);
+        assert!(gpu.is_multiple_of(256));
+        steady
+    };
+
+    let copies_before = inline_card_copies();
+    let barriers_before = inline_card_barriers();
+    // Each view starts four bytes past a CBV boundary. No cache hits.
+    for i in 0..64 {
+        assert!(bind(base + 4 + i * 256));
+    }
+    assert_eq!(inline_card_copies() - copies_before, 0);
+    assert_eq!(inline_card_barriers() - barriers_before, 0);
+
+    // A same-list producer must bypass the last cached frame snapshot.
+    let last = base + 4 + 63 * 256;
+    list.note_gpu_write(last, 256);
+    assert!(!bind(last));
+    assert_eq!(inline_card_copies() - copies_before, 1);
+    assert_eq!(inline_card_barriers() - barriers_before, 2);
+}
+
 /// A root CBV has no descriptor bound. Recycled upload bytes after the
 /// payload must read as zero, including any part missing from a short block.
 fn cbv_scratch(list: &HostList, len: u64, copy_len: u64) -> Option<(u64, *mut u8)> {

@@ -3504,6 +3504,21 @@ pub(crate) const HITCH_RESIDENCY: usize = 10;
 pub(crate) const HITCH_ADAPTIVE_WAIT: usize = 11;
 static HITCH_US: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HITCH_CARD_COPIES_PREV: AtomicU64 = AtomicU64::new(0);
+static HITCH_CARD_BARRIERS_PREV: AtomicU64 = AtomicU64::new(0);
+
+// One inline snapshot per barrier pair, even when padding adds a zero fill.
+// The batched prelude has no mid-pass transitions and is excluded.
+static INLINE_CARD_COPIES: AtomicU64 = AtomicU64::new(0);
+static INLINE_CARD_BARRIERS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn inline_card_copies() -> u64 {
+    INLINE_CARD_COPIES.load(Ordering::Relaxed)
+}
+
+pub(crate) fn inline_card_barriers() -> u64 {
+    INLINE_CARD_BARRIERS.load(Ordering::Relaxed)
+}
 
 /// Counted with the reports off too: [`crate::reflex::frame_load`] reads
 /// the frame's waits.
@@ -19340,6 +19355,8 @@ impl HostList {
             crate::barriers::card_copy_before(self, Some(&shadow.buffer), &buffer, was_readable);
             self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
             crate::barriers::card_copy_after(self, Some(&shadow.buffer), &buffer);
+            INLINE_CARD_COPIES.fetch_add(1, Ordering::Relaxed);
+            INLINE_CARD_BARRIERS.fetch_add(2, Ordering::Relaxed);
             Some((buffer, at))
         }
     }
@@ -19469,6 +19486,8 @@ impl HostList {
                 self.list.CopyBufferRegion(&buffer, at + copy_len, zsrc, 0, pad_len);
             }
             crate::barriers::card_copy_after(self, src, &buffer);
+            INLINE_CARD_COPIES.fetch_add(1, Ordering::Relaxed);
+            INLINE_CARD_BARRIERS.fetch_add(2, Ordering::Relaxed);
             Some(buffer.GetGPUVirtualAddress() + at)
         }
     }
@@ -19779,7 +19798,7 @@ impl HostList {
 
     /// Compact 16-byte aligned scratch allocation for raw `u32` table lists
     /// read through a whole-chunk `ByteAddressBuffer` SRV (`State::place`).
-    /// Cuts scratch consumption for small 1–16 word table lists by up to 16×,
+    /// Cuts scratch consumption for small 1-16 word table lists by up to 16x,
     /// keeping a command list's tables in one chunk and avoiding cross-chunk copies.
     #[allow(clippy::type_complexity)]
     pub(crate) fn scratch_words(&self, words: usize) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, u64, *mut u8)> {
@@ -21818,6 +21837,8 @@ struct Meter {
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
+    card_copies: u64,
+    card_barriers: u64,
     logged: std::time::Instant,
     /// When the frame before was presented, and the times between
     /// presents since the last logged line, in microseconds
@@ -21848,6 +21869,8 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
+            card_copies: inline_card_copies(),
+            card_barriers: inline_card_barriers(),
             logged: now,
             presented: None,
             intervals: Vec::new(),
@@ -21906,6 +21929,11 @@ impl Meter {
         let detail = hitch_detail::enabled().map(|t| t.take());
         let drawn_now = crate::draw::drawn();
         let frame_draws = drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed));
+        let card_copies_now = inline_card_copies();
+        let card_barriers_now = inline_card_barriers();
+        let frame_card_copies = card_copies_now.saturating_sub(HITCH_CARD_COPIES_PREV.swap(card_copies_now, Ordering::Relaxed));
+        let frame_card_barriers =
+            card_barriers_now.saturating_sub(HITCH_CARD_BARRIERS_PREV.swap(card_barriers_now, Ordering::Relaxed));
         let thresh = hitch_threshold_us();
         let [copies, back] = if thresh != 0 {
             [
@@ -21946,6 +21974,8 @@ impl Meter {
                     copyback_ms = format_args!("{:.1}", back[0] as f64 / 1e3),
                     copyback_mb = format_args!("{:.2}", back[1] as f64 / 1e6),
                     draws = frame_draws,
+                    card_copies = frame_card_copies,
+                    card_barriers = frame_card_barriers,
                     making = crate::pipeline::making(),
                     "hitch: frame interval exceeded threshold"
                 );
@@ -21999,11 +22029,16 @@ impl Meter {
         let drawn = crate::draw::drawn();
         let interval_frames = self.frames;
         let interval_draws = drawn - self.drawn;
+        let interval_card_copies = card_copies_now - self.card_copies;
+        let interval_card_barriers = card_barriers_now - self.card_barriers;
         let frames = f64::from(interval_frames);
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = interval_draws as f64 / frames;
+        let card_copies = interval_card_copies as f64 / frames;
+        let card_barriers = interval_card_barriers as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
+        (self.card_copies, self.card_barriers) = (card_copies_now, card_barriers_now);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
@@ -22308,7 +22343,8 @@ impl Meter {
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
+                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions; \
+                 card_copies={card_copies:.1}/frame card_barriers={card_barriers:.1}/frame",
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
@@ -26638,6 +26674,12 @@ mod fed_prelude_tests {
         check_queue_order(host, &shadow);
         check_replay(host, &shadow, false);
         check_replay(host, &shadow, true);
+
+        // Last because this installs the process-wide fed heap.
+        let list = host.new_list().unwrap();
+        crate::draw::check_fed_cbv_scaling(&list);
+        assert_barrier_scaling(&list);
+        list.close();
     }
 
     fn check_lifetime(host: &Host, shadow: &Arc<crate::shadow::Shadow>) {
@@ -26716,6 +26758,11 @@ mod fed_prelude_tests {
         for i in 0..64 {
             list.prelude_card_snapshot(shadow, 0x10001 + i, 256, 256).unwrap();
         }
+        assert_barrier_scaling(&list);
+        list.close();
+    }
+
+    fn assert_barrier_scaling(list: &HostList) {
         let batch = list.take_fed_snapshots(&mut PreludeNotes::default()).unwrap();
         assert_eq!((batch.copies.len(), batch.sources.len(), batch.destinations.len()), (64, 1, 1));
         for compute in [false, true] {
@@ -26724,7 +26771,6 @@ mod fed_prelude_tests {
             );
             assert_eq!(counts, (1, 1 + batch.destinations.len()));
         }
-        list.close();
     }
 
     fn check_queue_order(host: &Host, shadow: &Arc<crate::shadow::Shadow>) {
