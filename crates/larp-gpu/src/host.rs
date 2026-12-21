@@ -2147,11 +2147,24 @@ pub(crate) fn available_commit_headroom() -> Option<u64> {
     ok.then_some(m.ullAvailPageFile)
 }
 
-/// Optional card mirrors only. Adapted from dazacode's VODKA #919
-/// (LarpCity #1162, Kelvaroq 0091/0099). Opt in with a positive MiB
-/// count. A system-only mirror can itself need a CPU snapshot on writes.
-fn host_ram_floor_mb(value: Option<&str>) -> u64 {
-    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(1 << 26)
+/// Card mirrors only. Adapted from dazacode's VODKA #919 (LarpCity #1162,
+/// Kelvaroq 0091/0099). A positive MiB count sets the floor, or it
+/// auto-enables 768 MiB on hosts with <= 16 GiB total RAM when
+/// `LARP_HOST_RAM_FLOOR_MB` is unset/empty. An explicit value (including 0)
+/// is always respected. A system-only mirror can itself need a CPU snapshot
+/// on writes.
+fn host_ram_floor_mb(value: Option<&str>, total_bytes: Option<u64>) -> u64 {
+    if let Some(raw) = value {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.parse::<u64>().unwrap_or(0).min(1 << 26);
+        }
+    }
+    if total_bytes.is_some_and(|n| n <= crate::pager::KEEP_INSTALLED) {
+        768
+    } else {
+        0
+    }
 }
 
 static SHADOW_RAM_LOW: AtomicBool = AtomicBool::new(false);
@@ -2161,7 +2174,19 @@ static SHADOW_RAM_LOW: AtomicBool = AtomicBool::new(false);
 /// so the gate can reopen. A failed query leaves placement unrestricted.
 pub(crate) fn sample_shadow_ram(have_windows: bool) -> Option<u64> {
     static FLOOR: OnceLock<u64> = OnceLock::new();
-    let floor = *FLOOR.get_or_init(|| host_ram_floor_mb(std::env::var("LARP_HOST_RAM_FLOOR_MB").ok().as_deref()));
+    let floor = *FLOOR.get_or_init(|| {
+        let env = std::env::var("LARP_HOST_RAM_FLOOR_MB").ok();
+        let total = crate::pager::installed_memory();
+        let mb = host_ram_floor_mb(env.as_deref(), total);
+        if mb > 0 && env.as_deref().is_none_or(|v| v.trim().is_empty()) {
+            tracing::info!(
+                floor_mb = mb,
+                total_mb = ?total.map(|n| n >> 20),
+                "shadow card copies: auto-enabled physical RAM floor for <= 16 GiB host (set LARP_HOST_RAM_FLOOR_MB=0 to disable)"
+            );
+        }
+        mb
+    });
     update_shadow_ram(&SHADOW_RAM_LOW, floor, have_windows, available_physical_ram)
 }
 
@@ -2193,12 +2218,18 @@ mod host_ram_tests {
     use super::*;
 
     #[test]
-    fn floor_is_opt_in_and_bounded() {
-        for value in [None, Some(""), Some("bad"), Some("-1"), Some(" 0 ")] {
-            assert_eq!(host_ram_floor_mb(value), 0);
+    fn floor_respects_explicit_and_defaults_on_16gb() {
+        for value in [Some("bad"), Some("-1"), Some(" 0 ")] {
+            assert_eq!(host_ram_floor_mb(value, Some(16 << 30)), 0);
         }
-        assert_eq!(host_ram_floor_mb(Some(" 768 ")), 768);
-        assert_eq!(host_ram_floor_mb(Some("999999999")), 1 << 26);
+        assert_eq!(host_ram_floor_mb(None, Some(16 << 30)), 768);
+        assert_eq!(host_ram_floor_mb(Some(""), Some(16 << 30)), 768);
+        assert_eq!(host_ram_floor_mb(Some("   "), Some(16 << 30)), 768);
+        assert_eq!(host_ram_floor_mb(None, Some((16 << 30) + 1)), 0);
+        assert_eq!(host_ram_floor_mb(None, Some(32 << 30)), 0);
+        assert_eq!(host_ram_floor_mb(None, None), 0);
+        assert_eq!(host_ram_floor_mb(Some(" 1024 "), Some(16 << 30)), 1024);
+        assert_eq!(host_ram_floor_mb(Some("999999999"), Some(32 << 30)), 1 << 26);
     }
 
     #[test]
