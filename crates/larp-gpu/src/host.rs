@@ -22731,8 +22731,14 @@ fn leave_dxgi_fullscreen(swap_chain: &IDXGISwapChain3) {
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.
 pub(crate) fn presented(result: windows::core::HRESULT) {
-    crate::overlay::perf::presented();
+    record_present(result, crate::overlay::perf::presented);
+}
+
+fn record_present(result: windows::core::HRESULT, count: impl FnOnce()) {
+    // Match the frame-generation meter: positive DXGI statuses also pass
+    // HRESULT::is_ok(), but only S_OK counts as an accepted picture for F9.
     if result.0 == 0 {
+        count();
         return;
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
@@ -22745,6 +22751,24 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
             "swap chain: Present did not plainly succeed (said once per result)"
         );
     }
+}
+
+#[test]
+fn f9_counts_only_accepted_swap_chain_presents() {
+    use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, S_OK};
+
+    let mut pictures = 0;
+    let results = [
+        S_OK,
+        DXGI_STATUS_OCCLUDED,
+        DXGI_ERROR_DEVICE_RESET,
+        DXGI_ERROR_DEVICE_REMOVED,
+        S_OK,
+    ];
+    for result in results {
+        record_present(result, || pictures += 1);
+    }
+    assert_eq!(pictures, 2);
 }
 
 /// What a list notes as its last use of a texture for every use that
