@@ -2956,6 +2956,11 @@ impl Shadow {
         Some(shadow)
     }
 
+    #[cfg(all(test, windows))]
+    pub(crate) fn fed_for_test(start: u64, len: u64) -> Arc<Self> {
+        Arc::new(Self::fed_copy(start, len).unwrap())
+    }
+
     /// The fed heap's bytes as the CPU maps them, when they are in card
     /// memory the CPU maps ([`Shadow::fed_copy`], `LARP_HEAP_DIRECT`).
     pub(crate) fn fed_mapping(&self) -> Option<*mut u8> {
@@ -3136,14 +3141,14 @@ impl Shadow {
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
         self.place.wrote();
-        // The fed heap: what shaders write stays in its card buffer, and
-        // nothing comes back (the title's CPU reads none of it). The list
-        // holds it, as any copy it uses.
+        let len = len.min(self.left(address));
+        // Fed writes stay on the card. Later bindings still need to see
+        // this producer so they cannot snapshot its bytes before the list.
         if self.fed {
             list.hold_copy(self);
+            list.note_gpu_write(address as usize, len as usize);
             return;
         }
-        let len = len.min(self.left(address));
         // A buffer object's copy: shaders writing it is a fault of the
         // class's rule. The object leaves the class (mirrored from its next
         // lookup); what these shaders write stays in this copy.

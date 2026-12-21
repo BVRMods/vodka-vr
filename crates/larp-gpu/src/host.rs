@@ -3915,7 +3915,7 @@ impl DeviceFailure {
 fn host_for(usage: HostUse) -> Result<&'static Host, &'static str> {
     initialize_once(&HOST, || {
         crate::ownedslab::log_mode();
-        let host = create(usage)?;
+        let host = create(usage, select_device)?;
         if usage == HostUse::Gameplay {
             sample_shadow_ram(false);
         }
@@ -4291,7 +4291,10 @@ fn adapter_filter_rejects_software_and_accepts_both_hardware_vendors() {
     assert!(!hardware_adapter(&desc));
 }
 
-fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
+fn create(
+    usage: HostUse,
+    select: fn(HostUse) -> Result<SelectedDevice, DeviceFailure>,
+) -> Result<Host, DeviceFailure> {
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
     // And PIX's capture libraries hook its making.
@@ -4350,7 +4353,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
                 ),
             }
         }
-        let (device, selected, desc) = select_device(usage)?;
+        let (device, selected, desc) = select(usage)?;
         let adapter = selected.cast::<IDXGIAdapter3>().ok();
         let description = String::from_utf16_lossy(&desc.Description);
         let name = description.trim_end_matches('\0');
@@ -4663,6 +4666,7 @@ const DIRTY_CARD_READS: u16 = 1 << 7;
 const DIRTY_CARD_CONSTANTS: u16 = 1 << 8;
 const DIRTY_NOTES: u16 = 1 << 9;
 const DIRTY_SCRATCH: u16 = 1 << 10;
+/// Pending card fills or fed snapshots to drain into the submission prelude.
 const DIRTY_CARD_FILLS: u16 = 1 << 11;
 const DIRTY_CARD_DECLARED: u16 = 1 << 12;
 const DIRTY_CARD_CLOSED: u16 = 1 << 13;
@@ -4772,7 +4776,10 @@ recording_fields! {
     /// taken from the global [`CARD_CONST_SPARE`] pool on first use and returned on
     /// `HostList::reset()` / `Drop` so idle command lists pin zero `Pool::Bind` VRAM.
     card_constants: CardConstants,
-    /// What those copies read: the host copy (its pointer) and the title
+    /// Written only by the first submission's prelude. Inline copies must
+    /// never reuse these slabs, even after the pending copies are drained.
+    prelude_constants: PreludeConstants,
+    /// What inline copies read: the host copy (its pointer) and the title
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
     card_reads: Vec<(usize, usize, usize)>,
@@ -6578,11 +6585,18 @@ fn take_card_const_slab(host: &Host, size: u64) -> Option<ID3D12Resource> {
 /// Detach active slabs before taking the global pool lock or releasing COM
 /// references. This is also used by lists dropped without a final reset.
 fn return_card_constants(record: &Recording) {
-    let slabs = record.session().card_constants(|active| {
-        active.used = 0;
-        active.readable = false;
-        std::mem::take(&mut active.slabs)
-    });
+    let mut session = record.session();
+    let mut slabs = session.card_constants(std::mem::take).slabs;
+    let mut prelude = session.prelude_constants(std::mem::take);
+    drop(session);
+    // Abandoned recordings may still own source shadows. Release outside
+    // both the recording and spare pool locks.
+    drop(prelude.pending);
+    if slabs.is_empty() {
+        slabs = prelude.slabs;
+    } else {
+        slabs.append(&mut prelude.slabs);
+    }
     if !slabs.is_empty() {
         return_card_const_slabs(slabs, &CARD_CONST_SPARE, crate::frame::current(), |gone| {
             let bytes = gone.iter().fold(0u64, |sum, g| sum.saturating_add(g.1));
@@ -6620,6 +6634,61 @@ struct CardConstants {
     slabs: Vec<(ID3D12Resource, u64)>,
     used: u64,
     readable: bool,
+}
+
+#[derive(Default)]
+struct PreludeConstants {
+    slabs: Vec<(ID3D12Resource, u64)>,
+    base: u64,
+    used: u64,
+    // The title address uniquely identifies the source offset within a
+    // shadow. Keep it in the key for submission-time byte range tracking.
+    slots: FastMap<(usize, u64, u32, u32), u64>,
+    pending: FedSnapshots,
+}
+
+#[derive(Default)]
+struct FedSnapshots {
+    sources: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    copies: Vec<FedSnapshot>,
+    zeros: Option<&'static ID3D12Resource>,
+    // One reference per destination, acquired only at submission.
+    destinations: Vec<ID3D12Resource>,
+}
+
+#[derive(Clone, Copy)]
+struct FedSnapshot {
+    src_offset: u64,
+    slab_idx: u32,
+    dst_offset: u32,
+    src_idx: u32,
+    copy_len: u32,
+    pad_len: u32,
+}
+
+impl FedSnapshots {
+    fn record(&self, list: &ID3D12GraphicsCommandList7) {
+        crate::barriers::fed_snapshots(list, self.sources.iter().map(|s| &s.buffer), &self.destinations, || {
+            for copy in &self.copies {
+                let dst = &self.destinations[copy.slab_idx as usize];
+                let at = u64::from(copy.dst_offset);
+                let len = u64::from(copy.copy_len);
+                // SAFETY: prelude_card_snapshot checked both ranges and the
+                // static zero source. Slots are disjoint. The list retains
+                // both slabs and source shadows until the flight lands.
+                unsafe {
+                    if len != 0 {
+                        let src = &self.sources[copy.src_idx as usize].buffer;
+                        list.CopyBufferRegion(dst, at, src, copy.src_offset, len);
+                    }
+                    if copy.pad_len != 0 {
+                        let zeros = self.zeros.expect("validated zero source");
+                        list.CopyBufferRegion(dst, at + len, zeros, 0, u64::from(copy.pad_len));
+                    }
+                }
+            }
+        });
+    }
 }
 
 impl Recording {
@@ -9292,7 +9361,7 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
-    /// Sorted union of this recording's Step::GpuWrite ranges. Promoted
+    /// Sorted union of mirrored and fed GPU writes. Promoted
     /// bindings can check these without scanning every refresh and fill.
     gpu_writes: Vec<(usize, usize)>,
     uploads: Vec<ID3D12Resource>,
@@ -10247,6 +10316,8 @@ impl FlightTouch {
 struct PreludeNotes {
     moves: Vec<usize>,
     read: Vec<usize>,
+    // Only the first submission reads the fed sources. Replays use the slabs.
+    snapshots: Vec<(usize, usize, usize)>,
 }
 
 /// A texture as a submission uses it ([`Touch`]).
@@ -10324,14 +10395,14 @@ struct Touch {
     reads: FastMap<usize, TouchRanges>,
     writes: FastMap<usize, TouchRanges>,
     /// What the layer's copies on the card read ([`HostList::card_constants`],
-    /// the card copies of [`refresh_late`]).
+    /// fed prelude snapshots and the card copies of [`refresh_late`]).
     steps: FastMap<usize, TouchRanges>,
     /// Copies of memory the GPU owns and buffer objects the lists name
     /// (read or written: not told apart).
     held: FastSet<usize>,
     /// The host copies the compare in the card's memory reads.
     card: FastSet<usize>,
-    /// The host copies the fills of [`fill_late`] read in the preludes.
+    /// The host copies read by [`fill_late`] in the preludes.
     fills: FastSet<usize>,
     /// Whether any list in this submission read or wrote host ray-tracing
     /// acceleration structures / positions pools (larp #5507).
@@ -10384,8 +10455,21 @@ impl Touch {
                             _ => {}
                         }
                     }
-                    for &key in deferred.copies_held.keys() {
+                    for (&key, shadow) in &deferred.copies_held {
                         t.held.insert(key);
+                        // Fed producers have no Step::GpuWrite. Recover their
+                        // ranges from the recording's sorted write union.
+                        if !deferred.gpu_writes.is_empty() && shadow.fed() {
+                            let (start, len) = shadow.span();
+                            let (lo, hi) = (start as usize, start.saturating_add(len) as usize);
+                            let first = deferred.gpu_writes.partition_point(|&(_, end)| end <= lo);
+                            for &(a, b) in &deferred.gpu_writes[first..] {
+                                if a >= hi {
+                                    break;
+                                }
+                                add(&mut t.writes, key, a.max(lo), b.min(hi));
+                            }
+                        }
                     }
                 });
                 if list.has_dirty(DIRTY_CARD_READS) {
@@ -10413,6 +10497,9 @@ impl Touch {
             t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).bracket = true;
         }
         t.fills.extend(noted.read.iter().copied());
+        for &(shadow, from, end) in &noted.snapshots {
+            add(&mut t.steps, shadow, from, end);
+        }
         if let Some(plan) = card {
             t.card.extend(plan.ranges.iter().map(|r| Arc::as_ptr(&r.shadow) as usize));
         }
@@ -11822,7 +11909,7 @@ pub(crate) fn coalesce_blocked<'a>(
     for list in earlier {
         {
             let deferred = list.deferred();
-            // Recording already maintains the union of Step::GpuWrite ranges.
+            // Recording already maintains the union of GPU write ranges.
             ranges.extend_from_slice(&deferred.gpu_writes);
             for &(at, _, bytes) in &deferred.writes {
                 ranges.push((at, at.saturating_add(bytes)));
@@ -13362,6 +13449,7 @@ impl Host {
         prelude: &mut Vec<PreludeWork<CardFill>>,
         title: Option<&ID3D12GraphicsCommandList7>,
     ) {
+        // Only legacy scratch fills can run without enhanced barriers.
         let standalone = (title.is_none() && prelude.iter().any(|work| !matches!(work, PreludeWork::Fills(_))))
             .then(|| list.cast().unwrap_or_else(|e| fail_hr(e.code(), format_args!("no host barrier interface ({e})"))));
         let list7 = title.or(standalone.as_ref());
@@ -13370,7 +13458,7 @@ impl Host {
                 let name = match &work {
                     PreludeWork::Sync => "layer: title's waits for earlier work, recorded again",
                     PreludeWork::TitleBarriers(_) => "layer: title's barriers",
-                    PreludeWork::Fills(_) => "layer: preludes",
+                    PreludeWork::Fills(_) | PreludeWork::FedSnapshots(_) => "layer: preludes",
                 };
                 crate::cardzones::layer(list, false, name);
             }
@@ -13379,6 +13467,9 @@ impl Host {
                 PreludeWork::TitleBarriers(batches) => {
                     let list7 = list7.expect("barrier interface for title barriers");
                     crate::barriers::record_batches(list7, &batches);
+                }
+                PreludeWork::FedSnapshots(batch) => {
+                    batch.record(list7.expect("barrier interface for fed snapshots"));
                 }
                 PreludeWork::Fills(fills) => {
                     // Adjacent fills use separate scratch allocations. Order
@@ -17066,9 +17157,16 @@ impl Host {
             let repeat = list.repeat();
             let repeat_sync = repeat.again && repeat.syncs;
             queue_prelude(&mut prelude, repeat_sync, list.prelude_fills(&mut noted));
+            // Flush the batch here even if its draw was culled. A folded
+            // barrier-only list must not carry it into the next group.
+            let snapshots = list.take_fed_snapshots(&mut noted);
+            let has_snapshots = snapshots.is_some();
+            if let Some(batch) = snapshots {
+                prelude.push(PreludeWork::FedSnapshots(batch));
+            }
             let released = list.released();
             let write_mark = late && list.ends_at_write();
-            let folded = list.fold_barriers(fold_barriers && !released, unique, || {
+            let folded = list.fold_barriers(fold_barriers && !released && !has_snapshots, unique, || {
                 can_fold_here(title_tail.is_some(), !prelude.is_empty(), write_mark, || {
                     let next = runs.get(i + 1)?;
                     if next.released() {
@@ -17086,7 +17184,7 @@ impl Host {
             let separate = firsts.is_some();
             #[cfg(not(feature = "diagnostics"))]
             let separate = false;
-            let standalone = if send_title_list || write_mark || separate {
+            let standalone = if send_title_list || has_snapshots || write_mark || separate {
                 let tail = title_tail.take();
                 let standalone = self.flush_prelude(queue, this_submission, &mut prelude, tail, &mut lists);
                 if let Some(title) = tail {
@@ -19025,6 +19123,34 @@ impl HostList {
         self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
     }
 
+    /// Drain once. Repeated submissions keep the captured bytes in the
+    /// same private slabs and no longer read these sources in the prelude.
+    fn take_fed_snapshots(&self, noted: &mut PreludeNotes) -> Option<FedSnapshots> {
+        if !self.has_dirty(DIRTY_CARD_FILLS) {
+            return None;
+        }
+        let (batch, slots) = self.record.session().prelude_constants(|c| {
+            if c.pending.copies.is_empty() {
+                return None;
+            }
+            let mut batch = std::mem::take(&mut c.pending);
+            batch.destinations.extend(c.slabs.iter().map(|(buffer, _)| buffer.clone()));
+            Some((batch, std::mem::take(&mut c.slots)))
+        })?;
+        // Hold even non-static sources past the recording of the prelude.
+        // Do this outside the session because hold_copy can take its lock.
+        for source in &batch.sources {
+            self.hold_copy(source);
+        }
+        for (shadow, address, len, _) in slots.into_keys() {
+            if len != 0 {
+                let from = address as usize;
+                noted.snapshots.push((shadow, from, from.saturating_add(len as usize)));
+            }
+        }
+        Some(batch)
+    }
+
     /// At submission, take this list's card fills and note what they read.
     fn prelude_fills(&self, noted: &mut PreludeNotes) -> Vec<CardFill> {
         if !self.has_dirty(DIRTY_CARD_FILLS) {
@@ -19215,6 +19341,84 @@ impl HostList {
             self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
             crate::barriers::card_copy_after(self, Some(&shadow.buffer), &buffer);
             Some((buffer, at))
+        }
+    }
+
+    /// Reserve a private slot now, then copy from the fed heap after its
+    /// uploads and before this list's first execution. Only CPU-written
+    /// ranges qualify: a same-list GPU producer needs the inline path.
+    pub(crate) fn prelude_card_snapshot(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: u64,
+        copy_len: u64,
+        need: u64,
+    ) -> Option<u64> {
+        if need == 0 || need > CARD_CONST_FULL || copy_len > need || need - copy_len > 0x1_0000 {
+            return None;
+        }
+        let src_offset = shadow.offset_in(address)?;
+        if shadow.left(address) < copy_len {
+            return None;
+        }
+        let host = host()?;
+        let pad_len = need - copy_len;
+        let zeros = if pad_len != 0 { Some(zeros_copy_source(host)?) } else { None };
+        let room = need.next_multiple_of(256);
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, copy_len as u32, pad_len as u32);
+        self.mark_dirty(DIRTY_CARD_CONSTANTS | DIRTY_CARD_FILLS);
+        let mut fresh = None;
+        loop {
+            // Only the recorder advances the cursor. On overflow, leave
+            // the session before entering the pool or calling the device.
+            let result = self.record.session().prelude_constants(|c| {
+                // Epoch changes invalidate draw bindings, but cannot change
+                // the pre-list bytes. Check before allocating another slab.
+                if let Some(&gpu) = c.slots.get(&key) {
+                    return Ok(gpu);
+                }
+                if let Some((buffer, size, base)) = fresh.take() {
+                    c.slabs.push((buffer, size));
+                    c.base = base;
+                    c.used = 0;
+                }
+                if c.slabs.last().is_none_or(|(_, cap)| c.used + room > *cap) {
+                    return Err(if c.slabs.is_empty() && room <= CARD_CONST_FIRST { CARD_CONST_FIRST } else { CARD_CONST_FULL });
+                }
+                let pending = &mut c.pending;
+                let src_idx = if copy_len == 0 {
+                    0 // Padding only, no source read or barrier.
+                } else {
+                    pending.sources.iter().position(|s| std::sync::Arc::ptr_eq(s, shadow)).unwrap_or_else(|| {
+                        pending.sources.push(shadow.clone());
+                        pending.sources.len() - 1
+                    })
+                };
+                if zeros.is_some() {
+                    pending.zeros = zeros;
+                }
+                pending.copies.push(FedSnapshot {
+                    src_offset,
+                    slab_idx: (c.slabs.len() - 1) as u32,
+                    dst_offset: c.used as u32,
+                    src_idx: src_idx as u32,
+                    copy_len: copy_len as u32,
+                    pad_len: pad_len as u32,
+                });
+                let gpu = c.base + c.used;
+                c.used += room;
+                c.slots.insert(key, gpu);
+                Ok(gpu)
+            });
+            match result {
+                Ok(gpu) => return Some(gpu),
+                Err(size) => {
+                    let buffer = take_card_const_slab(host, size)?;
+                    // SAFETY: this live buffer stays on the list through every replay.
+                    let base = unsafe { buffer.GetGPUVirtualAddress() };
+                    fresh = Some((buffer, size, base));
+                }
+            }
         }
     }
 
@@ -19425,6 +19629,12 @@ impl HostList {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
         deferred.note_gpu_write(address, len);
+        self.mark_dirty(DIRTY_GPU_WRITES);
+    }
+
+    /// Record a GPU producer without scheduling a mirror snapshot or copy-back.
+    pub(crate) fn note_gpu_write(&self, address: usize, len: usize) {
+        self.deferred().note_gpu_write(address, len);
         self.mark_dirty(DIRTY_GPU_WRITES);
     }
 
@@ -24831,6 +25041,7 @@ type CardFill = (ID3D12Resource, u64, std::sync::Arc<crate::shadow::Shadow>, u64
 enum PreludeWork<T> {
     Sync,
     Fills(Vec<T>),
+    FedSnapshots(FedSnapshots),
     TitleBarriers(Vec<crate::barriers::Batch>),
 }
 
@@ -25932,7 +26143,7 @@ mod lazy_touch_and_submit_tests {
     #[test]
     fn flight_touch_pending_materializes_lazily_and_caches() {
         let touch = FlightTouch::Pending {
-            noted: PreludeNotes { moves: vec![11, 22], read: vec![33, 44] },
+            noted: PreludeNotes { moves: vec![11, 22], read: vec![33, 44], ..Default::default() },
             from: 42,
             built: std::sync::OnceLock::new(),
         };
@@ -26370,6 +26581,250 @@ mod mips_retire_batch_tests {
         let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
         assert!(empty.is_empty());
         assert_eq!(empty_bytes, 0);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod fed_prelude_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn warp(_: HostUse) -> Result<SelectedDevice, DeviceFailure> {
+        // SAFETY: create only the software device in this isolated process.
+        unsafe {
+            let adapter = CreateDXGIFactory1::<IDXGIFactory4>()?.EnumWarpAdapter::<IDXGIAdapter1>()?;
+            let mut device = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            let device = device.unwrap();
+            enhanced_barriers(&device).map_err(|mut e| {
+                // Older runtimes can reject OPTIONS12 or lack List7.
+                use windows::Win32::Foundation::{E_INVALIDARG, E_NOINTERFACE};
+                e.missing_barriers |= matches!(e.error.code(), E_INVALIDARG | E_NOINTERFACE);
+                e
+            })?;
+            let desc = adapter.GetDesc1()?;
+            Ok((device, adapter, desc))
+        }
+    }
+
+    #[test]
+    fn warp_fed_prelude() {
+        // The host, slab pool and zero upload are process-wide and belong to
+        // one device. Never install a test adapter in the shared test process.
+        const CHILD: &str = "LARP_TEST_FED_PRELUDE";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "host::fed_prelude_tests::warp_fed_prelude", "--nocapture"])
+                .env(CHILD, "1")
+                .env("LARP_ASYNC_COMPUTE", "1")
+                .env_remove("LARP_ONE_QUEUE")
+                .status()
+                .unwrap();
+            assert!(status.success(), "{status}");
+            return;
+        }
+        let device = match create(HostUse::ShaderPreparation, warp) {
+            Err(e) if e.missing_barriers => {
+                eprintln!("skipping fed prelude test, WARP lacks enhanced barriers or List7 ({})", e.error);
+                return;
+            }
+            result => result,
+        };
+        let host = initialize_once(&HOST, || device).unwrap();
+        let shadow = crate::shadow::Shadow::fed_for_test(0x10000, 512);
+        check_lifetime(host, &shadow);
+        check_epochs(host, &shadow);
+        check_barrier_scaling(host, &shadow);
+        check_queue_order(host, &shadow);
+        check_replay(host, &shadow, false);
+        check_replay(host, &shadow, true);
+    }
+
+    fn check_lifetime(host: &Host, shadow: &Arc<crate::shadow::Shadow>) {
+        for release in [true, false] {
+            let mut list = host.new_list().unwrap();
+            // Cover both the single-session and split-lock implementations.
+            list.record = Recording::new(release);
+            for (address, len, need) in [
+                (0x10000, 0, 0), (0x10000, 5, 4), (0xffff, 4, 256), (0x101ff, 2, 256),
+                (0x10000, 1, 65538), (0x10000, 1, u64::MAX),
+            ] {
+                assert_eq!(list.prelude_card_snapshot(shadow, address, len, need), None);
+            }
+            assert!(!list.has_dirty(DIRTY_CARD_FILLS));
+            let a = list.prelude_card_snapshot(shadow, 0x10001, 5, 256).unwrap();
+            let b = list.prelude_card_snapshot(shadow, 0x1000a, 7, 256).unwrap();
+            assert_eq!(b, a + 256);
+            assert_eq!(Arc::strong_count(shadow), 2);
+            assert!(!list.has_gpu_work());
+            let inline = list.card_constants(shadow, 0x10001, 5).unwrap();
+            assert_ne!(inline, a);
+            list.close();
+            if release {
+                list.release();
+                assert!(list.record.session().card_constants(|c| c.slabs.is_empty()));
+                assert!(list.record.session().prelude_constants(|c| {
+                    c.slabs.is_empty() && c.pending.copies.is_empty() && c.slots.is_empty()
+                }));
+            } else {
+                drop(list);
+            }
+            assert_eq!(Arc::strong_count(shadow), 1);
+            let pool = CARD_CONST_SPARE.lock().unwrap();
+            // SAFETY: the pool owns the live resources under this guard.
+            let returned: Vec<_> = pool.first.iter().map(|b| unsafe { b.GetGPUVirtualAddress() }).collect();
+            assert!(returned.contains(&a) && returned.contains(&inline));
+        }
+
+        let list = host.new_list().unwrap();
+        for i in 0..5 {
+            list.prelude_card_snapshot(shadow, 0x10001 + i, 5, 65536).unwrap();
+        }
+        let mut noted = PreludeNotes::default();
+        let batch = list.take_fed_snapshots(&mut noted).unwrap();
+        assert!(noted.read.is_empty());
+        assert_eq!(noted.snapshots.len(), 5);
+        assert_eq!(batch.destinations.len(), 2);
+        assert_eq!(batch.copies.len(), 5);
+        assert_eq!((batch.copies[4].slab_idx, batch.copies[4].dst_offset), (1, 0));
+        drop(batch);
+        noted.snapshots.clear();
+        assert!(list.take_fed_snapshots(&mut noted).is_none() && noted.snapshots.is_empty());
+        list.close();
+        list.release();
+    }
+
+    fn check_epochs(host: &Host, shadow: &Arc<crate::shadow::Shadow>) {
+        let list = host.new_list().unwrap();
+        crate::draw::check_fed_cbv_epochs(&list, shadow);
+        assert!(list.deferred().copies.is_empty());
+        assert_eq!(list.record.session().prelude_constants(|c| (c.slabs.len(), c.used)), (1, 256));
+        let mut noted = PreludeNotes::default();
+        let batch = list.take_fed_snapshots(&mut noted).unwrap();
+        assert!(list.record.session().prelude_constants(|c| c.slots.is_empty()));
+        // One source copy and no zero-tail command for the unaligned 256-byte view.
+        assert_eq!(batch.copies.len(), 1);
+        assert_eq!((batch.copies[0].copy_len, batch.copies[0].pad_len), (256, 0));
+        assert_eq!(noted.snapshots, [(Arc::as_ptr(shadow) as usize, 0x10001, 0x10101)]);
+        list.close();
+        list.release();
+        assert!(!list.defers_gpu_write(0x10001, 256));
+    }
+
+    fn check_barrier_scaling(host: &Host, shadow: &Arc<crate::shadow::Shadow>) {
+        let list = host.new_list().unwrap();
+        for i in 0..64 {
+            list.prelude_card_snapshot(shadow, 0x10001 + i, 256, 256).unwrap();
+        }
+        let batch = list.take_fed_snapshots(&mut PreludeNotes::default()).unwrap();
+        assert_eq!((batch.copies.len(), batch.sources.len(), batch.destinations.len()), (64, 1, 1));
+        for compute in [false, true] {
+            let counts = crate::barriers::snapshot_barrier_counts(
+                compute, batch.sources.iter().map(|s| &s.buffer), &batch.destinations,
+            );
+            assert_eq!(counts, (1, 1 + batch.destinations.len()));
+        }
+        list.close();
+    }
+
+    fn check_queue_order(host: &Host, shadow: &Arc<crate::shadow::Shadow>) {
+        let list = host.new_list().unwrap();
+        let writer = host.new_list_for(true).unwrap();
+        list.prelude_card_snapshot(shadow, 0x10001, 5, 256).unwrap();
+        assert!(!list.has_dirty(DIRTY_CARD_READS));
+        let mut noted = PreludeNotes::default();
+        drop(list.take_fed_snapshots(&mut noted).unwrap());
+        let reads = Touch::of(&[&list], None, &noted, 0);
+        assert!(reads.fills.is_empty());
+        let writes = || Touch::of(&[&writer], None, &PreludeNotes::default(), 0);
+        // The first byte of the zero padding is outside the source range.
+        writer.note_gpu_work();
+        shadow.gpu_writes(&writer, 0x10006, 1);
+        assert!(!meet(&reads, &writes()).order);
+        shadow.gpu_writes(&writer, 0x10005, 1);
+        assert!(meet(&reads, &writes()).order && meet(&writes(), &reads).order);
+        list.mark(Repeat { again: true, syncs: false, worked: true });
+        let mut replay = PreludeNotes::default();
+        assert!(list.take_fed_snapshots(&mut replay).is_none());
+        let repeated = Touch::of(&[&list], None, &replay, 0);
+        assert!(repeated.steps.is_empty() && !meet(&repeated, &writes()).order);
+        writer.close();
+        list.close();
+    }
+
+    fn execute_compute_tail(host: &Host, list: &HostList) {
+        let tail = host.new_list_for(true).unwrap();
+        assert!(tail.compute && list.compute);
+        let mut noted = PreludeNotes::default();
+        let mut work = Vec::new();
+        if let Some(batch) = list.take_fed_snapshots(&mut noted) {
+            work.push(PreludeWork::FedSnapshots(batch));
+        }
+        assert_eq!(work.is_empty(), list.repeat().again);
+        Host::record_prelude(&tail.list, &mut work, Some(&tail.list7));
+        tail.close();
+        // SAFETY: these closed compute lists and their resources stay live
+        // through the synchronous fence wait on the same queue.
+        unsafe {
+            let queue = &host.queues[crate::queues::COMPUTE];
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.ExecuteCommandLists(&[Some(tail.list.cast().unwrap()), Some(list.list.cast().unwrap())]);
+            queue.Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, Default::default()).unwrap();
+            assert_eq!(fence.GetCompletedValue(), 1);
+        }
+    }
+
+    fn check_replay(host: &Host, shadow: &Arc<crate::shadow::Shadow>, compute: bool) {
+        let (upload, data) = host.upload_buffer(Pool::Bind, 512).unwrap();
+        let readback = host.read_back_buffer(Pool::Diagnostics, 512).unwrap();
+        let list = host.new_list_for(compute).unwrap();
+        list.prelude_card_snapshot(shadow, 0x10003, 13, 256).unwrap();
+        list.prelude_card_snapshot(shadow, 0x10041, 17, 256).unwrap();
+        let slab = list.record.session().prelude_constants(|c| c.slabs[0].0.clone());
+        // SAFETY: all buffers are at least 512 bytes, held across each
+        // synchronous execute. Map only after the readback copy completes.
+        unsafe {
+            list.note_gpu_work();
+            crate::barriers::sync_on(&list.list7);
+            list.list.CopyBufferRegion(&readback, 0, &slab, 0, 512);
+            list.close();
+            let payload = std::array::from_fn::<_, 512, _>(|i| (i % 251 + 1) as u8);
+            for again in [false, true] {
+                let prep = host.new_list().unwrap();
+                prep.note_gpu_work();
+                if again {
+                    std::ptr::write_bytes(data, 0xdd, 512);
+                } else {
+                    std::ptr::copy_nonoverlapping(payload.as_ptr(), data, 512);
+                    // Poison every padding byte before the first capture.
+                    prep.list.CopyBufferRegion(&slab, 0, &upload, 0, 512);
+                }
+                // Poison the readback too, so skipping the replay cannot pass.
+                prep.list.CopyBufferRegion(&readback, 0, &upload, 0, 512);
+                prep.list.CopyBufferRegion(&shadow.buffer, 0, &upload, 0, 512);
+                prep.close();
+                host.execute(&[&prep]);
+                list.mark(Repeat { again, syncs: false, worked: true });
+                if compute {
+                    execute_compute_tail(host, &list);
+                } else {
+                    // Normal submission opens a standalone prelude.
+                    host.execute(&[&list]);
+                }
+                host.device.GetDeviceRemovedReason().unwrap();
+                let mut mapped = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut mapped)).unwrap();
+                let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), 512);
+                assert_eq!(&bytes[..13], &payload[3..16]);
+                assert!(bytes[13..256].iter().all(|&v| v == 0));
+                assert_eq!(&bytes[256..273], &payload[65..82]);
+                assert!(bytes[273..].iter().all(|&v| v == 0));
+                readback.Unmap(0, None);
+                assert!(list.record.session().prelude_constants(|c| c.pending.copies.is_empty() && c.slabs.len() == 1));
+            }
+        }
+        list.release();
     }
 }
 

@@ -3215,6 +3215,43 @@ fn fed_cbv_copy(cards_own: bool, source: impl FnOnce() -> PromotedSource, execut
     }
 }
 
+// Called in the isolated WARP process, where the frame ranges are private.
+#[cfg(all(test, windows))]
+pub(crate) fn check_fed_cbv_epochs(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+    use FedCbvCopy::{FrameSnapshot, GpuWritten};
+    let (address, len) = (0x10001, 256);
+    crate::heapfeed::cards_own(&[(0x10180, 0x10200)]);
+    let owned = crate::heapfeed::touches_cards_own(address, len);
+    assert!(!owned);
+    let route = || fed_cbv_copy(owned, || promoted_mirror_source(list, address, len), || false);
+    let mut state = State::default();
+    let mut steady = true;
+    let mut misses = 0;
+    let range = (address, len as u32);
+    let mut gpu = None;
+    for _ in 0..2 {
+        list.bump_indirect_epoch();
+        state.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), 0);
+        assert_eq!(route(), FrameSnapshot);
+        let slot = state.fed_cbv_snapshot(range, route(), &mut steady, || panic!(), || {
+            misses += 1;
+            list.prelude_card_snapshot(shadow, address, len, len)
+        }, || panic!()).unwrap();
+        assert_eq!(*gpu.get_or_insert(slot), slot);
+    }
+    assert_eq!(misses, 2);
+    shadow.gpu_writes(list, address + len, 1);
+    assert_eq!(route(), FrameSnapshot);
+    shadow.gpu_writes(list, address + len - 1, 1);
+    assert!(list.defers_gpu_write(address as usize, len as usize));
+    assert_eq!(route(), GpuWritten);
+    // Even a same-epoch cache hit must yield to the inline copy.
+    let inline = state.fed_cbv_snapshot(range, route(), &mut steady, || list.card_constants(shadow, address, len),
+        || panic!(), || panic!()).unwrap();
+    assert_ne!(Some(inline), gpu);
+    assert!(!steady);
+}
+
 /// A root CBV has no descriptor bound. Recycled upload bytes after the
 /// payload must read as zero, including any part missing from a short block.
 fn cbv_scratch(list: &HostList, len: u64, copy_len: u64) -> Option<(u64, *mut u8)> {
@@ -11821,20 +11858,22 @@ impl State {
         None
     }
 
-    /// A frame snapshot and a transient fill are valid for this epoch only.
+    /// Recheck the source each epoch. An unchanged frame snapshot can
+    /// reuse its prelude slot across epochs.
     /// A GPU writer must bypass even a same-epoch hit and prevent stage replay.
     fn fed_cbv_snapshot(
         &mut self,
         range: (u64, u32),
         copy: FedCbvCopy,
         steady_out: &mut bool,
-        card: impl FnOnce() -> Option<u64>,
+        inline: impl FnOnce() -> Option<u64>,
+        prelude: impl FnOnce() -> Option<u64>,
         transient: impl FnOnce() -> Option<u64>,
     ) -> Option<u64> {
         if copy == FedCbvCopy::GpuWritten {
             self.cbv_gpu_cache.remove(&range);
             *steady_out = false;
-            return card();
+            return inline();
         }
         if let Some(gpu) = self.cached_cbv(range, CbvFill::Fed, || false) {
             return Some(gpu);
@@ -11842,7 +11881,7 @@ impl State {
         let gpu = if copy == FedCbvCopy::FrameSnapshot {
             // Never fall back to a submission-time deferred title read: frame
             // heaps may already have been reused before execution.
-            card()?
+            prelude()?
         } else {
             transient()?
         };
@@ -11953,6 +11992,7 @@ impl State {
                         list.card_srv_padded(shadow, address, len, len.next_multiple_of(256))
                     }
                 },
+                || list.prelude_card_snapshot(shadow, address, len, len.next_multiple_of(256)),
                 || {
                     let (gpu, to) = cbv_scratch(list, len, len)?;
                     list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
@@ -16707,16 +16747,16 @@ fn readable(
             ResourceType::Cbv => Who::TableCbv,
             _ => Who::TableOther,
         };
-        // Shaders' writes through it stay in the buffer, with nothing to
-        // declare: the fed heap. Through any other copy they are declared at
-        // every use.
+        // Fed UAVs need a range note only on their first writable bind.
+        // A read-only use must leave that first write visible to the list.
         let declared = kind == ResourceType::Uav && !shadow.writes_stay();
         if shadow.only_held() {
             let _first = shadow.owned_use(list, address, len, Ask::sized(who, len));
             steady = match (shadow.uploaded(), declared) {
                 (_, true) => None,
                 (true, false) => Some(Steady::Object),
-                (false, false) => Some(Steady::Held { writes: shadow.writes_stay() }),
+                (false, false) if kind == ResourceType::Uav && !STORES.get() => None,
+                (false, false) => Some(Steady::Held { writes: kind == ResourceType::Uav }),
             };
             #[cfg(feature = "diagnostics")]
             {
@@ -18804,18 +18844,18 @@ mod tests {
         };
         state.prepare_cbv_cache((12, 4), 8, 2);
         for _ in 0..2 {
-            assert_eq!(state.fed_cbv_snapshot(range, FrameSnapshot, &mut steady, &mut card, || panic!()), Some(256));
+            assert_eq!(state.fed_cbv_snapshot(range, FrameSnapshot, &mut steady, || panic!(), &mut card, || panic!()), Some(256));
         }
         assert_eq!(state.cbv_gpu_cache[&range].fill, None);
         state.prepare_cbv_cache((12, 4), 9, 2);
-        assert_eq!(state.fed_cbv_snapshot(range, FrameSnapshot, &mut steady, &mut card, || panic!()), Some(512));
+        assert_eq!(state.fed_cbv_snapshot(range, FrameSnapshot, &mut steady, || panic!(), &mut card, || panic!()), Some(512));
         assert!(steady);
         for expected in [768, 1024] {
-            assert_eq!(state.fed_cbv_snapshot(range, GpuWritten, &mut steady, &mut card, || panic!()), Some(expected));
+            assert_eq!(state.fed_cbv_snapshot(range, GpuWritten, &mut steady, &mut card, || panic!(), || panic!()), Some(expected));
             assert!(!steady);
             assert!(state.cbv_gpu_cache.is_empty());
         }
-        assert_eq!(state.fed_cbv_snapshot(range, TransientFill, &mut steady, || panic!(), || Some(1280)), Some(1280));
+        assert_eq!(state.fed_cbv_snapshot(range, TransientFill, &mut steady, || panic!(), || panic!(), || Some(1280)), Some(1280));
         state.clear();
         assert!(state.cbv_gpu_cache.is_empty());
     }
@@ -18832,6 +18872,7 @@ mod tests {
             range,
             FedCbvCopy::FrameSnapshot,
             &mut steady,
+            || panic!("failed frame snapshot must not retry inline"),
             || None,
             || {
                 transient_called = true;
