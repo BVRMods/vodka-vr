@@ -215,6 +215,7 @@ impl HostPolicy {
     ) -> Self {
         let family = GpuFamily::detect(vendor, device_id, name);
         let amd = vendor == Vendor::Amd;
+        let rdna2 = family == GpuFamily::Rdna2;
         let native_nvidia = vendor == Vendor::Nvidia && !wine;
         let nvidia_wine = vendor == Vendor::Nvidia && wine;
         let driver_version = if !wine && family == GpuFamily::NvidiaBlackwell {
@@ -291,16 +292,21 @@ impl HostPolicy {
                 _ => native_nvidia && family != GpuFamily::NvidiaBlackwell,
             },
             keep_updatable_rt_whole: nvidia_wine,
+            // The #4910 workarounds can hang RDNA 3 and 4 (#4979).
             order_rt_position_copies: match setting("LARP_RT_ORDER_POSITION_COPIES").as_deref().map(str::trim) {
                 Some("0") => false,
                 Some("1") => true,
-                _ => nvidia_wine || amd,
+                _ => nvidia_wine || rdna2,
             },
             // Limit long runs of independent builds on RDNA 2 (#4910).
             rt_max_concurrent_builds: setting("LARP_RT_MAX_BATCH")
                 .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(if family == GpuFamily::Rdna2 { 4 } else { 0 }),
-            stage_post_build_in_vram: amd,
+                .unwrap_or(if rdna2 { 4 } else { 0 }),
+            stage_post_build_in_vram: match setting("LARP_RT_STAGE_POST_BUILD").as_deref().map(str::trim) {
+                Some("0") => false,
+                Some("1") => true,
+                _ => rdna2,
+            },
             rr_preset_f_driver_check: native_nvidia,
             bvh_fences: amd,
         }
@@ -982,9 +988,10 @@ mod tests {
                 ] {
                     assert_eq!(flag, amd);
                 }
-                assert_eq!(p.order_rt_position_copies, amd || (nv && wine));
-                assert_eq!(p.stage_post_build_in_vram, amd);
-                assert_eq!(p.rt_max_concurrent_builds, if amd && id == 0x73df { 4 } else { 0 });
+                let rdna2 = amd && id == 0x73df;
+                assert_eq!(p.order_rt_position_copies, rdna2 || (nv && wine));
+                assert_eq!(p.stage_post_build_in_vram, rdna2);
+                assert_eq!(p.rt_max_concurrent_builds, if rdna2 { 4 } else { 0 });
                 for flag in [p.limit_pager_budget, p.whole_buffers, p.keep_updatable_rt_whole] {
                     assert_eq!(flag, nv && wine);
                 }
@@ -994,18 +1001,20 @@ mod tests {
 
     #[test]
     fn rt_build_overrides_allow_unbounded_batches_and_preserve_invalid_defaults() {
-        for (pci, id, order, batch, expected) in [
-            (AMD, 0x73bf, " 0 ", "0", (false, 0)),
-            (AMD, 0x73bf, "auto", "-1", (true, 4)),
-            (AMD, 0x744c, "0", " 8 ", (false, 8)),
-            (NVIDIA, 0x2684, "1", "2", (true, 2)),
+        for (pci, id, order, batch, stage, expected) in [
+            (AMD, 0x73bf, " 0 ", "0", " 0 ", (false, 0, false)),
+            (AMD, 0x73bf, "auto", "-1", "auto", (true, 4, true)),
+            (AMD, 0x744c, "0", " 8 ", " 1 ", (false, 8, true)),
+            (AMD, 0x7550, "1", "0", "auto", (true, 0, false)),
+            (NVIDIA, 0x2684, "1", "2", "1", (true, 2, true)),
         ] {
             let p = HostPolicy::detect(Vendor::from(pci), id, "", false, || None, |key| match key {
                 "LARP_RT_ORDER_POSITION_COPIES" => Ok(order.into()),
                 "LARP_RT_MAX_BATCH" => Ok(batch.into()),
+                "LARP_RT_STAGE_POST_BUILD" => Ok(stage.into()),
                 _ => Err(VarError::NotPresent),
             });
-            assert_eq!((p.order_rt_position_copies, p.rt_max_concurrent_builds), expected);
+            assert_eq!((p.order_rt_position_copies, p.rt_max_concurrent_builds, p.stage_post_build_in_vram), expected);
         }
     }
 

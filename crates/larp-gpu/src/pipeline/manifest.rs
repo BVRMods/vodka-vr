@@ -100,7 +100,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RT_PREBUILD_MEMO",
     // Structure build diagnostics and ordering (#1568, #4910).
     "LARP_RT_SERIAL_BUILDS", "LARP_RT_BUILD_LOG",
-    "LARP_RT_ORDER_POSITION_COPIES", "LARP_RT_MAX_BATCH",
+    "LARP_RT_ORDER_POSITION_COPIES", "LARP_RT_MAX_BATCH", "LARP_RT_STAGE_POST_BUILD",
     "LARP_INDIRECT_ADAPTIVE_SPLIT",
     "LARP_CLAMP_HOIST",
     "LARP_BIND_UNIFIED",
@@ -1484,7 +1484,7 @@ mod tests {
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for key in [
             "LARP_RT_COMPACT_PREBUILT", "LARP_RT_COMPACT_MOST", "LARP_RT_SLAB_HEAPS", "LARP_RT_FULL_TLAS",
-            "LARP_RT_ORDER_POSITION_COPIES", "LARP_RT_MAX_BATCH",
+            "LARP_RT_ORDER_POSITION_COPIES", "LARP_RT_MAX_BATCH", "LARP_RT_STAGE_POST_BUILD",
         ] {
             assert!(!affects_blobs(OsStr::new(key)));
             for value in ["0", "1", "256"] {
