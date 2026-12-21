@@ -4893,6 +4893,7 @@ extern "system" fn clear_dsv(
         &[bytes_of(view.as_ptr(), RECORD), bytes_of(rects, count as usize)],
     );
 }
+#[allow(clippy::too_many_arguments)]
 fn encode_copy_texture_snapshot(
     f: &mut Front,
     bytes: Box<[u8]>,

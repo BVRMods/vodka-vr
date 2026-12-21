@@ -821,6 +821,10 @@ impl Alerts {
 
 impl Cause {
     fn warning(self) -> Notice {
+        self.warning_with_dismiss(DISMISS_OVERRIDDEN.load(Ordering::Relaxed))
+    }
+
+    fn warning_with_dismiss(self, dismiss_overridden: bool) -> Notice {
         let (headline, detail) = match self {
             Self::Vram { usage, fix } => {
                 let headline = match usage {
@@ -844,7 +848,7 @@ impl Cause {
             ),
         };
         let mut keys = vec![KeyHint { keys: vec!["F10".into()], action: "Settings".into() }];
-        if !DISMISS_OVERRIDDEN.load(Ordering::Relaxed) {
+        if !dismiss_overridden {
             keys.push(KeyHint { keys: vec![DISMISS_KEY.into()], action: "Dismiss".into() });
         }
         Notice::Warning { headline, detail, keys }
@@ -1482,6 +1486,7 @@ mod tests {
 
     #[test]
     fn a_recovering_alert_keeps_saying_what_raised_it() {
+        let _globals = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
         let t0 = Instant::now();
         let mut alerts = Alerts::default();
         // RAM and pagefile run low; the shared GPU memory is fine.
@@ -1514,6 +1519,7 @@ mod tests {
 
     #[test]
     fn a_new_memory_cause_must_sustain_while_the_previous_one_recovers() {
+        let _globals = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
         let mut alerts = Alerts::default();
         let t0 = Instant::now();
         let low = AdvisorSample { commit_left: Some(GB), ..healthy() };
@@ -1536,6 +1542,7 @@ mod tests {
 
     #[test]
     fn pressure_and_recovery_keep_the_last_valid_vram_reading() {
+        let _globals = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
         let mut alerts = Alerts::default();
         let t0 = Instant::now();
         let full = AdvisorSample { vram: usage(16 * GB, 15 * GB), ..healthy() };
@@ -1647,6 +1654,7 @@ mod tests {
 
     #[test]
     fn always_shows_the_bar_and_the_key_toggles_it() {
+        let _globals = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
         let s = healthy();
         let d = diagnose(&s);
         let mut alerts = Alerts::default();
@@ -1678,12 +1686,16 @@ mod tests {
             KeyHint { keys: vec![DISMISS_KEY.into()], action: "Dismiss".into() },
         ]);
         // When the performance overlay claims F11, omit the shadowed Dismiss hint.
-        let _globals = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
+        let cause = alerts.tracks[AlertKind::Vram as usize].cause.expect("vram cause");
+        let Notice::Warning { keys: shadowed_keys, .. } = cause.warning_with_dismiss(true) else {
+            panic!("expected a warning");
+        };
+        assert_eq!(shadowed_keys, [KeyHint { keys: vec!["F10".into()], action: "Settings".into() }]);
         set_dismiss_overridden(true);
         let shadowed = alerts.banner(Mode::Always, &diagnose(&full)).unwrap();
-        let Notice::Warning { keys: shadowed_keys, .. } = shadowed else { panic!("expected a warning") };
+        let Notice::Warning { keys: live_shadowed_keys, .. } = shadowed else { panic!("expected a warning") };
         set_dismiss_overridden(false);
-        assert_eq!(shadowed_keys, [KeyHint { keys: vec!["F10".into()], action: "Settings".into() }]);
+        assert_eq!(live_shadowed_keys, [KeyHint { keys: vec!["F10".into()], action: "Settings".into() }]);
     }
 
     #[test]
