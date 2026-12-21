@@ -42,9 +42,10 @@
 //! ours or the title's own translate them is tried and chosen while the
 //! title runs ([`adapt`]).
 //!
-//! Size translators against the frame CPU pool and yield to streaming bursts.
+//! Size translators against their own affinity and yield to streaming bursts.
 
 use super::*;
+use crate::host::{STREAM_TOPOLOGY, WorkerCpus};
 use crate::perf_flags::default_on_flag;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
@@ -1315,8 +1316,8 @@ impl StreamPressure {
         if self.state.load(Acquire) == 0 && self.reads.load(Acquire) == 0 && self.detiles.load(Acquire) < 8 {
             return Pressure::Calm;
         }
-        let (physical, background) = TOPOLOGY.get().copied().unwrap_or_default();
-        let logical = frame_threads();
+        let (physical, background) = STREAM_TOPOLOGY.get().copied().unwrap_or_default();
+        let logical = translator_logical();
         if !can_shed(logical, physical, background) {
             return Pressure::Calm;
         }
@@ -2265,16 +2266,22 @@ fn boost_cap(logical: usize, n: usize, pressure: Pressure) -> usize {
     }
 }
 
-fn frame_threads() -> usize {
+fn translator_logical_for(cpus: WorkerCpus, fast_cores: bool) -> usize {
+    if fast_cores { cpus.frame } else { cpus.unbound }
+}
+
+// Keep pool sizing and priority donations on the same budget as the workers
+// spawned in start(). Only LARP_THIN_CORES=fast/pcores binds them.
+fn translator_logical() -> usize {
     static LOGICAL: OnceLock<usize> = OnceLock::new();
-    *LOGICAL.get_or_init(crate::host::effective_frame_threads)
+    *LOGICAL.get_or_init(|| translator_logical_for(WorkerCpus::current(), fast_cores_enabled()))
 }
 
 fn boost_limit(pressure: Pressure, blocked: bool) -> usize {
     if pressure == Pressure::Calm {
         return threads();
     }
-    let logical = frame_threads();
+    let logical = translator_logical();
     // Reserve one donation for the list the submitter actually sleeps on.
     boost_cap(logical, threads(), pressure) - usize::from(!blocked)
 }
@@ -3095,11 +3102,9 @@ fn fast_cores_enabled() -> bool {
     })
 }
 
-static TOPOLOGY: OnceLock<(usize, usize)> = OnceLock::new();
-
 /// Called by thread placement before the first title list.
 pub fn set_stream_topology(physical: usize, background: usize) {
-    let _ = TOPOLOGY.set((physical, background));
+    let _ = STREAM_TOPOLOGY.set((physical, background));
 }
 
 fn cap_16t() -> bool {
@@ -3128,7 +3133,7 @@ fn threads() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
     *COUNT.get_or_init(|| {
         let explicit = std::env::var("LARP_THIN_THREADS").ok().and_then(|s| s.trim().parse().ok());
-        threads_for(crate::host::effective_frame_threads(), TOPOLOGY.get().map_or(0, |t| t.0), explicit, cap_16t())
+        threads_for(translator_logical(), STREAM_TOPOLOGY.get().map_or(0, |t| t.0), explicit, cap_16t())
     })
 }
 
@@ -5679,6 +5684,30 @@ mod scheduler_tests {
         gap.mark_empty_done();
         assert!(!cursor.advance(&slots, &Placed::apart(), &mut out, true));
         assert_eq!(&out[..cursor.written], &[ptr, ptr, ptr]);
+    }
+
+    #[test]
+    fn translator_pool_and_streaming_boosts_follow_worker_affinity() {
+        // frame threads, physical frame cores, background, available, fast, logical, workers, boost-only, active
+        for (frame, physical, background, available, fast, budget, workers, boost_only, active) in [
+            (8, 8, 16, 24, false, 24, 8, 7, 8),
+            (8, 8, 16, 24, true, 8, 3, 2, 3),
+            (8, 8, 16, 12, false, 12, 6, 4, 5),
+            (12, 6, 8, 20, false, 20, 8, 7, 8),
+            (16, 8, 8, 24, false, 24, 8, 7, 8),
+            (8, 4, 0, 8, false, 8, 2, 1, 2),
+            (12, 6, 0, 12, false, 12, 6, 4, 5),
+            (16, 8, 0, 16, false, 16, 8, 6, 7),
+            (8, 8, 0, 16, false, 8, 3, 2, 3),
+        ] {
+            let logical = translator_logical_for(WorkerCpus::new(frame, background, available), fast);
+            assert_eq!(logical, budget);
+            let n = threads_for(logical, physical, None, false);
+            assert_eq!(n, workers);
+            assert_eq!(boost_cap(logical, n, Pressure::BoostOnly), boost_only);
+            assert_eq!(boost_cap(logical, n, Pressure::Active), active);
+            assert_eq!(boost_cap(logical, n, Pressure::Critical), active);
+        }
     }
 
     #[test]
