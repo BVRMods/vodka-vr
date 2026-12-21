@@ -1127,6 +1127,8 @@ export default {
   "Interact / D-Pad Right": "交互 / 方向键右",
   "Interface size": "界面缩放",
   "Invalid path": "无效路径",
+  "Official website": "官方网站",
+  "Open the official VODKA website (vodka.build)": "打开 VODKA 官方网站（vodka.build）",
   "Join Fluxer": "加入 Fluxer",
   "Join the VODKA server on Fluxer": "加入 Fluxer 上的 VODKA 服务器",
   "Jump / Climb / Boat jump": "跳跃 / 攀爬 / 船只跃起",

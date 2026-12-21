@@ -1147,6 +1147,10 @@ test('catalogs cover launcher controls, messages and runtime descriptions', asyn
     const catalog = (await import('../src/locales/' + code + '.ts')).default
     assert.deepEqual(required.filter(key => !Object.hasOwn(catalog, key) || !catalog[key].trim()), [], code)
     assert.equal(catalog.VODKA, 'VODKA', code)
+    const websiteTitle = 'Open the official VODKA website (vodka.build)'
+    assert.notEqual(catalog['Official website'], 'Official website', code)
+    assert.notEqual(catalog[websiteTitle], websiteTitle, code)
+    assert.match(catalog[websiteTitle], /\bvodka\.build\b/, code)
     for (const { tagline } of PALETTE_PRESETS) {
       assert.notEqual(catalog[tagline], tagline, code + ' untranslated ' + tagline)
     }

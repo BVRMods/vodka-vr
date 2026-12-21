@@ -997,6 +997,8 @@ export default {
   "Interact / D-Pad Right": "インタラクト / 十字キー右",
   "Interface size": "インターフェースのサイズ",
   "Invalid path": "無効なパス",
+  "Official website": "公式サイト",
+  "Open the official VODKA website (vodka.build)": "VODKA 公式サイト（vodka.build）を開く",
   "Join Fluxer": "Fluxer に参加",
   "Join the VODKA server on Fluxer": "Fluxer の VODKA サーバーに参加",
   "Jump / Climb / Boat jump": "ジャンプ / よじ登る / ボートジャンプ",

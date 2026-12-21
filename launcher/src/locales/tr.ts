@@ -1073,6 +1073,8 @@ export default {
   "Interact / D-Pad Right": "Etkileşime geç / Sağ yön tuşu",
   "Interface size": "Arayüz boyutu",
   "Invalid path": "Geçersiz yol",
+  "Official website": "Resmî web sitesi",
+  "Open the official VODKA website (vodka.build)": "VODKA’nın resmî web sitesini aç (vodka.build)",
   "Join Fluxer": "Fluxer'a katıl",
   "Join the VODKA server on Fluxer": "Fluxer'daki VODKA sunucusuna katıl",
   "Jump / Climb / Boat jump": "Zıpla / Tırman / Tekneyle zıpla",

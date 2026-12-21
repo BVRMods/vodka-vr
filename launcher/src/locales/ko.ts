@@ -1135,6 +1135,8 @@ export default {
   "Interact / D-Pad Right": "상호작용 / 십자키 오른쪽",
   "Interface size": "인터페이스 크기",
   "Invalid path": "잘못된 경로",
+  "Official website": "공식 웹사이트",
+  "Open the official VODKA website (vodka.build)": "VODKA 공식 웹사이트(vodka.build) 열기",
   "Join Fluxer": "Fluxer 참여",
   "Join the VODKA server on Fluxer": "Fluxer의 VODKA 커뮤니티 서버 참여",
   "Jump / Climb / Boat jump": "점프 / 오르기 / 보트 점프",
