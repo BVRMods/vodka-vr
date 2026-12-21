@@ -304,7 +304,7 @@ mod custom_frame {
         Graphics::{
             Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute},
             Gdi::{
-                GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
+                GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
                 MonitorFromWindow,
             },
         },
@@ -420,6 +420,28 @@ mod custom_frame {
         edges
     }
 
+    unsafe fn monitor_work_rect(monitor: HMONITOR) -> Option<RECT> {
+        if monitor.is_invalid() {
+            return None;
+        }
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the monitor comes from Windows and info has the required size.
+        unsafe {
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return None;
+            }
+            let edges = if info.rcWork == info.rcMonitor {
+                autohide_edges_for_monitor(info.rcMonitor)
+            } else {
+                0
+            };
+            maximized_work_rect(info.rcMonitor, info.rcWork, edges)
+        }
+    }
+
     unsafe fn clamp_maximized_windowpos(hwnd: HWND, wp: &mut WINDOWPOS) {
         let nomove = (wp.flags & SWP_NOMOVE) == SWP_NOMOVE;
         let nosize = (wp.flags & SWP_NOSIZE) == SWP_NOSIZE;
@@ -438,25 +460,27 @@ mod custom_frame {
                 Some(rect) => MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST),
                 None => MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
             };
-            if monitor.is_invalid() {
-                return;
+            if let Some(work) = monitor_work_rect(monitor) {
+                apply_work_rect(wp, work, current);
             }
-            let mut info = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+        }
+    }
+
+    unsafe fn refit_maximized_window(hwnd: HWND) {
+        // SAFETY: called on the owning thread. SetWindowPos reenters the position
+        // clamp, which only edits the proposed bounds and never calls SetWindowPos.
+        unsafe {
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let Some(work) = monitor_work_rect(monitor) else {
                 return;
+            };
+            let mut current = RECT::default();
+            if GetWindowRect(hwnd, &mut current).is_ok() && current != work {
+                let _ = SetWindowPos(
+                    hwnd, None, work.left, work.top, work.right - work.left, work.bottom - work.top,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+                );
             }
-            let edges = if info.rcWork == info.rcMonitor {
-                autohide_edges_for_monitor(info.rcMonitor)
-            } else {
-                0
-            };
-            let Some(work) = maximized_work_rect(info.rcMonitor, info.rcWork, edges) else {
-                return;
-            };
-            apply_work_rect(wp, work, current);
         }
     }
 
@@ -481,6 +505,12 @@ mod custom_frame {
                 && !IsIconic(hwnd).as_bool()
             {
                 clamp_maximized_windowpos(hwnd, &mut *(l.0 as *mut WINDOWPOS));
+            } else if (msg == WM_DISPLAYCHANGE
+                || (msg == WM_SETTINGCHANGE && w.0 == SPI_SETWORKAREA.0 as usize))
+                && IsZoomed(hwnd).as_bool()
+                && !IsIconic(hwnd).as_bool()
+            {
+                refit_maximized_window(hwnd);
             }
             res
         }
@@ -631,6 +661,62 @@ mod custom_frame {
             assert!(!IsWindowVisible(hwnd).as_bool());
 
             DestroyWindow(hwnd).unwrap();
+        }
+    }
+
+    #[test]
+    fn hidden_window_refits_on_work_area_and_display_changes_only_when_maximized() {
+        use windows::core::w;
+        // SAFETY: hidden tool windows owned by this thread, never activated or shown.
+        unsafe {
+            for maximized in [false, true] {
+                let mut style = WS_OVERLAPPEDWINDOW;
+                if maximized {
+                    style |= WS_MAXIMIZE;
+                }
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), w!(""),
+                    style, 20, 20, 640, 480, None, None, None, None,
+                ).unwrap();
+                install(hwnd);
+                let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut info = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                assert!(GetMonitorInfoW(monitor, &mut info).as_bool());
+                let edges = if info.rcWork == info.rcMonitor {
+                    autohide_edges_for_monitor(info.rcMonitor)
+                } else {
+                    0
+                };
+                let work = maximized_work_rect(info.rcMonitor, info.rcWork, edges).unwrap();
+                for (msg, param) in [
+                    (WM_SETTINGCHANGE, SPI_SETWORKAREA.0 as usize),
+                    (WM_DISPLAYCHANGE, 32),
+                ] {
+                    // Bypass the usual WM_WINDOWPOSCHANGING clamp to simulate stale bounds.
+                    SetWindowPos(
+                        hwnd, None, work.left + 10, work.top + 10,
+                        work.right - work.left - 20, work.bottom - work.top - 20,
+                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING,
+                    ).unwrap();
+                    let mut stale = RECT::default();
+                    GetWindowRect(hwnd, &mut stale).unwrap();
+                    assert_ne!(stale, work);
+                    assert_eq!(IsZoomed(hwnd).as_bool(), maximized);
+                    let _ = SendMessageW(hwnd, WM_SETTINGCHANGE, None, None);
+                    let mut actual = RECT::default();
+                    GetWindowRect(hwnd, &mut actual).unwrap();
+                    assert_eq!(actual, stale);
+
+                    let _ = SendMessageW(hwnd, msg, Some(WPARAM(param)), None);
+                    GetWindowRect(hwnd, &mut actual).unwrap();
+                    assert_eq!(actual, if maximized { work } else { stale }, "msg={msg:#x}");
+                    assert!(!IsWindowVisible(hwnd).as_bool());
+                }
+                DestroyWindow(hwnd).unwrap();
+            }
         }
     }
 
