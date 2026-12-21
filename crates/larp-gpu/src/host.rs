@@ -3664,7 +3664,8 @@ fn report_failure(host: Option<&Host>, mut text: String, removed: bool) -> ! {
             None if host.messages.is_none() => text.push_str(
                 "; no debug layer messages (LARP_D3D12_DEBUG=1, where the D3D12 has the layer; \
                  vkd3d-proton has none, and reports a fault in its own log with VKD3D_CONFIG=fault and \
-                 VKD3D_DEBUG=err)",
+                 VKD3D_DEBUG=err; for one capture run only, since with fault it gives up on a wait \
+                 for the card after 5 s)",
             ),
             None => {}
         }
@@ -3694,7 +3695,12 @@ fn report_failure(host: Option<&Host>, mut text: String, removed: bool) -> ! {
 /// breadcrumbs (`fault`, `breadcrumbs`, `breadcrumbs_sync`,
 /// `breadcrumbs_trace`: whole names between commas or semicolons, as it
 /// reads them).
-fn vkd3d_reports_faults() -> Option<String> {
+///
+/// Either also shortens vkd3d-proton's wait for the card from no limit to
+/// 5 s, after which it reports the device lost (its `command.c`,
+/// `vkd3d_wait_for_gpu_timeline_semaphore`): a stall the card would have
+/// recovered from ends the run.
+pub(crate) fn vkd3d_reports_faults() -> Option<String> {
     let config = std::env::var("VKD3D_CONFIG").ok()?;
     config
         .split([',', ';'])
