@@ -5,7 +5,7 @@
 //! 30 fps the title can reuse the buffer before submission, so a deferred copy
 //! can pair this frame's row indices with next frame's colours.
 //!
-//! The hair resolve's descriptor table identifies the two textures ([`note`]).
+//! The hair resolve's descriptor table identifies the two textures ([`note_with`]).
 //! Subsequent uploads to either texture are read at recording in `crate::list`.
 
 use std::sync::Mutex;

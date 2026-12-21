@@ -24270,11 +24270,10 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
             crate::outputrate::display_changed();
         } else if message == WM_WINDOWPOSCHANGED {
             use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
-            static LAST_MONITOR: AtomicUsize = AtomicUsize::new(0);
+            static LAST_MONITOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             // SAFETY: live window handle on its own message thread.
             let monitor = unsafe { MonitorFromWindow(HWND(hwnd), MONITOR_DEFAULTTONEAREST).0 as usize };
-            let previous = LAST_MONITOR.swap(monitor, Ordering::Relaxed);
-            if previous != 0 && previous != monitor {
+            if LAST_MONITOR.swap(monitor, Ordering::Relaxed) != monitor {
                 crate::outputrate::display_changed();
             }
         }

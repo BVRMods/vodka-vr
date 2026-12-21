@@ -1725,27 +1725,53 @@ pub(crate) struct CopyLocation {
 }
 
 const COPY_FOOTPRINT: u32 = 1;
+const MAX_HAIR_SNAPSHOT_BYTES: u64 = 16 << 20;
+
+/// Result of attempting a recording-thread snapshot for a hair colour table copy.
+pub(super) enum HairSnapshot {
+    /// Not a CPU-backed footprint copy to a known hair colour table.
+    NotApplicable,
+    /// Source bytes captured immediately on the recording thread.
+    Captured(Box<[u8]>),
+    /// A known hair table copy could not be snapshotted safely; do not fall
+    /// back to a racy deferred read of live title memory.
+    Unavailable,
+}
+
+fn snapshot_hair_bytes(data: *const u8, bytes: u64) -> HairSnapshot {
+    let Some(len) = usize::try_from(bytes).ok().filter(|&n| n > 0 && bytes <= MAX_HAIR_SNAPSHOT_BYTES) else {
+        tracing::warn!(bytes, "hair tables: skipping snapshot for invalid or oversized footprint");
+        return HairSnapshot::Unavailable;
+    };
+    let mut snapshot = Vec::new();
+    if snapshot.try_reserve_exact(len).is_err() {
+        tracing::warn!(bytes, "hair tables: out of memory snapshotting hair colour upload; skipping deferred fallback");
+        return HairSnapshot::Unavailable;
+    }
+    snapshot.resize(len, 0);
+    crate::host::fill_at_recording(snapshot.as_mut_ptr(), data, len);
+    HairSnapshot::Captured(snapshot.into_boxed_slice())
+}
 
 /// Snapshot a hair colour table's CPU footprint immediately on the recording
 /// thread so deferred thin-list translation still sees the recorded bytes even
 /// if the title reuses the source buffer before translation or submission.
-pub(super) fn snapshot_hair_footprint(dst: &CopyLocation, src: &CopyLocation) -> Option<Box<[u8]>> {
+pub(super) fn snapshot_hair_footprint(dst: &CopyLocation, src: &CopyLocation) -> HairSnapshot {
     if src.kind != COPY_FOOTPRINT
         || !crate::hairtables::read_at_recording(dst.kind == COPY_FOOTPRINT, dst.resource as usize)
     {
-        return None;
+        return HairSnapshot::NotApplicable;
     }
-    let bytes = src.footprint.bytes()?;
-    let len = usize::try_from(bytes).ok()?;
-    let data = buffer_range(src.resource, src.footprint.offset, bytes)?;
-    if crate::regions::owned(data as usize, len) {
-        return None;
+    let Some(bytes) = src.footprint.bytes() else {
+        return HairSnapshot::Unavailable;
+    };
+    let Some(data) = buffer_range(src.resource, src.footprint.offset, bytes) else {
+        return HairSnapshot::NotApplicable;
+    };
+    if usize::try_from(bytes).is_ok_and(|len| crate::regions::owned(data as usize, len)) {
+        return HairSnapshot::NotApplicable;
     }
-    let mut snapshot = Vec::new();
-    snapshot.try_reserve_exact(len).ok()?;
-    snapshot.resize(len, 0);
-    crate::host::fill_at_recording(snapshot.as_mut_ptr(), data, len);
-    Some(snapshot.into_boxed_slice())
+    snapshot_hair_bytes(data, bytes)
 }
 
 /// Texture to texture on the GPU; buffer to texture through an upload
@@ -1843,7 +1869,10 @@ pub(super) fn copy_texture_region_snapshot(
             };
             // The list owns this mapped D3D12 upload buffer. Wine can report
             // its address as MEM_FREE, so use the host-upload path.
-            if let Some(captured) = snapshot.filter(|s| s.len() == bytes as usize) {
+            if let Some(captured) = snapshot {
+                if captured.len() != bytes as usize {
+                    return;
+                }
                 // SAFETY: `staging` is a live upload allocation of `bytes` bytes
                 // owned by `list`, disjoint from the recording-thread snapshot.
                 unsafe { std::ptr::copy_nonoverlapping(captured.as_ptr(), staging, captured.len()) };

@@ -1678,6 +1678,7 @@ mod tests {
             KeyHint { keys: vec![DISMISS_KEY.into()], action: "Dismiss".into() },
         ]);
         // When the performance overlay claims F11, omit the shadowed Dismiss hint.
+        let _globals = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
         set_dismiss_overridden(true);
         let shadowed = alerts.banner(Mode::Always, &diagnose(&full)).unwrap();
         let Notice::Warning { keys: shadowed_keys, .. } = shadowed else { panic!("expected a warning") };

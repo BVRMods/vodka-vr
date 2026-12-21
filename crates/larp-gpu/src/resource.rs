@@ -4147,7 +4147,7 @@ pub(crate) mod placed_unmap_tests {
         let owner = anchor(memory.as_ptr() as u64);
         let id = owner.get() as usize;
         let pin = held_texture(id).unwrap();
-        crate::hairtables::note([Some(crate::descriptor::View::Shader(id, None)), None]);
+        crate::hairtables::note_with(|| [Some(crate::descriptor::View::Shader(id, None)), None]);
         drop(owner);
         assert!(crate::hairtables::read_at_recording(false, id));
         drop(pin);

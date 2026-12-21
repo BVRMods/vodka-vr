@@ -244,6 +244,9 @@ pub const SUPPORTED_GAME_LANGUAGES: &[&str] = &[
     "pl-PL", "ko-KR", "zh-CN", "zh-TW",
 ];
 
+pub(crate) const TRIGGER_STRENGTHS: &[&str] = &["strong", "medium", "weak", "off"];
+pub(crate) const LIGHTBAR_MODES: &[&str] = &["dynamic", "off", "blue", "red", "amber", "magenta", "white"];
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct SettingsProfile {
     pub launch: LaunchOptions,
@@ -455,6 +458,33 @@ impl Config {
                 launch.dstorage_cache_gb
             );
             launch.dstorage_cache_gb = None;
+            dirty = true;
+        }
+        if !TRIGGER_STRENGTHS.contains(&launch.ds_trigger_strength.as_str()) {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): ds_trigger_strength {:?} -> {:?}",
+                launch.ds_trigger_strength, defaults.ds_trigger_strength
+            );
+            launch.ds_trigger_strength = defaults.ds_trigger_strength;
+            dirty = true;
+        }
+        if !LIGHTBAR_MODES.contains(&launch.ds_lightbar.as_str()) {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): ds_lightbar {:?} -> {:?}",
+                launch.ds_lightbar, defaults.ds_lightbar
+            );
+            launch.ds_lightbar = defaults.ds_lightbar;
+            dirty = true;
+        }
+        if launch
+            .kept_mips_mb
+            .is_some_and(|amount| !(1..=MAX_BUDGET_MB).contains(&amount))
+        {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): kept_mips_mb {:?} -> None",
+                launch.kept_mips_mb
+            );
+            launch.kept_mips_mb = None;
             dirty = true;
         }
         dirty
@@ -919,29 +949,6 @@ mod tests {
     }
 
     #[test]
-    fn repairs_legacy_default_before_profile_migration_and_repairs_inactive_profiles() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("launcher-config.json");
-        fs::write(
-            &path,
-            r##"{"launch":{"resolution":"9999x9999"},"profiles":{"Old":{"launch":{"resolution":"8888x8888","dlssPreset":"Q","streamBudget":18446744073709551615,"cardBudget":511,"dstorageCacheGb":18446744073709551615},"settings":{}}}}"##,
-        )
-        .unwrap();
-        let loaded = Config::load(dir.path()).unwrap();
-        loaded.validate().unwrap();
-        // Repairing the invalid resolution before migrate_profiles keeps an
-        // otherwise default legacy config on "Default" instead of "Profile 1".
-        assert_eq!(loaded.active_profile, "Default");
-        assert_eq!(loaded.launch.resolution, DEFAULT);
-        let old = &loaded.profiles["Old"];
-        assert_eq!(old.launch.resolution, DEFAULT);
-        assert_eq!(old.launch.dlss_preset, DEFAULT);
-        assert_eq!(old.launch.stream_budget, None);
-        assert_eq!(old.launch.card_budget, None);
-        assert_eq!(old.launch.dstorage_cache_gb, None);
-    }
-
-    #[test]
     fn migrates_launch_or_ini_customizations_independently_and_skips_local_paths() {
         let root = tempfile::tempdir().unwrap();
         let base = root.path();
@@ -1101,7 +1108,7 @@ mod tests {
         let path = dir.path().join("launcher-config.json");
         fs::write(
             &path,
-            r##"{"launch":{"resolution":"9999x9999"},"profiles":{"Old":{"launch":{"resolution":"8888x8888","dlssPreset":"Q","streamBudget":18446744073709551615,"cardBudget":511,"dstorageCacheGb":18446744073709551615},"settings":{}}}}"##,
+            r##"{"launch":{"resolution":"9999x9999"},"profiles":{"Old":{"launch":{"resolution":"8888x8888","dlssPreset":"Q","streamBudget":18446744073709551615,"cardBudget":511,"dstorageCacheGb":18446744073709551615,"dsTriggerStrength":"max","dsLightbar":"strobe","keptMipsMb":0},"settings":{}}}}"##,
         )
         .unwrap();
         let loaded = Config::load(dir.path()).unwrap();
@@ -1116,6 +1123,18 @@ mod tests {
         assert_eq!(old.launch.stream_budget, None);
         assert_eq!(old.launch.card_budget, None);
         assert_eq!(old.launch.dstorage_cache_gb, None);
+        assert_eq!(old.launch.ds_trigger_strength, "strong");
+        assert_eq!(old.launch.ds_lightbar, "dynamic");
+        assert_eq!(old.launch.kept_mips_mb, None);
+        // Switching to the repaired inactive profile must succeed without invalid-profile.
+        let (switched, _) = crate::profiles::edit(
+            dir.path(),
+            loaded,
+            crate::profiles::Action::Select("Old".into()),
+        )
+        .unwrap();
+        assert_eq!(switched.active_profile, "Old");
+        assert_eq!(switched.launch.kept_mips_mb, None);
     }
 
     #[test]
