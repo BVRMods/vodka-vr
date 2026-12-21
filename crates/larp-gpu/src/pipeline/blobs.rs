@@ -195,6 +195,15 @@ const APP_CACHE: &str = "pipeline_library_app_cache";
 /// vkd3d-proton reads `VKD3D_CONFIG` once, when the first
 /// device is made, from this process's environment.
 pub(crate) fn prepare_host() {
+    if crate::host::on_wine()
+        && let Some(config) = crate::host::vkd3d_reports_faults()
+    {
+        tracing::warn!(
+            config,
+            "vkd3d-proton: with fault or breadcrumbs in VKD3D_CONFIG it gives up on a wait for the card \
+             after 5 s and reports the device lost; keep it for a capture run, not for play"
+        );
+    }
     if DIR.get().is_none() || !crate::host::on_wine() {
         return;
     }

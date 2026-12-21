@@ -4266,6 +4266,9 @@ pub(crate) mod placed_unmap_tests {
         assert!(identities.iter().all(|p| textures().objects.contains(p)));
         drop(serial);
         reap_evicted_held();
+        // Another test may have detached our batch and cleared EVICTED_PENDING.
+        // Wait for that reaper to finish dropping the snapshot before inspecting it.
+        let _serial = REAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let all = textures();
         for (&p, slot) in identities.iter().zip(memory.iter()) {
             // Another test can already have reused a freed object pointer.

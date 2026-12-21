@@ -25,6 +25,7 @@ use crate::heapfeed::heap_scatter_enabled as heap_scatter_on;
 use crate::hostmem::Pool;
 
 mod cardwait;
+mod hitch_detail;
 mod sweepfree;
 pub(crate) mod sendprep;
 
@@ -3664,7 +3665,8 @@ fn report_failure(host: Option<&Host>, mut text: String, removed: bool) -> ! {
             None if host.messages.is_none() => text.push_str(
                 "; no debug layer messages (LARP_D3D12_DEBUG=1, where the D3D12 has the layer; \
                  vkd3d-proton has none, and reports a fault in its own log with VKD3D_CONFIG=fault and \
-                 VKD3D_DEBUG=err)",
+                 VKD3D_DEBUG=err; for one capture run only, since with fault it gives up on a wait \
+                 for the card after 5 s)",
             ),
             None => {}
         }
@@ -3694,7 +3696,12 @@ fn report_failure(host: Option<&Host>, mut text: String, removed: bool) -> ! {
 /// breadcrumbs (`fault`, `breadcrumbs`, `breadcrumbs_sync`,
 /// `breadcrumbs_trace`: whole names between commas or semicolons, as it
 /// reads them).
-fn vkd3d_reports_faults() -> Option<String> {
+///
+/// Either also shortens vkd3d-proton's wait for the card from no limit to
+/// 5 s, after which it reports the device lost (its `command.c`,
+/// `vkd3d_wait_for_gpu_timeline_semaphore`): a stall the card would have
+/// recovered from ends the run.
+pub(crate) fn vkd3d_reports_faults() -> Option<String> {
     let config = std::env::var("VKD3D_CONFIG").ok()?;
     config
         .split([',', ';'])
@@ -12131,6 +12138,9 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
     note_hitch_us(HITCH_GPU_WAIT, us);
+    if let Some(t) = hitch_detail::enabled() {
+        t.relay(why, us);
+    }
 }
 
 /// The single copy slot of [`Host::read_now`]. If signalling or waiting fails,
@@ -16728,8 +16738,13 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
+        let detail = hitch_detail::enabled();
+        let waiting = (detail.is_some() && submitted.is_none()).then(std::time::Instant::now);
         let mut submitted = submitted.unwrap_or_else(|| SubmissionGuard::lock(&self.submitted));
         let locked = std::time::Instant::now();
+        if let (Some(t), Some(begin)) = (detail, waiting) {
+            t.locked(locked - begin);
+        }
         crate::cardmem::placeline::mover();
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
@@ -16972,6 +16987,7 @@ impl Host {
             }
             SUBMIT_RANGES.set(ranges);
         }
+        let setup_done = detail.map(|_| (std::time::Instant::now(), settled));
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]).
@@ -17123,6 +17139,7 @@ impl Host {
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
         }
+        let refreshed = detail.map(|_| (std::time::Instant::now(), settled));
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         // Flush alias-pool tile mappings first in case any texture target is
@@ -17242,6 +17259,9 @@ impl Host {
             list.finish_pending_close();
         }
         let prepared = std::time::Instant::now();
+        if let (Some(t), Some(initial), Some(refreshed)) = (detail, setup_done, refreshed) {
+            t.preparation(started, initial, refreshed, prepared, late);
+        }
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
@@ -17323,6 +17343,9 @@ impl Host {
                 debug_assert!(runs.iter().all(|l| !matches!(*l.close_state(), closing::State::Closing(_))));
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
+            if let Some(t) = detail {
+                t.sent(prepared.elapsed());
+            }
             cut_executed.fire();
             lists.clear();
             SUBMIT_LISTS.set(lists);
@@ -17518,6 +17541,9 @@ impl Host {
         SUBMISSION_US[1].fetch_add(gpu_us, Ordering::Relaxed);
         note_hitch_us(HITCH_PREP, prep_us);
         note_hitch_us(HITCH_GPU_WAIT, gpu_us);
+        if let Some(t) = detail {
+            t.synchronous(gpu_us);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
@@ -21497,6 +21523,7 @@ impl Meter {
         let paced_us = crate::frame::take_paced_us(h_us[HITCH_FRAME_WAIT]);
         #[cfg(feature = "diagnostics")]
         let fence_waits = crate::fence::waits::drain();
+        let detail = hitch_detail::enabled().map(|t| t.take());
         let drawn_now = crate::draw::drawn();
         let frame_draws = drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed));
         let thresh = hitch_threshold_us();
@@ -21542,6 +21569,22 @@ impl Meter {
                     making = crate::pipeline::making(),
                     "hitch: frame interval exceeded threshold"
                 );
+                if let Some(sample) = detail {
+                    let [lock, setup, refresh, send, queue] = sample.phases;
+                    tracing::warn!(
+                        dt_ms = format_args!("{:.1}", f64::from(dt_us) / 1e3),
+                        submit_lock_ms = format_args!("{lock:.2}"),
+                        prep_setup_ms = format_args!("{setup:.2}"),
+                        prep_refresh_ms = format_args!("{refresh:.2}"),
+                        prep_send_ms = format_args!("{send:.2}"),
+                        async_submit_ms = format_args!("{queue:.2}"),
+                        sync_submit_ms = format_args!("{:.2}", sample.synchronous_ms),
+                        relay_wait_ms = format_args!("{:.2}", sample.relay_ms),
+                        top_relay_reason = sample.largest_reason,
+                        top_relay_ms = format_args!("{:.2}", sample.largest_ms),
+                        "submission detail for long frame"
+                    );
+                }
                 #[cfg(feature = "diagnostics")]
                 if let Some([(title_count, title_us), (null_count, null_us)]) = fence_waits {
                     tracing::warn!(
@@ -22731,8 +22774,14 @@ fn leave_dxgi_fullscreen(swap_chain: &IDXGISwapChain3) {
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.
 pub(crate) fn presented(result: windows::core::HRESULT) {
-    crate::overlay::perf::presented();
+    record_present(result, crate::overlay::perf::presented);
+}
+
+fn record_present(result: windows::core::HRESULT, count: impl FnOnce()) {
+    // Match the frame-generation meter: positive DXGI statuses also pass
+    // HRESULT::is_ok(), but only S_OK counts as an accepted picture for F9.
     if result.0 == 0 {
+        count();
         return;
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
@@ -22745,6 +22794,24 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
             "swap chain: Present did not plainly succeed (said once per result)"
         );
     }
+}
+
+#[test]
+fn f9_counts_only_accepted_swap_chain_presents() {
+    use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, S_OK};
+
+    let mut pictures = 0;
+    let results = [
+        S_OK,
+        DXGI_STATUS_OCCLUDED,
+        DXGI_ERROR_DEVICE_RESET,
+        DXGI_ERROR_DEVICE_REMOVED,
+        S_OK,
+    ];
+    for result in results {
+        record_present(result, || pictures += 1);
+    }
+    assert_eq!(pictures, 2);
 }
 
 /// What a list notes as its last use of a texture for every use that
