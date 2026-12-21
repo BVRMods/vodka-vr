@@ -8,7 +8,8 @@
 //! The hair resolve's descriptor table identifies the two textures ([`note`]).
 //! Subsequent uploads to either texture are read at recording in `crate::list`.
 
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 use crate::descriptor::View;
 
@@ -27,34 +28,65 @@ const RESOLVE: [&str; 8] = [
 pub(crate) const VIEWS_AT: [u64; 2] = [31 * 32, 32 * 32];
 
 /// The two textures, as the last resolve named them (0: none yet).
-struct Tables([AtomicUsize; 2]);
+///
+/// `holds()` stays lock-free on the recording hot path, while `note_with()`
+/// and `forget()` synchronize through `lock` + `forgets` so a translator that
+/// resolved a view right before `Resource::drop` revoked it can never publish
+/// a stale address after `forget()` ran.
+struct Tables {
+    slots: [AtomicUsize; 2],
+    forgets: AtomicU64,
+    lock: Mutex<()>,
+}
 
 static TABLES: Tables = Tables::new();
 
 impl Tables {
     const fn new() -> Tables {
-        Tables([const { AtomicUsize::new(0) }; 2])
+        Tables {
+            slots: [const { AtomicUsize::new(0) }; 2],
+            forgets: AtomicU64::new(0),
+            lock: Mutex::new(()),
+        }
     }
 
+    #[cfg(test)]
     fn note(&self, views: [Option<View>; 2]) {
-        for (table, view) in self.0.iter().zip(views) {
-            if let Some(View::Shader(resource, _)) = view {
-                table.store(resource, Relaxed);
+        self.note_with(|| views.clone());
+    }
+
+    /// Resolve views outside our lock (avoiding lock ordering with the
+    /// descriptor registry) and publish them only if no resource release
+    /// interleaved between lookup and publication.
+    fn note_with(&self, mut read_views: impl FnMut() -> [Option<View>; 2]) {
+        for _ in 0..2 {
+            let before = self.forgets.load(Acquire);
+            let views = read_views();
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            if self.forgets.load(Acquire) != before {
+                continue;
             }
+            for (table, view) in self.slots.iter().zip(views) {
+                if let Some(View::Shader(resource, _)) = view {
+                    table.store(resource, Release);
+                }
+            }
+            return;
         }
     }
 
     fn holds(&self, resource: usize) -> bool {
-        resource != 0 && self.0.iter().any(|t| t.load(Relaxed) == resource)
+        resource != 0 && self.slots.iter().any(|t| t.load(Relaxed) == resource)
     }
 
     /// The title released `resource`: a new object at its address is not a
     /// table until a resolve names it.
     fn forget(&self, resource: usize) {
-        for table in &self.0 {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.forgets.fetch_add(1, Release);
+        for table in &self.slots {
             if table.load(Relaxed) == resource {
-                // A concurrent resolve may already have named a replacement.
-                let _ = table.compare_exchange(resource, 0, Relaxed, Relaxed);
+                table.store(0, Release);
             }
         }
     }
@@ -65,9 +97,9 @@ pub(crate) fn resolves(hash: &str) -> bool {
     RESOLVE.contains(&hash)
 }
 
-/// The hair resolve runs with these views at [`VIEWS_AT`].
-pub(crate) fn note(views: [Option<View>; 2]) {
-    TABLES.note(views);
+/// The hair resolve runs with views read by `read_views` at [`VIEWS_AT`].
+pub(crate) fn note_with(read_views: impl FnMut() -> [Option<View>; 2]) {
+    TABLES.note_with(read_views);
 }
 
 /// The title released the object `resource` (`crate::resource`).
@@ -162,5 +194,36 @@ mod tests {
     fn the_resolve_is_told_by_its_whole_hash() {
         assert!(resolves("1c8165626a581de4") && resolves("54bcc8478432ba15"));
         assert!(!resolves("1c81") && !resolves(""));
+    }
+
+    #[test]
+    fn forget_between_lookup_and_publish_does_not_store_released_resource() {
+        let tables = Tables::new();
+        let mut live = true;
+        let mut calls = 0;
+        tables.note_with(|| {
+            calls += 1;
+            if live {
+                // Simulate a translator reading a live View right before
+                // Resource::drop revokes the descriptor and calls forget().
+                live = false;
+                tables.forget(0x90);
+                [Some(View::Shader(0x90, None)), Some(View::Shader(0xa0, None))]
+            } else {
+                // After descriptor revocation, the released view reads as None
+                // while the still-live sibling resolves normally.
+                [None, Some(View::Shader(0xa0, None))]
+            }
+        });
+        assert_eq!(calls, 2);
+        assert!(!tables.holds(0x90), "released resource must not be re-published");
+        assert!(tables.holds(0xa0), "surviving sibling should still be published");
+
+        // If releases keep interleaving on both attempts, skip publishing stale views.
+        tables.note_with(|| {
+            tables.forget(0xb0);
+            [Some(View::Shader(0xb0, None)), None]
+        });
+        assert!(!tables.holds(0xb0));
     }
 }

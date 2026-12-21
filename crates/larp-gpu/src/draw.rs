@@ -8357,11 +8357,13 @@ impl State {
     /// Remember the two colour textures bound by the hair resolve.
     fn note_hair_tables(&self) {
         if let Some(&Root::Table(first)) = self.compute.first() {
-            crate::hairtables::note(crate::hairtables::VIEWS_AT.map(|at| {
-                let handle = first.checked_add(at)?;
-                self.heap_of(handle)?;
-                crate::descriptor::view(handle)
-            }));
+            crate::hairtables::note_with(|| {
+                crate::hairtables::VIEWS_AT.map(|at| {
+                    let handle = first.checked_add(at)?;
+                    self.heap_of(handle)?;
+                    crate::descriptor::view(handle)
+                })
+            });
         }
     }
 
@@ -11838,7 +11840,9 @@ impl State {
             return Some(gpu);
         }
         let gpu = if copy == FedCbvCopy::FrameSnapshot {
-            card().or_else(transient)?
+            // Never fall back to a submission-time deferred title read: frame
+            // heaps may already have been reused before execution.
+            card()?
         } else {
             transient()?
         };
@@ -11956,6 +11960,9 @@ impl State {
                 },
             ) {
                 return Ok(gpu);
+            }
+            if copy == FedCbvCopy::FrameSnapshot {
+                once!(address, size, "fed frame-heap CBV snapshot unavailable; binding zeros instead of deferred read");
             }
             // A full-length promoted SRV also reaches this CBV path.
             PromotedNull::Missed.mark(steady_out);
@@ -18810,6 +18817,29 @@ mod tests {
         }
         assert_eq!(state.fed_cbv_snapshot(range, TransientFill, &mut steady, || panic!(), || Some(1280)), Some(1280));
         state.clear();
+        assert!(state.cbv_gpu_cache.is_empty());
+    }
+
+    #[test]
+    fn fed_frame_snapshot_never_falls_back_to_deferred_transient_read() {
+        let mut state = State::default();
+        state.flags.cbv_scratch_reuse = true;
+        state.prepare_cbv_cache((12, 4), 8, 2);
+        let range = (0x2010, 64);
+        let mut steady = true;
+        let mut transient_called = false;
+        let got = state.fed_cbv_snapshot(
+            range,
+            FedCbvCopy::FrameSnapshot,
+            &mut steady,
+            || None,
+            || {
+                transient_called = true;
+                Some(256)
+            },
+        );
+        assert_eq!(got, None);
+        assert!(!transient_called, "FrameSnapshot must never schedule a deferred title read");
         assert!(state.cbv_gpu_cache.is_empty());
     }
 

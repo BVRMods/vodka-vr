@@ -545,6 +545,9 @@ impl Front {
             if op == UPLOAD {
                 // SAFETY: allocate_upload records each owned box exactly once.
                 unsafe { drop(Box::from_raw(args[0] as *mut Upload)) };
+            } else if op == COPY_TEXTURE_SNAPSHOT {
+                // SAFETY: copy_texture_region records each owned snapshot once.
+                unsafe { drop(Box::from_raw(args[0] as *mut HairCopySnapshot)) };
             }
         }
         self.words.clear();
@@ -3020,6 +3023,9 @@ impl Drop for Recording {
                     if op == UPLOAD {
                         // SAFETY: allocate_upload records each owned box exactly once.
                         unsafe { drop(Box::from_raw(args[0] as *mut Upload)) };
+                    } else if op == COPY_TEXTURE_SNAPSHOT {
+                        // SAFETY: copy_texture_region records each owned snapshot once.
+                        unsafe { drop(Box::from_raw(args[0] as *mut HairCopySnapshot)) };
                     }
                 }
             }
@@ -4532,6 +4538,10 @@ const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
+/// Hair colour-table copy with source bytes snapshotted on the recording thread (#4932).
+const COPY_TEXTURE_SNAPSHOT: u64 = after(22);
+
+struct HairCopySnapshot(Box<[u8]>);
 
 /// Only translation that can be discarded with a fresh, unshared back.
 /// RESET's initial pipeline is just stored. SET_PIPELINE logs first use,
@@ -4897,16 +4907,26 @@ extern "system" fn copy_texture_region(
     }
     let f = front(this);
     // SAFETY: checked non-null; the title passes copy locations.
-    unsafe {
+    let snapshot = unsafe {
         f.retain((*dst).resource);
         f.retain((*src).resource);
-    }
+        super::snapshot_hair_footprint(&*dst, &*src)
+    };
     let boxed = !source_box.is_null();
-    f.put_with(
-        COPY_TEXTURE,
-        &[u64::from(x) | u64::from(y) << 32, u64::from(z) | u64::from(boxed) << 32],
-        &[bytes_of(dst, 1), bytes_of(src, 1), bytes_of(source_box, usize::from(boxed))],
-    );
+    if let Some(bytes) = snapshot {
+        let ptr = Box::into_raw(Box::new(HairCopySnapshot(bytes))) as u64;
+        f.put_with(
+            COPY_TEXTURE_SNAPSHOT,
+            &[ptr, u64::from(x) | u64::from(y) << 32, u64::from(z) | u64::from(boxed) << 32],
+            &[bytes_of(dst, 1), bytes_of(src, 1), bytes_of(source_box, usize::from(boxed))],
+        );
+    } else {
+        f.put_with(
+            COPY_TEXTURE,
+            &[u64::from(x) | u64::from(y) << 32, u64::from(z) | u64::from(boxed) << 32],
+            &[bytes_of(dst, 1), bytes_of(src, 1), bytes_of(source_box, usize::from(boxed))],
+        );
+    }
 }
 #[allow(clippy::too_many_arguments)] // the method's own arguments
 extern "system" fn copy_texture_region_x(
@@ -5008,6 +5028,10 @@ fn translate_run<'a>(
             continue;
         }
         if *skip && op != CLOSE && op != RESET {
+            if op == COPY_TEXTURE_SNAPSHOT {
+                // SAFETY: copy_texture_region records each owned snapshot once.
+                unsafe { drop(Box::from_raw(w[0] as *mut HairCopySnapshot)) };
+            }
             continue;
         }
         let n = w.first().map_or(0, |&n| n as usize);
@@ -5283,6 +5307,22 @@ fn translate_call(list: This, op: u64, w: &[u64], recording: &Recording) -> bool
                 w[1] as u32,
                 at_or(w, 2 + step),
                 at(w, 2 + 2 * step, boxed),
+            );
+        }
+        COPY_TEXTURE_SNAPSHOT => {
+            // SAFETY: copy_texture_region records each owned snapshot once.
+            let snapshot = unsafe { Box::from_raw(w[0] as *mut HairCopySnapshot) };
+            let step = size_of::<CopyLocation>().div_ceil(8);
+            let boxed = (w[2] >> 32) as usize;
+            super::copy_texture_region_snapshot(
+                list,
+                at_or(w, 3),
+                w[1] as u32,
+                (w[1] >> 32) as u32,
+                w[2] as u32,
+                at_or(w, 3 + step),
+                at(w, 3 + 2 * step, boxed),
+                Some(&snapshot.0),
             );
         }
         plain_op::WAIT_VALUE | plain_op::WAIT_VALUE64 => {
@@ -8871,7 +8911,7 @@ mod elision_tests {
             Plain::RESOLVE_QUERIES as u64, Plain::EXECUTE_INDIRECT as u64, Plain::WRITE32 as u64,
             Plain::WRITE64 as u64, Plain::WAIT_VALUE as u64, Plain::WAIT_VALUE64 as u64,
             Plain::SYNC_CACHE as u64, Plain::SYNC_WAIT as u64, UPLOAD, BARRIER, BARRIER_GROUPS,
-            TARGETS, CLEAR_RTV, CLEAR_DSV, COPY_TEXTURE, TABLE, after(19), after(20), after(21), 0xffff,
+            TARGETS, CLEAR_RTV, CLEAR_DSV, COPY_TEXTURE, COPY_TEXTURE_SNAPSHOT, TABLE, after(19), after(20), after(21), 0xffff,
         ];
         if cfg!(feature = "diagnostics") {
             work.extend([
@@ -8890,12 +8930,14 @@ mod elision_tests {
                 f.begin(0, std::ptr::null());
                 let rec = f.recording.clone().unwrap();
                 // Reserve the translator to inspect both writers' handoffs.
-                // Only UPLOAD owns data, so give it a real box and drain it.
+                // UPLOAD and COPY_TEXTURE_SNAPSHOT own data, so give each a real box and drain it.
                 held(&rec.inner).scheduled = true;
                 let arg = if op == UPLOAD {
                     Box::into_raw(Box::new(Upload {
                         block: vec![0; 16], place: 0, size: 16, _lifetime: None,
                     })) as u64
+                } else if op == COPY_TEXTURE_SNAPSHOT {
+                    Box::into_raw(Box::new(HairCopySnapshot(vec![0; 16].into_boxed_slice()))) as u64
                 } else {
                     0
                 };
@@ -8910,11 +8952,55 @@ mod elision_tests {
                 assert!(!rec.done());
                 assert_eq!(rec.handed.load(Acquire), 1);
                 assert_eq!(held(&rec.inner).chunks[0].last(), Some(&CLOSE));
-                if op == UPLOAD {
+                if op == UPLOAD || op == COPY_TEXTURE_SNAPSHOT {
+                    if op == COPY_TEXTURE_SNAPSHOT {
+                        rec.abandoned.store(true, Release);
+                    }
                     assert!(rec.run(true).is_none() && rec.done());
                 }
             }
         }
+    }
+
+    #[test]
+    fn hair_table_copy_snapshots_bytes_at_thin_recording_before_source_overwrite() {
+        use super::{COPY_TEXTURE_SNAPSHOT, HairCopySnapshot};
+
+        let mut source = vec![0x42u8; 256];
+        let mut captured = vec![0u8; source.len()];
+        crate::host::fill_at_recording(captured.as_mut_ptr(), source.as_ptr(), source.len());
+
+        // Record into a thin front list and overwrite the title source BEFORE
+        // any translator runs (matching held small-list deferral).
+        let mut f = Front::default();
+        f.begin(0, std::ptr::null());
+        let rec = f.recording.clone().unwrap();
+        held(&rec.inner).scheduled = true;
+        let ptr = Box::into_raw(Box::new(HairCopySnapshot(captured.into_boxed_slice()))) as u64;
+        f.put_with(COPY_TEXTURE_SNAPSHOT, &[ptr, 0, 0], &[]);
+        source.fill(0x99);
+
+        // Inspect the queued command before translation: its owned snapshot
+        // still carries the pre-overwrite bytes.
+        f.close();
+        let chunk = held(&rec.inner).chunks[0].clone();
+        let snap_ptr = commands(&chunk)
+            .find_map(|(op, args)| (op == COPY_TEXTURE_SNAPSHOT).then_some(args[0]))
+            .expect("queued snapshot op");
+        // SAFETY: owned by the untranslated chunk until abandoned below.
+        let bytes = unsafe { &(*(snap_ptr as *const HairCopySnapshot)).0 };
+        assert!(bytes.iter().all(|&b| b == 0x42), "deferred thin copy must keep pre-overwrite bytes");
+
+        // Abandoning and running the recording drains and frees the snapshot.
+        rec.abandoned.store(true, Release);
+        assert!(rec.run(true).is_none() && rec.done());
+
+        // Leaving an unclosed front list also frees any pending snapshot.
+        let mut abandoned_front = Front::default();
+        abandoned_front.begin(0, std::ptr::null());
+        let ptr2 = Box::into_raw(Box::new(HairCopySnapshot(vec![0x77; 64].into_boxed_slice()))) as u64;
+        abandoned_front.put_with(COPY_TEXTURE_SNAPSHOT, &[ptr2, 0, 0], &[]);
+        abandoned_front.leave();
     }
 
     #[test]

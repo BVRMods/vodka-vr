@@ -98,18 +98,21 @@ impl FreeRuns {
 static BACKING_BYTES: AtomicU64 = AtomicU64::new(0);
 static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
 
-fn may_grow_slab(live: u64, backing: u64, budget: u64, over_budget: bool) -> bool {
+// Bound total direct-slab backing directly instead of refusing on DXGI
+// target pressure: falling back to 64 KiB-aligned owned slabs costs more VRAM
+// once ~65 small buffers miss, which hits 8 GB cards and the 12 GB FG reserve.
+fn may_grow_slab(live: u64, backing: u64, budget: u64) -> bool {
     let cap = (budget / 16).clamp(64 << 20, 256 << 20);
     let next = backing.saturating_add(SLAB_SIZE);
-    !over_budget && next <= cap && next <= live.saturating_mul(2).saturating_add(32 << 20)
+    next <= cap && next <= live.saturating_mul(2).saturating_add(32 << 20)
 }
 
 struct SlabCharge<'a>(&'a AtomicU64);
 
 impl<'a> SlabCharge<'a> {
-    fn reserve(bytes: &'a AtomicU64, live: u64, budget: u64, over_budget: bool) -> Option<Self> {
+    fn reserve(bytes: &'a AtomicU64, live: u64, budget: u64) -> Option<Self> {
         bytes.fetch_update(Relaxed, Relaxed, |current| {
-            may_grow_slab(live, current, budget, over_budget).then(|| current + SLAB_SIZE)
+            may_grow_slab(live, current, budget).then(|| current + SLAB_SIZE)
         }).ok()?;
         Some(Self(bytes))
     }
@@ -377,10 +380,8 @@ fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Opti
     let (slab_id, offset, buffer, slab_data, gpu, needs_zero) = match hit {
         Some(h) => h,
         None => {
-            let figures = crate::cardmem::figures();
-            let budget = figures.map_or(0, |f| f.budget);
-            let over_budget = figures.is_some_and(|f| f.budget != 0 && f.used.saturating_add(SLAB_SIZE) > f.target());
-            let charge = SlabCharge::reserve(&BACKING_BYTES, LIVE_BYTES.load(Relaxed), budget, over_budget)?;
+            let budget = crate::cardmem::figures().map_or(0, |f| f.budget);
+            let charge = SlabCharge::reserve(&BACKING_BYTES, LIVE_BYTES.load(Relaxed), budget)?;
             // Allocate a fresh 4 MiB GPU_UPLOAD buffer outside the pool lock.
             let (buf, data) = host
                 .direct_slab_buffer(SLAB_SIZE)
@@ -613,21 +614,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn may_grow_slab_enforces_budget_pressure_and_live_limits() {
+    fn may_grow_slab_enforces_backing_cap_and_live_limits() {
         let mib = 1 << 20;
         for (budget, cap) in [(512, 64), (2048, 128), (8192, 256)] {
-            assert!(may_grow_slab(cap * mib, cap * mib - SLAB_SIZE, budget * mib, false));
-            assert!(!may_grow_slab(cap * mib, cap * mib, budget * mib, false));
+            assert!(may_grow_slab(cap * mib, cap * mib - SLAB_SIZE, budget * mib));
+            assert!(!may_grow_slab(cap * mib, cap * mib, budget * mib));
         }
-        assert!(!may_grow_slab(0, 0, 8 << 30, true));
-        assert!(may_grow_slab(2 * mib, 32 * mib, 8 << 30, false));
-        assert!(!may_grow_slab(2 * mib - 1, 32 * mib, 8 << 30, false));
+        assert!(may_grow_slab(0, 0, 8 << 30));
+        assert!(may_grow_slab(2 * mib, 32 * mib, 8 << 30));
+        assert!(!may_grow_slab(2 * mib - 1, 32 * mib, 8 << 30));
     }
 
     #[test]
     fn concurrent_growth_reserves_the_last_slot_only_once_and_returns_it_on_drop() {
         let bytes = AtomicU64::new(28 << 20);
-        let reserve = || SlabCharge::reserve(&bytes, 0, 8 << 30, false);
+        let reserve = || SlabCharge::reserve(&bytes, 0, 8 << 30);
         std::thread::scope(|scope| {
             let other = scope.spawn(reserve);
             let ours = reserve();
