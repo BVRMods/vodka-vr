@@ -3742,8 +3742,8 @@ enum HostUse {
 }
 
 impl HostUse {
-    fn needs_streamline(self, xess_fg: bool) -> bool {
-        self == Self::Gameplay && !xess_fg
+    fn needs_streamline(self, xess_fg: bool, dlss_fg_asked: bool) -> bool {
+        self == Self::Gameplay && !xess_fg && dlss_fg_asked
     }
 }
 
@@ -3767,11 +3767,14 @@ fn selected_driver_labels_preserve_raw_umd_and_adapter_identity() {
 }
 
 #[test]
-fn only_gameplay_without_xess_fg_loads_streamline() {
-    assert!(HostUse::Gameplay.needs_streamline(false));
-    assert!(!HostUse::Gameplay.needs_streamline(true));
-    assert!(!HostUse::ShaderPreparation.needs_streamline(false));
-    assert!(!HostUse::ShaderPreparation.needs_streamline(true));
+fn streamline_requires_a_request_and_a_compatible_gameplay_device() {
+    assert!(HostUse::Gameplay.needs_streamline(false, true));
+    assert!(!HostUse::Gameplay.needs_streamline(false, false));
+    for asked in [false, true] {
+        assert!(!HostUse::Gameplay.needs_streamline(true, asked));
+        assert!(!HostUse::ShaderPreparation.needs_streamline(false, asked));
+        assert!(!HostUse::ShaderPreparation.needs_streamline(true, asked));
+    }
 }
 
 /// Offline commands own their process. Select the same device before probing
@@ -4370,8 +4373,12 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             tracing::info!(min = o1.WaveLaneCountMin, max, "host device: wave lanes");
         }
         if policy.vendor == crate::vendor::Vendor::Nvidia {
-            if usage.needs_streamline(crate::xefg::on()) {
+            let xess_fg = crate::xefg::on();
+            let requested = crate::dlssfg::dlss_asked_at_start() || crate::streamline::preload_requested();
+            if usage.needs_streamline(xess_fg, requested) {
                 crate::streamline::init(&device);
+            } else if usage == HostUse::Gameplay && !xess_fg {
+                crate::streamline::skip_for_fg_off();
             }
             #[cfg(feature = "aftermath")]
             crate::aftermath::initialize(&device);
