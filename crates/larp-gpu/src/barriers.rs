@@ -2906,7 +2906,7 @@ mod tests {
 
     #[test]
     fn title_dispatches_are_counted_right_before_they_are_recorded() {
-        let draw = include_str!("draw.rs");
+        let draw = include_str!("draw.rs").replace("\r\n", "\n");
         for (name, call, command) in [
             ("dispatch", "\n        crate::barriers::before_dispatch(list);\n", "list.list.Dispatch("),
             (
