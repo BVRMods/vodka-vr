@@ -394,6 +394,7 @@ pub(crate) fn is_perf_key(vk: u8) -> bool {
 }
 
 pub(crate) fn set_perf_key(vk: u8) {
+    larp_gpu::overlay::advisor::set_dismiss_overridden(vk == ALERT_KEY);
     if PERF_KEY.swap(vk, Ordering::Relaxed) != vk {
         mnk::refresh_flight_keys();
     }
@@ -401,6 +402,7 @@ pub(crate) fn set_perf_key(vk: u8) {
 
 /// Track physical edges on the poll thread, even while disabled or capturing.
 /// A key held across a live change must be released before it can toggle.
+/// While F10 is open, keep Page Up / Page Down working as its tab keys.
 fn perf_key(mut keys: Vec<KeyState>, toggle: impl FnOnce()) -> Vec<KeyState> {
     thread_local! {
         static HELD: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -412,7 +414,8 @@ fn perf_key(mut keys: Vec<KeyState>, toggle: impl FnOnce()) -> Vec<KeyState> {
         held.extend(keys.iter().map(|k| k.virtual_key));
         previous
     });
-    if key != 0 && !mnk::capturing_rebind() {
+    let menu_tab_key = mnk::menu_open() && matches!(key, 0x21 | 0x22);
+    if key != 0 && !mnk::capturing_rebind() && !menu_tab_key {
         let before = keys.len();
         keys.retain(|k| k.virtual_key != key);
         if keys.len() != before && !was_held {
@@ -568,11 +571,16 @@ fn alert_key_waits_for_the_settings_menu() {
     for vk in [0x09; 3].into_iter().chain(downs).chain([0x0d]) {
         assert!(press(&[vk]).is_empty());
     }
-    // Capture gets even the currently configured overlay key.
+    // Capture refuses the active overlay key so players cannot create a dead
+    // M&K binding, leaving the existing key intact.
+    let before_binding = mnk::format_binding(mnk::CONTROLS[0].key);
     assert!(mnk::capturing_rebind());
     assert!(press(&[0x78]).is_empty());
-    assert_eq!(mnk::format_binding(mnk::CONTROLS[0].key), "F9");
+    assert!(!mnk::capturing_rebind());
+    assert_eq!(mnk::format_binding(mnk::CONTROLS[0].key), before_binding);
+    // Start capture again, then verify Alt+Enter fullscreen leaves capture listening for F11.
     assert!(press(&[0x0d]).is_empty());
+    assert!(mnk::capturing_rebind());
     // Fullscreen must leave the rebind listening for F11 even if Alt lifts first.
     assert!(poll(&[0xA4]).is_empty());
     assert!(poll(&[0xA4, 0x0D]).is_empty());
@@ -580,6 +588,11 @@ fn alert_key_waits_for_the_settings_menu() {
     assert_eq!(press(&[ALERT_KEY]), Vec::<u8>::new());
     assert_eq!(mnk::format_binding(mnk::CONTROLS[0].key), advisor::DISMISS_KEY);
     assert_eq!(advisor::status(), "");
+    // While F10 is open, Page Up / Page Down stay available to F10 even if set as overlay key.
+    set_perf_key(0x22);
+    let mut toggled = false;
+    let kept = perf_key(vec![key(0x22)], || toggled = true);
+    assert!(!toggled && kept.len() == 1 && kept[0].virtual_key == 0x22);
     assert_eq!(press(&[0x79]), Vec::<u8>::new());
     // The overlay takes F11 before the advisor, and gives F9 back immediately.
     set_perf_key(ALERT_KEY);

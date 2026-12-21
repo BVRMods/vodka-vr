@@ -356,6 +356,110 @@ impl Config {
         }
     }
 
+    // Older configs, hand-edited files, and inactive profiles can hold values
+    // this build rejects. Repair them before profile migration so one unknown
+    // value cannot turn a default config into "Profile 1", break profile
+    // switching, or block every save and the Play button.
+    fn repair_launch_options(launch: &mut LaunchOptions, scope: &str) -> bool {
+        let mut dirty = false;
+        let defaults = LaunchOptions::default();
+        let workers = launch.subrender_workers;
+        if workers != 0 && !(5..=8).contains(&workers) {
+            launch.subrender_workers = workers.clamp(5, 8);
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): subrender_workers {workers} -> {}",
+                launch.subrender_workers
+            );
+            dirty = true;
+        }
+        if launch.rt != "hardware" {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): rt {:?} -> \"hardware\"",
+                launch.rt
+            );
+            launch.rt = "hardware".into();
+            dirty = true;
+        }
+        if !SUPPORTED_GAME_LANGUAGES.contains(&launch.game_language.as_str()) {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): game_language {:?} -> \"auto\"",
+                launch.game_language
+            );
+            launch.game_language = "auto".into();
+            dirty = true;
+        }
+        if !CONSOLES.contains(&launch.console.as_str()) {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): console {:?} -> {:?}",
+                launch.console, defaults.console
+            );
+            launch.console = defaults.console;
+            dirty = true;
+        }
+        if !resolution_supported(&launch.resolution) {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): resolution {:?} -> {:?}",
+                launch.resolution, DEFAULT
+            );
+            launch.resolution = DEFAULT.into();
+            dirty = true;
+        }
+        if !DLSS_PRESETS.contains(&launch.dlss_preset.as_str()) {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): dlss_preset {:?} -> {:?}",
+                launch.dlss_preset, DEFAULT
+            );
+            launch.dlss_preset = DEFAULT.into();
+            dirty = true;
+        }
+        if !DLSS_INT8_MODES.contains(&launch.dlss_int8.as_str()) {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): dlss_int8 {:?} -> {:?}",
+                launch.dlss_int8, defaults.dlss_int8
+            );
+            launch.dlss_int8 = defaults.dlss_int8;
+            dirty = true;
+        }
+        if !PREPARE_MODES.contains(&launch.prepare_mode.as_str()) {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): prepare_mode {:?} -> {:?}",
+                launch.prepare_mode, defaults.prepare_mode
+            );
+            launch.prepare_mode = defaults.prepare_mode;
+            dirty = true;
+        }
+        if launch.mip_bias.is_some_and(|value| !value.is_finite()) {
+            eprintln!("Repaired invalid launcher config ({scope}): non-finite mip_bias -> None");
+            launch.mip_bias = None;
+            dirty = true;
+        }
+        if !budget_mb_supported(launch.stream_budget) {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): stream_budget {:?} -> None",
+                launch.stream_budget
+            );
+            launch.stream_budget = None;
+            dirty = true;
+        }
+        if !budget_mb_supported(launch.card_budget) {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): card_budget {:?} -> None",
+                launch.card_budget
+            );
+            launch.card_budget = None;
+            dirty = true;
+        }
+        if !dstorage_supported(launch.dstorage_cache_gb) {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): dstorage_cache_gb {:?} -> None",
+                launch.dstorage_cache_gb
+            );
+            launch.dstorage_cache_gb = None;
+            dirty = true;
+        }
+        dirty
+    }
+
     pub fn load(base: &Path) -> Result<Self> {
         match Self::read_saved(base)? {
             Some(mut config) => {
@@ -365,53 +469,29 @@ impl Config {
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
                 let mut dirty = crate::platform::migrate_core(&mut config.paths, beside.as_deref());
-                let workers = config.launch.subrender_workers;
-                if workers != 0 && !(5..=8).contains(&workers) {
-                    config.launch.subrender_workers = workers.clamp(5, 8);
-                    dirty = true;
-                }
-                if config.launch.rt != "hardware" {
-                    config.launch.rt = "hardware".into();
-                    dirty = true;
-                }
                 if !SUPPORTED_LANGUAGES.contains(&config.language.as_str()) {
-                    config.language = default_language();
-                    dirty = true;
-                }
-                if !SUPPORTED_GAME_LANGUAGES.contains(&config.launch.game_language.as_str()) {
-                    config.launch.game_language = "auto".into();
+                    let fallback = default_language();
+                    eprintln!(
+                        "Repaired invalid launcher config: language {:?} -> {:?}",
+                        config.language, fallback
+                    );
+                    config.language = fallback;
                     dirty = true;
                 }
                 dirty |= config.normalize_memory_budgets();
                 dirty |= config.migrate_rain_fix();
+                dirty |= Self::repair_launch_options(&mut config.launch, "active");
+                for (name, profile) in &mut config.profiles {
+                    dirty |= Self::repair_launch_options(&mut profile.launch, name);
+                }
                 let migrated = config.migrate_profiles();
-                // Older configs and hand-edited files can hold values this
-                // build rejects. Repair them here, as the language migrations
-                // above do, so one unknown value cannot block every save and
-                // the Play button.
-                let defaults = LaunchOptions::default();
-                if !CONSOLES.contains(&config.launch.console.as_str()) {
-                    config.launch.console = defaults.console;
-                    dirty = true;
-                }
-                if !resolution_supported(&config.launch.resolution) {
-                    config.launch.resolution = DEFAULT.into();
-                    dirty = true;
-                }
-                if !DLSS_PRESETS.contains(&config.launch.dlss_preset.as_str()) {
-                    config.launch.dlss_preset = DEFAULT.into();
-                    dirty = true;
-                }
-                if !DLSS_INT8_MODES.contains(&config.launch.dlss_int8.as_str()) {
-                    config.launch.dlss_int8 = defaults.dlss_int8;
-                    dirty = true;
-                }
-                if !PREPARE_MODES.contains(&config.launch.prepare_mode.as_str()) {
-                    config.launch.prepare_mode = defaults.prepare_mode;
-                    dirty = true;
-                }
                 if !theme_preset_supported(&config.theme.preset) {
-                    config.theme.preset = Theme::default().preset;
+                    let fallback = Theme::default().preset;
+                    eprintln!(
+                        "Repaired invalid launcher config: theme.preset {:?} -> {:?}",
+                        config.theme.preset, fallback
+                    );
+                    config.theme.preset = fallback;
                     dirty = true;
                 }
                 let colors = config.theme.colors.len();
@@ -419,29 +499,17 @@ impl Config {
                     .theme
                     .colors
                     .retain(|key, value| valid_theme_color(key, value));
-                dirty |= config.theme.colors.len() != colors;
-                if config
-                    .launch
-                    .mip_bias
-                    .is_some_and(|value| !value.is_finite())
-                {
-                    config.launch.mip_bias = None;
-                    dirty = true;
-                }
-                if !budget_mb_supported(config.launch.stream_budget) {
-                    config.launch.stream_budget = None;
-                    dirty = true;
-                }
-                if !budget_mb_supported(config.launch.card_budget) {
-                    config.launch.card_budget = None;
-                    dirty = true;
-                }
-                if !dstorage_supported(config.launch.dstorage_cache_gb) {
-                    config.launch.dstorage_cache_gb = None;
+                if config.theme.colors.len() != colors {
+                    eprintln!(
+                        "Repaired invalid launcher config: dropped {} invalid theme color(s)",
+                        colors - config.theme.colors.len()
+                    );
                     dirty = true;
                 }
                 if migrated || dirty {
-                    let _ = config.save(base);
+                    if let Err(error) = config.save(base) {
+                        eprintln!("Could not save repaired launcher config: {error:#}");
+                    }
                 }
                 Ok(config)
             }
@@ -851,6 +919,29 @@ mod tests {
     }
 
     #[test]
+    fn repairs_legacy_default_before_profile_migration_and_repairs_inactive_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher-config.json");
+        fs::write(
+            &path,
+            r##"{"launch":{"resolution":"9999x9999"},"profiles":{"Old":{"launch":{"resolution":"8888x8888","dlssPreset":"Q","streamBudget":18446744073709551615,"cardBudget":511,"dstorageCacheGb":18446744073709551615},"settings":{}}}}"##,
+        )
+        .unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        loaded.validate().unwrap();
+        // Repairing the invalid resolution before migrate_profiles keeps an
+        // otherwise default legacy config on "Default" instead of "Profile 1".
+        assert_eq!(loaded.active_profile, "Default");
+        assert_eq!(loaded.launch.resolution, DEFAULT);
+        let old = &loaded.profiles["Old"];
+        assert_eq!(old.launch.resolution, DEFAULT);
+        assert_eq!(old.launch.dlss_preset, DEFAULT);
+        assert_eq!(old.launch.stream_budget, None);
+        assert_eq!(old.launch.card_budget, None);
+        assert_eq!(old.launch.dstorage_cache_gb, None);
+    }
+
+    #[test]
     fn migrates_launch_or_ini_customizations_independently_and_skips_local_paths() {
         let root = tempfile::tempdir().unwrap();
         let base = root.path();
@@ -1002,6 +1093,29 @@ mod tests {
             assert!(!text.contains(stale), "{stale} left in {text}");
         }
         assert_eq!(Config::load(dir.path()).unwrap(), loaded);
+    }
+
+    #[test]
+    fn repairs_legacy_default_before_profile_migration_and_repairs_inactive_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher-config.json");
+        fs::write(
+            &path,
+            r##"{"launch":{"resolution":"9999x9999"},"profiles":{"Old":{"launch":{"resolution":"8888x8888","dlssPreset":"Q","streamBudget":18446744073709551615,"cardBudget":511,"dstorageCacheGb":18446744073709551615},"settings":{}}}}"##,
+        )
+        .unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        loaded.validate().unwrap();
+        // Repairing the invalid resolution before migrate_profiles keeps an
+        // otherwise default legacy config on "Default" instead of "Profile 1".
+        assert_eq!(loaded.active_profile, "Default");
+        assert_eq!(loaded.launch.resolution, DEFAULT);
+        let old = &loaded.profiles["Old"];
+        assert_eq!(old.launch.resolution, DEFAULT);
+        assert_eq!(old.launch.dlss_preset, DEFAULT);
+        assert_eq!(old.launch.stream_budget, None);
+        assert_eq!(old.launch.card_budget, None);
+        assert_eq!(old.launch.dstorage_cache_gb, None);
     }
 
     #[test]

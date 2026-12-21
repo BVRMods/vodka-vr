@@ -54,6 +54,17 @@ pub(crate) mod vram;
 /// by the pass recorder; F5, F6, F7, F9 and F10 are VODKA's too.
 pub const DISMISS_KEY: &str = "F11";
 
+/// True while the user remapped the performance overlay key onto [`DISMISS_KEY`].
+static DISMISS_OVERRIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// Updates whether [`DISMISS_KEY`] currently belongs to the performance overlay
+/// so advisor banners and menu status avoid advertising a shadowed shortcut.
+pub fn set_dismiss_overridden(overridden: bool) {
+    if DISMISS_OVERRIDDEN.swap(overridden, Ordering::Relaxed) != overridden {
+        GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// How often the worker samples and decides.
 pub const TICK: Duration = Duration::from_millis(500);
 /// A memory problem lasts this long before its alert shows.
@@ -832,10 +843,10 @@ impl Cause {
                 "The game may stutter or show objects late until the shaders are ready.".into(),
             ),
         };
-        let keys = vec![
-            KeyHint { keys: vec!["F10".into()], action: "Settings".into() },
-            KeyHint { keys: vec![DISMISS_KEY.into()], action: "Dismiss".into() },
-        ];
+        let mut keys = vec![KeyHint { keys: vec!["F10".into()], action: "Settings".into() }];
+        if !DISMISS_OVERRIDDEN.load(Ordering::Relaxed) {
+            keys.push(KeyHint { keys: vec![DISMISS_KEY.into()], action: "Dismiss".into() });
+        }
         Notice::Warning { headline, detail, keys }
     }
 }
@@ -869,7 +880,13 @@ pub fn status() -> String {
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     match mode() {
         Mode::Auto if state.alerts.dismissed => "Performance alerts dismissed until you restart the game.".into(),
-        Mode::Always if state.alerts.bar_hidden => format!("Limiter bar hidden. Press {DISMISS_KEY} to show it again."),
+        Mode::Always if state.alerts.bar_hidden => {
+            if DISMISS_OVERRIDDEN.load(Ordering::Relaxed) {
+                format!("Limiter bar hidden. Change Performance overlay key from {DISMISS_KEY} to show it again.")
+            } else {
+                format!("Limiter bar hidden. Press {DISMISS_KEY} to show it again.")
+            }
+        }
         _ => String::new(),
     }
 }
@@ -1660,6 +1677,12 @@ mod tests {
             KeyHint { keys: vec!["F10".into()], action: "Settings".into() },
             KeyHint { keys: vec![DISMISS_KEY.into()], action: "Dismiss".into() },
         ]);
+        // When the performance overlay claims F11, omit the shadowed Dismiss hint.
+        set_dismiss_overridden(true);
+        let shadowed = alerts.banner(Mode::Always, &diagnose(&full)).unwrap();
+        let Notice::Warning { keys: shadowed_keys, .. } = shadowed else { panic!("expected a warning") };
+        set_dismiss_overridden(false);
+        assert_eq!(shadowed_keys, [KeyHint { keys: vec!["F10".into()], action: "Settings".into() }]);
     }
 
     #[test]
