@@ -27,6 +27,7 @@ use crate::hostmem::Pool;
 mod cardwait;
 mod hitch_detail;
 mod sweepfree;
+mod vblanks;
 pub(crate) mod sendprep;
 
 /// Resource states without the console's own bits (compression hints from
@@ -274,6 +275,8 @@ pub(crate) struct Host {
     /// With `LARP_D3D12_DEBUG` set: the debug layer's messages.
     messages: Option<ID3D12InfoQueue>,
     presenter: Mutex<Option<Presenter>>,
+    /// Shared only by the direct presenter and the FSR pacer, never by submission.
+    pub(crate) present_lock: Mutex<()>,
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
@@ -3772,8 +3775,8 @@ enum HostUse {
 }
 
 impl HostUse {
-    fn needs_streamline(self, xess_fg: bool) -> bool {
-        self == Self::Gameplay && !xess_fg
+    fn needs_streamline(self, xess_fg: bool, dlss_fg_asked: bool) -> bool {
+        self == Self::Gameplay && !xess_fg && dlss_fg_asked
     }
 }
 
@@ -3797,11 +3800,14 @@ fn selected_driver_labels_preserve_raw_umd_and_adapter_identity() {
 }
 
 #[test]
-fn only_gameplay_without_xess_fg_loads_streamline() {
-    assert!(HostUse::Gameplay.needs_streamline(false));
-    assert!(!HostUse::Gameplay.needs_streamline(true));
-    assert!(!HostUse::ShaderPreparation.needs_streamline(false));
-    assert!(!HostUse::ShaderPreparation.needs_streamline(true));
+fn streamline_requires_a_request_and_a_compatible_gameplay_device() {
+    assert!(HostUse::Gameplay.needs_streamline(false, true));
+    assert!(!HostUse::Gameplay.needs_streamline(false, false));
+    for asked in [false, true] {
+        assert!(!HostUse::Gameplay.needs_streamline(true, asked));
+        assert!(!HostUse::ShaderPreparation.needs_streamline(false, asked));
+        assert!(!HostUse::ShaderPreparation.needs_streamline(true, asked));
+    }
 }
 
 /// Offline commands own their process. Select the same device before probing
@@ -4400,8 +4406,12 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             tracing::info!(min = o1.WaveLaneCountMin, max, "host device: wave lanes");
         }
         if policy.vendor == crate::vendor::Vendor::Nvidia {
-            if usage.needs_streamline(crate::xefg::on()) {
+            let xess_fg = crate::xefg::on();
+            let requested = crate::dlssfg::dlss_asked_at_start() || crate::streamline::preload_requested();
+            if usage.needs_streamline(xess_fg, requested) {
                 crate::streamline::init(&device);
+            } else if usage == HostUse::Gameplay && !xess_fg {
+                crate::streamline::skip_for_fg_off();
             }
             #[cfg(feature = "aftermath")]
             crate::aftermath::initialize(&device);
@@ -4470,6 +4480,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             dsv_size,
             messages,
             presenter: Mutex::new(None),
+            present_lock: Mutex::new(()),
             adapter,
             adapter_memory: OnceLock::new(),
             shadow_od: policy.shadow_od,
@@ -21174,14 +21185,24 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+const ASKED_BY_DEFAULT: u32 = 3;
+
+fn parse_swapchain_buffers(raw: Option<&str>) -> u32 {
+    raw.and_then(|v| v.trim().parse::<u32>().ok()).map_or(ASKED_BY_DEFAULT, |n| n.clamp(2, 4))
+}
 
 fn buffers() -> u32 {
+    static NATIVE: OnceLock<u32> = OnceLock::new();
     if !crate::xefg::on() && crate::streamline::active() {
+        // Preserve RTX 50 flip metering and the existing Streamline diagnostic override.
         crate::streamline::buffers()
     } else {
-        BUFFERS
+        *NATIVE.get_or_init(|| parse_swapchain_buffers(std::env::var("LARP_SWAPCHAIN_BUFFERS").ok().as_deref()))
     }
+}
+
+fn frame_generation_off() -> bool {
+    crate::dlssfg::asked() == 0 && !crate::xefg::on()
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -21214,7 +21235,8 @@ pub(crate) fn vsync_requested() -> bool {
 }
 
 /// Resolved `(sync_interval, flags)` for `IDXGISwapChain::Present`.
-/// When `LARP_VSYNC=1`, uses `Present(1, 0)` on plain/FSR/XeSS paths and on
+/// With `LARP_VSYNC=1`, the base interval is one (extended for native
+/// divisor caps by `present_vblanks`) on plain/FSR/XeSS paths and on
 /// Streamline DLSS-G when `is_vsync_support_available` is supported (falling
 /// back to `Present(0, 0)` if Streamline explicitly reports VSync unsupported).
 pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
@@ -21237,6 +21259,49 @@ pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
     (0, present_flags())
 }
 
+fn present_vblanks(hwnd: HWND, sync: u32, flags: DXGI_PRESENT, generating: bool) -> u32 {
+    let presenting = vblanks::Presenting {
+        vsync: sync == 1,
+        // ALLOW_TEARING on the chain is a capability. Only the Present flags enable it.
+        tearing: flags.contains(DXGI_PRESENT_ALLOW_TEARING),
+        generating: generating || !frame_generation_off(),
+        warping: crate::framewarp::active(),
+        cap_pacing: !crate::frame::adaptive_holding(),
+    };
+    let interval = std::time::Duration::from_micros(u64::from(crate::frame::interval_us()));
+    let held = vblanks::held(
+        presenting,
+        || crate::outputrate::exact_refresh(hwnd.0 as usize),
+        || interval,
+    );
+    crate::frame::hold_to_vblanks(held.map(|(k, refresh)| vblanks::hold_period(refresh, k)));
+    let k = held.map_or(1, |(k, _)| k);
+    vblanks::say(k, held.map(|(_, refresh)| refresh), interval);
+    k
+}
+
+fn drain_flips(swap_chain: &IDXGISwapChain3, vblanks: u32) {
+    let mut output = None;
+    // SAFETY: the presenter owns the live swap chain throughout the bounded wait.
+    unsafe {
+        vblanks::drain_flips(
+            vblanks,
+            || {
+                let presents = swap_chain.GetLastPresentCount().ok()?;
+                let mut stats = DXGI_FRAME_STATISTICS::default();
+                swap_chain.GetFrameStatistics(&mut stats).ok()?;
+                Some(presents.wrapping_sub(stats.PresentCount))
+            },
+            || {
+                output
+                    .get_or_insert_with(|| swap_chain.GetContainingOutput().ok())
+                    .as_ref()
+                    .is_some_and(|output: &IDXGIOutput| output.WaitForVBlank().is_ok())
+            },
+        );
+    }
+}
+
 /// Zero leaves the existing present flight queue unbounded.
 fn parse_present_max_inflight(value: &str) -> usize {
     match value.trim().parse::<usize>() {
@@ -21248,11 +21313,41 @@ fn parse_present_max_inflight(value: &str) -> usize {
     }
 }
 
-fn present_max_inflight() -> usize {
-    static LIMIT: OnceLock<usize> = OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        std::env::var_os("LARP_PRESENT_MAX_INFLIGHT").map_or(0, |value| parse_present_max_inflight(&value.to_string_lossy()))
+fn paced_in_flight(explicit: Option<usize>, streamline: bool, fg_off: bool, reflex_frame: u64, asked: u32) -> usize {
+    // One queue and one wait. An explicit zero still disables the limit.
+    explicit.unwrap_or_else(|| {
+        if !streamline && fg_off && reflex_frame == 0 { asked.saturating_sub(2) as usize } else { 0 }
     })
+}
+
+fn present_max_inflight() -> usize {
+    static LIMIT: OnceLock<Option<usize>> = OnceLock::new();
+    let explicit = *LIMIT.get_or_init(|| {
+        std::env::var_os("LARP_PRESENT_MAX_INFLIGHT").map(|value| parse_present_max_inflight(&value.to_string_lossy()))
+    });
+    paced_in_flight(explicit, crate::streamline::active(), frame_generation_off(), crate::reflex::presenting_frame(), buffers())
+}
+
+#[test]
+fn present_native_buffer_count_defaults_to_three_and_clamps() {
+    assert_eq!(parse_swapchain_buffers(None), 3);
+    assert_eq!(parse_swapchain_buffers(Some("invalid")), 3);
+    assert_eq!(parse_swapchain_buffers(Some("1")), 2);
+    assert_eq!(parse_swapchain_buffers(Some(" 3 ")), 3);
+    assert_eq!(parse_swapchain_buffers(Some("8")), 4);
+}
+
+#[test]
+fn present_max_inflight_overrides_the_native_pacing_default() {
+    for asked in 2..=4 {
+        assert_eq!(paced_in_flight(None, false, true, 0, asked), (asked - 2) as usize);
+        for (sl, off, frame) in [(true, true, 0), (false, false, 0), (false, true, 42)] {
+            assert_eq!(paced_in_flight(None, sl, off, frame, asked), 0);
+            assert_eq!(paced_in_flight(Some(3), sl, off, frame, asked), 3);
+        }
+        assert_eq!(paced_in_flight(Some(0), false, true, 0, asked), 0);
+        assert_eq!(paced_in_flight(Some(4), false, true, 0, asked), 4);
+    }
 }
 
 /// Slots are reused out of order. Wait only for the oldest outstanding
@@ -22157,6 +22252,7 @@ impl Host {
         let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
+            crate::frame::hold_to_vblanks(None);
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -22324,14 +22420,22 @@ impl Host {
                 if xefg {
                     crate::xefg::before_present();
                 }
-                let (sync_interval, flags) = present_params();
+                let (base, flags) = present_params();
+                let held = present_vblanks(p.hwnd, base, flags, xefg);
+                let sync_interval = vblanks::effective_sync(base, held);
                 let reflex_frame = crate::reflex::presenting_frame();
                 let present_t0 = std::time::Instant::now();
                 crate::reflex::present_call_begin(reflex_frame);
-                let hr = p.swap_chain.Present(sync_interval, flags);
+                let hr = {
+                    let _guard = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    p.swap_chain.Present(sync_interval, flags)
+                };
                 crate::reflex::present_call_end(reflex_frame);
                 presented(hr);
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
+                if held > 1 && hr.0 == 0 && !crate::frame::adaptive_holding() {
+                    drain_flips(&p.swap_chain, held);
+                }
                 if xefg {
                     crate::xefg::after_present();
                 }
@@ -24101,6 +24205,9 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         message,
         WM_ACTIVATE | WM_SIZE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_WINDOWPOSCHANGED
     );
+    if shown != 0 && hwnd as usize == shown && matches!(message, WM_DISPLAYCHANGE | WM_DPICHANGED | WM_WINDOWPOSCHANGED) {
+        crate::outputrate::display_changed();
+    }
     let borderless = if watched && hwnd as usize == shown {
         WINDOWED
             .lock()

@@ -99,6 +99,7 @@ pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
+mod outputrate;
 pub mod overlay;
 mod perf_flags;
 pub mod pipeline;
