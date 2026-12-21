@@ -11,7 +11,7 @@ const names = [
   'installUpdate', 'runRunnerAction', 'runnerBlocked', 'editRunner', 'commitRunner', 'restoreRunnerField',
   'requiredSetupFailure', 'syncRunnerControls', 'firstRunReady', 'launchProcess', 'changedSettings', 'resetOverrides',
   'resetSetting', 'resetActiveSettingsTab', 'refreshPcChecks', 'saveConfig', 'settingValue', 'reviewLauncherImport',
-  'resolvePendingImport', 'updateActionbar', 'firstRunPlayHint',
+  'resolvePendingImport', 'updateActionbar', 'firstRunPlayHint', 'isFieldModified', 'isTitleModified', 'isLaunchModified',
 ]
 const functions = statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name.text))
 assert.equal(functions.length, names.length)
@@ -365,4 +365,21 @@ test('N14 a delayed background scan cannot reinstate an obsolete setup failure',
   assert.equal(s.firstRunReady(), true)
   assert.deepEqual(Array.from(s.setupChecks, row => row.status), ['ok'])
   assert.equal(s.setupReport.current.error, false)
+})
+
+test('First-person view counts as changed only when enabled', () => {
+  const s = fixture()
+  s.config.launch.console = 'series-s'
+  s.boot.defaultLaunch = {}
+  s.definitions.set('first_person', { key: 'first_person' })
+  const sections = [{ id: 'picture', keys: ['first_person'] }]
+  for (const [value, modified] of [['default', false], ['on', true], ['off', false]]) {
+    s.values.first_person = value
+    assert.equal(s.isTitleModified('first_person'), modified, value)
+    assert.equal(s.changedSettings(sections).has('first_person'), modified, value)
+  }
+  s.pendingSettingWrites.first_person = 'on'
+  assert.equal(s.changedSettings(sections).has('first_person'), true)
+  s.pendingSettingWrites.first_person = 'off'
+  assert.equal(s.changedSettings(sections).has('first_person'), false)
 })

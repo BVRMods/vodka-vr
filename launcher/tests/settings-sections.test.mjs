@@ -11,7 +11,7 @@ import {
 } from '../src/controls.ts'
 import { LAUNCHER_LANGUAGES, setLanguage, t } from '../src/i18n.ts'
 import {
-  actionContexts, bindingChanged, bindingConflicts, bindingDefaults, defaultKeys, resetBinding,
+  actionContexts, bindingChanged, bindingConflicts, bindingDefaults, bindingKeyId, defaultKeys, resetBinding,
 } from '../src/pages/settings/bindings.ts'
 registerHooks({
   resolve(specifier, context, next) {
@@ -328,6 +328,39 @@ test('#278 Horn, driving, aircraft, crouch and dive respect seat-specific overri
   assert.ok(!conflicts.has('Headlights'))
   assert.deepEqual(conflicts.get('AircraftGear'), [{ index: 0, others: ['AircraftPitchBack'] }])
   assert.deepEqual(bindingConflicts({ Horn: ['0x48'], Headlights: ['H'] }, singles).get('Horn'), [{ index: 0, others: ['Headlights'] }])
+})
+
+function captureKey(keys, index, token) {
+  let focused
+  const state = {
+    bindingKeyId, boot: { singleKeyActions: singles }, bindingsState: { keys: { B: keys } },
+    capturingBind: { action: 'B', index },
+    drawSettingsTabContent() {}, el: id => ({ focus() { focused = id } }), t: String, persistBindings() {},
+  }
+  runHandlers(state, 'commitCapturedKey')
+  state.commitCapturedKey(token)
+  return { keys: [...state.bindingsState.keys.B], focused }
+}
+
+test('adding a key already bound by virtual key code focuses the existing slot', () => {
+  for (const [saved, captured] of [['0x70', 'F1'], ['PageUp', '0x21'], ['0x64', 'Num4'], ['0x0E', 'WheelUp'], ['0x10', 'Shift']]) {
+    assert.deepEqual(captureKey(['R', saved], null, captured), { keys: ['R', saved], focused: 'bind-B-1' })
+  }
+})
+
+test('replacing a slot with an alias keeps the other slots and focuses the surviving key', () => {
+  assert.deepEqual(captureKey(['R', '0x05', 'Backspace'], 0, 'Mouse4'), {
+    keys: ['0x05', 'Backspace'], focused: 'bind-B-0',
+  })
+  assert.deepEqual(captureKey(['0x05', 'Backspace', 'R'], 2, 'Mouse4'), {
+    keys: ['0x05', 'Backspace'], focused: 'bind-B-0',
+  })
+})
+
+test('capture keeps distinct keys even when their modifier bindings overlap', () => {
+  for (const [saved, captured] of [['LShift', 'Shift'], ['0xA2', 'Ctrl'], ['Alt', 'RAlt'], ['4', 'Num4'], ['WheelDown', 'WheelUp']]) {
+    assert.deepEqual(captureKey([saved], null, captured), { keys: [saved, captured], focused: 'bind-B-1' })
+  }
 })
 
 test('Clear removes one colliding slot and saves once, preserving unrelated keys and actions', () => {

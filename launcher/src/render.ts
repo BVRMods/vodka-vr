@@ -192,7 +192,9 @@ function settingValue(key: string, source: 'effective' | 'saved' = 'effective'):
 
 function isTitleModified(key: string): boolean {
   if (state.config?.linux?.pins && Object.hasOwn(state.config.linux.pins, key)) return false
-  return settingValue(key, 'saved') !== 'default'
+  const saved = settingValue(key, 'saved')
+  // First-person view defaults to Off and the switch writes an explicit off value.
+  return saved !== 'default' && !(key === 'first_person' && saved === 'off')
 }
 
 function isLaunchModified(key: keyof LaunchOptions): boolean {
