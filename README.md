@@ -1,9 +1,11 @@
 # VODKA
 
-**[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
+**[🌐 vodka.build](https://vodka.build/)** · **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 
 > [!CAUTION]
-> **Official downloads only — VODKA has NO official website.** Fake websites impersonating VODKA have been reported distributing malware alongside the launcher. Only download VODKA from **[GitHub Releases](https://github.com/skuza-oss/vodka/releases)** or the official mirror **[git.gtahub.st/skuza/vodka](https://git.gtahub.st/skuza/vodka)**, and always verify `SHA256SUMS.txt` before running any file.
+> **Official downloads only — the ONLY official VODKA website is [vodka.build](https://vodka.build/).** Any other site claiming to be VODKA is fake. Impersonators have distributed malware alongside the launcher.
+>
+> Download VODKA only from **[vodka.build](https://vodka.build/)**, **[GitHub Releases](https://github.com/skuza-oss/vodka/releases)**, or the official mirror **[git.gtahub.st/skuza/vodka](https://git.gtahub.st/skuza/vodka)**. Always verify your download against `SHA256SUMS.txt` from the same release before running it.
 
 VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`, an Xbox Series compatibility layer. It runs the title from a copy you supply and focuses on pushing rendered frame rates, VRAM stability, and effortless PC setup.
 
@@ -11,6 +13,7 @@ VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`
 
 ## Community & support
 
+- Official website: [vodka.build](https://vodka.build/)
 - Chat, help and news: [VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)
 - Support development: [Ko-fi](https://ko-fi.com/skuza)
 - Mirror (code and releases, used by the launcher when GitHub is down): [git.gtahub.st/skuza/vodka](https://git.gtahub.st/skuza/vodka)

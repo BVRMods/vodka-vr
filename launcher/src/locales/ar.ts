@@ -1073,6 +1073,8 @@ export default {
   "Interact / D-Pad Right": "تفاعل / يمين لوحة الاتجاهات",
   "Interface size": "حجم الواجهة",
   "Invalid path": "مسار غير صالح",
+  "Official website": "الموقع الرسمي",
+  "Open the official VODKA website (vodka.build)": "فتح موقع VODKA الرسمي (vodka.build)",
   "Join Fluxer": "الانضمام إلى Fluxer",
   "Join the VODKA server on Fluxer": "انضم إلى خادم VODKA على Fluxer",
   "Jump / Climb / Boat jump": "قفز / تسلّق / قفز بالقارب",

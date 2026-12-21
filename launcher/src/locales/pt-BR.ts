@@ -1094,6 +1094,8 @@ export default {
   "Interact / D-Pad Right": "Interagir / Direcional para a direita",
   "Interface size": "Tamanho da interface",
   "Invalid path": "Caminho inválido",
+  "Official website": "Site oficial",
+  "Open the official VODKA website (vodka.build)": "Abrir o site oficial do VODKA (vodka.build)",
   "Join Fluxer": "Entrar no Fluxer",
   "Join the VODKA server on Fluxer": "Entrar no servidor do VODKA no Fluxer",
   "Jump / Climb / Boat jump": "Pular / Escalar / Saltar de barco",
