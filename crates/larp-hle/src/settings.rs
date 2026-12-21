@@ -2300,6 +2300,20 @@ mod tests {
     }
 
     #[test]
+    fn menu_replaces_only_the_last_value_and_keeps_inline_comments() {
+        use larp_game::settings::Page;
+        let text = "[picture]\nhdr = on ; earlier\n\thdr\t=  off\t# old = off\nfov=80; note\n";
+        let mut file = file::File::parse(text);
+        file.set("hdr", "default", Page::Picture);
+        file.set("fov", "85", Page::Picture);
+        assert_eq!(
+            file.text(),
+            "[picture]\nhdr = on ; earlier\n\thdr\t=  default\t# old = off\nfov=85; note\n"
+        );
+        assert_eq!(file.entries().last().unwrap().value, "85");
+    }
+
+    #[test]
     fn menu_preserves_unreadable_settings_and_merges_after_recovery() {
         use std::fs;
         let unique = std::time::SystemTime::now()
@@ -2315,7 +2329,7 @@ mod tests {
             assert_eq!(fs::read(&path).unwrap(), bytes);
         }
 
-        let actual = "\u{feff}[picture]\r\n; keep this\r\nhdr = on\r\nfirst_person_fov = 80\r\n";
+        let actual = "\u{feff}[picture]\r\n; keep this\r\nhdr = on\r\nfirst_person_fov = 80  ; keep this too\r\n";
         fs::write(&path, actual).unwrap();
         #[cfg(windows)]
         {

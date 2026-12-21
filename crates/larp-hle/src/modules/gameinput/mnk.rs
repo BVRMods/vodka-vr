@@ -999,11 +999,11 @@ fn key(name: &str) -> Option<u8> {
         "MOUSE1" | "LMB" | "LEFTMOUSE" => 1,
         "MOUSE2" | "RMB" | "RIGHTMOUSE" => 2,
         "MOUSE3" | "MMB" => 4,
-        "MOUSE4" | "XBUTTON1" => 5,
-        "MOUSE5" | "XBUTTON2" => 6,
+        "MOUSE4" | "MB4" | "XBUTTON1" => 5,
+        "MOUSE5" | "MB5" | "XBUTTON2" => 6,
         "WHEELUP" => WHEEL_UP,
         "WHEELDOWN" => WHEEL_DOWN,
-        "BACKSPACE" | "BACK" => 8,
+        "BACKSPACE" | "BKSP" | "BACK" => 8,
         "TAB" => 9,
         "ENTER" | "RETURN" => 13,
         "SHIFT" => 16,
@@ -6367,6 +6367,25 @@ mod tests {
             assert_eq!(controller_prompts(&b), expected);
             assert!(!b.enabled);
         }
+    }
+
+    #[test]
+    fn launcher_key_labels_work_in_bindings_ini() {
+        use larp_core::pad::PadControl;
+
+        for (alias, canonical, vk) in [
+            ("MB4", "Mouse4", 5),
+            ("mb5", "Mouse5", 6),
+            ("Bksp", "Backspace", 8),
+        ] {
+            let text = format!("B = R, {alias}\nHorn = {alias}\n");
+            let b = parse_bindings(&text, true).unwrap();
+            assert!(bound_keys_of(&b).contains(&(PadControl::B, vec![b'R', vk])));
+            assert_eq!(flight_pad(&b, &[vk], Seat::None, UiMode::Menu).buttons, B);
+            assert_eq!(b.horn, vk);
+            assert_eq!(vk_name(vk), canonical);
+        }
+        assert!(parse("B = MB6").is_err());
     }
 
     #[test]
