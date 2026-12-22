@@ -27,11 +27,14 @@ impl Rule {
         wanted > current && self != Self::Off && (self == Self::Force || at_speed())
     }
 
-    fn limit(self, wanted: u8, large: bool, side: bool, pressure: u32, age_us: u64) -> u8 {
+    fn limit(self, wanted: u8, current: u8, large: bool, side: bool, pressure: u32, age_us: u64) -> u8 {
         if self == Self::Soft && pressure == 0 && age_us <= 25_000 {
             return wanted.min(if large { 3 } else { 2 });
         }
-        if !large { 0 } else if side { 1 } else { wanted.min(2) }
+        let title = if !large { 0 } else if side { 1 } else { wanted.min(2) };
+        // A transient backlog can postpone an upgrade, but must not undo
+        // the preceding soft upgrade and force another load on recovery.
+        if self == Self::Soft { title.max(current) } else { title }
     }
 }
 
@@ -73,7 +76,7 @@ extern "system" fn choose(wanted: u8, current: u8, object: usize) -> u32 {
     } else {
         (0, 0)
     };
-    let answer = rule.limit(wanted, large, side, pressure, age);
+    let answer = rule.limit(wanted, current, large, side, pressure, age);
     score::held(wanted - answer);
     u32::from(answer)
 }
@@ -124,13 +127,24 @@ mod tests {
         for (large, side, title, soft) in [
             (false, false, 0, 2), (true, false, 2, 3), (true, true, 1, 3),
         ] {
-            assert_eq!(Rule::Force.limit(3, large, side, 0, 0), title);
-            assert_eq!(Rule::Title.limit(3, large, side, 0, 0), title);
-            assert_eq!(Rule::Soft.limit(3, large, side, 0, 25_000), soft);
-            assert_eq!(Rule::Soft.limit(3, large, side, 0, 25_001), title);
-            assert_eq!(Rule::Soft.limit(3, large, side, 1, 0), title);
-            assert_eq!(Rule::Soft.limit(1, large, side, 0, 0), 1);
+            assert_eq!(Rule::Force.limit(3, 0, large, side, 0, 0), title);
+            assert_eq!(Rule::Title.limit(3, 0, large, side, 0, 0), title);
+            assert_eq!(Rule::Soft.limit(3, 0, large, side, 0, 25_000), soft);
+            assert_eq!(Rule::Soft.limit(3, 0, large, side, 0, 25_001), title);
+            assert_eq!(Rule::Soft.limit(3, 0, large, side, 1, 0), title);
+            assert_eq!(Rule::Soft.limit(1, 0, large, side, 0, 0), 1);
         }
+    }
+
+    #[test]
+    fn soft_keeps_band_two_when_a_three_request_meets_backlog_or_pressure() {
+        for (large, side) in [(false, false), (true, true), (true, false)] {
+            assert_eq!(Rule::Soft.limit(3, 2, large, side, 0, 25_001), 2);
+            assert_eq!(Rule::Soft.limit(3, 2, large, side, 1, 0), 2);
+        }
+        assert_eq!(Rule::Soft.limit(3, 2, true, true, 0, 0), 3);
+        assert_eq!(Rule::Title.limit(3, 2, false, false, 0, 0), 0);
+        assert_eq!(Rule::Force.limit(3, 2, true, true, 0, 0), 1);
     }
 
     #[test]
