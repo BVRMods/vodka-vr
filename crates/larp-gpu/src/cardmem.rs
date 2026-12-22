@@ -445,8 +445,13 @@ impl Pressure {
         level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX, lowered_emergency: false,
     };
 
+    #[cfg(test)]
+    fn step(&mut self, s: Sample) -> Option<u32> {
+        self.step_with_margin(s, false)
+    }
+
     /// Steps by one frame's figures; the new level if it changed.
-    pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
+    fn step_with_margin(&mut self, s: Sample, partial_room: bool) -> Option<u32> {
         self.since_lower = self.since_lower.saturating_add(1);
         // The first raise undoes the last lowering. Use the same window for
         // both decisions so an expired lowering cannot count on a later raise.
@@ -476,7 +481,11 @@ impl Pressure {
         // Neither an unknown budget nor a brief dip out of sustained
         // pressure confirms enough room to restore near mips.
         let needs_room = self.level >= EMERGENCY || s.pool_milli >= 900;
-        let has_room = matches!(s.card, CardPressure::Clear | CardPressure::FgReserve);
+        // After a transient overrun, level 4 otherwise persists indefinitely
+        // even when sustained usage alone would only have raised us to 3.
+        let has_room = matches!(s.card, CardPressure::Clear | CardPressure::FgReserve)
+            || (partial_room && self.level == MOST_PRESSURE
+                && matches!(s.card, CardPressure::Margin | CardPressure::Sustained));
         if self.level == floor || (needs_room && !has_room) {
             self.calm = 0;
             return None;
@@ -555,6 +564,19 @@ fn shortage(refused: u64, space: u64, budget: u64, next_budget: Option<u64>) -> 
     if next_budget.is_some_and(|next| next > budget) { space } else { refused }
 }
 
+// Test restoring one near mip when at least half the ordinary margin is
+// free. Never spend the FG reserve as evidence of this extra headroom.
+// Require a refusal-free interval even if elastic growth covered the load.
+fn partial_room(f: Figures, refused: u64) -> bool {
+    let margin = f.budget - f.base_target();
+    f.budget != 0 && refused == 0 && f.used <= f.budget - margin.div_ceil(2)
+}
+
+fn recover_near_mip() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_RECOVER_NEAR_MIP").is_some_and(|v| v == "1"))
+}
+
 /// Steps the pressure once for the title's frame `frame`; called as the
 /// frame begins (`crate::frame`). A second call for the same frame does
 /// nothing.
@@ -580,7 +602,9 @@ pub(crate) fn pressure_tick(frame: u64) {
     let pressure = sample.pressure();
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     let shortage = shortage(refused, delta.space, budget, next_budget);
-    if let Some(level) = p.step(Sample { refused: shortage, pool_milli, card: pressure }) {
+    let partial = p.level == MOST_PRESSURE && recover_near_mip()
+        && valid_card.is_some_and(|f| partial_room(f, refused));
+    if let Some(level) = p.step_with_margin(Sample { refused: shortage, pool_milli, card: pressure }, partial) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
             level,
@@ -1641,6 +1665,33 @@ mod tests {
         assert_eq!(run(&mut p, OVER_TARGET, RAISE_FRAMES), [2]);
         assert_eq!(p.bounces, 0);
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES), [1]);
+    }
+
+    #[test]
+    fn partial_recovery_restores_only_one_mip_after_a_confirmed_calm() {
+        let budget = 8 * GIB;
+        let f = Figures { budget, system: budget, used: budget - (128 << 20) };
+        assert!(partial_room(f, 0));
+        assert!(!partial_room(Figures { used: f.used + 1, ..f }, 0));
+        assert!(!partial_room(f, 1));
+        assert!(!partial_room(Figures { budget: 0, used: 0, ..f }, 0));
+        let mut p = Pressure { level: 4, ..Pressure::default() };
+        let tight = Sample { card: CardPressure::Sustained, ..FULL };
+        for interrupt in [CardPressure::Unknown, CardPressure::OverBudget, CardPressure::Margin] {
+            for _ in 1..LOWER_FRAMES {
+                assert_eq!(p.step_with_margin(tight, true), None);
+            }
+            assert_eq!(p.step_with_margin(Sample { card: interrupt, ..FULL }, false), None);
+        }
+        for _ in 1..LOWER_FRAMES {
+            assert_eq!(p.step_with_margin(tight, true), None);
+        }
+        assert_eq!(p.step_with_margin(tight, true), Some(3));
+        for _ in 0..LOWER_FRAMES * 2 {
+            assert_eq!(p.step_with_margin(OVER_TARGET, true), None);
+        }
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [4]);
+        assert_eq!(run(&mut p, FULL, LOWER_FRAMES * 8), [3, 2, 1, 0]);
     }
 
     #[test]
