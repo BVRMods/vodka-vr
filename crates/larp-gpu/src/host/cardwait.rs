@@ -1,11 +1,11 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
 
-use super::{FlightReport, Host, HostList};
+use super::{FlightReport, Host, HostList, Names};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -79,7 +79,7 @@ fn report(host: &Host, awaited: Awaited, id: u64, s: u64, own: &[&HostList]) {
     let mut lines = vec![describe(awaited, id, s, reached, sent, waited)];
     if !own.is_empty() {
         for (n, list) in own.iter().take(LISTS).enumerate() {
-            let pipelines = names(list.record.try_pipelines().as_deref());
+            let pipelines = names(list.record.try_pipelines().as_ref());
             lines.push(format!(
                 "card wait: the submission waited for, list {} of {}: pipelines {pipelines}",
                 n + 1,
@@ -100,7 +100,7 @@ fn report(host: &Host, awaited: Awaited, id: u64, s: u64, own: &[&HostList]) {
                     f.fence,
                     list.order + 1,
                     f.total,
-                    names(list.pipelines.as_deref()),
+                    names(list.pipelines.as_ref()),
                 ));
             }
         }
@@ -117,17 +117,16 @@ fn report(host: &Host, awaited: Awaited, id: u64, s: u64, own: &[&HostList]) {
     });
 }
 
-/// Lists of a submission, and pipelines of a list, named at most.
+/// Lists of a submission named at most.
 const LISTS: usize = 16;
-const NAMES: usize = 48;
 
-fn names(pipelines: Option<&[Arc<str>]>) -> String {
-    let Some(all) = pipelines else {
+fn names(pipelines: Option<&Names>) -> String {
+    let Some(Names { first, all }) = pipelines else {
         return "unavailable (locked)".into();
     };
-    let mut text = all[..all.len().min(NAMES)].join(", ");
-    if all.len() > NAMES {
-        text.push_str(&format!(" and {} more", all.len() - NAMES));
+    let mut text = first.join(", ");
+    if *all > first.len() {
+        text.push_str(&format!(" and {} more", all - first.len()));
     }
     if text.is_empty() { "none".into() } else { text }
 }
@@ -479,10 +478,10 @@ mod tests {
 
     #[test]
     fn long_pipeline_lists_are_cut_and_locked_ones_are_said() {
-        let all: Vec<Arc<str>> = (0..NAMES + 3).map(|i| i.to_string().into()).collect();
-        assert!(names(Some(&all)).ends_with(" and 3 more"));
-        assert_eq!(names(Some(&all[..2])), "0, 1");
-        assert_eq!(names(Some(&[])), "none");
+        let some = |n: usize, all| Names { first: (0..n).map(|i| i.to_string().into()).collect(), all };
+        assert_eq!(names(Some(&some(2, 5))), "0, 1 and 3 more");
+        assert_eq!(names(Some(&some(2, 2))), "0, 1");
+        assert_eq!(names(Some(&some(0, 0))), "none");
         assert_eq!(names(None), "unavailable (locked)");
     }
 }

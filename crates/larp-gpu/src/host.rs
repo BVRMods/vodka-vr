@@ -4950,16 +4950,33 @@ struct PipelineIds {
 }
 
 impl PipelineIds {
-    fn resolve(&self, mut lookup: impl FnMut(u64) -> Option<std::sync::Arc<str>>) -> Vec<std::sync::Arc<str>> {
-        let mut names = Vec::with_capacity(self.ids.len() + self.labels.len());
-        for &id in &self.ids {
+    /// The first `most` names.
+    fn resolve(
+        &self, most: usize, mut lookup: impl FnMut(u64) -> Option<std::sync::Arc<str>>,
+    ) -> Vec<std::sync::Arc<str>> {
+        let mut names = Vec::with_capacity((self.ids.len() + self.labels.len()).min(most));
+        for &id in self.ids.iter().take(most) {
             names.push(lookup(id).unwrap_or_else(|| "unavailable".into()));
         }
-        for &(at, label) in &self.labels {
+        // (In the order of their places, each counted with those before it.)
+        for &(at, label) in self.labels.iter().filter(|&&(at, _)| at < most) {
             names.insert(at, label.into());
         }
+        names.truncate(most);
         names
     }
+}
+
+/// Pipelines of a list, and lists of a submission, that a report names.
+const PIPELINES_NAMED: usize = 48;
+const LISTS_NAMED: usize = 64;
+
+/// The first [`PIPELINES_NAMED`] pipelines of a list, and how many it has:
+/// no more is copied while its lock is held.
+#[derive(Debug, PartialEq)]
+struct Names {
+    first: Vec<std::sync::Arc<str>>,
+    all: usize,
 }
 
 impl Recording {
@@ -4983,10 +5000,15 @@ impl Recording {
         }
     }
 
-    fn try_pipelines(&self) -> Option<Vec<std::sync::Arc<str>>> {
+    fn try_pipelines(&self) -> Option<Names> {
         match self {
-            Self::Single(record) => try_snapshot(record, |r| r.pipelines.resolve(crate::pipeline::pipeline_name)),
-            Self::Split(record) => try_snapshot(&record.pipelines, Clone::clone),
+            Self::Single(record) => try_snapshot(record, |r| {
+                let p = &r.pipelines;
+                Names { first: p.resolve(PIPELINES_NAMED, crate::pipeline::pipeline_name), all: p.ids.len() + p.labels.len() }
+            }),
+            Self::Split(record) => try_snapshot(&record.pipelines, |p| {
+                Names { first: p[..p.len().min(PIPELINES_NAMED)].to_vec(), all: p.len() }
+            }),
         }
     }
 }
@@ -5019,7 +5041,7 @@ impl HostListSession<'_> {
 
     fn pipelines(&self) -> Vec<std::sync::Arc<str>> {
         match self {
-            Self::Single(r) => r.pipelines.resolve(crate::pipeline::pipeline_name),
+            Self::Single(r) => r.pipelines.resolve(usize::MAX, crate::pipeline::pipeline_name),
             Self::Split(r) => r.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         }
     }
@@ -5057,18 +5079,23 @@ mod recording_tests {
             let HostListSession::Single(r) = session else { panic!() };
             let ids = [crate::pipeline::pipeline_id(&a), crate::pipeline::pipeline_id(&b)];
             assert_eq!(r.pipelines.ids, ids);
-            let resolved = r.pipelines.resolve(|id| (id == ids[0]).then(|| a.clone()));
+            let lookup = |id: u64| (id == ids[0]).then(|| a.clone());
+            let resolved = r.pipelines.resolve(usize::MAX, lookup);
+            for most in 0..=4 {
+                assert_eq!(r.pipelines.resolve(most, lookup), resolved[..most]);
+            }
             assert!(Arc::ptr_eq(&resolved[0], &a));
             assert_eq!(resolved.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
                 ["[vertex abc]", "[layer: first]", "[layer: second]", "unavailable"]);
         }
         // These synthetic names never entered the retained PSO index.
         let report = record.try_pipelines().unwrap();
-        assert_eq!(&*report[0], "unavailable");
-        assert_eq!(&*report[3], "unavailable");
+        assert_eq!(report.all, 4);
+        assert_eq!(&*report.first[0], "unavailable");
+        assert_eq!(&*report.first[3], "unavailable");
         record.session().clear_pipelines();
-        assert!(record.try_pipelines().unwrap().is_empty());
-        assert_eq!(&*report[1], "[layer: first]");
+        assert_eq!(record.try_pipelines().unwrap().all, 0);
+        assert_eq!(&*report.first[1], "[layer: first]");
         assert_eq!(Arc::strong_count(&a), 1);
     }
 
@@ -5085,13 +5112,20 @@ mod recording_tests {
         {
             let _deferred = record.deferred();
             let report = record.try_pipelines().unwrap();
-            assert_eq!(report.len(), 2);
-            assert!(Arc::ptr_eq(&report[0], &name));
-            assert_eq!(report, record.session().pipelines());
+            assert_eq!(report.all, 2);
+            assert!(Arc::ptr_eq(&report.first[0], &name));
+            assert_eq!(report.first, record.session().pipelines());
         }
         record.session().clear_pipelines();
         assert_eq!(Arc::strong_count(&name), 1);
-        assert!(record.try_pipelines().unwrap().is_empty());
+        for _ in 0..PIPELINES_NAMED + 3 {
+            record.session().used_pipeline(&name);
+        }
+        let report = record.try_pipelines().unwrap();
+        assert_eq!((report.first.len(), report.all), (PIPELINES_NAMED, PIPELINES_NAMED + 3));
+        assert!(describe_pipelines(Some(&report)).ends_with(" and 3 more"));
+        record.session().clear_pipelines();
+        assert_eq!(record.try_pipelines().unwrap().all, 0);
     }
 
     #[test]
@@ -5121,7 +5155,7 @@ mod recording_tests {
             session.clear_pipelines();
             drop(session);
             assert!(!record.deferred().ends_at_write);
-            assert!(record.try_pipelines().unwrap().is_empty());
+            assert_eq!(record.try_pipelines().unwrap().all, 0);
         }
     }
 }
@@ -17741,7 +17775,7 @@ impl Host {
                             {
                                 let mut lines = vec![format!("host submission: {this_submission} not finished after 5 s; its {} lists follow", held.len())];
                                 for (n, run) in held.iter().enumerate() {
-                                    let pipelines = describe_pipelines(run.record.try_pipelines().as_deref());
+                                    let pipelines = describe_pipelines(run.record.try_pipelines().as_ref());
                                     let Some(notes) = try_snapshot(&run.notes, |notes| notes.iter().map(|n| n.0.clone()).collect::<Vec<_>>())
                                     else {
                                         lines.push(format!("  unfinished list {n}: notes unavailable, pipelines {pipelines}"));
@@ -21161,17 +21195,16 @@ struct FlightReport {
 struct ListReport {
     index: usize,
     order: usize,
-    pipelines: Option<Vec<std::sync::Arc<str>>>,
+    pipelines: Option<Names>,
     #[cfg(feature = "diagnostics")]
     notes: Option<(usize, Vec<String>)>,
 }
 
-fn describe_pipelines(pipelines: Option<&[std::sync::Arc<str>]>) -> String {
-    const MOST: usize = 48;
+fn describe_pipelines(pipelines: Option<&Names>) -> String {
     match pipelines {
         None => "unavailable".into(),
-        Some(p) if p.len() > MOST => format!("{:?} and {} more", &p[..MOST], p.len() - MOST),
-        Some(p) => format!("{p:?}"),
+        Some(p) if p.all > p.first.len() => format!("{:?} and {} more", p.first, p.all - p.first.len()),
+        Some(p) => format!("{:?}", p.first),
     }
 }
 
@@ -21186,8 +21219,8 @@ fn flight_snapshot(flights: &[&Flight], noted: usize) -> Vec<FlightReport> {
     for (i, f) in flights.iter().enumerate() {
         #[cfg(not(feature = "diagnostics"))]
         let _ = (i, noted);
-        let mut lists = Vec::with_capacity(f.order.len());
-        for (order, &index) in f.order.iter().enumerate() {
+        let mut lists = Vec::with_capacity(f.order.len().min(LISTS_NAMED));
+        for (order, &index) in f.order.iter().enumerate().take(LISTS_NAMED) {
             let Some(list) = f.lists.get(index).map(crate::list::Detached::host) else { continue };
             lists.push(ListReport {
                 index, order,
@@ -21213,13 +21246,13 @@ fn say_flights(flights: &[FlightReport], what: &str, error: bool) {
     let numbers: Vec<u64> = flights.iter().map(|f| f.number).collect();
     say!("{what}: {} flights, oldest first (the order they land in): submissions {numbers:?}", flights.len());
     // (The ones after these had not begun, or not long before.)
-    let mut left = 64usize;
+    let mut left = LISTS_NAMED;
     for f in flights {
         for list in &f.lists {
             let Some(less) = left.checked_sub(1) else { return };
             left = less;
             let n = list.index;
-            let pipelines = describe_pipelines(list.pipelines.as_deref());
+            let pipelines = describe_pipelines(list.pipelines.as_ref());
             #[cfg(feature = "diagnostics")]
             let count = list.notes.as_ref().map_or_else(|| "notes unavailable, ".into(), |(n, _)| format!("{n} commands noted, "));
             #[cfg(not(feature = "diagnostics"))]
@@ -24120,9 +24153,9 @@ mod removal_tests {
             panic!("poison local notes");
         });
         assert!(tail_notes(&notes).is_none());
-        let pipelines = Mutex::new(Vec::<std::sync::Arc<str>>::new());
-        let _busy = pipelines.lock().unwrap();
-        assert_eq!(describe_pipelines(try_snapshot(&pipelines, Clone::clone).as_deref()), "unavailable");
+        let record = Recording::new(true);
+        let _busy = record.session();
+        assert_eq!(describe_pipelines(record.try_pipelines().as_ref()), "unavailable");
         let busy_line = LINE.lock().unwrap();
         assert!(line_snapshot(3).is_none());
         drop(busy_line);
@@ -24247,7 +24280,7 @@ unsafe fn append_breadcrumbs(
         if (done == 0 || !history.contains(&D3D12_AUTO_BREADCRUMB_OP_SETMARKER))
             && let Some(r) = run
         {
-            let pipelines = describe_pipelines(r.record.try_pipelines().as_deref());
+            let pipelines = describe_pipelines(r.record.try_pipelines().as_ref());
             stopped.push_str(&format!(", its pipelines {pipelines}"));
         }
         if done == 0 {
