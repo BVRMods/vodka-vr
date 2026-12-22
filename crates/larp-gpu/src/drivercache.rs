@@ -350,20 +350,23 @@ fn cache_inventory(dir: &std::path::Path) -> Option<Vec<(String, u64)>> {
     Some(files)
 }
 
-fn cache_bytes(dir: &std::path::Path) -> Option<u64> {
-    cache_inventory(dir)?.into_iter().try_fold(0u64, |sum, (_, size)| sum.checked_add(size))
-}
-
+// The driver keeps files of its own for each program and maps one more for a
+// shader it does not know, not the folder (#4984: two files of 16 GiB and
+// three of 1 GiB, of which one of 16 GiB was mapped). Which one is not
+// documented, so take the largest file that is not mapped yet.
+//
 // A junction changes the NT path prefix (#3816). Match each disk file
 // against the leaf names of all its mappings, including partial views.
-fn unmapped_large_bytes(files: &[(String, u64)], views: &[CacheView]) -> u64 {
+fn largest_unmapped(files: &[(String, u64)], views: &[CacheView]) -> u64 {
     files.iter()
-        .filter(|(name, size)| {
-            *size >= LARGE_VIEW as u64 && !views.iter().any(|view| {
+        .filter(|(name, _)| {
+            !views.iter().any(|view| {
                 view.path.rsplit('\\').next().unwrap_or_default().eq_ignore_ascii_case(name)
             })
         })
-        .fold(0u64, |sum, (_, size)| sum.saturating_add(*size))
+        .map(|&(_, size)| size)
+        .max()
+        .unwrap_or(0)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -383,11 +386,50 @@ impl WarmMode {
     }
 }
 
+// What a view of a cache file costs. The driver reads all of it once, and
+// every page it reads joins our working set. The pages are the file's own:
+// they take no commit and are never written to the page file. Taken out of
+// the working set they are free RAM again at once, still cached. So the walk
+// needs a window of RAM, not the file's size, as long as something takes the
+// pages out behind it ([`ProbeRam`]).
+const PROBE_WINDOW: u64 = 2 << 30;
 const RAM_MARGIN: u64 = 512 << 20;
+/// Free RAM under which the views' pages leave the working set, the same as
+/// where `crate::heaps::low_ram` begins. Windows takes pages from the title
+/// only far below it.
+const PROBE_LOW: u64 = 2 << 30;
+/// How often free RAM is read while the driver walks. Read from the file
+/// cache a walk was measured at 3 GiB/s at most, and #4984's took 0.4 GiB/s.
+const PROBE_TICK: Duration = Duration::from_millis(250);
+/// The least time between the starts of two passes over the views.
+const PROBE_EVERY: Duration = Duration::from_millis(500);
 
-fn fits_in_ram(available: Option<u64>, cache: Option<u64>) -> bool {
-    let required = cache.and_then(|n| n.checked_add(RAM_MARGIN));
-    matches!((available, required), (Some(avail), Some(needed)) if avail >= needed)
+/// The free RAM a probe needs to begin, for the largest file it may map
+/// (`None`: unknown, so a whole window).
+fn probe_ram(file: Option<u64>) -> u64 {
+    file.map_or(PROBE_WINDOW, |n| n.min(PROBE_WINDOW)) + RAM_MARGIN
+}
+
+/// Keeps a walk over a cache file inside its window of RAM.
+#[derive(Default)]
+struct ProbeRam {
+    last: Option<Duration>,
+    passes: u32,
+    lowest: Option<u64>,
+}
+
+impl ProbeRam {
+    /// Whether the views' pages go now, `elapsed` into the walk.
+    fn due(&mut self, elapsed: Duration, free: Option<u64>) -> bool {
+        let Some(free) = free else { return false };
+        self.lowest = Some(self.lowest.map_or(free, |lowest| lowest.min(free)));
+        if free >= PROBE_LOW || self.last.is_some_and(|last| elapsed.saturating_sub(last) < PROBE_EVERY) {
+            return false;
+        }
+        self.last = Some(elapsed);
+        self.passes += 1;
+        true
+    }
 }
 
 /// `\Device\HarddiskVolumeN\...\` (lowercase, trailing backslash) of the
@@ -510,7 +552,7 @@ impl TrimState {
         mode: WarmMode,
         views: &[CacheView],
         unmapped: Option<u64>,
-        has_headroom: impl FnOnce(Option<u64>) -> bool,
+        fits: impl FnOnce() -> bool,
     ) -> WarmAction {
         // Off still permits trimming existing views. Do not enable inline
         // compiles until all requested startup work has succeeded.
@@ -520,15 +562,12 @@ impl TrimState {
             WarmMode::Off if !needs_probe(views) => WarmAction::Trim,
             WarmMode::Off => WarmAction::Skip,
             WarmMode::Auto if needs_probe(views) => {
-                if has_headroom(None) { WarmAction::Probe } else { WarmAction::Skip }
+                if fits() { WarmAction::Probe } else { WarmAction::Skip }
             }
-            WarmMode::Auto => match unmapped {
-                Some(0) => WarmAction::Clamp,
-                None => WarmAction::ProbeMapped,
-                Some(bytes) => {
-                    if has_headroom(Some(bytes)) { WarmAction::ProbeMapped } else { WarmAction::ClampOnWorkers }
-                }
-            },
+            WarmMode::Auto if unmapped.is_some_and(|size| size < LARGE_VIEW as u64) => WarmAction::Clamp,
+            WarmMode::Auto => {
+                if fits() { WarmAction::ProbeMapped } else { WarmAction::ClampOnWorkers }
+            }
         }
     }
 
@@ -541,6 +580,7 @@ impl TrimState {
 
 // The startup thread sets PROBING under STATE before releasing it to
 // compile. Check under the same lock and keep it through every take_out.
+// During the walk only that thread trims, and only below [`PROBE_LOW`].
 fn lock_for_trim() -> Option<std::sync::MutexGuard<'static, TrimState>> {
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     (!is_probing()).then_some(state)
@@ -647,6 +687,7 @@ fn wait_for_probe(
 fn probe(
     guard: ProbeGuard<'static>,
     warm: impl FnOnce() -> bool + Send + 'static,
+    mut tick: impl FnMut(Duration),
 ) -> Result<(), &'static str> {
     use std::sync::mpsc::RecvTimeoutError;
     let (send, recv) = std::sync::mpsc::channel();
@@ -660,8 +701,14 @@ fn probe(
     let worker = worker.map_err(|_| "spawn failed")?;
     // Mapping the file precedes the driver's CRC walk. Keep the render
     // phase held and the watchdog fed until the driver actually returns.
-    let result = wait_for_probe(&recv, Duration::from_secs(15), Duration::from_secs(600), |elapsed| {
-        tracing::info!(elapsed_s = elapsed.as_secs(), "driver shader cache: waiting for startup probe");
+    const TELL: Duration = Duration::from_secs(15);
+    let mut tell = TELL;
+    let result = wait_for_probe(&recv, PROBE_TICK, Duration::from_secs(600), |elapsed| {
+        tick(elapsed);
+        if elapsed >= tell {
+            tell = elapsed + TELL;
+            tracing::info!(elapsed_s = elapsed.as_secs(), "driver shader cache: waiting for startup probe");
+        }
     });
     if result == Err(RecvTimeoutError::Timeout) {
         // Never release the title into the driver's global lock.
@@ -691,7 +738,7 @@ pub(crate) fn warm_at_startup(warm_clamp: impl FnOnce() -> bool + Send + 'static
         mode,
         find,
         || cache_inventory(&cache_dir()?),
-        startup_headroom,
+        crate::host::available_physical_ram,
         || compile_probe().is_ok(),
         warm_clamp,
         |view| take_out(view, || {}),
@@ -700,31 +747,15 @@ pub(crate) fn warm_at_startup(warm_clamp: impl FnOnce() -> bool + Send + 'static
     }
 }
 
-fn startup_headroom(bytes_override: Option<u64>) -> bool {
-    let cache = bytes_override.or_else(|| cache_dir().and_then(|dir| cache_bytes(&dir)));
-    let available = crate::host::available_physical_ram();
-    if fits_in_ram(available, cache) {
-        return true;
-    }
-    let mb = |n: Option<u64>| n.map_or_else(|| "unknown".to_owned(), |n| (n >> 20).to_string());
-    tracing::info!(
-        status = if bytes_override.is_some() { "second_file_low_ram" } else { "skipped_low_ram" },
-        avail_phys_mb = %mb(available), cache_mb = %mb(cache), unmapped_mb = bytes_override.map(|n| n >> 20),
-        margin_mb = RAM_MARGIN >> 20,
-        "driver shader cache: insufficient or unknown RAM headroom, keeping compiles on workers"
-    );
-    false
-}
-
 // Returns whether the caller should wake pipeline workers after releasing STATE.
 fn warm_views(
     mode: WarmMode,
     mut scan: impl FnMut() -> Vec<CacheView>,
     inventory: impl FnOnce() -> Option<Vec<(String, u64)>>,
-    has_headroom: impl FnOnce(Option<u64>) -> bool,
+    free_ram: impl Fn() -> Option<u64>,
     compile: impl FnOnce() -> bool + Send + 'static,
     warm_clamp: impl FnOnce() -> bool + Send + 'static,
-    trim: impl FnMut(&CacheView) -> u64,
+    mut trim: impl FnMut(&CacheView) -> u64,
 ) -> bool {
     let started = Instant::now();
     if mode == WarmMode::Off {
@@ -732,27 +763,42 @@ fn warm_views(
     }
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let mut views = scan();
-    let unmapped = if mode == WarmMode::Auto && !needs_probe(&views) {
-        let files = inventory();
-        if files.is_none() {
-            tracing::info!(inventory = "unknown", "driver shader cache: probing with a view mapped");
-        }
-        files.map(|files| unmapped_large_bytes(&files, &views))
+    let unmapped = if mode == WarmMode::Auto {
+        inventory().map(|files| largest_unmapped(&files, &views))
     } else {
         None
     };
-    let action = state.begin_warm(mode, &views, unmapped, has_headroom);
+    let action = state.begin_warm(mode, &views, unmapped, || {
+        let needed = probe_ram(unmapped);
+        let fits = || free_ram().is_some_and(|free| free >= needed);
+        // Pages of a file mapped earlier can be what is missing.
+        if fits() || !views.is_empty() && { views.iter().for_each(|view| _ = trim(view)); fits() } {
+            return true;
+        }
+        let mb = |n: Option<u64>| n.map_or_else(|| "unknown".to_owned(), |n| (n >> 20).to_string());
+        tracing::info!(
+            status = if needs_probe(&views) { "skipped_low_ram" } else { "second_file_low_ram" },
+            avail_phys_mb = %mb(free_ram()), needed_mb = needed >> 20, file_mb = %mb(unmapped),
+            "driver shader cache: insufficient or unknown RAM headroom, keeping compiles on workers"
+        );
+        false
+    });
     if action == WarmAction::Skip {
         return false;
     }
     let run_probe = matches!(action, WarmAction::Probe | WarmAction::ProbeMapped);
+    let mut ram = ProbeRam::default();
     let status = if action == WarmAction::Trim {
         "already mapped"
     } else {
         let guard = ProbeGuard::begin(&PROBING);
         drop(state);
         let before = Instant::now();
-        let result = probe(guard, move || startup_shaders(|| !run_probe || compile(), warm_clamp));
+        let result = probe(guard, move || startup_shaders(|| !run_probe || compile(), warm_clamp), |elapsed| {
+            if ram.due(elapsed, free_ram()) {
+                scan().iter().for_each(|view| _ = trim(view));
+            }
+        });
         let elapsed = before.elapsed();
         state = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let previous = views;
@@ -760,7 +806,7 @@ fn warm_views(
         if run_probe && elapsed > Duration::from_secs(10) && views.iter().any(|v| !previous.contains(v)) {
             tracing::info!(
                 elapsed_ms = elapsed.as_millis(),
-                "driver shader cache: mapping new views can cost this time on every launch. Clearing NVIDIA's shader cache removes duplicate files."
+                "driver shader cache: mapping new views can cost this time on every launch. The launcher's System page can clear VODKA's part of NVIDIA's shader cache."
             );
         }
         state.allow_inline = result.is_ok() && action != WarmAction::ClampOnWorkers;
@@ -775,6 +821,7 @@ fn warm_views(
         probe = run_probe, unmapped_mb = unmapped.map(|n| n >> 20), status,
         views = views.len(), mapped_mb = last_mapped_mb(), warm_mapped = mapped,
         skipped, elapsed_ms = started.elapsed().as_millis(),
+        lowest_free_mb = ram.lowest.map(|n| n >> 20), ram_passes = ram.passes,
         "driver shader cache: startup warm-map"
     );
     !fresh.is_empty()
@@ -1255,7 +1302,11 @@ fn take_out(view: &CacheView, piece: impl Fn()) -> u64 {
         // taken the pages out of the working set.
         unsafe { VirtualUnlock(at as *const _, n) };
         at += n;
-        std::thread::sleep(Duration::from_millis(2));
+        // Leave the title room between pieces. While the driver walks a file
+        // at startup nothing else runs, and the pass has to keep up with it.
+        if !is_probing() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
     skipped
 }
@@ -1285,7 +1336,7 @@ mod tests {
     }
 
     #[test]
-    fn unmapped_large_files_match_nt_leaf_names_across_junctions() {
+    fn only_the_largest_file_not_mapped_counts_and_names_match_across_junctions() {
         let large = LARGE_VIEW as u64;
         let files = vec![
             ("a.NVPH".to_owned(), large),
@@ -1301,50 +1352,125 @@ mod tests {
             path: r"\Device\HarddiskVolume2\relocated\b.NVPH".into(),
             ..cache_view(LARGE_VIEW)
         };
-        assert_eq!(unmapped_large_bytes(&files, &[]), 3 * large);
-        assert_eq!(unmapped_large_bytes(&files, &[first.clone(), duplicate]), 2 * large);
-        assert_eq!(unmapped_large_bytes(&files, &[first, relocated]), 0);
+        assert_eq!(largest_unmapped(&files, &[]), 2 * large);
+        assert_eq!(largest_unmapped(&files, &[first.clone(), duplicate]), 2 * large);
+        assert_eq!(largest_unmapped(&files, &[first, relocated]), large - 1);
+        assert_eq!(largest_unmapped(&[], &[]), 0);
     }
 
     #[test]
     fn startup_actions_check_only_the_ram_needed_for_the_probe() {
         let mut state = TrimState { done: Vec::new(), allow_inline: true };
         let views = [cache_view(LARGE_VIEW)];
-        let no_check = |_| panic!("unexpected RAM check");
+        let no_check = || panic!("unexpected RAM check");
         let remaining = Some(2u64 << 30);
         assert_eq!(state.begin_warm(WarmMode::Auto, &views, Some(0), no_check), WarmAction::Clamp);
+        let small = Some(LARGE_VIEW as u64 - 1);
+        assert_eq!(state.begin_warm(WarmMode::Auto, &views, small, no_check), WarmAction::Clamp);
         assert!(!state.allow_inline);
         assert_eq!(state.begin_warm(WarmMode::Off, &views, None, no_check), WarmAction::Trim);
         assert_eq!(state.begin_warm(WarmMode::Off, &[], None, no_check), WarmAction::Skip);
         assert_eq!(state.begin_warm(WarmMode::On, &views, remaining, no_check), WarmAction::Probe);
         assert_eq!(state.begin_warm(WarmMode::On, &[], None, no_check), WarmAction::Probe);
-        assert_eq!(state.begin_warm(WarmMode::Auto, &views, None, no_check), WarmAction::ProbeMapped);
-        for fits in [false, true] {
-            let action = state.begin_warm(WarmMode::Auto, &[], remaining, |bytes| {
-                assert_eq!(bytes, None);
-                fits
-            });
+        for (fits, unmapped) in [(false, remaining), (true, remaining), (false, None), (true, None)] {
+            let action = state.begin_warm(WarmMode::Auto, &[], unmapped, || fits);
             assert_eq!(action, if fits { WarmAction::Probe } else { WarmAction::Skip });
-            let action = state.begin_warm(WarmMode::Auto, &views, remaining, |bytes| {
-                assert_eq!(bytes, remaining);
-                fits
-            });
+            let action = state.begin_warm(WarmMode::Auto, &views, unmapped, || fits);
             assert_eq!(action, if fits { WarmAction::ProbeMapped } else { WarmAction::ClampOnWorkers });
             assert!(!state.allow_inline);
         }
     }
 
     #[test]
-    fn auto_requires_known_physical_headroom_including_the_margin() {
-        let cache = 12u64 << 30;
-        let needed = cache + RAM_MARGIN;
-        assert!(!fits_in_ram(Some(4 << 30), Some(cache)));
-        assert!(!fits_in_ram(Some(needed - 1), Some(cache)));
-        assert!(fits_in_ram(Some(needed), Some(cache)));
-        assert!(fits_in_ram(Some(16 << 30), Some(cache)));
-        assert!(!fits_in_ram(None, Some(0)));
-        assert!(!fits_in_ram(Some(u64::MAX), None));
-        assert!(!fits_in_ram(Some(u64::MAX), Some(u64::MAX)));
+    fn a_probe_needs_a_window_of_ram_and_not_the_size_of_the_cache() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(probe_ram(Some(0)), RAM_MARGIN);
+        assert_eq!(probe_ram(Some(GIB)), GIB + RAM_MARGIN);
+        for file in [Some(2 * GIB), Some(16 * GIB), Some(u64::MAX), None] {
+            assert_eq!(probe_ram(file), PROBE_WINDOW + RAM_MARGIN);
+        }
+        // #4984: two files of 16 GiB and three of 1 GiB, one mapped, 16.8 GB
+        // free. The sum of the rest asked for 19.5 GB.
+        let mut files = vec![("a.nvph".to_owned(), 16 * GIB), ("b.nvph".to_owned(), 16 * GIB)];
+        files.extend(["c", "d", "e"].map(|name| (format!("{name}.nvph"), GIB)));
+        let mapped = CacheView { path: r"\Device\HarddiskVolume3\NVIDIA\DXCache\a.nvph".into(), ..cache_view(16 << 30) };
+        let file = largest_unmapped(&files, &[mapped]);
+        assert_eq!(file, 16 * GIB);
+        assert!(probe_ram(Some(file)) <= 16_808 << 20);
+    }
+
+    /// A walk over `file` bytes at `rate` bytes a second on a PC with `free`
+    /// bytes free, ticked as [`wait_for_probe`] does. Returns the least free
+    /// RAM and the time the walk took.
+    fn walk(file: u64, rate: u64, free: u64) -> (u64, Duration) {
+        let (mut ram, mut read, mut held, mut lowest) = (ProbeRam::default(), 0, 0, free);
+        let mut elapsed = Duration::ZERO;
+        while read < file {
+            elapsed += PROBE_TICK;
+            let page_in = (rate / 4).min(file - read);
+            read += page_in;
+            held += page_in;
+            lowest = lowest.min(free.saturating_sub(held));
+            if ram.due(elapsed, Some(free.saturating_sub(held))) {
+                held = 0;
+            }
+        }
+        (lowest, elapsed)
+    }
+
+    #[test]
+    fn a_walk_over_a_huge_file_leaves_the_title_its_ram() {
+        const GIB: u64 = 1 << 30;
+        let start = probe_ram(None);
+        // The disk's pace seen in #4984, and the fastest from the file cache.
+        for (rate, least) in [(2 * GIB / 5, 7 * GIB / 4), (3 * GIB, GIB / 2)] {
+            for file in [2 * GIB, 8 * GIB, 34 * GIB] {
+                let (lowest, _) = walk(file, rate, start);
+                assert!(lowest >= least, "{file} {rate} {lowest}");
+            }
+        }
+        // With RAM to spare nothing is taken from the driver.
+        let mut ram = ProbeRam::default();
+        assert!(!ram.due(PROBE_TICK, Some(PROBE_LOW)));
+        assert!(!ram.due(PROBE_TICK, None));
+        assert_eq!((ram.passes, ram.lowest), (0, Some(PROBE_LOW)));
+        assert!(ram.due(PROBE_TICK, Some(PROBE_LOW - 1)));
+        assert!(!ram.due(2 * PROBE_TICK, Some(0)), "passes do not run back to back");
+        assert!(ram.due(PROBE_TICK + PROBE_EVERY, Some(0)));
+        assert_eq!(ram.passes, 2);
+    }
+
+    #[test]
+    fn a_walk_short_of_ram_trims_its_views_from_the_waiting_thread() {
+        let _serial = STARTUP_TEST.lock().unwrap();
+        let caller = std::thread::current().id();
+        let (asked, trimmed) = std::sync::mpsc::channel();
+        let mut during = 0;
+        // Enough to begin, then low from the first look during the walk.
+        let looks = AtomicU64::new(0);
+        assert!(warm_views(
+            WarmMode::Auto,
+            || vec![cache_view(LARGE_VIEW)],
+            || Some(vec![("other.nvph".into(), 16 << 30)]),
+            || Some(if looks.fetch_add(1, Ordering::Relaxed) == 0 { 8 << 30 } else { PROBE_LOW - 1 }),
+            // The driver returns only once its pages were taken out.
+            move || trimmed.recv_timeout(Duration::from_secs(30)).is_ok(),
+            || true,
+            |_| {
+                assert_eq!(std::thread::current().id(), caller);
+                if is_probing() {
+                    during += 1;
+                }
+                let _ = asked.send(());
+                0
+            },
+        ));
+        assert!(during >= 1);
+        let mut state = lock_for_trim().unwrap();
+        assert!(state.allow_inline);
+        state.done.clear();
+        state.allow_inline = false;
+        assert!(!state.publish_warm());
     }
 
     #[test]
@@ -1395,10 +1521,12 @@ mod tests {
         let unexpected = || CALLED.swap(true, Ordering::Relaxed);
         let no_trim = |_: &CacheView| panic!("unexpected trim");
         let no_files = || panic!("unexpected inventory");
-        assert!(!warm_views(off, Vec::new, no_files, |_| panic!(), unexpected, unexpected, no_trim));
-        assert!(!warm_views(WarmMode::Auto, Vec::new, no_files, |_| false, unexpected, unexpected, no_trim));
+        assert!(!warm_views(off, Vec::new, no_files, || panic!(), unexpected, unexpected, no_trim));
+        for free in [None, Some(0), Some(RAM_MARGIN - 1)] {
+            assert!(!warm_views(WarmMode::Auto, Vec::new, || Some(Vec::new()), || free, unexpected, unexpected, no_trim));
+        }
         // Off still trims existing mappings without opening the inline gate.
-        assert!(warm_views(off, || vec![cache_view(LARGE_VIEW)], no_files, |_| panic!(), unexpected, unexpected, |_| 0));
+        assert!(warm_views(off, || vec![cache_view(LARGE_VIEW)], no_files, || panic!(), unexpected, unexpected, |_| 0));
         assert!(!CALLED.load(Ordering::Relaxed));
         assert!(!warm_mapped());
         lock_for_trim().unwrap().done.clear();
@@ -1440,7 +1568,7 @@ mod tests {
                 }
             },
             || Some(Vec::new()),
-            |_| panic!("already mapped"),
+            || None,
             || panic!("all files mapped"),
             move || {
                 assert_ne!(std::thread::current().id(), caller);
@@ -1485,11 +1613,8 @@ mod tests {
                     }
                     views
                 },
-                || Some(vec![("other.nvph".into(), 2 << 30)]),
-                |bytes| {
-                    assert_eq!(bytes, Some(2 << 30));
-                    fits
-                },
+                || Some(vec![("other.nvph".into(), 16 << 30), ("third.nvph".into(), 12 << 30)]),
+                || Some(PROBE_WINDOW + RAM_MARGIN - u64::from(!fits)),
                 move || {
                     compiled.store(true, Ordering::Release);
                     true
@@ -1511,7 +1636,10 @@ mod tests {
             assert!(clamped.load(Ordering::Acquire));
             assert_eq!(probed.load(Ordering::Acquire), fits);
             assert!(!is_probing());
-            assert_eq!(trimmed, [LARGE_VIEW, 2 * LARGE_VIEW]);
+            // Short of the window, the view mapped before is trimmed first
+            // and the free RAM read again.
+            let before: &[usize] = if fits { &[] } else { &[LARGE_VIEW] };
+            assert_eq!(trimmed, [before, &[LARGE_VIEW, 2 * LARGE_VIEW]].concat());
             let mut state = lock_for_trim().unwrap();
             assert_eq!(state.allow_inline, fits);
             assert_eq!(state.publish_warm(), fits);
@@ -1528,7 +1656,7 @@ mod tests {
             WarmMode::Auto,
             || vec![cache_view(LARGE_VIEW)],
             || Some(Vec::new()),
-            |_| panic!(),
+            || None,
             || panic!(),
             || false,
             |_| 0,
@@ -2025,8 +2153,8 @@ mod tests {
         std::fs::write(target.join("second.bin"), [0u8; 31]).unwrap();
         std::fs::create_dir(target.join("nested")).unwrap();
         std::fs::write(target.join("nested/ignored"), [0u8; 10]).unwrap();
-        assert_eq!(cache_bytes(&link), Some(48));
-        assert_eq!(cache_bytes(&base.join("missing")), Some(0));
+        assert_eq!(cache_inventory(&link).map(|files| largest_unmapped(&files, &[])), Some(31));
+        assert_eq!(cache_inventory(&base.join("missing")), Some(Vec::new()));
         let via_link = final_nt_path(&link).unwrap();
         assert_eq!(via_link, final_nt_path(&target).unwrap());
         assert!(via_link.ends_with("\\target\\dxcache\\"), "{via_link}");
