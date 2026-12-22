@@ -1644,9 +1644,10 @@ unsafe fn hdr_step(manager: usize) {
         return;
     }
     if step == STEP_WAITING {
-        // display_info is cached for the run and includes the HDR opt-in.
+        // title_display_info includes the HDR opt-in and turns empty once
+        // the swap chain refused HDR10, so this does not wait for good.
         // Swap-chain activity can change on resize or Alt+Enter.
-        let available = hdr_refresh_enabled() && larp_gpu::hdr::display_info().is_some();
+        let available = hdr_refresh_enabled() && larp_gpu::hdr::title_display_info().is_some();
         match hdr_startup(available, larp_gpu::hdr::hdr_active()) {
             HdrStartup::Unavailable => {
                 HDR_STEP.store(STEP_DONE, Ordering::Release);

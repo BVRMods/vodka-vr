@@ -118,7 +118,7 @@ fn status_text(active: bool, why: Option<NoHdr10>, paper_white: f32) -> String {
             "Windows HDR was off at startup. Restart after turning it on.".into()
         }
         Some(NoHdr10::NotTenBit) => "The current picture is not 10-bit (running SDR).".into(),
-        Some(NoHdr10::Refused) => "The swap chain refused HDR10 (running SDR).".into(),
+        Some(NoHdr10::Refused) => "The swap chain refused HDR10 (running SDR). Restart to try again.".into(),
     }
 }
 
@@ -310,7 +310,10 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
     } else {
         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
     };
-    let ok = unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
+    // The title draws SDR for the rest of the run after a refusal, so one
+    // passing failure must not decide it.
+    let set = || unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
+    let ok = set() || (want_hdr && set());
     let before = SWAP_CHAIN.load(Ordering::Relaxed);
     SWAP_CHAIN.store(chain_after(before, display.is_some(), ten_bit, ok), Ordering::Relaxed);
     if want_hdr {
