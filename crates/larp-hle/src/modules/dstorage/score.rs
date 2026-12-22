@@ -252,6 +252,20 @@ pub(super) fn unpacked(request: &Request, n: usize) {
     }
 }
 
+// Disjoint buckets, upper edge in microseconds. Four subdivisions per
+// octave, so adding windows preserves the distribution with bounded error.
+// Emit only occupied buckets and keep the exact per-window percentiles.
+fn histogram(rows: &[[u64; 5]]) -> BTreeMap<u64, u64> {
+    let mut counts = BTreeMap::new();
+    for row in rows {
+        let us = row[4];
+        let width = 1u64 << us.max(1).ilog2().saturating_sub(2);
+        let upper = us.div_ceil(width).saturating_mul(width);
+        *counts.entry(upper).or_default() += 1;
+    }
+    counts
+}
+
 fn percentiles(rows: &mut [[u64; 5]], column: usize) -> [u64; 3] {
     if rows.is_empty() { return [0; 3]; }
     rows.sort_unstable_by_key(|r| r[column]);
@@ -262,6 +276,7 @@ pub fn frame(driving: bool, moving: bool, position: Option<[f32; 4]>) {
     let Some(score) = SCORE.get() else { return };
     let sample = score.lock().unwrap_or_else(|e| e.into_inner()).tick(Instant::now(), driving, moving, position);
     let Some((mut i, seconds)) = sample else { return };
+    let total_us_hist = i.samples.each_ref().map(|rows| histogram(rows));
     let classes = i.samples.each_mut().map(|rows| {
         (rows.len(), [0, 1, 2, 3, 4].map(|column| percentiles(rows, column)))
     });
@@ -274,7 +289,7 @@ pub fn frame(driving: bool, moving: bool, position: Option<[f32; 4]>) {
         shield_raises = i.shield.raises, shield_cpu_us = i.shield.cpu.as_micros() as u64,
         shield_wall_us = i.shield.wall.as_micros() as u64, shield_expiries = i.shield.expiries,
         shield_refusals = i.shield.refusals,
-        classes = ?classes, "stream score: classes 0..3 (count, queue/read+unpack/land/swap/total us [p50,p95,max])"
+        total_us_hist = ?total_us_hist, classes = ?classes, "stream score: classes 0..3 (count, queue/read+unpack/land/swap/total us [p50,p95,max])"
     );
 }
 
@@ -306,6 +321,21 @@ mod tests {
         s.record(None);
         assert_eq!((s.raises, s.cpu, s.wall), (2, ms(30), ms(40)));
         assert_eq!((s.expiries, s.refusals), (1, 1));
+    }
+
+    #[test]
+    fn total_latency_buckets_merge_across_windows_and_preserve_the_tail() {
+        let rows = [0, 1, 1023, 1024, 1025, 1200, 1280, 1281, 30_000_000].map(|us| [0, 0, 0, 0, us]);
+        let mut merged = histogram(&rows[..5]);
+        for (upper, count) in histogram(&rows[5..]) {
+            *merged.entry(upper).or_default() += count;
+        }
+        assert_eq!(merged, histogram(&rows));
+        assert_eq!(merged[&1024], 2);
+        assert_eq!(merged[&1280], 3);
+        assert_eq!(merged[&1536], 1);
+        assert_eq!(merged.values().sum::<u64>(), rows.len() as u64);
+        assert!(merged.last_key_value().unwrap().0 >= &30_000_000);
     }
 
     #[test]
