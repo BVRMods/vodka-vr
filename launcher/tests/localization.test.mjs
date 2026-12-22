@@ -116,6 +116,15 @@ test('an old shader folder keeps its path, its reason and its next step in every
   await setLanguage('en', null)
 })
 
+test('an update stopped by a full drive names it in every locale', async () => {
+  const source = 'Backing up saves before installing the update: The drive that holds F:/data is full. Free up space there and try the update again.'
+  for (const lang of languages) {
+    await setLanguage(lang, null)
+    assert.equal(backendText(source), t('The drive that holds {0} is full. Free up space there and try the update again.', 'F:/data'), lang)
+  }
+  await setLanguage('en', null)
+})
+
 test('a start stopped by old shader files names the folder in use and the way back', () => {
   const refine = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'refineFailureNotice')
   const state = {

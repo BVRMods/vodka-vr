@@ -24,24 +24,31 @@ active directory into its backup. The launcher then renames the complete
 staged tree into place. If that rename fails, the launcher moves the backup
 back. If the rollback also fails, the error identifies the retained copy.
 Each rename is atomic. A power loss between renames can leave the active
-path absent. Saves then names the latest backup with story saves, and the
-player can restore it before playing.
+path absent. Saves then names the latest backup whose recorded slots can all be
+read, and the player can restore it before playing.
 
 Import runs only while the active tree holds no container at all, readable or
 not. The launcher checks this for the preview and again right before the
-swap, so an import can never replace progress.
+active directory is moved away.
 
 ## Other folders
 
 A new release unpacked into another folder starts with a data folder of its
 own. Saves lists the folders this launcher used before, those of other
 launcher copies nearby or named in a launcher configuration, and the known
-LarpCity folders. Only fixed drives are searched. **Pick folder** and a folder
-used before can be on any drive.
+LarpCity folders. Only fixed drives are searched. The picked folder can be on
+any drive and is answered before the search. A folder used before is always
+listed with its path, but not opened on a network or removable drive.
+
+The page counts and dates only the slots of the profile and configuration the
+game uses, and names the number of others. The all-zero configuration counts
+while the game has none of its own, because the game copies it at its start.
 
 **Use this folder** changes only `dataDir`. Before the change the folder must
-have a readable story save and accept a test file. If the setting cannot be
-written, the launcher keeps the old folder. No save is copied or moved.
+have a readable story save that the game shows, and `saves`, the profile, the
+configuration and one container must accept a test file. The launcher stays
+busy until the setting is written. If that fails, it keeps the old folder. No
+save is copied or moved.
 
 ## UI integration
 

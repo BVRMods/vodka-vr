@@ -5,7 +5,9 @@ import type { SaveSource } from '../types'
 export interface CurrentSaves {
   dataDir: string
   path: string
+  /** Only those the game shows. */
   slots: number
+  otherProfiles: number
   newest: number | null
   label: string | null
 }
@@ -15,6 +17,8 @@ export interface SaveBackup {
   path: string
   created: number
   slots: number
+  /** Slots the game would show after a restore. */
+  readable: number
   reason: string
 }
 
@@ -45,7 +49,8 @@ export interface ImportResult {
 export const currentSaves = (dataDir: string) =>
   invoke<CurrentSaves>('current_saves', { dataDir })
 
-export const findSaves = (dataDir: string, extra: string | null, previous: string[]) =>
+/** Without `previous` only `extra`, the picked folder, is looked at. */
+export const findSaves = (dataDir: string, extra: string | null, previous: string[] | null) =>
   invoke<(SaveSource & { chosen: boolean })[]>('find_saves', { dataDir, extra, previous })
 
 /** Fails unless the launcher can switch to `source`. Changes nothing. */

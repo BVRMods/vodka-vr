@@ -144,15 +144,14 @@ function savesStep(): string {
     const result = saves.result
     const summary = result
       ? tx('Imported {0}.', slotCount(result.slots)) + (result.backupId ? ' ' + tx('A backup was kept.') : '')
-      : saves.used ? tx('Using the saves in {0}.', dataDir) : tx('Skipped. Import later from Saves.')
+      : saves.used ? tx('Using the saves in {0}.', dataDir) : tx('Skipped.')
     return step(3, 'done', title, `<small role="status">${summary}</small>`)
   }
-  const sources = state.saveSources?.filter(src => src.dataDir !== dataDir) ?? []
+  const sources = state.saveSources?.filter(src => src.slots && src.dataDir !== dataDir) ?? []
   const disabled = setupBlocked('import') ? ' disabled' : ''
   const skip = `<button type="button" class="btn sm ghost" id="setup-skip" data-onboard="skip"${setupBlocked('skip') ? ' disabled' : ''}>${tx('Skip')}</button>`
   const importing = state.setupBusy === 'saves-preview' || state.setupBusy === 'saves-import'
   const use = !!sources.length && !sources[0].importable
-  const later = importing || use ? '' : `<small>${tx('Import later from Saves')}</small>`
   const error = importError?.destination === dataDir ? importError.message : state.saveSourcesNotice?.text
   let detail = ''
   let actions = skip
@@ -167,7 +166,7 @@ function savesStep(): string {
         </select>
         <span class="select-chevron">${icons.chevron}</span>
       </div>`
-    if (use) detail += `<small>${tx('Import is only possible while the folder in use has no saves, so it never replaces progress. You can use the other folder instead.')}</small>`
+    if (use) detail += `<small>${tx('Import is only possible while the folder in use has no saves. You can use the other folder instead.')}</small>`
     actions += `<button type="button" class="btn sm primary" id="setup-import" data-onboard="${use ? 'use' : 'import'}" data-destination="${esc(dataDir)}"
       data-source="${esc(sources[0].dataDir)}"${disabled}>${use ? tx('Use this folder') : tx('Import…')}</button>`
   } else if (state.saveSources === null) {
@@ -177,7 +176,7 @@ function savesStep(): string {
   } else {
     detail = `<small>${tx('No other saves found.')}</small>`
   }
-  return step(3, 'now', title, detail + later + (error ? errorLine(error) : ''), actions)
+  return step(3, 'now', title, detail + (error ? errorLine(error) : ''), actions)
 }
 
 function shaderStep(): string {
@@ -278,7 +277,7 @@ export async function runFirstRunAction(button: HTMLButtonElement, pick: PickPat
     } finally {
       state.setupBusy = null
       const next = state.ready
-        ? state.saveSources?.length ? 'setup-import' : 'setup-skip'
+        ? state.saveSources?.some(src => src.slots) ? 'setup-import' : 'setup-skip'
         : state.pathStates.gameDir.state === 'ok' ? 'choose-core' : 'choose-game'
       redrawSetup(next)
     }

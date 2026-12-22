@@ -55,10 +55,11 @@ test('first install keeps optional steps on Play without blocking it or requirin
   assert.equal(html.match(/<li /g).length, 4)
   assert.equal(html.match(/aria-current="step"/g).length, 1)
   assert.match(html, /Source &lt;1&gt;/)
+  assert.doesNotMatch(html, /later from Saves/)
   assert.match(html, /data-tab="System"/)
   assert.doesNotMatch(html, /choose-core|setup-prepare|Version |minutes/)
   await s.click('skip')
-  assert.match(s.renderFirstRunSetup(), /Skipped. Import later from Saves./)
+  assert.match(s.renderFirstRunSetup(), /Skipped\./)
   assert.match(s.renderFirstRunSetup(), /setup-prepare/)
   s.prepare = async kind => { s.process = { kind, active: true } }
   await s.click('prepare')

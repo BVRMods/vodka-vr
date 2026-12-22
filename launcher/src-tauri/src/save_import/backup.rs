@@ -23,6 +23,8 @@ pub struct Backup {
     pub(super) path: PathBuf,
     pub(super) created: u64,
     pub(super) slots: usize,
+    /// Slots the game would show after a restore. Only `lookup` counts them.
+    pub(super) readable: usize,
     pub(super) reason: String,
 }
 
@@ -61,11 +63,15 @@ pub(super) fn lookup(title: &Path, id: &str) -> Result<Backup> {
         let slots = story_slots(&root).0;
         (root, slots, "Before import".into())
     };
+    // A restore needs every recorded slot.
+    let (shown, _, others) = shown_slots(&path);
+    let readable = if shown + others == slots { shown } else { 0 };
     Ok(Backup {
         id: id.into(),
         path,
         created: nanos / 1_000_000_000,
         slots,
+        readable,
         reason,
     })
 }
@@ -116,6 +122,7 @@ fn prepare(title: &Path, reason: Reason, slots: usize, copy: Option<&Path>) -> R
         path: root.join("saves"),
         created: stamp.as_secs(),
         slots,
+        readable: 0,
         reason,
     })
 }
@@ -140,9 +147,24 @@ pub(crate) fn before_update(base: &Path, version: &str) -> Result<()> {
     let title = crate::config::absolute(&dir)?.join(TITLE);
     if regular_directory(&title.join("saves"))? {
         crate::config::data_dir(&dir)?;
-        snapshot(&title, Reason::Update(version.into()))?;
+        snapshot(&title, Reason::Update(version.into()))
+            .map_err(|error| full_drive(error, &dir))?;
     }
     Ok(())
+}
+
+pub(super) fn full_drive(error: anyhow::Error, dir: &Path) -> anyhow::Error {
+    let full = error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<io::Error>())
+        .any(|cause| cause.kind() == io::ErrorKind::StorageFull);
+    if !full {
+        return error;
+    }
+    anyhow::anyhow!(
+        "The drive that holds {} is full. Free up space there and try the update again.",
+        dir.display()
+    )
 }
 
 // Only remove the record if we know no displaced saves remain. Never entrust
@@ -162,11 +184,20 @@ pub(super) fn install(staged: &Path, title: &Path, reason: Reason) -> Result<Opt
         "Installing the imported saves"
     };
     let active = title.join("saves");
+    let import = matches!(reason, Reason::Import(_));
     let backup = if regular_directory(&active)? {
         let backup = prepare(title, reason, story_slots(&active).0, None)?;
-        if let Err(error) = fs::rename(&active, &backup.path) {
+        // The last moment to notice a save that arrived during the copy.
+        let empty = match title.parent() {
+            Some(data_dir) if import => check_importable(data_dir),
+            _ => Ok(()),
+        };
+        if let Err(error) = empty.and_then(|()| {
+            fs::rename(&active, &backup.path)
+                .with_context(|| format!("Backing up {}", active.display()))
+        }) {
             discard_empty(title, &backup);
-            return Err(error).with_context(|| format!("Backing up {}", active.display()));
+            return Err(error);
         }
         Some(backup)
     } else {

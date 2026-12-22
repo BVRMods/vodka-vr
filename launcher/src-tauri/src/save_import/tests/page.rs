@@ -21,31 +21,27 @@ fn overview_and_preview_are_read_only_and_use_real_display_names() {
     assert!(backup::snapshot(&title, Reason::Manual).is_err());
     assert!(!data.exists());
 
-    write(&title.join(LEGACY), b"legacy");
-    write(
-        &title.join("saves/profile/game/SARC0001/.display"),
-        b"First",
-    );
-    set_date(&title.join(LEGACY), 100);
+    let game = title.join(PLAYED);
+    write(&game.join("SARC0001/save"), b"legacy");
+    write(&game.join("SARC0001/.display"), b"First");
+    set_date(&game.join("SARC0001/save"), 100);
     assert_eq!(
         current_saves(&data).unwrap().label.as_deref(),
         Some("First")
     );
-    let dir = write_version(
-        &title.join("saves/profile/game"),
-        "SARC0002",
-        "v1",
-        &["blob"],
-    );
+    let dir = write_version(&game, "SARC0002", "v1", &["blob"]);
     let manifest = dir.join("manifest");
     write(
         &manifest,
         &save_layout::manifest("SARC0002", "Latest", &["save"]),
     );
     set_date(&manifest, 200);
+    // Newer, but of a profile the game does not use.
+    write(&title.join(LEGACY), b"other");
     let current = current_saves(&data).unwrap();
     assert_eq!(current.path, title.join("saves"));
     assert_eq!((current.slots, current.newest), (2, Some(200)));
+    assert_eq!(current.other_profiles, 1);
     assert_eq!(current.label.as_deref(), Some("Latest"));
     set_date(&manifest, 100);
     assert_eq!(current_saves(&data).unwrap().label, None);
@@ -166,10 +162,35 @@ fn manual_and_update_backups_preserve_dates_and_do_not_migrate_config() {
     assert_eq!(list[1].id, manual.id);
     backup::restore(&title, &manual.id).unwrap();
     assert_eq!(fs::read(title.join(LEGACY)).unwrap(), b"before");
-    assert_eq!(current_saves(&data).unwrap().newest, Some(100));
+    assert_eq!(story_slots(&title.join("saves")).1, 100);
     write(&config, b"invalid");
     assert!(before_update(base, "2.0").is_err());
     assert_eq!(backup::list(&title).unwrap().len(), 3);
+}
+
+#[test]
+fn a_full_drive_is_named_with_the_way_out() {
+    let error = |kind| anyhow::Error::from(io::Error::from(kind)).context("Copying");
+    let full = backup::full_drive(error(io::ErrorKind::StorageFull), Path::new("D:/data"));
+    let text = format!("{full:#}");
+    assert!(text.contains("D:/data is full. Free up space"), "{text}");
+    let other = backup::full_drive(error(io::ErrorKind::PermissionDenied), Path::new("D:/data"));
+    assert_eq!(other.to_string(), "Copying");
+}
+
+#[test]
+fn only_a_complete_backup_counts_as_readable() {
+    let temp = tempfile::tempdir().unwrap();
+    let title = temp.path();
+    for slot in ["SARC0001", "SARC0002"] {
+        write(&title.join(PLAYED).join(slot).join("save"), b"story");
+    }
+    let backup = backup::snapshot(title, Reason::Manual).unwrap();
+    let readable = || backup::lookup(title, &backup.id).unwrap().readable;
+    assert_eq!(readable(), 2);
+    let game = title.join(&backup.id).join(PLAYED);
+    fs::remove_file(game.join("SARC0002/save")).unwrap();
+    assert_eq!(readable(), 0);
 }
 
 #[test]

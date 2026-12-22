@@ -839,18 +839,22 @@ async fn pc_setup_apply(
     .map_err(|error| error.to_string())?
 }
 
-// Looks through several folders, so never on the window's thread.
-#[tauri::command(async)]
-fn find_saves(
+// Looks through several folders, so on a thread that may block.
+#[tauri::command]
+async fn find_saves(
     app: AppHandle,
     state: State<'_, Launcher>,
     data_dir: PathBuf,
     extra: Option<PathBuf>,
-    previous: Vec<PathBuf>,
-) -> Vec<pcsetup::SaveSource> {
+    previous: Option<Vec<PathBuf>>,
+) -> Reply<Vec<pcsetup::SaveSource>> {
     let configs: Vec<PathBuf> = std::iter::once(state.base.clone()).chain(app.path().app_config_dir()).collect();
     let launcher = shortcut::launcher_path(&app).ok();
-    pcsetup::find_saves(&data_dir, extra.as_deref(), previous, &configs, launcher.as_deref().and_then(Path::parent))
+    async_runtime::spawn_blocking(move || {
+        pcsetup::find_saves(&data_dir, extra.as_deref(), previous, &configs, launcher.as_deref().and_then(Path::parent))
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]

@@ -81,20 +81,21 @@ async function refreshReady(): Promise<void> {
   }
 }
 
-function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Promise<boolean> {
+// `allowed` is asked once more right before the setting is written.
+function changePath(key: keyof Paths | 'mfgUnlocker', value: string, allowed?: () => boolean): Promise<boolean> {
   if (state.updateInstalling || state.editingProfile) return Promise.resolve(false)
   // Blur starts validation before Open or the profile selector gets the click.
   // A profile swap must wait even for paths that have not reached saveConfig.
   const edit: CacheEdit | undefined = key === 'cacheDir' ? { value } : undefined
   if (edit) state.cacheEdit = edit
-  const saved = savePath(key, value, edit)
+  const saved = savePath(key, value, edit, allowed)
   if (edit) edit.saved = saved
   const pending = state.pendingPaths ??= new Set()
   pending.add(saved)
   return saved.finally(() => pending.delete(saved))
 }
 
-async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: CacheEdit): Promise<boolean> {
+async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: CacheEdit, allowed?: () => boolean): Promise<boolean> {
   const revision = state.updateRevision
   const previous = key === 'mfgUnlocker' ? state.config.launch.mfgUnlocker : state.config.paths[key]
   const original = el<HTMLInputElement>('path-' + key)
@@ -145,6 +146,7 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
       await flushPendingWrites()
     }
     if (edit && edit !== state.cacheEdit) return false
+    if (allowed && !allowed()) return false
     if (revision !== state.updateRevision) {
       syncInput(key === 'mfgUnlocker' ? state.config.launch.mfgUnlocker : state.config.paths[key])
       return false

@@ -63,21 +63,30 @@ async function refreshSaveSources(): Promise<void> {
   }
   state.saveSources = null
   redrawSaves()
+  // The backend also checks filesystem identity, including aliases and nested paths.
+  const find = async (previous: string[] | null) =>
+    (await findSaves(dataDir, extra, previous)).filter(src => src.dataDir !== dataDir)
   try {
-    const sources = await findSaves(dataDir, extra, formerFolders())
-    if (!active()) return
-    // The backend also checks filesystem identity, including aliases and nested paths.
-    const others = sources.filter(src => src.dataDir !== dataDir)
-    state.saveSources = others
-    if (extra && !others.some(src => src.chosen)) {
-      setNotice(t('No saves found in that folder. Choose another install or a backup folder.'), true)
-      state.saveSourcesNotice = state.notice
-    } else {
-      clearSaveSourcesNotice()
+    if (extra) {
+      // The picked folder does not wait for the search.
+      const picked = await find(null)
+      if (!active()) return
+      if (picked.length) {
+        state.saveSources = picked
+        clearSaveSourcesNotice()
+        redrawSaves()
+      } else {
+        setNotice(t('No saves found in that folder. Choose another install or a backup folder.'), true)
+        state.saveSourcesNotice = state.notice
+      }
     }
+    const others = await find(formerFolders())
+    if (!active()) return
+    state.saveSources = others
+    if (!extra) clearSaveSourcesNotice()
   } catch (error) {
     if (!active()) return
-    state.saveSources = []
+    state.saveSources ??= []
     overview.sourcesError = String(error)
     if (state.tab === 'Saves') {
       clearSaveSourcesNotice()
@@ -124,6 +133,10 @@ function saveChangesBlocked(): boolean {
   return !!state.setupBusy || state.updateInstalling || state.runtimeBusy || isBusyProcess()
 }
 
+function otherProfiles(slots: number): string {
+  return slots ? `<p class="runtime-detail save-warning">${tx('{0} belong to another player profile. The game does not show them.', slotCount(slots))}</p>` : ''
+}
+
 function renderSaves(): string {
   const dataDir = state.config.paths.dataDir
   if (!dataDir) return `<button type="button" class="btn sm" data-jump-settings="launcher" data-focus-path="dataDir">${tx('Choose data folder')}</button>`
@@ -141,7 +154,7 @@ function renderSaves(): string {
   const disabled = saveChangesBlocked() ? ' disabled' : ''
   const destination = `data-destination="${esc(dataDir)}"`
   const sources = (state.saveSources ?? []).filter(src => src.dataDir !== dataDir)
-  const lost = current && !current.slots ? backups?.find(b => b.slots) : undefined
+  const lost = current && !current.slots ? backups?.find(b => b.readable) : undefined
   const rows = sources.map((src, index) => {
     const older = !!(current?.newest && src.newest && src.newest < current.newest)
     const result = state.setupResults['saves:' + JSON.stringify([dataDir, src.dataDir])]
@@ -151,9 +164,10 @@ function renderSaves(): string {
         <div class="runtime-title-line">
           <h3 class="runtime-title">${tx(src.label)}</h3>
         </div>
-        <p class="runtime-detail">${esc(slotCount(src.slots))}</p>
+        <p class="runtime-detail">${src.slots ? esc(slotCount(src.slots)) : src.checked ? tx('No story saves yet.') : tx('Not checked: this folder is on a network or removable drive.')}</p>
         <bdi dir="ltr" class="runtime-detail save-path">${esc(src.dataDir)}</bdi>
-        <p class="runtime-detail">${tx('Newest save {0}', saveDate(src.newest))}</p>
+        ${src.slots ? `<p class="runtime-detail">${tx('Newest save {0}', saveDate(src.newest))}</p>` : ''}
+        ${otherProfiles(src.otherProfiles)}
         ${older ? `<p class="runtime-detail save-warning">${tx('Older than your current saves')}</p>` : ''}
         ${result ? `<p class="runtime-files-note">${esc(backendText(result))}</p>` : ''}
       </div>
@@ -161,7 +175,8 @@ function renderSaves(): string {
         ${src.importable ? `<button type="button" class="btn sm primary" id="save-source-${index}" data-action="saves-import" ${attrs}>
           ${icons.download}<span>${tx('Import…')}</span>
         </button>` : ''}
-        <button type="button" class="btn sm${src.importable ? '' : ' primary'}" id="save-use-${index}" data-action="saves-use" ${attrs}>${tx('Use this folder')}</button>
+        ${src.slots ? `<button type="button" class="btn sm${src.importable ? '' : ' primary'}" id="save-use-${index}" data-action="saves-use" ${attrs}>${tx('Use this folder')}</button>`
+          : `<button type="button" class="btn sm" data-jump-settings="launcher" data-focus-path="dataDir">${tx('Choose data folder')}</button>`}
       </div>
     </article>`
   }).join('')
@@ -177,13 +192,14 @@ function renderSaves(): string {
             : !current.slots ? tx('No story saves yet.') : current.slots === 1 ? tx('1 save slot') : tx('{0} save slots', current.slots)}</h1>
           ${overview?.currentError ? saveError(overview.currentError)
             : current?.slots ? `<p>${tx('Newest save {0}', saveDate(current.newest))}${current.label ? ` · <bdi>${esc(current.label)}</bdi>` : ''}</p>` : ''}
+          ${current ? otherProfiles(current.otherProfiles) : ''}
         </div>
         <div class="runtime-actions">
           <button type="button" class="btn ghost" data-action="saves-open" ${destination} title="${esc(current?.path || dataDir)}">${icons.folder}<span>${tx('Open folder')}</span></button>
-          <button type="button" class="btn" id="saves-backup" data-action="saves-backup" ${destination}${current?.slots ? disabled : ' disabled'}>${tx('Back up now')}</button>
+          <button type="button" class="btn" id="saves-backup" data-action="saves-backup" ${destination}${current?.slots || current?.otherProfiles ? disabled : ' disabled'}>${tx('Back up now')}</button>
         </div>
       </div>
-      ${lost ? `<p class="save-warning">${tx('There are no readable saves here, but the backup from {0} has {1}. You can restore it below.', saveDate(lost.created), slotCount(lost.slots))}</p>` : ''}
+      ${lost ? `<p class="save-warning">${tx('There are no readable saves here, but the backup from {0} has {1}. You can restore it below.', saveDate(lost.created), slotCount(lost.readable))}</p>` : ''}
       ${busy ? `<p class="runtime-detail" role="status">${busy}</p>` : ''}
       ${undo ? `<div class="runtime-actions save-undo" role="status">
         <span class="runtime-detail">${tx('Previous saves backed up as {0}', undo)}</span>
@@ -199,7 +215,7 @@ function renderSaves(): string {
     </section>
     <section class="side-card" aria-labelledby="save-source-heading">
       <h2 id="save-source-heading">${tx('Other save folders')}</h2>
-      <p>${sources.length && !sources[0].importable ? tx('Import is only possible while the folder in use has no saves, so it never replaces progress. You can use the other folder instead.') : tx('Is your progress gone after an update? Switch to the folder that has it.')}</p>
+      <p>${sources.some(src => src.slots && !src.importable) ? tx('Import is only possible while the folder in use has no saves. You can use the other folder instead.') : tx('Is your progress gone after an update? Switch to the folder that has it.')}</p>
       ${rows || (overview?.sourcesError ? saveError(overview.sourcesError)
         : `<p>${state.saveSources === null ? tx('Looking for saves…') : tx('No other saves found. Pick a folder to search another location.')}</p>`)}
       <button type="button" class="btn" id="saves-browse" data-action="saves-browse"${state.setupBusy ? ' disabled' : ''}>${icons.folder}<span>${tx('Pick folder')}</span></button>
@@ -214,11 +230,12 @@ const savesPage: Page = {
     if (document.activeElement?.id === 'saves-heading') document.activeElement.scrollIntoView({ block: 'start' })
   },
   update() {
-    for (const button of document.querySelectorAll<HTMLButtonElement>('.saves-page .save-source button, .saves-page [data-action="saves-restore"]')) {
+    for (const button of document.querySelectorAll<HTMLButtonElement>('.saves-page .save-source [data-action], .saves-page [data-action="saves-restore"]')) {
       button.disabled = saveChangesBlocked()
     }
     const backup = el<HTMLButtonElement>('saves-backup')
-    if (backup) backup.disabled = saveChangesBlocked() || !state.saveOverview?.current?.slots
+    const current = state.saveOverview?.current
+    if (backup) backup.disabled = saveChangesBlocked() || !(current?.slots || current?.otherProfiles)
   },
 }
 
@@ -279,15 +296,15 @@ async function useSaveSource(src: SaveSource): Promise<boolean> {
   const dataDir = state.config.paths.dataDir
   const tab = state.tab
   if (!dataDir || src.dataDir === dataDir || saveChangesBlocked()) return false
-  const active = () => state.config.paths.dataDir === dataDir && state.tab === tab
+  const active = () => state.config.paths.dataDir === dataDir && state.tab === tab &&
+    !isBusyProcess() && !state.updateInstalling && !state.runtimeBusy
   try {
-    const checked = await changeSaves('saves-preview', async () => {
+    await changeSaves('saves-preview', async () => {
       const current = await currentSaves(dataDir).catch(() => undefined)
-      if (!active() || !await confirmUseFolder(dataDir, current, src) || !active()) return false
+      if (!active() || !await confirmUseFolder(dataDir, current, src) || !active()) return
       await checkSaveFolder(dataDir, src.dataDir)
-      return active()
+      await changePath('dataDir', src.dataDir, active)
     })
-    if (checked && !saveChangesBlocked()) await changePath('dataDir', src.dataDir)
   } catch (error) {
     if (active()) setNotice(error, true)
   }
