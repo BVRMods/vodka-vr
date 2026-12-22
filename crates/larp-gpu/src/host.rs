@@ -5962,7 +5962,7 @@ pub(crate) struct Repeat {
 /// What a list does with a title texture ([`HostList::named`]).
 struct Named {
     /// Held until the list is reset.
-    copy: std::sync::Arc<crate::resource::HostTexture>,
+    _copy: std::sync::Arc<crate::resource::HostTexture>,
     /// The list's last use of it ([`HostList::uses`]): the legacy state
     /// of a use that writes it, [`TEXTURE_READ`] for any that reads it, 0
     /// with none yet; and the states of the uses since that last changed,
@@ -5976,7 +5976,7 @@ struct Named {
 
 impl Named {
     fn of(copy: &std::sync::Arc<crate::resource::HostTexture>) -> Named {
-        Named { copy: copy.clone(), last: 0, seen: 0, write: false }
+        Named { _copy: copy.clone(), last: 0, seen: 0, write: false }
     }
 }
 
@@ -19194,24 +19194,6 @@ impl HostList {
         session.entries(|entries| entries.push((copy.clone(), sub, layout)));
     }
 
-    /// What the list did so far with the textures in the alias pool's heap
-    /// whose title address is `wanted`: each it used or stated, as in some
-    /// layout, then its barrier entries in order. So one that was used and
-    /// that no entry gave up stays in use.
-    pub(crate) fn pool_touches(&self, wanted: impl Fn(usize) -> bool) -> Vec<crate::barriers::discard::Said> {
-        use crate::barriers::{LAYOUT_COMMON, WHOLE};
-        let there = |copy: &crate::resource::HostTexture| copy.shares_pool() && wanted(copy.alias_at());
-        let mut session = self.record.session();
-        let mut touches: Vec<_> = session.named(|named| {
-            named.values().filter(|n| there(&n.copy)).map(|n| n.copy.said(WHOLE, LAYOUT_COMMON)).collect()
-        });
-        session.entries(|entries| {
-            let entries = entries.iter().filter(|(copy, _, _)| there(copy));
-            touches.extend(entries.map(|(copy, sub, layout)| copy.said(*sub, *layout)));
-        });
-        touches
-    }
-
     /// The list is submitted, in the title's order: its textures are in
     /// the layouts its barriers leave them in
     /// (`crate::resource::HostTexture::stated`).
@@ -27036,7 +27018,6 @@ mod fed_prelude_tests {
         };
         let host = initialize_once(&HOST, || device).unwrap();
         let shadow = crate::shadow::Shadow::fed_for_test(0x10000, 512);
-        crate::barriers::discard::check_clear(host);
         check_lifetime(host, &shadow);
         check_epochs(host, &shadow);
         check_barrier_scaling(host, &shadow);

@@ -31,10 +31,6 @@ Restart between comparisons and vary one environment variable at a time. Use a f
 |---|---|---|
 | `LARP_RESET_TARGET_VIEWS` | On | Set to `0` to disable standalone target cleanup and the late heap recheck. Change render scale and back eight times. Check cleared and deferred slots, `drain_ms`, `walk_ms` and whether Textures and AliasPool return to their original range within 30 seconds. After eight drains without a clear, retries should stop until a new reset batch arrives. |
 | `LARP_RESIDENCY_ALIAS_POOL` | On | Set to `0` to leave priority to the driver. Active shared heaps request high priority and retired heaps request normal. With a known budget, committed writable textures including depth and stencil twins request high priority when heap sharing is off. Sharing follows the first usable budget (off at 10 GiB or more) unless overridden by `LARP_ALIAS_SHARE`. Compare 25 minutes of streaming, menu return and GPU wait at matching draw counts. |
-| `LARP_FG_TRIM_INPUTS` | Off | Set to `1` to retire unused frame generation input pairs at scale changes and after idle periods. With 2x generation, require at least 15 MiB less settled FrameGen memory after 30 seconds and no increase in p99 or longest frame beyond repeat variation. Check off/on transitions and motion. |
-| `LARP_RECOVER_NEAR_MIP` | Off | Set to `1` to test restoring one near mip after a level 4 excursion. Hold an indoor night scene for 10 minutes with half the ordinary margin free. Require visible recovery, at most two cycles back to 4, no extra refusals or GPU stalls and no visible oscillation. |
-
-The last two controls are experiments. Remove an experiment before release if the comparison cannot reproduce a benefit or it fails the visual checks.
 
 ## Visual regression checks
 
