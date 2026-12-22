@@ -618,7 +618,7 @@ impl Scheduling {
     fn from_env(get: impl Fn(&str) -> Option<String>) -> Self {
         Self {
             // Explicit worker priority and the audio priority opt-out win.
-            shield: storage_opt_in(get("LARP_DSTORAGE_SHIELD").as_deref())
+            shield: storage_default_on(get("LARP_DSTORAGE_SHIELD").as_deref())
                 && get("LARP_DSTORAGE_PRIORITY").is_none()
                 && !matches!(get("LARP_AUDIO_PRIORITY").as_deref().map(str::trim), Some("0" | "off")),
             wake_one: storage_opt_in(get("LARP_DSTORAGE_WAKE_ONE").as_deref()),
@@ -3115,10 +3115,10 @@ mod queue_tests {
     }
 
     #[test]
-    fn shield_is_opt_in_and_respects_audio_and_priority_overrides() {
-        assert!(!Scheduling::from_env(|_| None).shield);
+    fn shield_is_on_unless_told_and_respects_audio_and_priority_overrides() {
+        assert!(Scheduling::from_env(|_| None).shield);
+        assert!(!Scheduling::from_env(|key| (key == "LARP_DSTORAGE_SHIELD").then(|| "0".to_owned())).shield);
         let policy = |other| Scheduling::from_env(|key| match key {
-            "LARP_DSTORAGE_SHIELD" => Some("1".to_owned()),
             _ if key == other => Some("off".to_owned()),
             _ => None,
         });
@@ -3132,7 +3132,7 @@ mod queue_tests {
         let mut lanes = test_lanes(STAGING);
         for (shield, wake) in [(false, false), (false, true), (true, false), (true, true)] {
             let policy = Scheduling::from_env(|key| match key {
-                "LARP_DSTORAGE_SHIELD" if shield => Some("1".to_owned()),
+                "LARP_DSTORAGE_SHIELD" => Some(if shield { "1" } else { "0" }.to_owned()),
                 "LARP_DSTORAGE_WAKE_ONE" if wake => Some("1".to_owned()),
                 _ => None,
             });
