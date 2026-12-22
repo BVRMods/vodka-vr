@@ -283,8 +283,10 @@ impl Drop for PlannedWait {
 /// Marks a wait that holds the frames for long on purpose (a check of the
 /// driver's cache) while what this returns lives: the frame's time stands
 /// still meanwhile, so it is no stall and no freeze, and the one dump of the
-/// stacks is kept for a real one. It must have an end of its own. It does not
-/// feed the title's watchdog, and a wait for the card keeps its own bound.
+/// stacks is kept for a real one. Hold it only while the wait itself stands,
+/// not over a log line or a lock. It does not feed the title's watchdog, and a
+/// wait for the card keeps its own bound. Past [`PLANNED_MOST`] it counts no
+/// more.
 pub(crate) fn planned_wait() -> PlannedWait {
     planned_in(&PLANNED)
 }
@@ -292,6 +294,27 @@ pub(crate) fn planned_wait() -> PlannedWait {
 fn planned_in(count: &'static AtomicU32) -> PlannedWait {
     count.fetch_add(1, Relaxed);
     PlannedWait(count)
+}
+
+/// The longest that planned waits on end keep the stalls quiet: a little more
+/// than the longest there is (600 s, `drivercache`'s), which ends the run
+/// itself when it is over.
+const PLANNED_MOST: std::time::Duration = std::time::Duration::from_secs(610);
+
+/// Since when a planned wait has been seen at every look.
+#[derive(Default)]
+struct PlannedSince(Option<std::time::Instant>);
+
+impl PlannedSince {
+    /// Whether the `marks` of now still hold. One that is never dropped holds
+    /// no more until there is none.
+    fn holds(&mut self, marks: u32, now: std::time::Instant) -> bool {
+        if marks == 0 {
+            self.0 = None;
+            return false;
+        }
+        now.duration_since(*self.0.get_or_insert(now)) < PLANNED_MOST
+    }
 }
 
 /// Starts the thread that watches for stalls, once.
@@ -313,6 +336,7 @@ pub(crate) fn start() {
             // The last stall second the device was queried for a removal.
             let mut checked_s = 0;
             let mut freeze = freeze::Freeze::default();
+            let mut planned = PlannedSince::default();
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
@@ -320,7 +344,7 @@ pub(crate) fn start() {
                 let now = crate::frame::current();
                 #[cfg(feature = "diagnostics")]
                 ticks::report(&mut last_tick_report, now);
-                if PLANNED.load(Relaxed) != 0 {
+                if planned.holds(PLANNED.load(Relaxed), std::time::Instant::now()) {
                     // As if the frame began anew when the wait is over.
                     freeze = Default::default();
                     (frame, since, said, checked_s) = (now, std::time::Instant::now(), 0, 0);
@@ -552,6 +576,21 @@ fn a_wait_is_planned_until_the_last_mark_is_dropped() {
         panic!("a planned wait that failed");
     });
     assert_eq!(COUNT.load(Relaxed), 0);
+}
+
+#[test]
+fn a_planned_wait_that_never_ends_does_not_hide_stalls_for_good() {
+    let start = std::time::Instant::now();
+    let at = |s| start + std::time::Duration::from_secs(s);
+    let mut planned = PlannedSince::default();
+    assert!(!planned.holds(0, at(0)));
+    assert!(planned.holds(1, at(5)));
+    assert!(planned.holds(2, at(614)));
+    // One after the other without a gap counts as one.
+    assert!(!planned.holds(1, at(615)));
+    assert!(!planned.holds(1, at(5000)));
+    assert!(!planned.holds(0, at(5001)));
+    assert!(planned.holds(1, at(5002)));
 }
 
 #[test]
