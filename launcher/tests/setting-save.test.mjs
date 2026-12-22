@@ -69,6 +69,20 @@ test('reset restores a shortcut even if an action now uses its default key', () 
   }
 })
 
+test('the camera hint advertises F7 only while it switches views', () => {
+  const app = launcher(undefined, {})
+  Object.assign(app, {
+    config: { launch: {} }, icons: {}, tx: String, esc: String, percentageKeys,
+    displayChoice: app.settingValue, isTitleModified: () => false, renderSwitch: () => '',
+  })
+  const render = () => app.renderTitleSettingRow({ key: 'first_person', label: 'First-person view' })
+  assert.match(render(), /F7/)
+  app.values.panel_key = 'f7'
+  assert.doesNotMatch(render(), /F7/)
+  app.values = { first_person_key: 'off' }
+  assert.doesNotMatch(render(), /F7/)
+})
+
 const intel = { vendorId: 0x8086 }, amd = { vendorId: 0x1002 }, nvidia = { vendorId: 0x10de }
 
 function detecting(tab, saved) {

@@ -211,7 +211,7 @@ With **NativeActions** enabled on supported retail build 1.0.2.1, yaw uses dedic
 
 Leaving the optional roll/fire bindings unassigned preserves the shared roll axis and fire fallback. An incomplete or conflicting roll pair falls back to the shared movement axis. Existing files and the default layout are not rewritten. Keyboard driving must be enabled; some aircraft do not have weapons or retractable landing gear.
 
-Under **Display → Overlays**, select Off, Simple or Full. Cycling the overlay saves the same setting for next time. You can also choose the settings menu key (F1 to F4 or F10), change the performance overlay key, or turn off the first-person shortcut to free F7. The controller View + Menu chord also opens settings. If needed, reset `menu_key` to `default` in `settings.ini` to restore F10.
+Under **Display → Overlays**, select Off, Simple or Full. Cycling the overlay saves the mode for next time. If the file cannot be saved, the shortcut still works for this session. For direct launches, `LARP_PERF_OVERLAY` sets the starting mode and leaves the saved preference alone. You can also choose the settings menu key (F1 to F4 or F10), change the performance overlay key, or turn off the first-person shortcut to free F7. These shortcuts take priority over actions such as the horn or headlights. If the overlay uses F7, move it to another key before using F7 for first person or an action. The controller View + Menu chord also opens settings. If needed, reset `menu_key` to `default` in `settings.ini` to restore F10.
 
 **Other shortcuts** · `F5` temporarily use on-foot controls · `F6` lock or unlock the cursor · `F7` switch views · `F8` cycle vehicle camera auto-center · `[` / `]` adjust aim sensitivity · `Alt+Enter` toggle borderless fullscreen.
 
