@@ -149,6 +149,40 @@ test('PC Setup helper outcomes for a refused approval or a held lock are explain
   }
 })
 
+test('the shader folder fix only clears the setting and says the old folder was kept', async () => {
+  const s = fixture()
+  const calls = []
+  s.invoke = async cmd => { calls.push(cmd) }
+  s.refreshPcChecks = () => {}
+  s.setNotice = text => calls.push(text)
+  s.setupResults = {}
+  s.setupChecks = [{ id: 'shader-folder', status: 'bad', fix: 'Use bundled shaders' }]
+  s.changePath = async (key, value) => { calls.push([key, value].join('=')); return true }
+  await s.runSetupAction('setup-apply-all')
+  assert.ok(!calls.includes('shaderReplace='), 'never part of the bulk fix')
+  calls.length = 0
+  await s.runSetupAction('setup-shader-folder')
+  await s.runSetupAction('setup-fix', { dataset: { fix: 'shader-folder' } })
+  assert.equal(calls.length, 6)
+  for (const start of [0, 3]) {
+    assert.equal(calls.slice(start, start + 2).join(), 'check_bundled_shaders,shaderReplace=')
+    assert.match(calls[start + 2], /old folder was kept/)
+  }
+  // The pack is checked again at the click, before the setting changes.
+  calls.length = 0
+  s.setupResults = {}
+  s.invoke = async () => { throw 'The bundled shaders are not complete.' }
+  await s.runSetupAction('setup-shader-folder')
+  assert.deepEqual(calls, ['The bundled shaders are not complete.'])
+  // A failed write says so, with its reason.
+  calls.length = 0
+  s.setupResults = {}
+  s.invoke = async () => {}
+  s.changePath = async () => { s.notice = { text: 'Disk full' }; return false }
+  await s.runSetupAction('setup-shader-folder')
+  assert.deepEqual(calls, ['The shader folder setting was not changed. Disk full'])
+})
+
 test('PC fixes wait for automatic install cleanup only when taking the installation lock', async () => {
   const s = fixture()
   const calls = []

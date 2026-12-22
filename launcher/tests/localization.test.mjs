@@ -96,6 +96,49 @@ test('lighting tile warnings preserve the release IDs and the repair in every lo
   await setLanguage('en', null)
 })
 
+test('an old shader folder keeps its path, its reason and its next step in every locale', async () => {
+  const start = 'The selected shader folder F:/old (backup)/shader-replace holds files from an older VODKA release. This version cannot start with them, and reinstalling does not change the setting. '
+  for (const lang of languages) {
+    await setLanguage(lang, null)
+    for (const next of ['Switch to the bundled shaders to play. The old folder is kept.',
+      'Extract the complete VODKA release again to restore the bundled shaders, then switch to them.',
+      'The environment variable LARP_SHADER_REPLACE selects it. Remove the variable and restart VODKA to use the bundled shaders.']) {
+      const message = backendText(start + next)
+      assert.ok(message.includes('F:/old (backup)/shader-replace') && message.endsWith(t(next)), lang)
+      assert.doesNotMatch(message, /reinstalling does not/, lang)
+      assert.equal(backendText('Warning: ' + start + next), message, lang)
+    }
+    for (const key of ['Use bundled shaders', 'Shader folder in use: {0}', 'VODKA now uses its bundled shaders. The old folder was kept.']) {
+      assert.notEqual(t(key), key, lang)
+    }
+  }
+  await setLanguage('en', null)
+})
+
+test('a start stopped by old shader files names the folder in use and the way back', () => {
+  const refine = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'refineFailureNotice')
+  const state = {
+    t, backendText, config: { paths: { shaderReplace: 'F:/old/shader-replace' } }, setupChecks: [], isBulkSetupFix: () => false,
+    larpRootDir: () => 'F:\\new', shaderFolderIssue: () => state.issue, issue: { fix: 'Use bundled shaders' },
+  }
+  runInNewContext(launcherScript(refine.getText()), state)
+  const message = 'Incompatible lighting-tile shaders: pre-v0.9.0 shaders use an 8-bit tile layout.'
+  const show = () => state.refineFailureNotice({ kind: 'play', message, startupError: null })
+  assert.ok(show().text.endsWith('Shader folder in use: F:/old/shader-replace'))
+  assert.equal(show().actions[0].action, 'setup-shader-folder')
+  // Without a verified bundled pack the button would lead to the same error.
+  state.issue = undefined
+  assert.equal(show().actions[0].action, 'notice-open-setup')
+  state.config.paths.shaderReplace = ''
+  assert.ok(show().text.endsWith('Shader folder in use: F:\\new\\shader-replace'))
+  assert.deepEqual(show().actions.map(a => a.action).join(), 'open-logs')
+  // On Linux the folder can come from the environment. Never invent one.
+  state.config.linux = {}
+  assert.equal(show().text, message)
+  state.issue = { detail: 'The selected shader folder /mods/old holds files.' }
+  assert.ok(show().text.endsWith('/mods/old holds files.'))
+})
+
 test('native shader warnings keep the affected paths and point to the localized controls', async () => {
   const missing = 'Incomplete bundled shader pack (16 missing) in F:/old (backup)/shader-replace. This is the shader-replace folder next to the selected vodka.exe: restore it from the matching VODKA release, or select the vodka.exe of the new release in Settings → Launcher → Folders → VODKA core. Missing files: test.dxil'
   const foreign = 'Warning: found 2 foreign file(s) in shader-replace. Foreign shader packs can cause missing pipelines or a black 3D world. Open System → Health → Remove foreign shaders to clean it.'

@@ -7,7 +7,7 @@ import { launcherScript, statements } from './launcher-source.mjs'
 
 // Exercise the launcher handlers with deferred IPC and no native dialogs or file access.
 const names = ['clearSaveSourcesNotice', 'redrawSaves', 'saveError', 'saveReason', 'backupRow', 'saveDate', 'slotCount', 'saveChangesBlocked', 'changeSaves',
-  'rememberBackup', 'importSaveSource', 'isBusyProcess', 'refreshSetup', 'refreshPcChecks', 'refreshSaveSources', 'renderSaves', 'setNotice', 'runAction', 'runSaveAction', 'changePath', 'savePath']
+  'rememberBackup', 'importSaveSource', 'isBusyProcess', 'refreshSetup', 'shaderFolderIssue', 'refreshPcChecks', 'refreshSaveSources', 'renderSaves', 'setNotice', 'runAction', 'runSaveAction', 'changePath', 'savePath']
 const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(handlers.length, names.length)
 const script = new Script(launcherScript(handlers.map(node => node.getText().replace(/^export /, '')).join('\n')), { filename: 'launcher:save-picker' })
@@ -91,6 +91,20 @@ test('a pick during startup reports a miss despite automatic saves, then clears 
   await stale.done
   assert.equal(s.notice.text, 'unrelated')
   assert.match(s.html, /Chosen folder/)
+})
+
+test('startup names an old shader folder and never covers another notice', async () => {
+  for (const earlier of [undefined, 'unrelated']) {
+    const s = fixture()
+    if (earlier) s.setNotice(earlier)
+    const startup = s.refreshSetup()
+    const [checks, sources] = s.requests
+    sources.resolve([])
+    checks.resolve([{ id: 'shader-folder', status: 'bad', fix: 'Use bundled shaders', detail: 'The selected shader folder F:/old holds files.' }])
+    await startup
+    assert.equal(s.notice.text, earlier ?? 'The selected shader folder F:/old holds files.')
+    if (!earlier) assert.equal(s.notice.actions[0].action, 'setup-shader-folder')
+  }
 })
 
 test('validation finishing on Saves replaces the destination immediately and rejects old buttons', async () => {

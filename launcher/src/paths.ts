@@ -161,7 +161,7 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
     }
     if (reloadBindings && key !== 'gameDir') invalidateBindings()
     if (key === 'mfgUnlocker') state.config.launch.mfgUnlocker = value
-    else if (!edit && key !== 'larpExe' && key !== 'gameDir') state.config.paths[key] = value
+    else if (!edit && key !== 'larpExe' && key !== 'gameDir' && key !== 'shaderReplace') state.config.paths[key] = value
     if (key === 'dataDir') {
       state.saveSourcesRequest++
       state.saveSources = null
@@ -186,7 +186,8 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
         state.cacheWrite = undefined
         if (!state.cacheEdit) syncInput(state.config.paths.cacheDir)
       }
-    } else if (key === 'larpExe' || key === 'gameDir') {
+    } else if (key === 'larpExe' || key === 'gameDir' || key === 'shaderReplace') {
+      // Staged: a failed write leaves the setting as it was.
       await saveConfig(label, { key, value, gameFile })
       if (key === 'gameDir') invalidateBindings()
     } else await saveConfig(label)
@@ -205,7 +206,7 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
       }
     }
     if (reloadBindings) await refreshBindings()
-    if (key === 'gameDir') void refreshPcChecks(true)
+    if (key === 'gameDir' || key === 'shaderReplace') void refreshPcChecks(true)
     if (key === 'larpExe') {
       if (state.runtimeAuto?.active) void state.runtimeAuto.stop()
       if (state.coreMismatch) updateCoreMismatch(null)

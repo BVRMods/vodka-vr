@@ -837,7 +837,12 @@ function replaceContent(host: HTMLElement, html: string | DocumentFragment): voi
 // Opening links and removing files require an explicit click on their own row.
 // Pagefile and DXR changes are reviewed one by one in their own preview.
 function isBulkSetupFix(check: SetupCheck): boolean {
-  return Boolean(check.fix) && !['gpu', 'driver', 'shaders', 'pagefile', 'dxr'].includes(check.id)
+  return Boolean(check.fix) && !['gpu', 'driver', 'shaders', 'shader-folder', 'pagefile', 'dxr'].includes(check.id)
+}
+
+// Shader files from an older release in the folder chosen in Settings.
+function shaderFolderIssue(): SetupCheck | undefined {
+  return state.setupChecks.find(check => check.id === 'shader-folder' && check.status === 'bad')
 }
 
 function focusPath(key: string): void {
@@ -884,6 +889,7 @@ export {
   runtimeNote,
   selectedFrameGenProvider,
   selectedRuntimes,
+  shaderFolderIssue,
   unlockerRelevant,
   settingValue,
   tx,

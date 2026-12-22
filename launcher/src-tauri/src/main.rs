@@ -194,6 +194,18 @@ fn is_bundled_shader_dir(larp_exe: PathBuf, path: PathBuf) -> bool {
     pcsetup::shaders::is_bundled_shader_dir(&larp_exe, &path)
 }
 
+/// Asked right before the setting changes, so a click never leads to a pack
+/// that the next start refuses.
+#[tauri::command]
+async fn check_bundled_shaders(larp_exe: PathBuf) -> Reply<()> {
+    async_runtime::spawn_blocking(move || {
+        let root = larp_exe.parent().context("Check the VODKA core in Settings → Launcher → Folders.");
+        reply(root.and_then(pcsetup::shaders::ensure_bundled_shaders))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 // The mutex serializes saves. A transition to frozen waits for the last
 // writer, then releases the mutex so a late IPC cannot block the UI thread
 // (including CloseRequested) during a download.
@@ -1018,6 +1030,7 @@ fn main() {
             hardware_info,
             check_path,
             is_bundled_shader_dir,
+            check_bundled_shaders,
             first_run::inspect_game_dir,
             save_config,
             shortcut::create_desktop_shortcut,
