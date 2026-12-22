@@ -174,7 +174,7 @@ export default {
   "Full-detail reflections": "Отражения в полной детализации",
   "Reflections in water and glass look sharper. Costs some FPS.": "Отражения в воде и стекле чётче. Немного снижает FPS.",
   "Raw reflections": "Необработанные отражения",
-  "Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on while raw reflections run. Restart required.": "Отражения чётче и полнее, особенно на воде. Немного снижает FPS. Нужен DLSS с Ray Reconstruction, и оба остаются включёнными, пока работают необработанные отражения. Требуется перезапуск.",
+  "Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on while raw reflections run. If a fault ends them early, most of the FPS cost stays until you restart the game. Restart required.": "Отражения чётче и полнее, особенно на воде. Немного снижает FPS. Нужен DLSS с Ray Reconstruction, и оба остаются включёнными, пока работают необработанные отражения. Если сбой отключит их раньше, большая часть потери FPS останется до перезапуска игры. Требуется перезапуск.",
   "How far away the game draws detailed objects. Lowering it raises the frame rate, most in the city.": "Дальность прорисовки детализированных объектов. Снижение повышает FPS, особенно в городе.",
   "Fewer pedestrians reduce CPU load in busy areas.": "Чем меньше пешеходов, тем ниже нагрузка на процессор в людных местах.",
   "Fewer vehicles reduce CPU load in busy areas.": "Чем меньше машин, тем ниже нагрузка на процессор на оживлённых улицах.",

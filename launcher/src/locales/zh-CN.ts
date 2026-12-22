@@ -174,7 +174,7 @@ export default {
   "Full-detail reflections": "全细节反射",
   "Reflections in water and glass look sharper. Costs some FPS.": "水面和玻璃上的反射更清晰。会略微降低 FPS。",
   "Raw reflections": "原始反射",
-  "Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on while raw reflections run. Restart required.": "反射更清晰、更完整，水面上尤其明显。会略微降低 FPS。需要 DLSS 和光线重建，原始反射运行期间两者都会保持开启。需重启。",
+  "Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on while raw reflections run. If a fault ends them early, most of the FPS cost stays until you restart the game. Restart required.": "反射更清晰、更完整，水面上尤其明显。会略微降低 FPS。需要 DLSS 和光线重建，原始反射运行期间两者都会保持开启。如果因故障提前停止，大部分 FPS 损失会持续到重启游戏。需重启。",
   "How far away the game draws detailed objects. Lowering it raises the frame rate, most in the city.": "调低此项可减少远处显示的物体，提高帧率。",
   "Fewer pedestrians reduce CPU load in busy areas.": "减少行人数量可提高繁忙区域的帧率。",
   "Fewer vehicles reduce CPU load in busy areas.": "减少车辆数量可提高繁忙区域的帧率。",

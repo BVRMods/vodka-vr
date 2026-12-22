@@ -16,7 +16,7 @@ use super::super::distance::depth_view;
 use super::super::energy::{
     BufferSlice, Constants, WriteView, check_texture, texture_desc, validate_slice,
 };
-use super::super::state;
+use super::super::{Binding, binding_of, own_memory, state};
 use super::{glass, ray_views, water};
 
 pub(crate) type Slot = (usize, u64);
@@ -74,6 +74,8 @@ pub(crate) enum Use {
 pub(crate) struct TitleView {
     copy: Arc<HostTexture>,
     kind: Kind,
+    /// What the program that has it bound tells of its layout.
+    binding: Binding,
     counter: bool,
     words: Option<[u32; 10]>,
     alias: Alias,
@@ -91,7 +93,8 @@ impl TitleView {
             _ => return None,
         };
         let this = resource as This;
-        let copy = crate::resource::host_copy(this)?;
+        let copy = own_memory(|| crate::resource::host_copy(this))?;
+        let binding = binding_of(this, kind == Kind::Unordered, words.as_ref());
         let alias = match crate::resource::alias_of(this) {
             None => Alias::None,
             Some(_) if used_by_title => Alias::Live,
@@ -103,6 +106,7 @@ impl TitleView {
         Some(Self {
             copy,
             kind,
+            binding,
             counter,
             words,
             alias,
@@ -114,6 +118,10 @@ impl TitleView {
         Self {
             copy,
             kind,
+            binding: match kind {
+                Kind::Shader => Binding::Read,
+                Kind::Unordered => Binding::Write,
+            },
             counter: false,
             words: None,
             alias: Alias::None,
@@ -134,11 +142,7 @@ impl TitleView {
         if self.copy.rest().is_some() {
             return list.layout_of_now(&self.copy, 0);
         }
-        let bound = match self.kind {
-            Kind::Shader => super::super::Binding::Read,
-            Kind::Unordered => super::super::Binding::Write,
-        };
-        list.layout_behind(&self.copy, bound).filter(|&layout| layout != barriers::LAYOUT_UNDEFINED)
+        list.layout_behind(&self.copy, self.binding).filter(|&layout| layout != barriers::LAYOUT_UNDEFINED)
     }
 
     fn shape(&self, own: DXGI_FORMAT) -> (DXGI_FORMAT, bool, u32, u32) {
@@ -465,8 +469,10 @@ pub(crate) struct Held {
     water: Option<WaterPrepass>,
     water_owners: Option<TitleView>,
     glass: Option<GlassResolve>,
+    /// The program that makes each ran in this frame, whether or not it could be captured.
     water_seen: bool,
     water_owners_seen: bool,
+    glass_seen: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -534,7 +540,30 @@ struct Snapshot {
     copy: Arc<HostTexture>,
     /// Its render target view, where nothing drawn reads as zero.
     clear: Option<ID3D12DescriptorHeap>,
-    cleared: Option<FrameKey>,
+    cleared: Cleared,
+}
+
+/// Where a snapshot was emptied for a frame. A copy into it may be one the card skips, and then
+/// the clear ahead of it is all there is of that frame: so it has to be on the same list, or on
+/// one that was sent before.
+#[derive(Default)]
+struct Cleared {
+    sent: Option<FrameKey>,
+    recorded: std::collections::VecDeque<(FrameKey, u64)>,
+}
+
+impl Cleared {
+    /// Whether list `list` has to do it, ahead of the first copy for `frame` on it.
+    fn needed(&mut self, frame: FrameKey, list: u64) -> bool {
+        if self.sent == Some(frame) || self.recorded.contains(&(frame, list)) {
+            return false;
+        }
+        if self.recorded.len() >= 16 {
+            self.recorded.pop_front();
+        }
+        self.recorded.push_back((frame, list));
+        true
+    }
 }
 
 static SNAPSHOTS: Mutex<Vec<Snapshot>> = Mutex::new(Vec::new());
@@ -602,7 +631,7 @@ fn make_snapshot(role: Role, size: [u32; 2], format: DXGI_FORMAT) -> Result<Snap
         format,
         copy: Arc::new(HostTexture::resting(texture, super::GUIDES_READ_LAYOUT)),
         clear,
-        cleared: None,
+        cleared: Cleared::default(),
     })
 }
 
@@ -623,6 +652,9 @@ fn snapshot(list: &HostList, key: FrameKey, role: Role, view: &TitleView) -> Res
     }
     let size = [u32::try_from(desc.Width).map_err(|_| "a raw reflection surface is too wide")?, desc.Height];
     let format = copied_format(desc.Format);
+    barriers::flush(list);
+    // Refused ahead of all that is noted or recorded below.
+    let layout = view.layout_behind(list).ok_or("a raw reflection surface has no defined layout")?;
     let (copy, clear) = {
         let mut all = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
         let at = match all.iter().position(|s| s.role == role && s.size == size && s.format == format) {
@@ -636,11 +668,9 @@ fn snapshot(list: &HostList, key: FrameKey, role: Role, view: &TitleView) -> Res
         };
         let held = &mut all[at];
         // Once a frame, ahead of the first program: one the card then skips leaves an empty surface.
-        let clear = held.clear.clone().filter(|_| held.cleared.replace(key) != Some(key));
+        let clear = held.clear.clone().filter(|_| held.cleared.needed(key, list.id()));
         (held.copy.clone(), clear)
     };
-    barriers::flush(list);
-    let layout = view.layout_behind(list).ok_or("a raw reflection surface has no defined layout")?;
     let around = (!barriers::holds(layout, barriers::ACCESS_COPY_SOURCE))
         .then(|| barriers::around(source, [0; 6], layout, barriers::ACCESS_COPY_SOURCE));
     let target = &copy.texture;
@@ -655,6 +685,16 @@ fn snapshot(list: &HostList, key: FrameKey, role: Role, view: &TitleView) -> Res
                 list.list.ResourceBarrier(&[step(read, target_state)]);
                 list.list.ClearRenderTargetView(heap.GetCPUDescriptorHandleForHeapStart(), &[0.0; 4], None);
                 list.list.ResourceBarrier(&[step(target_state, read)]);
+            }
+        });
+        let made = Arc::downgrade(&copy);
+        list.after_signal(move |fence| {
+            if fence.value != u64::MAX
+                && let Some(made) = made.upgrade()
+                && let Some(held) = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut()
+                    .find(|held| Arc::ptr_eq(&held.copy, &made))
+            {
+                held.cleared.sent = Some(key);
             }
         });
     }
@@ -682,6 +722,7 @@ fn snapshot(list: &HostList, key: FrameKey, role: Role, view: &TitleView) -> Res
     Ok(TitleView {
         copy,
         kind: Kind::Shader,
+        binding: Binding::Read,
         counter: false,
         words: None,
         alias: Alias::None,
@@ -727,14 +768,15 @@ impl Held {
             self.water_owners = later.water_owners;
             self.water_owners_seen = true;
         }
-        if later.glass.is_some() {
+        if later.glass_seen {
             GLASS_SUPERSEDED.fetch_add(u64::from(self.glass.is_some()), Relaxed);
             self.glass = later.glass;
+            self.glass_seen = true;
         }
     }
 
     fn is_empty(&self) -> bool {
-        !self.water_seen && !self.water_owners_seen && self.glass.is_none()
+        !self.water_seen && !self.water_owners_seen && !self.glass_seen
     }
 
     fn note_unused(&self) {
@@ -808,11 +850,16 @@ fn note_views(
     }
     match program {
         state::WATER | state::WATER_SSR => {
-            let (Some(surface), Some(depth), Some(hit)) = (
-                view(WATER_SURFACE, Kind::Shader),
-                view(WATER_DEPTH, Kind::Shader),
-                view(WATER_HIT, Kind::Unordered),
-            ) else {
+            let parts = [
+                view(WATER_SURFACE, Kind::Shader), view(WATER_DEPTH, Kind::Shader), view(WATER_HIT, Kind::Unordered),
+            ];
+            let copied = parts.iter().any(Option::is_some);
+            let [Some(surface), Some(depth), Some(hit)] = parts else {
+                captured(frame, |held| {
+                    held.water_seen = true;
+                    // A part of it lies over what an earlier program of the frame left.
+                    held.water = held.water.take().filter(|_| !copied);
+                });
                 return false;
             };
             let Some(bias) = bias() else {
@@ -842,15 +889,18 @@ fn note_views(
             noted
         }
         state::ALPHA_RESOLVE => {
-            let (Some(layer), Some(distance)) = (
-                view(GLASS_LAYER, Kind::Shader),
-                view(GLASS_DISTANCE, Kind::Shader),
-            ) else {
+            let parts = [view(GLASS_LAYER, Kind::Shader), view(GLASS_DISTANCE, Kind::Shader)];
+            let copied = parts.iter().any(Option::is_some);
+            let [Some(layer), Some(distance)] = parts else {
+                captured(frame, |held| {
+                    held.glass_seen = true;
+                    held.glass = held.glass.take().filter(|_| !copied);
+                });
                 return false;
             };
             let owners = view(GLASS_OWNERS, Kind::Shader);
             captured(frame, |held| {
-                held.merge(Held { glass: Some(GlassResolve { layer, distance, owners }), ..Held::default() });
+                held.merge(Held { glass: Some(GlassResolve { layer, distance, owners }), glass_seen: true, ..Held::default() });
             });
             GLASS_CAPTURED.fetch_add(1, Relaxed);
             true
@@ -872,18 +922,19 @@ pub(crate) fn take(frame: FrameKey) -> Held {
 
 /// What an evaluate reads: this frame's surfaces, and those of the frame before for what this
 /// frame's lists have not been recorded yet. Both name the same copies, which the card has
-/// written by the time the evaluate runs.
+/// written by the time the evaluate runs. What this frame had and could not be captured is left
+/// out: the copies hold an older one's then.
 pub(crate) fn take_for_eval(frame: FrameKey) -> Held {
     let mut held = take(frame);
     if let Some(before) = frame.before() {
         let before = take(before);
-        if held.water.is_none() {
+        if !held.water_seen {
             held.water = before.water;
         }
-        if held.water_owners.is_none() {
+        if !held.water_owners_seen {
             held.water_owners = before.water_owners;
         }
-        if held.glass.is_none() {
+        if !held.glass_seen {
             held.glass = before.glass;
         }
     }
@@ -1286,6 +1337,61 @@ mod tests {
         assert_eq!(words, [vec![0x11223344, 0x55667788], vec![0, 0], vec![0xdeadbeef, 0x0badf00d]]);
     }
 
+    #[test]
+    fn a_clear_counts_on_its_own_list_and_elsewhere_once_it_was_sent() {
+        let key = |sequence| FrameKey::Boot { generation: 0, sequence };
+        let mut cleared = Cleared::default();
+        assert!(cleared.needed(key(1), 10) && !cleared.needed(key(1), 10));
+        assert!(cleared.needed(key(1), 11), "the first list may never be sent");
+        cleared.sent = Some(key(1));
+        assert!(!cleared.needed(key(1), 12));
+        assert!(cleared.needed(key(2), 12) && !cleared.needed(key(2), 12), "another frame on the same list");
+        for list in 100..200 {
+            assert!(cleared.needed(key(3), list));
+        }
+        assert!(cleared.recorded.len() <= 16);
+    }
+
+    /// The first list of a frame clears a surface and is thrown away, and one that could not be
+    /// captured comes in between. Then a program the card skips must still leave an empty surface.
+    #[test]
+    fn a_clear_that_was_never_sent_leaves_no_older_frame_behind_a_skipped_copy() {
+        use super::super::super::energy::{GUIDES_READ, tests::{Fixture, bytes_u32}};
+        use super::super::super::{hit, indirect};
+        let host = crate::host::host().unwrap();
+        let [older, discarded, list] = std::array::from_fn(|_| host.new_list().unwrap());
+        let mut f = Fixture::on_device(host.device.clone());
+        let format = DXGI_FORMAT_R32G32_UINT;
+        let layer = f.texture([1, 1], format, 8, &bytes_u32([5, 6]), GUIDES_READ, false);
+        let uploads = std::mem::replace(&mut f.list, list.list.clone());
+        let (upload, mapped) = host.upload_buffer(crate::hostmem::Pool::Bind, 4).unwrap();
+        // SAFETY: a mapped buffer of four bytes.
+        unsafe { mapped.cast::<u32>().write_unaligned(0) };
+        let copy_dest = D3D12_RESOURCE_STATE_COPY_DEST;
+        let count = hit::make_buffer(&host.device, 4, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, copy_dest).unwrap();
+        // SAFETY: an open list and live buffers.
+        unsafe {
+            list.list.CopyBufferRegion(&count, 0, &upload, 0, 4);
+            list.list.ResourceBarrier(&[crate::host::transition(&count, copy_dest, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)]);
+        }
+        let view = || TitleView::of_copy(Arc::new(HostTexture::new_for_test(layer.clone(), SHADER_RESOURCE)), Kind::Shader);
+        let key = |sequence| FrameKey::Boot { generation: 0, sequence };
+        let role = Role::GlassLayer;
+        let held = snapshot(&older, key(10), role, &view()).unwrap();
+        let before = f.read(held.resource(), 8, GUIDES_READ);
+        snapshot(&discarded, key(11), role, &view()).unwrap();
+        discarded.close();
+        drop(discarded);
+        let untold = TitleView { binding: Binding::None, ..view() };
+        assert!(snapshot(&list, key(11), role, &untold).is_err());
+        indirect::prepare(&list, &count, 0).unwrap().run(&list, || {
+            snapshot(&list, key(11), role, &view()).unwrap();
+        });
+        let after = f.read(held.resource(), 8, GUIDES_READ);
+        f.run_lists(&[&uploads, &older.list, &f.list]);
+        assert_eq!((before.u32_words(), after.u32_words()), ([5, 6].into(), [0, 0].into()));
+    }
+
     /// What Ray Reconstruction is told to take from this frame alone: a lone spark, not a wall in the
     /// sun; and the picture it reads has no value a light cannot have.
     #[test]
@@ -1344,14 +1450,44 @@ mod tests {
 
     #[test]
     fn rrraw_an_evaluate_recorded_early_reads_the_frame_before_and_no_older() {
+        // Other tests push frames of their own out of the ring.
+        if !state::tests::alone("LARP_TEST_RR_RAW_RING", &[]) {
+            return;
+        }
         let key = |sequence| FrameKey::Boot { generation: state::boot_generation(), sequence };
         frames().clear();
         captured(key(70), |held| {
             held.water_owners = Some(TitleView::of_copy(test_owners_copy(), Kind::Shader));
+            held.water_owners_seen = true;
         });
         assert!(take_for_eval(key(70)).water_owners.is_some());
         assert!(take_for_eval(key(71)).water_owners.is_some());
         assert!(take_for_eval(key(72)).water_owners.is_none());
+
+        // The program of this frame ran and could not be captured: the copies are an older frame's.
+        let view = || TitleView::of_copy(test_owners_copy(), Kind::Shader);
+        captured(key(80), |held| {
+            held.merge(Held {
+                water_owners: Some(view()), water_owners_seen: true,
+                glass: Some(GlassResolve { layer: view(), distance: view(), owners: None }), glass_seen: true,
+                ..Held::default()
+            });
+        });
+        let waits = take_for_eval(key(81));
+        assert!(waits.glass.is_some() && waits.water_owners.is_some(), "not recorded yet: as the frame before left them");
+        let none = |_, _| None;
+        assert!(!note_views(key(81), state::ALPHA_RESOLVE, none, || None));
+        let refused = take_for_eval(key(81));
+        assert!(refused.glass.is_none() && refused.water_owners.is_some(), "each for itself");
+        assert!(!note_views(key(81), state::WATER_RESOLVE, none, || None));
+        assert!(take_for_eval(key(81)).water_owners.is_none());
+        assert!(take_for_eval(key(82)).glass.is_none(), "nor is it the next frame's");
+        // One part of it was copied over what an earlier program of the frame left: that is gone.
+        let part = |slot, _| (slot == GLASS_LAYER).then(view);
+        let whole = |slot, _| (slot != GLASS_OWNERS).then(view);
+        assert!(note_views(key(83), state::ALPHA_RESOLVE, whole, || None) && take_for_eval(key(83)).glass.is_some());
+        assert!(!note_views(key(83), state::ALPHA_RESOLVE, none, || None) && take_for_eval(key(83)).glass.is_some());
+        assert!(!note_views(key(83), state::ALPHA_RESOLVE, part, || None) && take_for_eval(key(83)).glass.is_none());
         frames().clear();
     }
 
@@ -1614,6 +1750,7 @@ mod tests {
                 }),
                 water_seen: true,
                 water_owners_seen: true,
+                glass_seen: true,
             },
             depth,
             albedo,

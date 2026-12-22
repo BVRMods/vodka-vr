@@ -246,12 +246,16 @@ fn info(s: &State, item: Item) -> Info {
     Info { title: title.into(), notice: report.notice, about, facts, reset }
 }
 
-fn status(s: &State, item: Item) -> Option<Status> {
+pub(super) fn status(s: &State, item: Item) -> Option<Status> {
     let text = match item {
         Item::Control(_) if s.menu.rebind.is_some() => "Press a key or Mouse1 to Mouse5.".into(),
         Item::Control(_) => controls::active().err()?.to_owned(),
         Item::Option(key) => {
             let opt = option(s, key)?;
+            // Whatever the next start will do: this run needs one.
+            if opt.def.target == OptionTarget::RawReflections && larp_gpu::rrraw::overdue() {
+                return Some(Status { text: larp_gpu::rrraw::status(), problem: true });
+            }
             if s.manager.is_none() && opt.def.target.in_block() && !opt.def.at_launch() {
                 return Some(Status {
                     text: "This game build cannot apply this setting.".into(),

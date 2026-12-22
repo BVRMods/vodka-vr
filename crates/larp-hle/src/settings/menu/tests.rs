@@ -1209,6 +1209,13 @@ fn raw_reflections_lock_dlss_and_ray_reconstruction_and_nothing_else_turns_them_
     let raw = s.opts.iter().position(|o| o.def.key == "raw_reflections").unwrap();
     change(&mut s, raw, Some(0));
     assert!(std::fs::read_to_string(&s.path).unwrap().contains("raw_reflections = off"));
+    for key in held {
+        select(&mut s, Tab::Graphics, Item::Option(key));
+        let notice = shown(&s).1.unwrap();
+        assert!(notice.contains("until you restart") && notice.contains("off from the next start"), "{notice}");
+    }
+    let status = |s: &State| view::status(s, Item::Option("raw_reflections")).unwrap();
+    assert!(!status(&s).problem && status(&s).text.starts_with("This run: On"));
     // Every value of the picture's own settings, frame generation and quality among them.
     for def in larp_game::settings::SETTINGS.iter().filter(|def| matches!(
         def.target,
@@ -1220,6 +1227,15 @@ fn raw_reflections_lock_dlss_and_ray_reconstruction_and_nothing_else_turns_them_
             crate::settings::ours(def, value);
             assert!(running() && larp_gpu::rr::asked(), "{} = {value:?}", def.key);
         }
+    }
+    // They failed and could not be ended: that comes first, though they are already off in the file.
+    larp_gpu::rrraw::overdue_from_now("a test");
+    assert!(status(&s).problem && status(&s).text.contains("Restart the game"));
+    for key in held {
+        select(&mut s, Tab::Graphics, Item::Option(key));
+        let (control, notice) = shown(&s);
+        assert!(matches!(control, Control::Fixed(_)) && notice.unwrap().contains("could not be switched off"));
+        assert!(!act(&mut s, Action::Press, Instant::now()), "{key}");
     }
     std::fs::remove_file(&s.path).unwrap();
 }

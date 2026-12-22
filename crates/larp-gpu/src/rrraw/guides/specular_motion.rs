@@ -19,7 +19,7 @@ const NORMALS: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const ROOT: &str =
     "RootConstants(num32BitConstants=40, b0), DescriptorTable(SRV(t0, numDescriptors=5), UAV(u0))";
 static PASS: OnceLock<Result<ComputePass, &'static str>> = OnceLock::new();
-static MOTION: Target = Target::new();
+static MOTION: Target = Target::new("specular motion");
 
 type Matrix = [[f32; 4]; 4];
 

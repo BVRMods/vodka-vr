@@ -174,7 +174,7 @@ export default {
   "Full-detail reflections": "Odbicia w pełnej szczegółowości",
   "Reflections in water and glass look sharper. Costs some FPS.": "Odbicia w wodzie i szkle są ostrzejsze. Kosztuje kilka FPS.",
   "Raw reflections": "Surowe odbicia",
-  "Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on while raw reflections run. Restart required.": "Ostrzejsze i pełniejsze odbicia, zwłaszcza na wodzie. Kosztuje kilka FPS. Wymaga DLSS z Rekonstrukcją promieni, a oba pozostają włączone, dopóki działają surowe odbicia. Wymagane ponowne uruchomienie.",
+  "Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on while raw reflections run. If a fault ends them early, most of the FPS cost stays until you restart the game. Restart required.": "Ostrzejsze i pełniejsze odbicia, zwłaszcza na wodzie. Kosztuje kilka FPS. Wymaga DLSS z Rekonstrukcją promieni, a oba pozostają włączone, dopóki działają surowe odbicia. Jeśli błąd zakończy je wcześniej, większość spadku FPS pozostanie do ponownego uruchomienia gry. Wymagane ponowne uruchomienie.",
   "How far away the game draws detailed objects. Lowering it raises the frame rate, most in the city.": "Zmniejsz wartość, by ograniczyć liczbę obiektów widocznych w oddali i zwiększyć liczbę FPS.",
   "Fewer pedestrians reduce CPU load in busy areas.": "Mniej pieszych może zwiększyć liczbę FPS w zatłoczonych miejscach.",
   "Fewer vehicles reduce CPU load in busy areas.": "Mniej pojazdów może zwiększyć liczbę FPS w zatłoczonych miejscach.",

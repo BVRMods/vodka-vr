@@ -56,6 +56,12 @@ fn plain_for(on: bool, last_taken: u8, stale_gap: Option<u64>) -> bool {
     on && last_taken == 2 && stale_gap.is_some_and(|gap| gap <= PLAIN_GAP_MOST)
 }
 
+/// Whether the dispatch at hand found no surfaces drawn in the last frames: a menu, a map or a
+/// loading screen over the world.
+pub(crate) fn menu() -> bool {
+    STALE_GAP.get().is_some()
+}
+
 pub(crate) fn menu_frame() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     let Some(gap) = STALE_GAP.get() else { return false };

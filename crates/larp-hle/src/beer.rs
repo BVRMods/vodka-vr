@@ -8,11 +8,12 @@
 //!
 //! Where a pass of ours fails for good, the title filters its reflections itself again: at its next
 //! frame reset, ahead of the callbacks that apply its settings, the byte is turned ([`turn_stock`]).
-//! One of those callbacks then reads the samples of its spatial filter through a stub, which says so
-//! ([`APPLIED`]): only then is the title known to filter again ([`is_stock`]). The reflections stay
-//! traced at full size until the next start.
+//! One of those callbacks then stores the samples of its spatial filter ([`SAMPLES`]), which no
+//! frame of raw reflections has: by them its own settings are known to be in force ([`is_stock`]).
+//! That its filter also ran is for the renderer to see (`larp_gpu::rrraw::state`). The reflections
+//! stay traced at full size until the next start.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::{Acquire, Relaxed, Release, SeqCst}};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering::{Acquire, Relaxed, Release, SeqCst}};
 
 use larp_gpu::rrraw::{ArmReport, TitleMode, TitleSwitch};
 
@@ -27,7 +28,8 @@ enum Change {
     /// Other bytes, for the whole run.
     Data(&'static [u8]),
     /// A call of the stub this gives for the title at the base given: whole instructions, which no
-    /// branch enters but at the first. The title sets `rcx` anew behind each before it reads it.
+    /// branch enters but at the first. The stub leaves every register as it was, but for the one
+    /// the title's instruction sets.
     Stub(fn(usize) -> Vec<u8>),
 }
 
@@ -75,17 +77,23 @@ const UPSCALE: usize = 0x06B4_DF58;
 const HISTORY: usize = 0x06B4_E038;
 const SCREEN_SPACE: usize = 0x05FC_6ED8;
 
+/// How many samples the title's spatial filter takes: what it stores of `spatial_store`'s `ecx`, at
+/// [`SAMPLES_STORE`]. Each of its quality levels has some, and raw reflections none.
+const SAMPLES: usize = 0x06B4_E030;
+/// `mov [SAMPLES], ecx`, which the title's own instructions stay.
+const SAMPLES_STORE: (usize, &[u8]) = (0x01EE_D73E, &[0x89, 0x0d, 0xec, 0x08, 0xc6, 0x04]);
+
 /// Whether the four stubs do what the title's own instructions did.
 static STOCK: AtomicU8 = AtomicU8::new(0);
 /// What the title's own instruction would have left in [`UPSCALE`].
 static UPSCALE_OWN: AtomicU8 = AtomicU8::new(1);
-/// The title took its own number of filter samples since [`STOCK`] was turned.
-static APPLIED: AtomicU8 = AtomicU8::new(0);
 
 static ARMED: AtomicBool = AtomicBool::new(false);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 
-/// Machine code for a stub. It uses no register but `rcx`, and the flags only where it says so.
+/// Machine code for a stub. It uses no register but `rcx`, which it keeps for the title unless the
+/// title's own instruction sets it, and the flags only where it says so (`push`, `pop`, `mov` and
+/// `jrcxz` leave them alone).
 #[derive(Default)]
 struct Code(Vec<u8>);
 
@@ -114,34 +122,36 @@ impl Code {
     }
 }
 
+const PUSH_RCX: u8 = 0x51;
+const POP_RCX: u8 = 0x59;
 const RET: u8 = 0xc3;
 
 fn upscale_stub(base: usize) -> Vec<u8> {
-    let store = |set: &[u8]| Code::default().at(base + UPSCALE).then(set).then(&[RET]);
+    let store = |set: &[u8]| Code::default().at(base + UPSCALE).then(set).then(&[POP_RCX, RET]);
     // seta [UPSCALE_OWN]; then seta [UPSCALE], or mov byte [UPSCALE], 0
-    Code::default().at_byte(&UPSCALE_OWN).then(&[0x0f, 0x97, 0x01])
+    Code::default().then(&[PUSH_RCX]).at_byte(&UPSCALE_OWN).then(&[0x0f, 0x97, 0x01])
         .by_mode(store(&[0x0f, 0x97, 0x01]), store(&[0xc6, 0x01, 0x00]))
 }
 
 fn spatial_stub(_: usize) -> Vec<u8> {
-    // mov byte [APPLIED], 1; mov ecx, [rbp+0x138]. Raw: rcx is the zero that was branched on.
-    let own = Code::default().at_byte(&APPLIED).then(&[0xc6, 0x01, 0x01, 0x8b, 0x8d, 0x38, 0x01, 0x00, 0x00, RET]);
+    // mov ecx, [rbp+0x138]. Raw: rcx is the zero that was branched on.
+    let own = Code::default().then(&[0x8b, 0x8d, 0x38, 0x01, 0x00, 0x00, RET]);
     Code::default().by_mode(own, Code::default().then(&[RET]))
 }
 
 fn cut_stub(base: usize) -> Vec<u8> {
     // cmp byte [HISTORY], 0. Raw: cmp rsp, 0, which is never equal.
-    Code::default().by_mode(
-        Code::default().at(base + HISTORY).then(&[0x80, 0x39, 0x00, RET]),
-        Code::default().then(&[0x48, 0x83, 0xfc, 0x00, RET]),
+    Code::default().then(&[PUSH_RCX]).by_mode(
+        Code::default().at(base + HISTORY).then(&[0x80, 0x39, 0x00, POP_RCX, RET]),
+        Code::default().then(&[0x48, 0x83, 0xfc, 0x00, POP_RCX, RET]),
     )
 }
 
 fn screen_space_stub(base: usize) -> Vec<u8> {
     // vucomiss xmm0, [SCREEN_SPACE]. Raw: stc, which is "below".
-    Code::default().by_mode(
-        Code::default().at(base + SCREEN_SPACE).then(&[0xc5, 0xf8, 0x2e, 0x01, RET]),
-        Code::default().then(&[0xf9, RET]),
+    Code::default().then(&[PUSH_RCX]).by_mode(
+        Code::default().at(base + SCREEN_SPACE).then(&[0xc5, 0xf8, 0x2e, 0x01, POP_RCX, RET]),
+        Code::default().then(&[0xf9, POP_RCX, RET]),
     )
 }
 
@@ -156,10 +166,14 @@ fn upscale(base: usize) -> &'static AtomicU8 {
     unsafe { &*((base + UPSCALE) as *const AtomicU8) }
 }
 
+fn samples(base: usize) -> &'static AtomicU32 {
+    // SAFETY: an aligned word of the mapped title, which its own code writes as one.
+    unsafe { &*((base + SAMPLES) as *const AtomicU32) }
+}
+
 /// The title filters its reflections itself from here on. Called inside its frame reset, ahead of
 /// the callbacks that apply its settings.
 fn turn_stock() {
-    APPLIED.store(0, SeqCst);
     STOCK.store(1, SeqCst);
     let base = BASE.load(Acquire);
     if base != 0 {
@@ -167,20 +181,19 @@ fn turn_stock() {
     }
 }
 
-/// Whether the title is known to filter its reflections itself: it took its own filter samples
-/// since [`turn_stock`], and nothing written ahead of it is left.
+/// Whether the title's own filter settings are in force: it applied them since [`turn_stock`], with
+/// samples to filter with, and scales its reflections as it would by itself. Only looks: what is not
+/// as it should be stays so, and is told.
 fn is_stock() -> bool {
     let base = BASE.load(Acquire);
-    if base == 0 || STOCK.load(SeqCst) == 0 || APPLIED.load(SeqCst) == 0 {
-        return false;
-    }
-    // Settings applied while the byte was turned may have written the raw value last.
-    let own = UPSCALE_OWN.load(SeqCst);
-    upscale(base).swap(own, SeqCst) == own
+    base != 0
+        && STOCK.load(SeqCst) == 1
+        && samples(base).load(SeqCst) > 0
+        && upscale(base).load(SeqCst) == UPSCALE_OWN.load(SeqCst)
 }
 
 /// Writes every site, `old` to `new` of the bytes there. On an error those before it are given
-/// their bytes back; an error of the result: one of them could not be.
+/// their bytes back; an error of the result: one of them, or the failed one, could not be.
 ///
 /// # Safety
 /// `base` must be the mapped retail title, with nothing of it running.
@@ -191,6 +204,9 @@ unsafe fn place(
 ) -> Result<Result<(), (&'static str, String)>, String> {
     for (at, site) in sites.iter().enumerate() {
         if let Err(error) = write(base + site.rva, site) {
+            if matches!(error, larp_loader::DetourError::Stuck(_)) {
+                return Err(format!("raw reflections: {} is neither the game's nor ours: {error}", site.name));
+            }
             for done in &sites[..at] {
                 let target = base + done.rva;
                 // SAFETY: the caller's mapped image, which holds the site.
@@ -231,6 +247,13 @@ pub unsafe fn arm_at_boot(base: usize, reconstruction: bool) -> Result<(), Strin
     let found = |site: &Site| unsafe { std::slice::from_raw_parts((base + site.rva) as *const u8, site.stock.len()) };
     if let Some(site) = SITES.iter().find(|site| found(site) != site.stock) {
         println!("raw reflections off: {} at title+{:#x} is not the retail game's ({:02x?})", site.name, site.rva, found(site));
+        refuse("site_mismatch");
+        return Ok(());
+    }
+    let (store, stock) = SAMPLES_STORE;
+    // SAFETY: as above.
+    if unsafe { std::slice::from_raw_parts((base + store) as *const u8, stock.len()) } != stock {
+        println!("raw reflections off: the filter samples at title+{store:#x} are not stored as the retail game does");
         refuse("site_mismatch");
         return Ok(());
     }
@@ -295,12 +318,24 @@ mod tests {
     }
 
     #[test]
-    fn a_stub_uses_no_register_but_rcx() {
+    fn a_stub_uses_no_register_but_rcx_and_gives_that_one_back() {
         for (site, bytes) in stubs() {
+            for raw in [false, true] {
+                // One push at the start and one pop ahead of the return, or neither.
+                let path = path(&bytes, raw);
+                let stack: Vec<_> = path.iter().filter(|i| i.is_stack_instruction()).map(|i| i.code()).collect();
+                if site.name == "spatial_store" {
+                    assert_eq!(stack, [Op::Retnq], "it sets ecx, as the title's instruction does");
+                } else {
+                    assert_eq!(stack, [Op::Push_r64, Op::Pop_r64, Op::Retnq], "{}", site.name);
+                    assert_eq!(path[0].code(), Op::Push_r64);
+                    assert_eq!(path[path.len() - 2].code(), Op::Pop_r64);
+                }
+            }
             assert!((5..=19).contains(&site.stock.len()), "{}", site.name);
             let mut info = iced_x86::InstructionInfoFactory::new();
             for i in decoded(&bytes) {
-                let ret = i.flow_control() == FlowControl::Return;
+                let ret = i.is_stack_instruction();
                 for used in info.info(&i).used_registers() {
                     let register = used.register().full_register();
                     let write = !matches!(used.access(), iced_x86::OpAccess::Read | iced_x86::OpAccess::CondRead);
@@ -335,7 +370,7 @@ mod tests {
                     "upscale_store" | "spatial_store" => assert_eq!(changed, 0, "{}", site.name),
                     // These set them, as the last thing they do.
                     _ => {
-                        let [.., set, _ret] = &path[..] else { panic!("{}", site.name) };
+                        let [.., set, _pop, _ret] = &path[..] else { panic!("{}", site.name) };
                         let needed = if site.name == "cut_each_frame" { RflagsBits::ZF } else { RflagsBits::CF };
                         assert_ne!(set.rflags_modified() & needed, 0, "{}: {set:?}", site.name);
                         assert_eq!(changed, set.rflags_modified(), "{}", site.name);
@@ -353,7 +388,15 @@ mod tests {
             assert_eq!((own.len(), own.is_ip_rel_memory_operand()), (site.stock.len(), true), "{}", site.name);
             assert_eq!(own.ip_rel_memory_address(), at as u64, "{}", site.name);
         }
+        let (rva, bytes) = SAMPLES_STORE;
+        let store = Decoder::with_ip(64, bytes, rva as u64, DecoderOptions::NONE).decode();
+        assert_eq!((store.code(), store.len(), store.op1_register()), (Op::Mov_rm32_r32, bytes.len(), Register::ECX));
+        assert_eq!(store.ip_rel_memory_address(), SAMPLES as u64);
+        assert!(SITES.iter().all(|s| s.rva + s.stock.len() <= rva || rva + bytes.len() <= s.rva), "left as it is");
     }
+
+    /// What a caller has in `rcx`.
+    const RCX: u64 = 0x5ee_d0ff_1234_5678;
 
     /// Memory of ours laid out as the title's, as far as the stubs reach, and code to run them from.
     struct Title {
@@ -378,15 +421,15 @@ mod tests {
         }
 
         /// Runs the stub of `name` as its site does, with the flags of comparing `a` with `b`,
-        /// `held` in `xmm0` and `samples` at `[rbp+0x138]`. Gives `ecx`, and what `seta`, `sete`
-        /// and `setae` say behind it.
-        fn run(&self, name: &str, (a, b): (u32, u32), held: f32, samples: u32) -> (u32, [bool; 3]) {
+        /// `held` in `xmm0` and `samples` at `[rbp+0x138]`. Gives `rcx`, which was [`RCX`], and what
+        /// `seta`, `sete` and `setae` say behind it.
+        fn run(&self, name: &str, (a, b): (u32, u32), held: f32, samples: u32) -> (u64, [bool; 3]) {
             let site = SITES.iter().find(|s| s.name == name).unwrap();
             let Change::Stub(stub) = site.change else { panic!() };
             let stub = stub(self.base);
             let mut frame = [0u8; 0x140];
             frame[0x138..0x13c].copy_from_slice(&samples.to_le_bytes());
-            let (mut ecx, mut above, mut equal, mut not_below) = (0u32, 0u8, 0u8, 0u8);
+            let (mut rcx, mut above, mut equal, mut not_below) = (RCX, 0u8, 0u8, 0u8);
             // SAFETY: the stub in an executable page of ours; it writes rcx and what it says, and returns.
             unsafe {
                 std::ptr::copy_nonoverlapping(stub.as_ptr(), self.code as *mut u8, stub.len());
@@ -406,11 +449,18 @@ mod tests {
                     above = out(reg_byte) above,
                     equal = out(reg_byte) equal,
                     not_below = out(reg_byte) not_below,
-                    out("rcx") ecx,
+                    inout("rcx") rcx,
                     in("xmm0") held,
                 );
             }
-            (ecx, [above, equal, not_below].map(|b| b != 0))
+            (rcx, [above, equal, not_below].map(|b| b != 0))
+        }
+
+        /// The title applies its settings, with a quality level of `samples`: through the stub, then
+        /// by its own store.
+        fn apply(&self, samples: u32) {
+            let (rcx, _) = self.run("spatial_store", (1, 1), 0.0, samples);
+            self.put(SAMPLES, rcx as u32);
         }
 
         fn put<T>(&self, at: usize, value: T) {
@@ -432,14 +482,17 @@ mod tests {
         title.put(SCREEN_SPACE, 0.5f32);
         for pair in pairs {
             title.put(UPSCALE, 7u8);
-            assert_eq!(title.run("upscale_store", pair, 0.0, 0).1, flags(pair));
+            assert_eq!(title.run("upscale_store", pair, 0.0, 0), (RCX, flags(pair)));
             assert_eq!(upscale(title.base).load(Relaxed), 0, "traced at the full size whatever the title finds");
             assert_eq!(UPSCALE_OWN.load(Relaxed), u8::from(pair.0 > pair.1), "and what it found is kept");
             assert_eq!(title.run("spatial_store", pair, 0.0, 9), (0, flags(pair)));
         }
-        assert_eq!(APPLIED.load(Relaxed), 0);
-        assert!(!title.run("cut_each_frame", (1, 1), 0.0, 0).1[1], "the history is cut");
-        assert!(!title.run("no_screen_space", (1, 1), 0.9, 0).1[2], "nothing comes from the screen");
+        title.apply(9);
+        assert_eq!(samples(title.base).load(Relaxed), 0, "no spatial filter");
+        let (rcx, set) = title.run("cut_each_frame", (1, 1), 0.0, 0);
+        assert!(rcx == RCX && !set[1], "the history is cut");
+        let (rcx, set) = title.run("no_screen_space", (1, 1), 0.9, 0);
+        assert!(rcx == RCX && !set[2], "nothing comes from the screen");
         assert!(!is_stock());
 
         // A quality change took "2 above 1" last while it was raw.
@@ -447,25 +500,36 @@ mod tests {
         turn_stock();
         assert_eq!(upscale(title.base).load(Relaxed), 1, "as the title's own instruction left it");
         assert!(!is_stock(), "its settings are not applied yet");
+        title.apply(0);
+        assert!(!is_stock(), "a level without samples filters nothing, whatever ran");
         for pair in pairs {
-            assert_eq!(title.run("upscale_store", pair, 0.0, 0).1, flags(pair));
+            assert_eq!(title.run("upscale_store", pair, 0.0, 0), (RCX, flags(pair)));
             assert_eq!(upscale(title.base).load(Relaxed), u8::from(pair.0 > pair.1));
             assert_eq!(title.run("spatial_store", pair, 0.0, 9), (9, flags(pair)));
         }
+        assert!(!is_stock(), "the stub ran, but the title has not stored what it gave");
+        title.apply(4);
         assert!(is_stock());
-        // Settings applied across the turn: the raw value was written behind it.
+        // The raw value written behind the turn: seen as often as it is looked at, and not touched.
         upscale(title.base).store(9, Relaxed);
-        assert!(!is_stock(), "put right, and looked at again");
-        assert!(is_stock());
+        for _ in 0..3 {
+            assert!(!is_stock());
+        }
+        assert_eq!(upscale(title.base).load(Relaxed), 9);
+        title.run("upscale_store", (2, 1), 0.0, 0);
+        assert!(is_stock(), "the title put it right");
         for (value, equal) in [(0u8, true), (1, false)] {
             title.put(HISTORY, value);
-            assert_eq!(title.run("cut_each_frame", (2, 1), 0.0, 0).1[1], equal);
+            let (rcx, set) = title.run("cut_each_frame", (2, 1), 0.0, 0);
+            assert_eq!((rcx, set[1]), (RCX, equal));
         }
         for (held, taken) in [(0.4f32, false), (0.5, true), (0.6, true)] {
-            assert_eq!(title.run("no_screen_space", (1, 2), held, 0).1[2], taken);
+            let (rcx, set) = title.run("no_screen_space", (1, 2), held, 0);
+            assert_eq!((rcx, set[2]), (RCX, taken));
         }
         BASE.store(0, Release);
-        (STOCK.store(0, Relaxed), APPLIED.store(0, Relaxed), UPSCALE_OWN.store(1, Relaxed));
+        STOCK.store(0, Relaxed);
+        UPSCALE_OWN.store(1, Relaxed);
     }
 
     #[test]

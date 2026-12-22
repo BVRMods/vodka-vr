@@ -17,7 +17,7 @@ use super::{SURFACE, Target, Targets, ray_views, view_words};
 pub(super) const REFLECTOR_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
 const ROOT: &str = "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=4), UAV(u0, numDescriptors=5))";
 static PASS: OnceLock<Result<ComputePass, &'static str>> = OnceLock::new();
-static REFLECTOR: Target = Target::new();
+static REFLECTOR: Target = Target::new("reflector depth");
 
 pub(crate) struct Inputs<'a> {
     pub layer: &'a ID3D12Resource,

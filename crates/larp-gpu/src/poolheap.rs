@@ -1982,6 +1982,28 @@ mod alias_policy_tests {
         (tried.into_inner(), result, ended.get())
     }
 
+    /// A pass of theirs failed, with memory to spare: they read on until the title's frame reset,
+    /// and a pool laid out meanwhile still keeps their formats apart.
+    #[test]
+    fn raw_reflections_keep_their_own_memory_until_the_title_filters_itself() {
+        use crate::rrraw::state::{frame_begins, frame_reset, isolating, stand_down, tests};
+        if !tests::alone("LARP_TEST_RR_RAW_POOL", &[]) {
+            return;
+        }
+        tests::arm_beer();
+        let roomy = Figures { system: 8 << 30, budget: 7 << 30, used: 4 << 30 };
+        let members = [(26, 40 << 20), (34, 40 << 20), (42, 40 << 20)];
+        let auto = AliasPolicy::new(None, None, None);
+        let laid_out = || tries(&auto, isolating(), roomy, &members, &[true]).1;
+        assert_eq!(laid_out(), Ok(vec![26, 34, 42]));
+        stand_down("a pass");
+        assert_eq!(laid_out(), Ok(vec![26, 34, 42]));
+        assert!(!frame_reset() && frame_begins(true));
+        assert_eq!(laid_out(), Ok(vec![26, 34, 42]));
+        assert!(frame_reset());
+        assert_eq!(laid_out(), Ok(vec![26]));
+    }
+
     #[test]
     fn raw_reflections_end_before_their_textures_share_memory() {
         let member = 40 << 20;

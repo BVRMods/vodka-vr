@@ -194,7 +194,7 @@ options! {
         "ray_reconstruction" => row("Ray Reconstruction",
             "Uses DLSS to clean up noise in ray-traced reflections and shadows. Uses more VRAM."),
         "raw_reflections" => row("Raw reflections",
-            "Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on while raw reflections run.")
+            "Sharper, fuller reflections, especially on water. Costs some FPS. If they fail, most of that stays until a restart. Needs DLSS with Ray Reconstruction, and both stay on while raw reflections run.")
             .when(|v| v("upscaler") == 1.0 && v("ray_reconstruction") > 0.0),
     }
     SMOOTHNESS("Smoothness and response") {

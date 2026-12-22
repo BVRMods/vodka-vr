@@ -391,8 +391,9 @@ fn taken() -> u64 {
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    let raised = taken != asked_for() || crate::rrraw::state::reset_wanted();
-    if request != 0 && taken != NOT_TAKEN && raised {
+    let can_ask = request != 0 && taken != NOT_TAKEN;
+    let end_raw = crate::rrraw::state::frame_begins(can_ask);
+    if can_ask && (end_raw || taken != asked_for()) {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -1136,7 +1137,8 @@ struct Context {
     rr_feature: Mutex<FeatureSlot>,
     dispatches: AtomicU64,
     // Publish the output and both clocks as a single snapshot.
-    last_rr: Mutex<Option<RrPicture>>,
+    /// The last picture Ray Reconstruction made that was sent to the card.
+    last_rr: Arc<Mutex<Option<RrPicture>>>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
     /// Made for XeSS: the runtime's side ([`crate::xess`]).
@@ -1298,7 +1300,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         feature: Mutex::default(),
         rr_feature: Mutex::default(),
         dispatches: AtomicU64::new(0),
-        last_rr: Mutex::new(None),
+        last_rr: Arc::default(),
         fsr,
         xess,
     };
@@ -1745,6 +1747,34 @@ fn history_sent(history: &AtomicU64, epoch: u64, clean: bool, reset: bool) {
     } else if !clean || history.load(Relaxed) != epoch {
         // Of no epoch, or two mixed: the next picture starts over.
         history.store(u64::MAX, Relaxed);
+    }
+}
+
+/// What an evaluate of Ray Reconstruction leaves for the ones behind it, once its list was sent.
+struct RrSent {
+    history: Arc<AtomicU64>,
+    last: Arc<Mutex<Option<RrPicture>>>,
+    /// What it left in its output, if it worked.
+    picture: Option<RrPicture>,
+    epoch: u64,
+    clean: bool,
+    reset: bool,
+}
+
+impl RrSent {
+    /// `now`: the epoch at the time its list was sent.
+    fn note(self, now: u64) {
+        let current = self.epoch == now;
+        history_sent(&self.history, self.epoch, self.clean && current, self.reset);
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if !current {
+            // Its picture may lie over a newer one in the same output.
+            *last = None;
+        } else if let Some(picture) = self.picture
+            && last.is_none_or(|last| last.epoch != picture.epoch || last.dispatch < picture.dispatch)
+        {
+            *last = Some(picture);
+        }
     }
 }
 
@@ -2243,6 +2273,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     // SAFETY: made by `create_context`, alive until the title destroys it.
     let ctx = unsafe { &*shared };
     let title_list = read::<usize>(desc, 0x10) as This;
+    let epoch = note_call(desc);
     if beer_in_order(ctx) && crate::list::is_front(title_list) {
         // SAFETY: the title's own share lives through this call; this is one more.
         let owned = unsafe {
@@ -2257,12 +2288,39 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         });
         let inputs = crate::dlssfg::TitleFrameInputs::capture();
         if crate::list::defer_rr_evaluate(title_list, &resources, move |back| {
-            inputs.replay(|| dispatch_recorded(&owned, kept.as_ptr(), back));
+            if of_now(epoch) {
+                inputs.replay(|| dispatch_recorded(&owned, kept.as_ptr(), back, epoch));
+            } else {
+                crate::dlssfg::missed_upscale(Some(back));
+            }
         }) {
             return FFX_OK;
         }
     }
-    dispatch_recorded(ctx, desc, title_list)
+    dispatch_recorded(ctx, desc, title_list, epoch)
+}
+
+/// Notes the sizes of a dispatch as the title calls it, in the title's order, and not where it is
+/// recorded later. What the raw reflections hold belongs to one render size: the epoch it is of.
+fn note_call(desc: *const u8) -> u64 {
+    let render: [u32; 2] = [read(desc, 0x178), read(desc, 0x17C)];
+    let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
+    note_render(render);
+    SIZES.store(pack_sizes([render[0], render[1], upscale[0], upscale[1]]), Relaxed);
+    if upscale[0] > 0 && render[0] > 0 {
+        crate::mip_bias::set_scale(Some(render[0] as f32 / upscale[0] as f32));
+    }
+    crate::rrraw::state::history_epoch()
+}
+
+/// Whether a dispatch called in `epoch` may still be recorded. The raw reflections of another
+/// render size, or those before their end, are nothing the title's targets of now are to get.
+fn of_now(epoch: u64) -> bool {
+    let now = crate::rrraw::state::history_epoch();
+    if epoch != now {
+        tracing::info!(epoch, now, "raw reflections: left out an upscale of before the render size or the mode changed");
+    }
+    epoch == now
 }
 
 /// Whether a dispatch is recorded where its list is submitted, behind the reflections of its own
@@ -2315,8 +2373,9 @@ fn note_beer_order(own: Option<&crate::rrraw::hit::Camera>, title: Option<crate:
     }
 }
 
-/// [`dispatch`] on `title_list`, or on the list of ours its calls are made on.
-fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
+/// [`dispatch`] on `title_list`, or on the list of ours its calls are made on. `epoch`: the one the
+/// title called it in ([`note_call`]).
+fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u64) -> u32 {
     let _zone = larp_tracy::zone!("upscaler: evaluate");
     // `FfxApiResource`: the resource first, 0x30 bytes each.
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
@@ -2329,7 +2388,6 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
     );
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
     let render: [u32; 2] = [read(desc, 0x178), read(desc, 0x17C)];
-    note_render(render);
     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
     let frame_ms: f32 = read(desc, 0x190);
     let pre_exposure: f32 = read(desc, 0x194);
@@ -2340,10 +2398,6 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(flags = format_args!("{dispatch_flags:#x}"), "DLSS: a dispatch has FidelityFX flags DLSS has no input for (said once)");
         }
-    }
-    SIZES.store(pack_sizes([render[0], render[1], upscale[0], upscale[1]]), Relaxed);
-    if upscale[0] > 0 && render[0] > 0 {
-        crate::mip_bias::set_scale(Some(render[0] as f32 / upscale[0] as f32));
     }
     {
         let mut j = JITTER.lock().unwrap_or_else(|e| e.into_inner());
@@ -2524,7 +2578,9 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
             Some((texture.clone(), format))
         });
         let combining = masks.is_some();
-        let raw_frame = crate::rr::ready().then(crate::rrraw::state::boot_frame).flatten();
+        // (Another generation's where it changed just now: this picture is dropped when it is sent.)
+        let raw_frame = crate::rr::ready().then(crate::rrraw::state::boot_frame).flatten()
+            .filter(|frame| frame.generation == epoch);
         let title_jitter = [read(desc, 0x168), read(desc, 0x16C)];
         let aspect = render[0] as f32 / render[1].max(1) as f32;
         // The trace's own camera, or the title's where this is recorded ahead of the trace.
@@ -2570,7 +2626,6 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                     [wtv, vtc] = forward_z([to_view, to_clip]).map(Some);
                 }
                 let color = guides.color.as_ref().map_or(color, Interface::as_raw);
-                let epoch = raw_frame.map_or_else(crate::rrraw::state::history_epoch, |frame| frame.generation);
                 let rr_reset = reset || crate::rr::switching(true) || history_reset(&feature.history, epoch);
                 if guides.specular_mv.is_none() && guides.converted
                     && ctx.flags & (FFX_DISPLAY_RESOLUTION_MV | FFX_MV_JITTERED) == 0
@@ -2626,25 +2681,38 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                 list.hold(Box::new(feature));
                 guides.check.submitted(guides.hit.is_some(), guides.specular_mv.is_some());
                 evaluated_reset = result.map_err(crate::rr::eval_failed).ok();
+                let picture = evaluated_reset.is_some().then(|| RrPicture {
+                    dispatch,
+                    last_rr_present: crate::queue::presented(),
+                    output: out as usize,
+                    epoch,
+                });
                 if crate::rrraw::ever_armed() {
-                    let (hit, reconstructed, reset) = (raw_hit.is_some(), evaluated_reset.is_some(), evaluated_reset == Some(true));
+                    let hit = raw_hit.is_some();
+                    let sent = RrSent {
+                        history,
+                        last: ctx.last_rr.clone(),
+                        picture,
+                        epoch,
+                        clean: picture.is_some() && (hit || raw_frame.is_none()),
+                        reset: evaluated_reset == Some(true),
+                    };
                     list.after_signal(move |fence| {
                         if fence.queue != crate::queues::GRAPHICS || fence.value == u64::MAX {
                             return;
                         }
-                        history_sent(&history, epoch, reconstructed && (hit || raw_frame.is_none()), reset);
-                        if let Some(frame) = raw_frame {
-                            crate::rrraw::state::boot_evaluated(frame, hit, reconstructed);
+                        sent.note(crate::rrraw::state::history_epoch());
+                        // One that failed left no picture: what is made in its place says how that went.
+                        if let Some(frame) = raw_frame.filter(|_| picture.is_some()) {
+                            use crate::rrraw::state::{Outcome, boot_evaluated};
+                            boot_evaluated(frame, upscale, Outcome::reconstructed(hit));
                         }
                     });
                 }
-                if evaluated_reset.is_some() {
-                    *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner()) = Some(RrPicture {
-                        dispatch,
-                        last_rr_present: crate::queue::presented(),
-                        output: out as usize,
-                        epoch,
-                    });
+                if let Some(picture) = picture {
+                    if !crate::rrraw::ever_armed() {
+                        *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner()) = Some(picture);
+                    }
                     let keep = keep_sr_with_rr();
                     if keep != Some(true) && release_idle(&ctx.feature, |idle| {
                         idle.after_rr(dispatch, keep, Instant::now(), &SR_BACKOFF, SrMemory::fresh)
@@ -2686,7 +2754,8 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
             if let Some(last) = last_rr {
                 let sr_resident = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).feature.is_some();
                 let present = crate::queue::presented();
-                if last.can_hold(u64::from(rr_hold_frames()), dispatch, present, out as usize, crate::rrraw::state::history_epoch(), crate::rr::ready(), sr_resident) {
+                if last.can_hold(u64::from(rr_hold_frames()), dispatch, present, out as usize, epoch, crate::rr::ready(), sr_resident) {
+                    crate::rrraw::state::boot_shown(list, upscale, crate::rrraw::state::Outcome::Held);
                     let held = RR_HELD.fetch_add(1, Relaxed) + 1;
                     if held <= 5 || held.is_multiple_of(100) {
                         tracing::info!(
@@ -2699,7 +2768,6 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                     return;
                 }
             }
-            crate::rrraw::state::boot_unserved(list);
             // A brief hold has first refusal. For longer menu gaps write a
             // fresh picture into the same target as NGX, keeping RR history
             // untouched and sharing sharpening and frame generation below.
@@ -2717,6 +2785,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                 };
                 if crate::sharpen::plain_upscale(list, color, format, dlss_out, render, upscale) {
                     state.after_foreign(list);
+                    crate::rrraw::state::boot_shown(list, upscale, crate::rrraw::state::Outcome::Menu);
                     evaluated_reset = Some(reset);
                 }
             }
@@ -2751,6 +2820,8 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
             list.hold(Box::new(feature));
             evaluated_reset = result.map_err(|result| once_failed("evaluating", result)).ok();
             if evaluated_reset.is_some() {
+                use crate::rrraw::state::{Outcome, boot_shown};
+                boot_shown(list, upscale, if crate::rr::menu() { Outcome::Menu } else { Outcome::Unfiltered });
                 crate::rr::took(false);
             }
         }
@@ -2881,7 +2952,7 @@ mod tests {
     }
 
     use super::{
-        Console, DLSS, Duration, FSR, Instant, Mutex, OWN, QUALITY, SR_HOLD_MOST, SrBackoff, SrIdle, SrMemory, XESS,
+        Arc, AtomicU64, Console, DLSS, Duration, FSR, Instant, Mutex, OWN, QUALITY, SR_HOLD_MOST, SrBackoff, SrIdle, SrMemory, XESS,
         feature_request, scaled_size, native_allowed, perf_quality,
         resolved_scale, sanitize_pre_exposure, mv_scale,
     };
@@ -3631,5 +3702,81 @@ mod tests {
         // A resize with an evaluate of the size before it under way.
         history_sent(&history, 2, true, true);
         assert!(history_reset(&history, 3));
+    }
+
+    /// An evaluate of `dispatch` in `epoch`, into output 1.
+    fn sent(history: &Arc<AtomicU64>, last: &Arc<Mutex<Option<super::RrPicture>>>, dispatch: u64, epoch: u64, reset: bool)
+        -> super::RrSent
+    {
+        super::RrSent {
+            history: history.clone(),
+            last: last.clone(),
+            picture: Some(super::RrPicture { dispatch, last_rr_present: dispatch, output: 1, epoch }),
+            epoch,
+            clean: true,
+            reset,
+        }
+    }
+
+    #[test]
+    fn a_picture_may_be_held_only_once_its_list_was_sent_and_nothing_older_lies_over_it() {
+        let (history, last) = (Arc::new(AtomicU64::new(1)), Arc::new(Mutex::new(None::<super::RrPicture>)));
+        let held = |dispatch: u64, epoch| {
+            last.lock().unwrap().is_some_and(|last| last.can_hold(8, dispatch, dispatch, 1, epoch, true, false))
+        };
+        sent(&history, &last, 10, 1, false).note(1);
+        assert!(held(11, 1));
+        // The run ends (epoch 2). The first evaluate of the title's own frames is recorded, and its
+        // list is thrown away.
+        assert!(!held(12, 2));
+        drop(sent(&history, &last, 12, 2, true));
+        assert!(!held(13, 2) && super::history_reset(&history, 2), "nothing was made: the next one resets too");
+        sent(&history, &last, 13, 2, true).note(2);
+        assert!(held(14, 2) && !super::history_reset(&history, 2));
+        // A raw one that was held back goes to the card between two of the title's own.
+        sent(&history, &last, 11, 1, false).note(2);
+        assert!(!held(14, 2), "its picture lies over the one of 13 in the same output");
+        assert!(super::history_reset(&history, 2), "and is in the history");
+        sent(&history, &last, 15, 2, true).note(2);
+        assert!(held(16, 2) && !super::history_reset(&history, 2));
+        // Lists sent out of their order: the newest one's picture stays the one that counts.
+        sent(&history, &last, 14, 2, false).note(2);
+        assert_eq!(last.lock().unwrap().unwrap().dispatch, 15);
+        // One that failed makes none.
+        super::RrSent { picture: None, clean: false, ..sent(&history, &last, 16, 2, false) }.note(2);
+        assert_eq!(last.lock().unwrap().unwrap().dispatch, 15);
+        assert!(super::history_reset(&history, 2));
+    }
+
+    #[test]
+    fn a_deferred_upscale_of_before_a_resize_is_left_out_and_changes_nothing() {
+        use super::{SIZES, note_call, of_now, raw_render};
+        use crate::rrraw::state;
+        if !state::tests::alone("LARP_TEST_RR_RAW_DEFERRED", &[]) {
+            return;
+        }
+        state::tests::arm_beer();
+        let call = |render: [u32; 2]| {
+            let mut desc = [0u32; 0x68];
+            desc[0x178 / 4..0x188 / 4].copy_from_slice(&[render[0], render[1], 2560, 1440]);
+            note_call(desc.as_ptr().cast())
+        };
+        let quality = call([1706, 960]);
+        assert_eq!(call([1706, 960]), quality);
+        assert!(of_now(quality));
+        // Its list is written down later. Meanwhile the title goes to another size.
+        let performance = call([1280, 720]);
+        let sizes = SIZES.load(std::sync::atomic::Ordering::Relaxed);
+        assert_ne!(performance, quality);
+        let history = AtomicU64::new(quality);
+        assert!(super::history_reset(&history, performance));
+        assert!(!of_now(quality) && of_now(performance));
+        assert_eq!((raw_render(), SIZES.load(std::sync::atomic::Ordering::Relaxed)), (Some([1280, 720]), sizes), "the size of now stays");
+        assert_eq!(state::history_epoch(), performance);
+        assert!(super::history_reset(&history, performance), "and the reset waits for a picture of now");
+        // The end of raw reflections is such a change too.
+        state::stand_down("a pass");
+        assert!(of_now(performance) && state::frame_begins(true) && state::frame_reset());
+        assert!(!of_now(performance));
     }
 }

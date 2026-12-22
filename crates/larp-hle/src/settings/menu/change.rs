@@ -222,6 +222,9 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         return;
     }
     opt.wanted = to;
+    if def.target == Target::RawReflections {
+        crate::settings::note_raw(opt);
+    }
     larp_gpu::settings_applied();
     let report = framegen::report(s, def.key);
     let later = waits_for_start(s, &s.opts[o], to);

@@ -134,11 +134,20 @@ impl Opt {
         if !matches!(self.def.target, Target::Upscaler | Target::RayReconstruction) || !larp_gpu::rrraw::running() {
             return None;
         }
-        let forced = std::env::var_os("LARP_RR_RAW").is_some_and(|value| !value.is_empty());
-        Some(if forced {
-            "Stays on while Raw reflections run. To change it, remove the environment variable LARP_RR_RAW and restart the game."
-        } else {
-            "Stays on while Raw reflections run. To change it, turn off Raw reflections and restart the game."
+        if larp_gpu::rrraw::overdue() {
+            return Some("Raw reflections failed and could not be switched off. Restart the game to change this.");
+        }
+        let from = RAW_FROM.load(Ordering::Relaxed);
+        Some(match (from & RAW_FROM_VARIABLE != 0, from & RAW_FROM_FILE != 0) {
+            (true, true) => {
+                "Stays on while Raw reflections run. To change it, remove the environment variable LARP_RR_RAW, turn off \
+                 Raw reflections and restart the game."
+            }
+            (true, false) => {
+                "Stays on while Raw reflections run. To change it, remove the environment variable LARP_RR_RAW and restart the game."
+            }
+            (false, true) => "Stays on while Raw reflections run. To change it, turn off Raw reflections and restart the game.",
+            (false, false) => "Stays on until you restart the game. Raw reflections are off from the next start.",
         })
     }
 
@@ -236,6 +245,12 @@ pub fn first_person_fov() -> Option<f32> {
 
 /// Read once by `apps/larp`, before the title starts.
 static FULL_REFLECTIONS: AtomicBool = AtomicBool::new(false);
+/// Who asks for raw reflections at the next start: [`RAW_FROM_VARIABLE`] and [`RAW_FROM_FILE`].
+static RAW_FROM: AtomicU8 = AtomicU8::new(0);
+/// `LARP_RR_RAW` is set to a value that turns them on.
+const RAW_FROM_VARIABLE: u8 = 1;
+/// The settings file has them on, whether or not the variable wins over it.
+const RAW_FROM_FILE: u8 = 2;
 
 /// Whether reflections are asked for at full detail at every quality level.
 pub fn full_reflections() -> bool {
@@ -391,18 +406,14 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::Hdr
         | Target::FramePacing
         | Target::AnisotropicFiltering
-        | Target::FullReflections => {
+        | Target::FullReflections
+        | Target::RawReflections => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
                 _ => None,
             }
         }
-        Target::RawReflections => match text.trim().to_ascii_lowercase().as_str() {
-            "0" | "off" | "false" | "no" => Some(0.0),
-            "1" | "on" | "true" | "yes" | "arm" => Some(1.0),
-            _ => None,
-        },
         Target::DisplayMode => match text.trim().to_ascii_lowercase().as_str() {
             "windowed" | "window" | "0" => Some(0.0),
             "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" | "1" => {
@@ -833,7 +844,19 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
         menu.wanted = None;
         menu.running = None;
     }
+    if let Some(raw) = opts.iter().find(|o| o.def.target == Target::RawReflections) {
+        note_raw(raw);
+    }
     opts
+}
+
+/// Keeps who asks for raw reflections, for the settings they hold ([`Opt::held`]).
+fn note_raw(raw: &Opt) {
+    let on = |value: f64| value != 0.0;
+    let variable = raw.env.as_ref().is_some_and(|(_, value)| on(*value));
+    let file = raw.wanted.is_some_and(|i| on(raw.def.choices[i].value));
+    let from = u8::from(variable) * RAW_FROM_VARIABLE + u8::from(file) * RAW_FROM_FILE;
+    RAW_FROM.store(from, Ordering::Relaxed);
 }
 
 fn install(path: PathBuf, file: file::File, opts: Vec<Opt>) {
@@ -2336,21 +2359,31 @@ mod tests {
     #[test]
     fn offline_preparation_knows_whether_the_game_will_have_raw_reflections() {
         const CHILD: &str = "LARP_TEST_PREPARED_RAW";
+        let (variable, file) = (RAW_FROM_VARIABLE, RAW_FROM_FILE);
         let cases = [
-            ("raw_reflections = on\nray_reconstruction = on\n", true),
-            ("raw_reflections = on\nray_reconstruction = on\nupscaler = dlss\n", true),
-            ("raw_reflections = on\n", false),
-            ("raw_reflections = on\nray_reconstruction = on\nupscaler = fsr\n", false),
-            ("ray_reconstruction = on\nupscaler = dlss\n", false),
+            ("raw_reflections = on\nray_reconstruction = on\n", None, file, true),
+            ("raw_reflections = on\nray_reconstruction = on\nupscaler = dlss\n", None, file, true),
+            ("raw_reflections = on\n", None, file, false),
+            ("raw_reflections = on\nray_reconstruction = on\nupscaler = fsr\n", None, file, false),
+            ("ray_reconstruction = on\nupscaler = dlss\n", None, 0, false),
+            // What is no value of the variable leaves the choice to the file.
+            ("ray_reconstruction = on\n", Some("arm"), 0, false),
+            ("ray_reconstruction = on\n", Some("nonsense"), 0, false),
+            ("raw_reflections = on\nray_reconstruction = on\n", Some("arm"), file, true),
+            ("ray_reconstruction = on\n", Some("1"), variable, true),
+            ("raw_reflections = on\nray_reconstruction = on\n", Some("on"), variable | file, true),
+            ("raw_reflections = on\nray_reconstruction = on\n", Some("0"), file, false),
         ];
         let Ok(case) = std::env::var(CHILD) else {
-            for case in 0..cases.len() {
+            // Both ways the options are read: before a run, and to prepare for one.
+            for case in 0..2 * cases.len() {
                 let output = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
                     .env(CHILD, case.to_string())
                     .env_remove("LARP_RR_RAW")
                     .env_remove("LARP_RR")
                     .env_remove("LARP_UPSCALER")
+                    .envs(cases[case / 2].1.map(|value| ("LARP_RR_RAW", value)))
                     .output()
                     .unwrap();
                 let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2358,11 +2391,13 @@ mod tests {
             }
             return;
         };
-        let (text, expected) = cases[case.parse::<usize>().unwrap()];
+        let case = case.parse::<usize>().unwrap();
+        let (text, _, from, expected) = cases[case / 2];
         let path = std::env::temp_dir().join(format!("larp-prepared-raw-{}.ini", std::process::id()));
         std::fs::write(&path, format!("[picture]\n{text}")).unwrap();
-        prepare_options(&path);
+        if case % 2 == 0 { prepare_options(&path) } else { load(path.clone()) }
         assert_eq!(larp_gpu::rrraw::requested(), expected);
+        assert_eq!(RAW_FROM.load(Ordering::Relaxed), from);
         std::fs::remove_file(path).unwrap();
     }
 
@@ -2397,8 +2432,12 @@ mod tests {
         assert!(running() && status().contains("stay on"), "{}", status());
         for target in held {
             let why = opt(target).held().unwrap();
-            assert!(why.contains("Raw reflections run") && why.contains("LARP_RR_RAW"), "it is set here: {why}");
+            assert!(why.contains("Raw reflections run") && why.contains("LARP_RR_RAW and restart"), "it is set here: {why}");
         }
+        // With both the file has to change too, or the next start is the same.
+        options(Path::new("settings.ini"), &file::File::parse("[picture]\nraw_reflections = on\n"));
+        let why = opt(Target::Upscaler).held().unwrap();
+        assert!(why.contains("LARP_RR_RAW, turn off Raw reflections and restart"), "{why}");
         assert!(opt(Target::Sharpening).held().is_none());
         // When a change would come is told apart from that: without the hook of the frame reset the
         // upscaler waits for the next start in any run.

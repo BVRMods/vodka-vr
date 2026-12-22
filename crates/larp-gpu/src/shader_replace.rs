@@ -2310,7 +2310,7 @@ mod tests {
             let before = with.identity(false);
             crate::rrraw::state::stand_down("a test");
             assert!(armed() && with.active(super::RAW_MATERIAL, false).is_none());
-            assert!(frame_reset() && !armed());
+            assert!(crate::rrraw::state::frame_begins(true) && frame_reset() && !armed());
             assert!(crate::rrraw::requested() && with.active(super::RAW_MATERIAL, false).is_none());
             assert_eq!(with.identity(false), before);
             return;

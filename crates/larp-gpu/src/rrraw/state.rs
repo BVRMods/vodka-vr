@@ -753,16 +753,22 @@ struct BeerWork {
     stamp_logged: Option<(bool, bool, u32, u32)>,
     pending_reports: usize,
     outcome: Outcome,
+    /// The texels of the picture `outcome` is about.
+    shown: u64,
     failure: Option<Taint>,
 }
 
-/// What became of the title's unfiltered reflections in one submitted frame. Of several upscales
-/// the best counts.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-enum Outcome {
-    /// Nothing was upscaled, or the last clean picture was shown once more.
+/// What became of the title's unfiltered reflections in the picture one submitted frame shows: the
+/// largest it upscaled, and of several of that size the last, which is over the others.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// Nothing was upscaled.
     #[default]
     None,
+    /// The last clean picture was shown once more.
+    Held,
+    /// A menu or a map over the world, which hides its reflections.
+    Menu,
     /// Shown without Ray Reconstruction.
     Unfiltered,
     /// Cleaned without this frame's distances.
@@ -775,10 +781,11 @@ enum Outcome {
 enum Judged {
     /// Its reports are not all in yet.
     Later,
-    /// It says nothing: no traced reflections (a menu, an interior), or no picture of its own.
+    /// It says nothing: no traced reflections (an interior), a menu, or no picture of its own.
     Gap,
     /// Cleaned, with a program that is still being made: making it says how it went.
     Unready,
+    /// All a raw frame has to have was there ([`BeerWork::raw`]).
     Clean,
     Flawed,
     Unfiltered,
@@ -795,9 +802,9 @@ impl BeerWork {
             return Judged::Gap;
         }
         match (self.outcome, self.failure) {
-            (Outcome::None, _) => Judged::Gap,
+            (Outcome::None | Outcome::Held | Outcome::Menu, _) => Judged::Gap,
             (Outcome::Unfiltered, _) => Judged::Unfiltered,
-            (Outcome::Served, None) => Judged::Clean,
+            (Outcome::Served, None) if self.raw() => Judged::Clean,
             (Outcome::Served, Some(Taint::Refused(crate::rrraw::SIBLING_ABSENT))) => Judged::Unready,
             (Outcome::Served | Outcome::Flawed, _) => Judged::Flawed,
         }
@@ -941,7 +948,7 @@ impl Beer {
         self.frames.push_back(BeerWork {
             frame, recorded: BeerPasses::default(), completed: BeerPasses::default(),
             hit: false, reconstructed: false, stamp: None, stamp_logged: None, pending_reports: 0,
-            outcome: Outcome::None, failure: None,
+            outcome: Outcome::None, shown: 0, failure: None,
         });
         frame
     }
@@ -1149,32 +1156,43 @@ pub(crate) fn boot_refused(list: &crate::host::HostList, frame: BootFrame, why: 
     boot_note(list, frame, BootNote::Refused(why));
 }
 
-/// How an upscale of `frame` that was sent ended: whether it had the frame's own distances, and
-/// whether Ray Reconstruction cleaned it.
-pub(crate) fn boot_evaluated(frame: BootFrame, hit: bool, reconstructed: bool) {
+impl Outcome {
+    /// Of an evaluate of Ray Reconstruction that worked. `hit`: it had the frame's own distances.
+    pub(crate) fn reconstructed(hit: bool) -> Self {
+        if hit { Self::Served } else { Self::Flawed }
+    }
+}
+
+impl BeerWork {
+    /// A picture of `size` was sent.
+    fn show(&mut self, size: [u32; 2], outcome: Outcome) {
+        let texels = u64::from(size[0]) * u64::from(size[1]);
+        if texels >= self.shown {
+            (self.shown, self.outcome) = (texels, outcome);
+            self.hit = outcome == Outcome::Served;
+            self.reconstructed = matches!(outcome, Outcome::Served | Outcome::Flawed);
+        }
+    }
+}
+
+/// How the upscale of `frame` to `size` that was just sent ended.
+pub(crate) fn boot_evaluated(frame: BootFrame, size: [u32; 2], outcome: Outcome) {
     let mut beer = beer();
     if !boot_mode() || frame.generation != beer.generation {
         return;
     }
     let frame = submitted_boot_frame(&mut beer, frame);
-    let outcome = match (reconstructed, hit) {
-        (true, true) => Outcome::Served,
-        (true, false) => Outcome::Flawed,
-        (false, _) => Outcome::Unfiltered,
-    };
-    if let Some(work) = beer.work(frame)
-        && outcome >= work.outcome
-    {
-        (work.hit, work.reconstructed, work.outcome) = (hit, reconstructed, outcome);
+    if let Some(work) = beer.work(frame) {
+        work.show(size, outcome);
     }
 }
 
-/// An upscale on `list` without Ray Reconstruction: nothing cleaned the title's unfiltered reflections.
-pub(crate) fn boot_unserved(list: &crate::host::HostList) {
+/// `list` has a picture of `size` that Ray Reconstruction did not make, for the frame it is sent in.
+pub(crate) fn boot_shown(list: &crate::host::HostList, size: [u32; 2], outcome: Outcome) {
     let Some(frame) = boot_frame() else { return };
     list.after_signal(move |fence| {
         if fence.queue == crate::queues::GRAPHICS && fence.value != u64::MAX {
-            boot_evaluated(frame, false, false);
+            boot_evaluated(frame, size, outcome);
         }
     });
 }
@@ -1194,21 +1212,71 @@ pub(super) fn judge() {
 pub struct TitleSwitch {
     /// Turns them on, in the title's frame reset: none of its frames is under way there.
     pub turn: fn(),
-    /// Whether the title was seen to run them since.
+    /// Whether the title has applied its own filter settings since. It only looks.
     pub turned: fn() -> bool,
 }
 
 static SWITCH: OnceLock<TitleSwitch> = OnceLock::new();
-static ENDING: Mutex<Ending> = Mutex::new(Ending { why: "", waited: 0 });
+static ENDING: Mutex<Ending> = Mutex::new(Ending::new());
 static STOOD_DOWN: OnceLock<&'static str> = OnceLock::new();
-/// The end took longer than [`OVERDUE_AFTER`].
+/// The end took longer than [`OVERDUE_AFTER`]. For good: whatever comes back later, this run stays
+/// one that has to be restarted, and its menus say so.
 static OVERDUE: AtomicBool = AtomicBool::new(false);
-/// Presents after which the title's filters should have been seen again.
+/// Presents after which the title's filters should have been seen again: any until its frame reset
+/// is over, and from there on those that show traced reflections. A menu, a map or a loading screen
+/// has none, and so nothing to filter.
 const OVERDUE_AFTER: u32 = 300;
+/// The title's own dispatches are listened to ([`filter_ran`]): from the end of the frame reset to
+/// the first of its spatial filter the card ran.
+static WATCHING: AtomicBool = AtomicBool::new(false);
+/// The title's spatial filter, in its two forms. Raw reflections run neither.
+const FILTERS: [u64; 2] = [SPATIAL_FILTER, COMPUTE_TRACE];
+/// What traces its reflections once they are its own again.
+const TRACES: [u64; 2] = [OPAQUE, SSR_VARIANT];
 
 struct Ending {
     why: &'static str,
     waited: u32,
+    /// The frame reset was asked for at the beginning of a frame since the end was: the next one
+    /// is taken at that frame's end, where the title has nothing else under way.
+    raised: bool,
+    /// The last present there was when a frame began behind that reset, which is over by then.
+    reset: Option<u64>,
+    /// The title's filter ran on the card since.
+    filtered: bool,
+    /// Dispatches of [`FILTERS`] and [`TRACES`] that were sent, in order.
+    sent: std::collections::VecDeque<Dispatched>,
+}
+
+struct Dispatched {
+    program: u64,
+    fence: crate::host::QueueFence,
+    /// For one whose size is the card's: whether it had any.
+    count: Option<ReadCount>,
+}
+
+impl Ending {
+    const fn new() -> Self {
+        Self { why: "", waited: 0, raised: false, reset: None, filtered: false, sent: std::collections::VecDeque::new() }
+    }
+
+    /// Takes what the card is done with. True if it traced reflections since the last time.
+    fn poll(&mut self, completed: impl Fn(usize) -> u64) -> bool {
+        let mut traced = false;
+        while let Some(next) = self.sent.front() {
+            let done = completed(next.fence.queue);
+            // The device is gone: nothing more is known, and its buffers are not read.
+            if done == u64::MAX || !next.fence.reached(|_| done) {
+                break;
+            }
+            let next = self.sent.pop_front().unwrap();
+            if next.count.is_none_or(|read| read() == Some(true)) {
+                self.filtered |= FILTERS.contains(&next.program);
+                traced |= TRACES.contains(&next.program);
+            }
+        }
+        traced
+    }
 }
 
 fn ending() -> MutexGuard<'static, Ending> {
@@ -1222,24 +1290,54 @@ fn ending() -> MutexGuard<'static, Ending> {
 pub(crate) fn stand_down(why: &'static str) {
     let mut ending = ending();
     if phase() == Phase::Raw {
-        ending.why = why;
+        *ending = Ending { why, ..Ending::new() };
         enter(Phase::Asked);
         tracing::warn!(why, "raw reflections: ending, the game's own filters come back at its next frame reset");
     }
 }
 
+/// The title's render thread begins a frame. True where its frame reset is to be asked for, to end
+/// raw reflections: at the end of this frame, on this thread, with the update thread waiting for it.
+/// `can_ask`: that the asking reaches the title.
+///
+/// This thread also runs the reset. So a frame that begins behind one says that it is over, with
+/// all the settings the title applies in it.
+pub(crate) fn frame_begins(can_ask: bool) -> bool {
+    match phase() {
+        Phase::Asked => {
+            ending().raised |= can_ask;
+            true
+        }
+        Phase::Turned => {
+            let mut ending = ending();
+            if ending.reset.is_none() {
+                ending.reset = Some(crate::queue::presented());
+                WATCHING.store(!OVERDUE.load(Relaxed), Relaxed);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 /// Whether the title's frame reset is needed to end them.
+#[cfg(test)]
 pub(crate) fn reset_wanted() -> bool {
     phase() == Phase::Asked
 }
 
 /// The title begins its frame reset. True where raw reflections end with it: every program and
-/// pass of the title's is its own from here on.
-pub(super) fn frame_reset() -> bool {
+/// pass of the title's is its own from here on. Not with one that was under way, or asked for by
+/// something else, when their end was asked for: the title may be updating the next frame meanwhile
+/// ([`frame_begins`]). Then the next frame asks again.
+pub(crate) fn frame_reset() -> bool {
     if phase() != Phase::Asked {
         return false;
     }
-    let _ending = ending();
+    let ending = ending();
+    if !ending.raised {
+        return false;
+    }
     if let Some(switch) = SWITCH.get() {
         (switch.turn)();
     }
@@ -1250,14 +1348,51 @@ pub(super) fn frame_reset() -> bool {
     true
 }
 
-/// Every present: true once, when the title's own filters were seen to run again.
+/// Whether the title's own dispatches are to be told to [`filter_ran`].
+#[inline]
+pub(crate) fn watching() -> bool {
+    WATCHING.load(Relaxed)
+}
+
+/// Whether it matters that `program` ran.
+pub(crate) fn watched(program: u64) -> bool {
+    watching() && (FILTERS.contains(&program) || TRACES.contains(&program))
+}
+
+/// The title dispatched `program`, one that is [`watched`], on `list`: it counts once the card has
+/// run it with anything to do. (`super::indirect::condition`: the count of an indirect one.)
+pub(crate) fn filter_ran(list: &crate::host::HostList, program: u64) {
+    let count = super::indirect::condition().map(|count| Box::new(move || count.nonempty()) as ReadCount);
+    list.after_signal(move |fence| filter_sent(program, fence, count));
+}
+
+fn filter_sent(program: u64, fence: crate::host::QueueFence, count: Option<ReadCount>) {
+    if fence.value == u64::MAX || !watching() {
+        return;
+    }
+    let mut ending = ending();
+    // One sent this soon may have been written down ahead of the reset.
+    if ending.reset.is_some_and(|reset| crate::queue::presented() >= reset + REPORTED_BACK) {
+        ending.sent.push_back(Dispatched { program, fence, count });
+    }
+}
+
+/// Every present: true once, when the title filters its reflections itself again. That takes its
+/// frame reset to be over, its own settings to be in force and its filter to have run on the card
+/// since. Where that takes too long the run stays as it is, for good ([`OVERDUE`]).
 pub(super) fn finish() -> bool {
-    if !matches!(phase(), Phase::Asked | Phase::Turned) {
+    finish_with(crate::host::capture_completed)
+}
+
+fn finish_with(completed: impl Fn(usize) -> u64) -> bool {
+    if !matches!(phase(), Phase::Asked | Phase::Turned) || OVERDUE.load(Relaxed) {
         return false;
     }
     let mut ending = ending();
-    let turned = phase() == Phase::Turned && SWITCH.get().is_none_or(|switch| (switch.turned)());
-    if turned {
+    let traced = ending.poll(completed);
+    if ending.reset.is_some() && ending.filtered && SWITCH.get().is_none_or(|switch| (switch.turned)()) {
+        WATCHING.store(false, Relaxed);
+        ending.sent.clear();
         let _ = STOOD_DOWN.set(ending.why);
         // Frames sent before this may still have been unfiltered ones.
         beer().next_generation();
@@ -1265,12 +1400,30 @@ pub(super) fn finish() -> bool {
         tracing::warn!(why = ending.why, "raw reflections: off for the rest of this run, the game's own filters are back");
         return true;
     }
-    ending.waited += 1;
-    if ending.waited == OVERDUE_AFTER {
+    ending.waited += u32::from(ending.reset.is_none() || traced);
+    if ending.waited >= OVERDUE_AFTER {
         OVERDUE.store(true, Relaxed);
-        tracing::error!(why = ending.why, reset = phase() == Phase::Turned, "raw reflections: the game's own filters are not back yet");
+        WATCHING.store(false, Relaxed);
+        ending.sent.clear();
+        tracing::error!(
+            why = ending.why, reset = ending.reset.is_some(), filtered = ending.filtered,
+            "raw reflections: the game's own filters did not come back, restart the game"
+        );
     }
     false
+}
+
+/// Whether raw reflections failed and could not be ended: only a restart helps, whatever is chosen
+/// or happens meanwhile.
+pub fn overdue() -> bool {
+    OVERDUE.load(Relaxed)
+}
+
+/// For the tests of the menu, which cannot wait for it: the end was asked for and never came.
+#[doc(hidden)]
+pub fn overdue_from_now(why: &'static str) {
+    stand_down(why);
+    OVERDUE.store(true, Relaxed);
 }
 
 /// Tells how the title gets its own filters back. Set before the boot is armed.
@@ -1293,7 +1446,7 @@ pub fn running() -> bool {
 pub fn status() -> String {
     match phase() {
         Phase::Raw => "Active. DLSS and Ray Reconstruction stay on while they run.",
-        Phase::Asked | Phase::Turned if OVERDUE.load(Relaxed) => {
+        Phase::Asked | Phase::Turned if overdue() => {
             "A part of them failed and they could not be switched off. Restart the game."
         }
         Phase::Asked | Phase::Turned => "A part of them failed. Switching to the game's own filters.",
@@ -1307,18 +1460,24 @@ pub fn status() -> String {
 /// The textures raw passes read are no longer theirs alone.
 static READS_REFUSED: AtomicBool = AtomicBool::new(false);
 
-/// Whether textures of the title's that raw passes read must have memory of their own.
+/// Whether textures of the title's that raw passes read must have memory of their own: as long as
+/// any pass may read them, so also while the end of raw reflections waits for the frame reset.
 pub(crate) fn isolating() -> bool {
-    requested() && matches!(phase(), Phase::None | Phase::Raw) && !READS_REFUSED.load(Relaxed)
+    requested() && reads()
 }
 
 /// Whether raw passes may read them.
+///
+/// A pass looks once before it starts and once more behind every texture it took
+/// ([`super::own_memory`]). Textures that share memory are only made once this is false, and what
+/// hands one out is behind what published it. So a pass that still finds it true has a texture of
+/// before, with memory of its own, which it holds until the card is done with it.
 pub(crate) fn reads() -> bool {
-    !READS_REFUSED.load(Relaxed)
+    !matches!(phase(), Phase::Turned | Phase::Stopped) && !READS_REFUSED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// No raw pass reads the title's textures from here on, and raw reflections end. Called before
-/// those textures share memory.
+/// No raw pass takes another of the title's textures from here on, and raw reflections end. Called
+/// before those textures share memory.
 pub(crate) fn refuse_reads(why: &'static str) {
     READS_REFUSED.store(true, std::sync::atomic::Ordering::SeqCst);
     stand_down(why);
@@ -2945,7 +3104,7 @@ pub fn present_row() -> Option<Row> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2958,12 +3117,36 @@ mod tests {
 
     const RAN: BootNote = BootNote::Dispatch { program: OPAQUE, sibling: true };
 
+    const SIZE: [u32; 2] = [2560, 1440];
+
+    /// What the card ran for one whole raw frame, in its order.
+    const WHOLE: [BootNote; 4] = [
+        RAN,
+        BootNote::Producer(Producer::Rays),
+        BootNote::Dispatch { program: MATERIAL, sibling: true },
+        BootNote::Producer(Producer::Energy),
+    ];
+
+    /// Frame `sequence` was sent, with `notes` in it, and `shown` in the order it was upscaled.
+    fn sent_with(beer: &mut Beer, sequence: u64, notes: &[BootNote], shown: &[([u32; 2], Outcome)]) {
+        let frame = beer.frame(sequence, Knobs::BOOT);
+        let work = beer.work(frame).unwrap();
+        for &note in notes {
+            if let Some(failure) = work.completed.note(note) {
+                work.failure.get_or_insert(failure);
+            }
+        }
+        for &(size, outcome) in shown {
+            work.show(size, outcome);
+        }
+        work.stamp = Some(true);
+    }
+
     /// Frame `sequence` was sent: it traced reflections, and its upscale ended with `outcome`.
     fn sent(beer: &mut Beer, sequence: u64, outcome: Outcome) {
         let frame = beer.frame(sequence, Knobs::BOOT);
-        let work = beer.work(frame).unwrap();
-        assert_eq!(work.completed.note(RAN), None);
-        (work.outcome, work.stamp) = (outcome, Some(true));
+        let first = beer.work(frame).unwrap().completed.programs == 0;
+        sent_with(beer, sequence, if first { &WHOLE } else { &[] }, &[(SIZE, outcome)]);
     }
 
     /// Sends frames with `outcome` and judges at every present; the frame it ended at.
@@ -3036,7 +3219,7 @@ mod tests {
             // Upscaled without Ray Reconstruction, and nothing traced.
             for sequence in 109..2000 {
                 let frame = beer.frame(sequence, Knobs::BOOT);
-                beer.work(frame).unwrap().outcome = Outcome::Unfiltered;
+                beer.work(frame).unwrap().show(SIZE, Outcome::Unfiltered);
                 assert_eq!(beer.judge(sequence), None);
             }
             // Nothing upscaled, or nothing at all.
@@ -3044,6 +3227,72 @@ mod tests {
             assert_eq!(beer.judge(90_000), None);
             assert_eq!((beer.uncleaned, beer.failing), (0, 0));
         }
+    }
+
+    /// How frame 1 of a run is judged.
+    fn judged(notes: &[BootNote], shown: &[([u32; 2], Outcome)]) -> Judged {
+        let mut beer = Beer::new();
+        sent_with(&mut beer, 1, notes, shown);
+        beer.frames[0].judged(false)
+    }
+
+    #[test]
+    fn beer_calls_only_a_whole_raw_frame_clean() {
+        let served = [(SIZE, Outcome::Served)];
+        let [ran, rays, material, energy] = WHOLE;
+        assert_eq!(judged(&WHOLE, &served), Judged::Clean);
+        for (what, notes) in [
+            ("no material resolve", &[ran, rays, energy][..]),
+            ("no energy", &[ran, rays, material]),
+            ("energy twice", &[ran, rays, material, energy, energy]),
+            ("energy ahead of its rays", &[ran, material, energy, rays]),
+        ] {
+            assert_eq!(judged(notes, &served), Judged::Flawed, "{what}");
+            let mut beer = Beer::new();
+            let ended = (1..400).find(|&sequence| {
+                sent_with(&mut beer, sequence, notes, &served);
+                beer.judge(sequence).is_some()
+            });
+            assert_eq!(ended, Some(u64::from(FAILING_LIMIT) + REPORTED_BACK), "{what}");
+            assert!(!beer.cleaned, "{what}");
+        }
+        assert_eq!(judged(&WHOLE[1..], &served), Judged::Gap, "nothing traced");
+        assert_eq!(judged(&WHOLE, &[(SIZE, Outcome::Flawed)]), Judged::Flawed);
+    }
+
+    #[test]
+    fn beer_judges_the_picture_that_is_seen_in_either_order_of_the_upscales() {
+        let small = [640, 360];
+        for (large, inset, expected) in [
+            (Outcome::Served, Outcome::Unfiltered, Judged::Clean),
+            (Outcome::Unfiltered, Outcome::Served, Judged::Unfiltered),
+            (Outcome::Menu, Outcome::Served, Judged::Gap),
+            (Outcome::Held, Outcome::Flawed, Judged::Gap),
+        ] {
+            let mut shown = [(SIZE, large), (small, inset)];
+            assert_eq!(judged(&WHOLE, &shown), expected);
+            shown.reverse();
+            assert_eq!(judged(&WHOLE, &shown), expected);
+        }
+        // Of one size the last lies over the others.
+        for (first, last, expected) in [
+            (Outcome::Served, Outcome::Unfiltered, Judged::Unfiltered),
+            (Outcome::Unfiltered, Outcome::Served, Judged::Clean),
+            (Outcome::Unfiltered, Outcome::Held, Judged::Gap),
+        ] {
+            assert_eq!(judged(&WHOLE, &[(SIZE, first), (SIZE, last)]), expected);
+        }
+    }
+
+    #[test]
+    fn beer_never_ends_in_a_menu_over_a_traced_world() {
+        let mut beer = Beer::new();
+        assert_eq!(run(&mut beer, 1..20, Outcome::Served), None);
+        assert_eq!(run(&mut beer, 20..29, Outcome::Unfiltered), None);
+        assert_eq!(run(&mut beer, 29..2000, Outcome::Menu), None);
+        assert_eq!((beer.uncleaned, beer.failing), (0, 0));
+        // And of the last clean picture shown once more neither.
+        assert_eq!(run(&mut beer, 2000..2100, Outcome::Held), None);
     }
 
     #[test]
@@ -3121,7 +3370,7 @@ mod tests {
 
     /// Runs the test it is called from in a process of its own, with raw reflections asked for;
     /// true in that process.
-    fn alone(case: &str, env: &[(&str, &str)]) -> bool {
+    pub(crate) fn alone(case: &str, env: &[(&str, &str)]) -> bool {
         if std::env::var_os(case).is_some() {
             return true;
         }
@@ -3136,15 +3385,48 @@ mod tests {
         false
     }
 
-    fn arm_beer() {
+    pub(crate) fn arm_beer() {
         crate::rr::ask(Some(true));
         assert!(arm(ArmReport { sites: ArmReport::ALL_SITES, hooks: 0, title: TitleMode::Beer, reason: "ok" }));
     }
 
+    static TURNS: AtomicU32 = AtomicU32::new(0);
+    static TURNED: AtomicBool = AtomicBool::new(false);
+
+    /// The title's side of the end, for a test in a process of its own.
+    fn switch() {
+        on_stand_down(TitleSwitch {
+            turn: || {
+                assert!(boot_mode(), "turned before any pass of ours is left out");
+                TURNS.fetch_add(1, Relaxed);
+            },
+            turned: || TURNED.load(Relaxed),
+        });
+    }
+
+    /// The title's `program` went to the card with fence value `value`; `count`: what the card
+    /// finds in the count of an indirect one.
+    fn dispatched(program: u64, value: u64, count: Option<bool>) {
+        let fence = crate::host::QueueFence { queue: crate::queues::GRAPHICS, value };
+        filter_sent(program, fence, count.map(|ran| Box::new(move || Some(ran)) as ReadCount));
+    }
+
+    /// Ray Reconstruction and DLSS stay on whatever is chosen, and nothing says that raw
+    /// reflections are over.
+    fn held() {
+        for other in [crate::dlss::OWN, crate::dlss::FSR, crate::dlss::XESS] {
+            crate::dlss::ask_upscaler(Some(other));
+            assert!(crate::dlss::dlss_chosen(), "DLSS stays on");
+        }
+        for scale in [None, Some(1.0 / 3.0), Some(0.5), Some(1.0)] {
+            crate::dlss::ask_scale(scale);
+            assert!(crate::dlss::dlss_chosen() && crate::rr::asked(), "a quality change keeps both");
+        }
+        assert!(running() && stood_down().is_none());
+    }
+
     #[test]
     fn beer_leaves_the_run_at_a_frame_reset_and_holds_the_menus_until_the_title_filters_again() {
-        static TURNS: AtomicU32 = AtomicU32::new(0);
-        static TURNED: AtomicBool = AtomicBool::new(false);
         if !alone("LARP_TEST_RR_RAW_STAND_DOWN", &[]) {
             return;
         }
@@ -3157,38 +3439,21 @@ mod tests {
         crate::dlss::ask_upscaler(Some(crate::dlss::FSR));
         assert!(!requested(), "and DLSS");
         crate::dlss::ask_upscaler(None);
-        on_stand_down(TitleSwitch {
-            turn: || {
-                assert!(boot_mode(), "turned before any pass of ours is left out");
-                TURNS.fetch_add(1, Relaxed);
-            },
-            turned: || TURNED.load(Relaxed),
-        });
+        switch();
         arm_beer();
         assert!(boot_mode() && requested() && preparing() && running() && ever_armed() && isolating());
         assert_eq!(history_epoch(), boot_generation());
 
         crate::rr::ask(Some(false));
         assert!(crate::rr::asked() && !crate::rr::own_choice(), "Ray Reconstruction stays on, the choice is kept");
-        let held = || {
-            for other in [crate::dlss::OWN, crate::dlss::FSR, crate::dlss::XESS] {
-                crate::dlss::ask_upscaler(Some(other));
-                assert!(crate::dlss::dlss_chosen(), "DLSS stays on");
-            }
-            for scale in [None, Some(1.0 / 3.0), Some(0.5), Some(1.0)] {
-                crate::dlss::ask_scale(scale);
-                assert!(crate::dlss::dlss_chosen() && crate::rr::asked(), "a quality change keeps both");
-            }
-            assert!(running() && stood_down().is_none());
-        };
         held();
-        assert!(!reset_wanted() && !crate::rrraw::frame_reset(), "none of these ends it, nor does a reset for them");
+        assert!(!reset_wanted() && !frame_begins(true) && !frame_reset(), "none of these ends it, nor does a reset for them");
         assert_eq!(TURNS.load(Relaxed), 0);
 
         let old = boot_frame().unwrap();
         crate::rr::eval_failed(0xBAD0_0001);
         assert!(reset_wanted() && boot_mode(), "one refused frame ends it, at the next frame reset");
-        assert!(!isolating());
+        assert!(reads() && isolating(), "until then its passes run, on textures of their own");
         crate::rr::creation_failed();
         note_host_pso(HostPass::Energy, false);
         assert_eq!(ending().why, "Ray Reconstruction refused a frame", "the first reason stays");
@@ -3196,32 +3461,116 @@ mod tests {
         assert!(!finish());
 
         let epoch = history_epoch();
-        assert!(crate::rrraw::frame_reset() && !crate::rrraw::frame_reset());
+        assert!(!frame_reset(), "one that was under way already: the next frame may be too");
+        assert!(frame_begins(false) && !frame_reset(), "nor one that something else asked for");
+        assert!(boot_mode() && isolating() && TURNS.load(Relaxed) == 0);
+        assert!(frame_begins(true) && frame_reset() && !frame_reset());
         assert_eq!(TURNS.load(Relaxed), 1);
         assert!(!armed() && !boot_mode() && !preparing() && requested(), "what was made for this run stays valid");
+        assert!(!reads() && !isolating());
         assert_eq!((boot_frame(), role_of(OPAQUE)), (None, None));
         assert!(history_epoch() > epoch, "the unfiltered history is dropped");
-        boot_evaluated(old, true, true);
+        boot_evaluated(old, [2560, 1440], Outcome::Served);
         assert!(beer().frames.is_empty(), "a list of before that comes late counts for nothing");
 
-        // The title was not seen to filter yet: nothing is let go, and the state is told as it is.
-        for _ in 0..2 * OVERDUE_AFTER {
-            assert!(!finish());
-        }
+        // Its settings are in force, but the reset is not over, and no filter of its ran.
+        TURNED.store(true, Relaxed);
+        assert!(!watching());
+        dispatched(SPATIAL_FILTER, 1, None);
+        assert!(ending().sent.is_empty() && !finish_with(|_| 1));
+        assert!(!frame_begins(true) && watched(SPATIAL_FILTER) && watched(OPAQUE) && !watched(CULL));
+        assert!(!finish_with(|_| 1));
+        dispatched(SPATIAL_FILTER, 2, None);
+        assert!(ending().sent.is_empty(), "so soon it may have been written down ahead of the reset");
+        crate::queue::present_for_test(REPORTED_BACK);
+
+        dispatched(SPATIAL_FILTER, 10, Some(false));
+        assert!(!finish_with(|_| 10), "the card had nothing to filter");
+        dispatched(COMPUTE_TRACE, 11, Some(true));
+        assert!(!finish_with(|_| 10), "it has not come to it yet");
+        assert!(!finish_with(|_| u64::MAX) && !ending().filtered, "and says nothing once it is gone");
+        TURNED.store(false, Relaxed);
+        assert!(!finish_with(|_| 11), "it filtered, with settings that are not the title's own");
         held();
-        assert!(status().contains("could not be switched off"), "{}", status());
+        assert!(status().contains("Switching to"), "{}", status());
 
         let epoch = history_epoch();
         TURNED.store(true, Relaxed);
-        assert!(finish() && !finish());
-        assert!(!running() && history_epoch() > epoch);
+        assert!(finish_with(|_| 11) && !finish_with(|_| 11));
+        assert!(!running() && !watching() && !overdue() && history_epoch() > epoch);
         assert_eq!(stood_down(), Some("Ray Reconstruction refused a frame"));
         assert!(status().contains("filters are back"), "{}", status());
         assert!(!crate::rr::asked(), "the player's own choice counts again");
         crate::dlss::ask_upscaler(Some(crate::dlss::FSR));
         assert!(!crate::dlss::dlss_chosen());
         stand_down("again");
-        assert!(!reset_wanted());
+        assert!(!reset_wanted() && !frame_begins(true));
+    }
+
+    /// The run is to be restarted, for good.
+    fn stays_overdue() {
+        assert!(overdue() && !watching());
+        held();
+        assert!(status().contains("could not be switched off"), "{}", status());
+    }
+
+    #[test]
+    fn beer_that_never_saw_the_titles_filter_has_to_be_restarted_whatever_comes_later() {
+        if !alone("LARP_TEST_RR_RAW_OVERDUE", &[]) {
+            return;
+        }
+        switch();
+        arm_beer();
+        stand_down("a pass");
+        assert!(frame_begins(true) && frame_reset() && !frame_begins(true));
+        crate::queue::present_for_test(REPORTED_BACK);
+        TURNED.store(true, Relaxed);
+        let mut value = 0;
+        let mut present = |program| {
+            value += 1;
+            dispatched(program, value, None);
+            assert!(!finish_with(|_| value));
+        };
+        for _ in 0..2 * OVERDUE_AFTER {
+            assert!(!finish_with(|_| 0), "a menu or a map: nothing to filter, and nothing missing");
+        }
+        for n in 0..OVERDUE_AFTER {
+            assert!(!overdue(), "{n}");
+            present(OPAQUE);
+        }
+        stays_overdue();
+        // The filter after all, in a frame of before and in one of after.
+        present(SPATIAL_FILTER);
+        let mut late = ending();
+        late.filtered = true;
+        drop(late);
+        assert!(!finish_with(|_| u64::MAX - 1));
+        frame_begins(true);
+        assert!(!frame_reset());
+        stays_overdue();
+    }
+
+    #[test]
+    fn beer_whose_reset_never_comes_has_to_be_restarted_even_if_it_comes_after_all() {
+        if !alone("LARP_TEST_RR_RAW_NO_RESET", &[]) {
+            return;
+        }
+        switch();
+        TURNED.store(true, Relaxed);
+        arm_beer();
+        stand_down("a pass");
+        for n in 0..OVERDUE_AFTER {
+            assert!(!overdue(), "{n}");
+            assert!(frame_begins(false) && !frame_reset() && !finish());
+        }
+        stays_overdue();
+        assert!(isolating(), "its passes still run");
+        assert!(frame_begins(true) && frame_reset(), "the title may have its filters back");
+        assert!(!frame_begins(true) && !finish());
+        crate::queue::present_for_test(REPORTED_BACK);
+        dispatched(SPATIAL_FILTER, 1, None);
+        assert!(!finish_with(|_| 1));
+        stays_overdue();
     }
 
     #[test]
@@ -3348,7 +3697,7 @@ mod tests {
             let texture = fixture.texture(extent, format, 4, &[0; 64], state, write);
             Bound {
                 copy: Arc::new(HostTexture::new_for_test(texture, layout.0 as u32)),
-                words: None, title: std::ptr::null(),
+                words: None, title: std::ptr::null(), unordered: write,
                 binding: if write { Binding::Write } else { Binding::Read },
             }
         };

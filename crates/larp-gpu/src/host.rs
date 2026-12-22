@@ -9541,6 +9541,22 @@ impl CardCompares {
 }
 
 #[cfg(test)]
+mod test_wait_tests {
+    use super::finished_for_test;
+
+    #[test]
+    fn a_test_waits_for_its_own_fence() {
+        assert!(!finished_for_test(6, 7) && finished_for_test(7, 7) && finished_for_test(u64::MAX - 1, 7));
+    }
+
+    #[test]
+    #[should_panic(expected = "the device was removed")]
+    fn a_removed_device_never_counts_as_done() {
+        finished_for_test(u64::MAX, 7);
+    }
+}
+
+#[cfg(test)]
 mod card_compare_tests;
 
 /// What made a copy or fill step (`Step::Copy`, `Step::Fill`), for the
@@ -9636,6 +9652,14 @@ impl QueueFence {
     pub(crate) fn is_complete(self) -> bool {
         self.reached(capture_completed)
     }
+}
+
+/// Whether the card is done with a test's lists. It panics where the device is gone: nothing they
+/// were to write is there, and nothing they use may be let go as if they had run.
+#[cfg(test)]
+fn finished_for_test(completed: u64, fence: u64) -> bool {
+    assert_ne!(completed, u64::MAX, "the device was removed under a test's lists");
+    completed >= fence
 }
 
 pub(crate) fn capture_completed(queue: usize) -> u64 {
@@ -16913,7 +16937,7 @@ impl Host {
         let (submitted, sent) = self.submit(runs, true, false, crate::queues::GRAPHICS, [0; 2], false, None).expect("test submission");
         drop(submitted);
         let started = std::time::Instant::now();
-        while self.completed_fence(sent.queue) < sent.fence {
+        while !finished_for_test(self.completed_fence(sent.queue), sent.fence) {
             assert!(started.elapsed() < std::time::Duration::from_secs(10), "the card did not finish a test's lists");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }

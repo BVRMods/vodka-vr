@@ -190,66 +190,88 @@ fn ray_views<'a>(
     ])
 }
 
-struct Target(Mutex<Option<([u32; 2], ID3D12Resource)>>);
+/// A texture a pass writes, of the last render size asked for. `R` is one of tests.
+struct Target<R = ID3D12Resource> {
+    what: &'static str,
+    made: Mutex<Option<([u32; 2], R)>>,
+}
 
-impl Target {
-    const fn new() -> Self {
-        Self(Mutex::new(None))
+impl<R: Clone> Target<R> {
+    const fn new(what: &'static str) -> Self {
+        Self { what, made: Mutex::new(None) }
     }
 
     fn clear(&self) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.made.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 
-    fn acquire(
+    /// `make`: asked once at a render size, whether or not it works, until the raw reflections
+    /// start over ([`super::made_once`]).
+    fn acquire_with(
         &self,
         render: [u32; 2],
         format: DXGI_FORMAT,
-    ) -> Result<ID3D12Resource, &'static str> {
+        make: impl FnOnce() -> Result<R, &'static str>,
+    ) -> Result<R, &'static str> {
         check_extent(render)?;
-        let mut target = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut target = self.made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((size, resource)) = &*target
             && *size == render
         {
             return Ok(resource.clone());
         }
-        let host = crate::host::host().ok_or("raw reflection guide target has no device")?;
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: u64::from(render[0]),
-            Height: render[1],
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: format,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            ..Default::default()
-        };
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            ..Default::default()
-        };
-        let mut resource = None;
-        unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                GUIDES_READ,
-                None,
-                &mut resource,
-            )
-        }
-        .map_err(|_| "raw reflection guide target creation failed")?;
-        let resource =
-            resource.ok_or("raw reflection guide target creation returned no resource")?;
-        crate::hostmem::committed(crate::hostmem::Pool::RayReconstruction, &heap, &resource);
+        let resource = super::made_once(self.what, render, format, make)?;
         *target = Some((render, resource.clone()));
         Ok(resource)
     }
+}
+
+impl Target {
+    fn acquire(
+        &self,
+        render: [u32; 2],
+        format: DXGI_FORMAT,
+    ) -> Result<ID3D12Resource, &'static str> {
+        self.acquire_with(render, format, || make_target(render, format))
+    }
+}
+
+fn make_target(render: [u32; 2], format: DXGI_FORMAT) -> Result<ID3D12Resource, &'static str> {
+    let host = crate::host::host().ok_or("raw reflection guide target has no device")?;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(render[0]),
+        Height: render[1],
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let mut resource = None;
+    unsafe {
+        host.device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            GUIDES_READ,
+            None,
+            &mut resource,
+        )
+    }
+    .map_err(|_| "raw reflection guide target creation failed")?;
+    let resource =
+        resource.ok_or("raw reflection guide target creation returned no resource")?;
+    crate::hostmem::committed(crate::hostmem::Pool::RayReconstruction, &heap, &resource);
+    Ok(resource)
 }
 
 const SURFACE: &str = r#"
@@ -295,6 +317,40 @@ static const int2 neighbors[24] = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reflector and the motion are asked for at every frame.
+    #[test]
+    fn a_target_that_could_not_be_made_is_tried_once_a_size_until_they_start_over() {
+        if !super::super::state::tests::alone("LARP_TEST_RR_RAW_TARGETS", &[]) {
+            return;
+        }
+        let tries = std::cell::Cell::new(0);
+        let target = Target::<u32>::new("a test's target");
+        let other = Target::<u32>::new("another");
+        let ask = |target: &Target<u32>, size, made: Result<u32, &'static str>| {
+            target.acquire_with(size, DXGI_FORMAT_R16G16_FLOAT, || {
+                tries.set(tries.get() + 1);
+                made
+            })
+        };
+        let (small, large) = ([1280, 720], [2560, 1440]);
+        assert_eq!(ask(&target, large, Err("no memory")), Err("no memory"));
+        for _ in 0..500 {
+            assert!(ask(&target, large, Ok(9)).is_err());
+        }
+        assert_eq!(tries.get(), 1);
+        assert_eq!(ask(&other, large, Ok(7)), Ok(7), "another one is not held back by it");
+        for _ in 0..3 {
+            assert_eq!(ask(&target, small, Ok(1)), Ok(1), "another render size");
+        }
+        assert_eq!(tries.get(), 3, "and what was made is kept");
+        assert!(ask(&target, large, Ok(2)).is_err(), "back at the size that failed");
+        assert_eq!((tries.get(), ask(&target, small, Ok(3))), (3, Ok(1)), "which costs the one there is nothing");
+        // Teardown, or the start at another render size.
+        super::super::drop_held();
+        target.clear();
+        assert_eq!((ask(&target, large, Ok(4)), tries.get()), (Ok(4), 4));
+    }
 
     pub(super) fn camera() -> Camera {
         let identity =

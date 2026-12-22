@@ -10491,9 +10491,29 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         inc_dispatched();
-        if crate::rrraw::armed() && x != 0 && y != 0 && z != 0 {
-            self.raw_dispatched(list, p);
+        if x != 0 && y != 0 && z != 0 {
+            if crate::rrraw::armed() {
+                self.raw_dispatched(list, p);
+            } else if crate::rrraw::state::watching() {
+                Self::raw_watched(list, p);
+            }
         }
+    }
+
+    /// Raw reflections ended: whether the title's own filter runs again.
+    #[cold]
+    fn raw_watched(list: &HostList, p: &HostPipeline) {
+        if let Some(program) = p.raw_program().filter(|&program| crate::rrraw::state::watched(program)) {
+            crate::rrraw::state::filter_ran(list, program);
+        }
+    }
+
+    /// Every texture view the programs of `p` have bound, for the raw reflection passes.
+    fn raw_title_views<'a>(&'a self, compute: bool, p: &'a HostPipeline) -> impl Iterator<Item = View> + 'a {
+        p.stages.iter()
+            .flat_map(|stage| &stage.translated().used)
+            .filter(|used| used.root == RootType::Table && matches!(used.kind, ResourceType::Srv | ResourceType::Uav))
+            .filter_map(move |used| self.raw_title_view(compute, usize::from(used.slot), u64::from(used.table_offset_dwords)))
     }
 
     /// The view the title has at a table's entry, for the raw reflection passes.
@@ -10538,7 +10558,10 @@ impl State {
         if crate::rrraw::state::program_bit(program) != 0 {
             p.raw_executed(list, program, token, boot, self.host_pipeline);
         }
-        if crate::rrraw::dispatched(list, program, &|slot, dwords| self.raw_title_view(true, slot, dwords), boot) {
+        let foreign = crate::rrraw::behind_program(self.raw_title_views(true, p), || {
+            crate::rrraw::dispatched(list, program, &|slot, dwords| self.raw_title_view(true, slot, dwords), boot)
+        });
+        if foreign {
             self.after_foreign(list);
         }
     }
@@ -10548,7 +10571,9 @@ impl State {
         let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This) else { return };
         if crate::rrraw::trace_stages(p.raw_programs()) {
             let viewport = self.viewports.first().map(|v| [v.TopLeftX, v.TopLeftY, v.Width, v.Height]);
-            crate::rrraw::trace_drawn(list, viewport, &|slot, dwords| self.raw_title_view(false, slot, dwords));
+            crate::rrraw::behind_program(self.raw_title_views(false, p), || {
+                crate::rrraw::trace_drawn(list, viewport, &|slot, dwords| self.raw_title_view(false, slot, dwords));
+            });
         }
     }
 
@@ -16237,6 +16262,11 @@ impl State {
                     Err("the raw indirect program requires a known dispatch count")
                 })
             })
+        } else if kind == DISPATCH && crate::rrraw::state::watching() {
+            counter.as_ref().zip(p.raw_program()).filter(|&(_, program)| crate::rrraw::state::watched(program))
+                .map(|((counter, address), _)| {
+                    crate::rrraw::indirect::prepare(list, &counter.buffer, counter.offset(*address))
+                })
         } else {
             None
         };
@@ -16300,6 +16330,13 @@ impl State {
                     }
                     None if counter.is_none() => self.raw_dispatched(list, p),
                     None => {}
+                }
+            } else if crate::rrraw::state::watching() {
+                match raw_gate {
+                    Some(Ok(gate)) => gate.run(list, || Self::raw_watched(list, p)),
+                    None if counter.is_none() => Self::raw_watched(list, p),
+                    // Without its count nothing says that it ran.
+                    _ => {}
                 }
             }
             self.keep_rr_water(list, p, rr_frame);

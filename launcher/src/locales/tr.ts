@@ -174,7 +174,7 @@ export default {
   "Full-detail reflections": "Tam ayrıntılı yansımalar",
   "Reflections in water and glass look sharper. Costs some FPS.": "Su ve cam üzerindeki yansımalar daha keskin görünür. Biraz FPS düşürür.",
   "Raw reflections": "Ham yansımalar",
-  "Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on while raw reflections run. Restart required.": "Özellikle suda daha keskin ve dolgun yansımalar. Biraz FPS düşürür. DLSS ile Işın yeniden yapılandırma gerekir ve ham yansımalar çalıştığı sürece ikisi de açık kalır. Yeniden başlatma gerekir.",
+  "Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on while raw reflections run. If a fault ends them early, most of the FPS cost stays until you restart the game. Restart required.": "Özellikle suda daha keskin ve dolgun yansımalar. Biraz FPS düşürür. DLSS ile Işın yeniden yapılandırma gerekir ve ham yansımalar çalıştığı sürece ikisi de açık kalır. Bir hata onları erken durdurursa FPS kaybının çoğu oyunu yeniden başlatana kadar sürer. Yeniden başlatma gerekir.",
   "How far away the game draws detailed objects. Lowering it raises the frame rate, most in the city.": "Uzaktaki nesnelerin sayısını azaltıp FPS'yi artırmak için bu değeri düşürün.",
   "Fewer pedestrians reduce CPU load in busy areas.": "Yoğun bölgelerde yaya sayısını azaltmak FPS'yi artırabilir.",
   "Fewer vehicles reduce CPU load in busy areas.": "Yoğun bölgelerde araç sayısını azaltmak FPS'yi artırabilir.",
