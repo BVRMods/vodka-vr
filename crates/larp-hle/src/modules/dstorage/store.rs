@@ -1,5 +1,5 @@
-//! The decoded-result store keeps file-backed BCPack and large plain zlib
-//! results across runs. Set `LARP_DSTORAGE_STORE_ZLIB=0` for BCPack only.
+//! The decoded-result store keeps file-backed BCPack results across runs.
+//! Large plain zlib results are opt-in with `LARP_DSTORAGE_STORE_ZLIB=1`.
 //!
 //! An entry is keyed by what decides its bytes: the file as the title
 //! opened it (its path, size and modification time), the source offset and
@@ -29,9 +29,8 @@
 //! zlib has a separate `LARP_DSTORAGE_ZLIB_CAP_MB` budget (up to 4096 MiB
 //! by default). Only the writer rotates segments, evicting the least recently
 //! used closed pairs. Recency starts in generation order on each launch.
-//! Plain zlib defaults on only above 16 GiB of RAM. On smaller hosts,
-//! opting in with `LARP_DSTORAGE_STORE_ZLIB=1` stops new records at the
-//! budget by default. `LARP_DSTORAGE_ZLIB_ROTATE=0/1` forces stop/rotate.
+//! With plain zlib on, hosts with 16 GiB of RAM or less stop new records at
+//! the budget. `LARP_DSTORAGE_ZLIB_ROTATE=0/1` forces stop/rotate.
 //! Both leave `LARP_KEEP_MIN_FREE_MB` free on the cache volume (default 10%
 //! of capacity, clamped to 12-16 GiB, minimum override 2 GiB).
 
@@ -216,7 +215,7 @@ impl Store {
     }
 
     fn configure_zlib(&mut self, raw: Option<&str>, ram: u64, cap: Option<u64>, rotate: Option<&str>) {
-        self.zlib_store = ZlibStore::parse(raw, ram);
+        self.zlib_store = ZlibStore::parse(raw);
         let enabled = self.zlib_store == ZlibStore::On;
         self.auto_zlib_cap = enabled && cap.is_none();
         self.zlib_cap = if enabled { cap.unwrap_or(DEFAULT_ZLIB_CAP_MB << 20) } else { 0 };
@@ -332,20 +331,16 @@ fn current_store() -> Option<&'static Store> {
 enum ZlibStore {
     On,
     Off,
-    OffLowRam,
-    OffUnknownRam,
 }
 
 impl ZlibStore {
-    fn parse(raw: Option<&str>, ram: u64) -> Self {
-        // Buffered writes of large inflated records can displace the game's
-        // working set. Require known headroom unless explicitly enabled.
+    fn parse(raw: Option<&str>) -> Self {
+        // Writing inflated records during play caused multi-second freezes
+        // with 16 GiB and with 32 GiB of RAM, both at the cap and while
+        // filling an empty store (#4993).
         match raw.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
-            "0" | "off" | "false" | "no" => Self::Off,
             "1" | "on" | "true" | "yes" => Self::On,
-            _ if ram == 0 => Self::OffUnknownRam,
-            _ if ram <= LOW_RAM_LIMIT_BYTES => Self::OffLowRam,
-            _ => Self::On,
+            _ => Self::Off,
         }
     }
 
@@ -353,8 +348,6 @@ impl ZlibStore {
         match self {
             Self::On => "on",
             Self::Off => "off",
-            Self::OffLowRam => "off_low_ram",
-            Self::OffUnknownRam => "off_unknown_ram",
         }
     }
 }
@@ -2044,25 +2037,25 @@ mod tests {
     }
 
     #[test]
-    fn plain_zlib_auto_requires_more_than_16_gib_of_known_ram() {
-        for raw in [None, Some(""), Some("  "), Some("auto"), Some(" AUTO ")] {
-            assert_eq!(ZlibStore::parse(raw, 0), ZlibStore::OffUnknownRam);
-            assert_eq!(ZlibStore::parse(raw, 8 << 30), ZlibStore::OffLowRam);
-            assert_eq!(ZlibStore::parse(raw, 16 << 30), ZlibStore::OffLowRam);
-            assert_eq!(ZlibStore::parse(raw, (16 << 30) + 1), ZlibStore::On);
-            assert_eq!(ZlibStore::parse(raw, 32 << 30), ZlibStore::On);
+    fn plain_zlib_is_off_unless_asked_for_whatever_the_ram() {
+        for raw in [None, Some(""), Some("  "), Some("auto"), Some(" AUTO "), Some("2")] {
+            assert_eq!(ZlibStore::parse(raw), ZlibStore::Off);
+        }
+        // #4993: the freezes also happened with 32 GiB.
+        for ram in [0, 16 << 30, 32 << 30, 64 << 30] {
+            let mut store = Store::new(Path::new(""), 1 << 20);
+            store.configure_zlib(None, ram, None, None);
+            assert_eq!((store.zlib_store, store.zlib_cap, store.auto_zlib_cap), (ZlibStore::Off, 0, false));
         }
     }
 
     #[test]
     fn plain_zlib_overrides_preserve_the_low_ram_rotation_guard() {
-        for ram in [0, 16 << 30, 32 << 30] {
-            for raw in ["1", "on", "True", " YES "] {
-                assert_eq!(ZlibStore::parse(Some(raw), ram), ZlibStore::On);
-            }
-            for raw in ["0", "off", "False", " NO "] {
-                assert_eq!(ZlibStore::parse(Some(raw), ram), ZlibStore::Off);
-            }
+        for raw in ["1", "on", "True", " YES "] {
+            assert_eq!(ZlibStore::parse(Some(raw)), ZlibStore::On);
+        }
+        for raw in ["0", "off", "False", " NO "] {
+            assert_eq!(ZlibStore::parse(Some(raw)), ZlibStore::Off);
         }
         let mut store = Store::new(Path::new(""), 1 << 20);
         store.configure_zlib(Some("1"), 16 << 30, None, None);
@@ -2073,7 +2066,7 @@ mod tests {
     }
 
     #[test]
-    fn low_ram_skips_existing_zlib_segments_but_stores_and_serves_bcpack() {
+    fn default_skips_existing_zlib_segments_but_stores_and_serves_bcpack() {
         static LOCAL: OnceLock<Store> = OnceLock::new();
         let dir = TempDir::new("low-ram");
         let file = fake_file("city.rpf");
@@ -2088,7 +2081,7 @@ mod tests {
         }
         let store = LOCAL.get_or_init(|| {
             let mut store = new_store();
-            store.configure_zlib(None, 16 << 30, None, None);
+            store.configure_zlib(None, 32 << 30, None, None);
             store
         });
         LOCAL_STORE.set(Some(store));
