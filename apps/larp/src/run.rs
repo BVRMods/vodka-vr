@@ -327,6 +327,16 @@ pub fn run(
             tracing::warn!("parachute mission guard unavailable for this title image");
         }
     }
+    // 0: off, 1: also end a script's call at any other null object (a mission may stay incomplete).
+    let script_guard = std::env::var("LARP_SCRIPT_GUARD").unwrap_or_default();
+    if script_guard.trim() != "0" {
+        let end_calls = script_guard.trim() == "1";
+        if larp_loader::enable_script_guard(&hash, image.base(), end_calls) {
+            tracing::info!(end_calls, "script guard on");
+        } else {
+            tracing::info!("script guard off: not the title image it knows");
+        }
+    }
     larp_loader::report_script_faults(&hash, image.base(), larp_gpu::list::dstorage_backlog);
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
