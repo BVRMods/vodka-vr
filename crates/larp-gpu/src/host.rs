@@ -28,6 +28,7 @@ mod cardwait;
 mod hitch_detail;
 mod sweepfree;
 mod vblanks;
+mod fedscatter;
 pub(crate) mod sendprep;
 
 /// Resource states without the console's own bits (compression hints from
@@ -3892,6 +3893,7 @@ pub fn require_gameplay_device() -> Result<(), &'static str> {
         if heap_scatter_on() {
             let _ = HEAP_SCATTER.get_or_init(|| HeapScatter::init(host));
         }
+        fedscatter::prewarm(host);
     });
     Ok(())
 }
@@ -6669,6 +6671,8 @@ struct FedSnapshots {
     zeros: Option<&'static ID3D12Resource>,
     // One reference per destination, acquired only at submission.
     destinations: Vec<ID3D12Resource>,
+    // The copies as a dispatch reads them, made only at submission.
+    table: Option<fedscatter::Table>,
 }
 
 #[derive(Clone, Copy)]
@@ -6711,12 +6715,18 @@ fn snapshot_spans(copies: &[FedSnapshot]) -> smallvec::SmallVec<[(u32, u64, u64)
 
 impl FedSnapshots {
     fn record(&self, list: &ID3D12GraphicsCommandList7) {
+        use crate::barriers::Capture;
+        let sources = self.sources.iter().map(|s| &s.buffer);
+        if let Some(table) = &self.table {
+            crate::barriers::fed_snapshots(list, Capture::Dispatch, sources, &self.destinations, || table.record(list, self));
+            return;
+        }
         // Nearly every snapshot has a zero tail, thousands a frame. Zero each
         // slab's span once and order the payloads behind it, instead of one
         // more copy a tail. The bytes the slots end up with are the same.
         let wipe = snapshot_wipe_on()
             && self.copies.iter().filter(|c| c.pad_len != 0).nth(SNAPSHOT_WIPE_LEAST - 1).is_some();
-        crate::barriers::fed_snapshots(list, self.sources.iter().map(|s| &s.buffer), &self.destinations, || {
+        crate::barriers::fed_snapshots(list, Capture::Copy, sources, &self.destinations, || {
             if wipe {
                 let zeros = self.zeros.expect("validated zero source");
                 let spans = snapshot_spans(&self.copies);
@@ -19195,7 +19205,7 @@ impl HostList {
         if !self.has_dirty(DIRTY_CARD_FILLS) {
             return None;
         }
-        let (batch, slots) = self.record.session().prelude_constants(|c| {
+        let (mut batch, slots) = self.record.session().prelude_constants(|c| {
             if c.pending.copies.is_empty() {
                 return None;
             }
@@ -19208,6 +19218,7 @@ impl HostList {
         for source in &batch.sources {
             self.hold_copy(source);
         }
+        batch.table = fedscatter::table(self, &batch.copies);
         for (shadow, address, len, _) in slots.into_keys() {
             if len != 0 {
                 let from = address as usize;
@@ -26718,6 +26729,8 @@ mod fed_prelude_tests {
                 .args(["--exact", "host::fed_prelude_tests::warp_fed_prelude", "--nocapture"])
                 .env(CHILD, "1")
                 .env("LARP_ASYNC_COMPUTE", "1")
+                .env("LARP_SNAPSHOT_SCATTER", "1")
+                .env_remove("LARP_SNAPSHOT_WIPE")
                 .env_remove("LARP_ONE_QUEUE")
                 .status()
                 .unwrap();
@@ -26737,9 +26750,19 @@ mod fed_prelude_tests {
         check_epochs(host, &shadow);
         check_barrier_scaling(host, &shadow);
         check_queue_order(host, &shadow);
-        for wipe in [false, true] {
-            check_replay(host, &shadow, false, wipe);
-            check_replay(host, &shadow, true, wipe);
+        // Offset in the source, bytes read there and bytes in the slot. The
+        // odd bytes keep the first two off the dispatch.
+        let copied = vec![(3, 13, 256), (65, 17, 256)];
+        let mut wiped = copied.clone();
+        wiped.extend((0..SNAPSHOT_WIPE_LEAST as u64).map(|i| (97 + i, 9, 256)));
+        // A slot of more than one round of the shader's threads, a full one
+        // and one of zeros only.
+        let mut dispatched = vec![(20, 12, 256), (68, 300, 512), (4, 256, 256), (0, 0, 256)];
+        dispatched.extend((0..fedscatter::LEAST as u64).map(|i| (96 + 4 * i, 8, 256)));
+        for (slots, dispatch) in [(copied, false), (wiped, false), (dispatched, true)] {
+            for compute in [false, true] {
+                check_replay(host, &shadow, compute, &slots, dispatch);
+            }
         }
 
         // Last because this installs the process-wide fed heap.
@@ -26899,39 +26922,47 @@ mod fed_prelude_tests {
         }
     }
 
-    fn check_replay(host: &Host, shadow: &Arc<crate::shadow::Shadow>, compute: bool, wipe: bool) {
-        let (upload, data) = host.upload_buffer(Pool::Bind, 512).unwrap();
-        let readback = host.read_back_buffer(Pool::Diagnostics, 512).unwrap();
+    /// The slots hold the bytes the source had at the list's first run and
+    /// zeros behind them, on a run after the source changed too, and nothing
+    /// past the slots is written.
+    fn check_replay(
+        host: &Host, shadow: &Arc<crate::shadow::Shadow>, compute: bool, slots: &[(u64, u64, u64)], dispatch: bool,
+    ) {
+        const BYTES: usize = 4096;
+        let (upload, data) = host.upload_buffer(Pool::Bind, BYTES as u64).unwrap();
+        let readback = host.read_back_buffer(Pool::Diagnostics, BYTES as u64).unwrap();
         let list = host.new_list_for(compute).unwrap();
-        list.prelude_card_snapshot(shadow, 0x10003, 13, 256).unwrap();
-        list.prelude_card_snapshot(shadow, 0x10041, 17, 256).unwrap();
-        if wipe {
-            // Enough padded slots behind the two checked ones for a wipe.
-            for i in 0..SNAPSHOT_WIPE_LEAST as u64 {
-                list.prelude_card_snapshot(shadow, 0x10061 + i, 9, 256).unwrap();
-            }
+        // Never zero, so a byte the capture left alone shows.
+        let payload = std::array::from_fn::<_, BYTES, _>(|i| (i % 251 + 1) as u8);
+        let mut expected = Vec::new();
+        for &(from, len, need) in slots {
+            list.prelude_card_snapshot(shadow, 0x10000 + from, len, need).unwrap();
+            expected.extend_from_slice(&payload[from as usize..(from + len) as usize]);
+            expected.resize(expected.len() + (need - len) as usize, 0);
         }
+        assert!(expected.len() < BYTES);
+        expected.extend_from_slice(&payload[expected.len()..]);
         let slab = list.record.session().prelude_constants(|c| c.slabs[0].0.clone());
-        // SAFETY: all buffers are at least 512 bytes, held across each
-        // synchronous execute. Map only after the readback copy completes.
+        // SAFETY: the source has 512 bytes and the other buffers at least
+        // BYTES, held across each synchronous execute. Map only after the
+        // readback copy completes.
         unsafe {
             list.note_gpu_work();
             crate::barriers::sync_on(&list.list7);
-            list.list.CopyBufferRegion(&readback, 0, &slab, 0, 512);
+            list.list.CopyBufferRegion(&readback, 0, &slab, 0, BYTES as u64);
             list.close();
-            let payload = std::array::from_fn::<_, 512, _>(|i| (i % 251 + 1) as u8);
             for again in [false, true] {
                 let prep = host.new_list().unwrap();
                 prep.note_gpu_work();
                 if again {
-                    std::ptr::write_bytes(data, 0xdd, 512);
+                    std::ptr::write_bytes(data, 0xdd, BYTES);
                 } else {
-                    std::ptr::copy_nonoverlapping(payload.as_ptr(), data, 512);
-                    // Poison every padding byte before the first capture.
-                    prep.list.CopyBufferRegion(&slab, 0, &upload, 0, 512);
+                    std::ptr::copy_nonoverlapping(payload.as_ptr(), data, BYTES);
+                    // Poison the slab before the first capture.
+                    prep.list.CopyBufferRegion(&slab, 0, &upload, 0, BYTES as u64);
                 }
                 // Poison the readback too, so skipping the replay cannot pass.
-                prep.list.CopyBufferRegion(&readback, 0, &upload, 0, 512);
+                prep.list.CopyBufferRegion(&readback, 0, &upload, 0, BYTES as u64);
                 prep.list.CopyBufferRegion(&shadow.buffer, 0, &upload, 0, 512);
                 prep.close();
                 host.execute(&[&prep]);
@@ -26943,13 +26974,13 @@ mod fed_prelude_tests {
                     host.execute(&[&list]);
                 }
                 host.device.GetDeviceRemovedReason().unwrap();
+                // Only the dispatch's table takes scratch memory here.
+                assert_eq!(list.scratch_kept() != 0, dispatch);
                 let mut mapped = std::ptr::null_mut();
                 readback.Map(0, None, Some(&mut mapped)).unwrap();
-                let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), 512);
-                assert_eq!(&bytes[..13], &payload[3..16]);
-                assert!(bytes[13..256].iter().all(|&v| v == 0));
-                assert_eq!(&bytes[256..273], &payload[65..82]);
-                assert!(bytes[273..].iter().all(|&v| v == 0));
+                let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), BYTES);
+                let wrong = bytes.iter().zip(&expected).position(|(a, b)| a != b);
+                assert_eq!(wrong, None, "compute {compute}, dispatch {dispatch}, again {again}");
                 readback.Unmap(0, None);
                 assert!(list.record.session().prelude_constants(|c| c.pending.copies.is_empty() && c.slabs.len() == 1));
             }
