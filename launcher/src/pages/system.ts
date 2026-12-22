@@ -4,7 +4,6 @@ import { icons } from '../controls'
 import { setNotice } from '../feedback'
 import { applyPresetSettings, consoleProfileEdit } from '../graphics-presets'
 import { t } from '../i18n'
-import { changePath } from '../paths'
 import { saveConfig } from '../persistence'
 import {
   compactGpuName,
@@ -422,7 +421,7 @@ async function applySetupFix(id: string): Promise<boolean> {
       // Only the setting changes. The old folder may be a mod someone still wants.
       delete state.setupResults[id]
       await invoke<void>('check_bundled_shaders', { larpExe: state.config.paths.larpExe })
-      if (!await changePath('shaderReplace', '')) {
+      if (!await views.changePath('shaderReplace', '')) {
         state.setupResults[id] = t('The shader folder setting was not changed. {0}', state.notice?.text ?? '')
         return false
       }

@@ -53,7 +53,7 @@ const formattedMessages: readonly [RegExp, string][] = [
   [/^Unusable save containers: (.+)\. Choose another backup\.$/, 'Unusable save containers: {0}. Choose another backup.'],
   [/^No story saves in (.+)$/, 'No story saves in {0}'],
   [/^VODKA cannot write to the folder (.+)\.$/, 'VODKA cannot write to the folder {0}.'],
-  [/The drive that holds (.+) is full\. Free up space there and try the update again\.$/, 'The drive that holds {0} is full. Free up space there and try the update again.'],
+  [/^(?:Backing up saves before installing the update: )?The drive that holds (.+) is full\. Free up space there and try the update again\.$/, 'The drive that holds {0} is full. Free up space there and try the update again.'],
   [/^Cannot replace (.+)\. The active saves must be a regular directory\.$/, 'Cannot replace {0}. The active saves must be a regular directory.'],
   [/^Imported (\d+) save files\./, 'Imported {0} save files.'],
   [/ Your previous VODKA saves were kept in (.+)\.$/, ' Your previous VODKA saves were kept in {0}.'],

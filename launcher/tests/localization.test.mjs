@@ -1090,7 +1090,7 @@ test('GPU removal preserves the verified reason and reserves memory advice for V
 
 test('save import results and option changes render localized, escaped labels', async () => {
   const functions = statements.filter(node => ts.isFunctionDeclaration(node) &&
-    ['renderSaves', 'saveDate', 'slotCount', 'isBusyProcess', 'saveChangesBlocked', 'setLaunchOptionValue', 'launchChoiceLabel'].includes(node.name?.text))
+    ['renderSaves', 'otherProfiles', 'saveDate', 'slotCount', 'isBusyProcess', 'saveChangesBlocked', 'setLaunchOptionValue', 'launchChoiceLabel'].includes(node.name?.text))
   const source = functions.map(node => node.getText().replace(/^export /, '')).join('\n') + '\n;({ renderSaves, setLaunchOptionValue })'
   const path = 'F:/Old & new'
   const setupResults = {}

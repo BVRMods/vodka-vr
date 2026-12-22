@@ -15862,6 +15862,7 @@ impl State {
             expand_rects,
             &args,
             counter.as_ref().map(|(s, at)| (&**s, *at)),
+            rr_frame,
         );
         if let IndirectShadow::Pinned(pin) = args {
             self.indirect_args_pin = Some(pin);
@@ -15882,6 +15883,7 @@ impl State {
         expand_rects: bool,
         args: &Arc<crate::shadow::Shadow>,
         counter: Option<(&Arc<crate::shadow::Shadow>, u64)>,
+        rr_frame: u64,
     ) -> bool {
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;

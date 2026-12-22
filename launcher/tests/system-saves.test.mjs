@@ -159,6 +159,7 @@ test('the shader folder fix only clears the setting and says the old folder was 
   const calls = []
   s.invoke = async cmd => { calls.push(cmd) }
   s.refreshPcChecks = () => {}
+  s.updateChrome = () => {}
   s.setNotice = text => calls.push(text)
   s.setupResults = {}
   s.setupChecks = [{ id: 'shader-folder', status: 'bad', fix: 'Use bundled shaders' }]

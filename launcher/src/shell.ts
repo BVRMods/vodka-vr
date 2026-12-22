@@ -1128,6 +1128,7 @@ async function changeLanguage(value: string): Promise<void> {
 
 connectViews({
   renderPane,
+  changePath,
   refreshProfileControls,
   updateChrome,
   updateTopbarLiveChip,

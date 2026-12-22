@@ -6,7 +6,6 @@ import { backendText } from '../backend-text'
 import { icons } from '../controls'
 import { setNotice } from '../feedback'
 import { listSeparator, t } from '../i18n'
-import { changePath } from '../paths'
 import { el, isBusyProcess, tx } from '../render'
 import { state } from '../state'
 import type { SaveSource } from '../types'
@@ -303,7 +302,7 @@ async function useSaveSource(src: SaveSource): Promise<boolean> {
       const current = await currentSaves(dataDir).catch(() => undefined)
       if (!active() || !await confirmUseFolder(dataDir, current, src) || !active()) return
       await checkSaveFolder(dataDir, src.dataDir)
-      await changePath('dataDir', src.dataDir, active)
+      await views.changePath('dataDir', src.dataDir, active)
     })
   } catch (error) {
     if (active()) setNotice(error, true)
