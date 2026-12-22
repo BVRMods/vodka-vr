@@ -124,6 +124,7 @@ static COPIES: Mutex<Option<Copies>> = Mutex::new(None);
 pub(crate) fn release() {
     let old = COPIES.lock().unwrap_or_else(|e| e.into_inner()).take();
     drop(old);
+    forget_traced();
 }
 
 /// The copies of the recording in `list` never ran: the slot still holds an
@@ -192,12 +193,28 @@ struct Traced {
     size: [u32; 2],
 }
 
+fn newer(kept: &mut Option<Traced>, read: Traced) {
+    if kept.is_none_or(|old| old.at <= read.at) {
+        *kept = Some(read);
+    }
+}
+
 /// By source: the scene's, then the water's.
 static TRACED: Mutex<[Option<Traced>; 2]> = Mutex::new([None; 2]);
 
 /// Frames a read size stays good for. The size changes with the title's
 /// settings only, and a new texture size never takes an old answer.
 const TRACED_FRAMES: u64 = 8;
+
+/// Counts rebuilds: a read begun before one says nothing about the rays
+/// after it. A camera cut does not change what the rays fill.
+static TRACED_TURN: AtomicU64 = AtomicU64::new(0);
+
+fn forget_traced() {
+    let mut traced = TRACED.lock().unwrap_or_else(|e| e.into_inner());
+    TRACED_TURN.fetch_add(1, Relaxed);
+    *traced = [None; 2];
+}
 
 impl Traced {
     fn good(&self, frame: u64, texture: [u32; 2]) -> bool {
@@ -213,17 +230,20 @@ pub(super) fn traced_now() -> [Option<[u32; 2]>; 2] {
 struct TracedRead {
     i: usize,
     at: u64,
+    turn: u64,
     texture: [u32; 2],
-    words: [u32; 2],
+    /// Two words, on the heap: the read lands through a pointer to them
+    /// while the list owns this.
+    words: Vec<u32>,
     _buffer: Arc<ID3D12Resource>,
 }
 
 impl Drop for TracedRead {
     fn drop(&mut self) {
-        let Some(size) = traced_size(self.words, self.texture) else { return };
+        let Some(size) = traced_size([self.words[0], self.words[1]], self.texture) else { return };
         let mut traced = TRACED.lock().unwrap_or_else(|e| e.into_inner());
-        if traced[self.i].is_none_or(|old| old.at <= self.at) {
-            traced[self.i] = Some(Traced { at: self.at, texture: self.texture, size });
+        if self.turn == TRACED_TURN.load(Relaxed) {
+            newer(&mut traced[self.i], Traced { at: self.at, texture: self.texture, size });
         }
     }
 }
@@ -261,32 +281,55 @@ fn words_buffer() -> Option<Arc<ID3D12Resource>> {
     Some(buffer)
 }
 
-/// The traced size at title address `constants`. The title's shaders write
-/// it, so title memory only has leftovers there: the bytes are read back from
-/// the host copy, without a wait, and the last answer stands for this frame.
-fn traced(list: &HostList, i: usize, frame: u64, texture: [u32; 2], constants: u64) -> Option<[u32; 2]> {
+/// The host copy that holds the `size` bytes at `address` where the title's
+/// shaders or the fed heap keep them, chosen as a constant view of them is
+/// bound (`crate::draw`). `Err` where a write in flight goes elsewhere.
+fn constants_on_card(list: &HostList, address: u64, size: u32) -> Result<Option<Arc<crate::shadow::Shadow>>, ()> {
+    let (at, len) = (address as usize, size as usize);
+    let end = at.checked_add(len).ok_or(())?;
+    if let Some(fed) = crate::heapfeed::copy_holding(address, u64::from(size)) {
+        return Ok(Some(fed.clone()));
+    }
+    let in_flight = crate::host::late() && crate::host::flights_write(at, end);
+    if !in_flight
+        && !list.defers_gpu_write(at, len)
+        && !crate::regions::touches_taken(at, len)
+        && !crate::regions::owned(at, len)
+        && !crate::pieces::holds(address, u64::from(size))
+    {
+        return Ok(None);
+    }
+    let shadow = crate::shadow::find(address, u64::from(size)).ok_or(())?;
+    if in_flight && !crate::host::flights_write_only(&shadow, at, end) {
+        return Err(());
+    }
+    Ok(Some(shadow))
+}
+
+/// The traced size in the first two floats of the title's constants. Its
+/// shaders write them, so title memory only has leftovers there: the bytes
+/// are read back from the host copy, without a wait, and the last answer
+/// stands for this frame.
+fn traced(list: &HostList, i: usize, frame: u64, texture: [u32; 2], (address, size): (u64, u32)) -> Option<[u32; 2]> {
     use crate::askwhy::{Ask, Who};
     use crate::barriers::{Wait, wait_for_copy};
     const LEN: u64 = 8;
-    let at = usize::try_from(constants).ok()?;
-    let on_card = crate::regions::touches_taken(at, LEN as usize)
-        || crate::regions::owned(at, LEN as usize)
-        || crate::pieces::holds(constants, LEN)
-        || (crate::host::late() && crate::host::flights_write(at, at.checked_add(LEN as usize)?));
-    if !on_card {
+    if address == 0 || u64::from(size) < LEN {
+        return None;
+    }
+    let Some(shadow) = constants_on_card(list, address, size).ok()? else {
         let mut bytes = [0u8; LEN as usize];
-        if !crate::host::read_into(at as *const u8, &mut bytes) {
+        if !crate::host::read_into(address as *const u8, &mut bytes) {
             return None;
         }
         let [a, b, c, d, e, f, g, h] = bytes;
         return traced_size([u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h])], texture);
-    }
-    if let Some(shadow) = crate::shadow::find(constants, LEN)
-        && let Some(offset) = shadow.offset_in(constants)
-        && shadow.left(constants) >= LEN
+    };
+    if let Some(offset) = shadow.offset_in(address)
+        && shadow.left(address) >= LEN
         && let Some(buffer) = words_buffer()
     {
-        shadow.refresh(list, constants, LEN, Ask::sized(Who::TableCbv, LEN));
+        shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
         list.note_gpu_work();
         list.flush_pending_barriers();
         wait_for_copy(list, Wait::CopyBefore, &shadow.buffer, None);
@@ -295,8 +338,10 @@ fn traced(list: &HostList, i: usize, frame: u64, texture: [u32; 2], constants: u
         wait_for_copy(list, Wait::CopyAfter, &shadow.buffer, None);
         list.keep(&shadow.buffer);
         let resource = ID3D12Resource::clone(&buffer);
-        let mut read = Box::new(TracedRead { i, at: frame, texture, words: [0; 2], _buffer: buffer });
-        // The box never moves its words, and the list owns it past the read.
+        let turn = TRACED_TURN.load(Relaxed);
+        let mut read = Box::new(TracedRead { i, at: frame, turn, texture, words: vec![0; 2], _buffer: buffer });
+        // As in `motion`: the vector never moves or resizes its words, and
+        // the list owns it past the read.
         let dst = read.words.as_mut_ptr().cast();
         list.hold(read);
         list.defer_read_back(resource, dst, [LEN as usize, 1, LEN as usize]);
@@ -309,8 +354,8 @@ fn fits(size: [u32; 2], render: [u32; 2]) -> bool {
     size == render || size == render.map(|n| n.div_ceil(2)) || size == render.map(|n| n / 2)
 }
 
-/// `constants`: the title address of the traced size, two floats.
-pub(crate) fn keep(list: &HostList, frame: u64, kind: Source, resource: Option<usize>, constants: Option<u64>) {
+/// `constants`: the title range that starts with the traced size.
+pub(crate) fn keep(list: &HostList, frame: u64, kind: Source, resource: Option<usize>, constants: Option<(u64, u32)>) {
     let i = usize::from(kind != Source::Scene);
     // Before the lock: the refresh of the constants takes others.
     let size = if list.compute || !crate::queues::told_by_list() {
@@ -463,6 +508,16 @@ mod tests {
         let read = Traced { at: 100, texture: [1712, 960], size: [856, 480] };
         assert!(read.good(100, [1712, 960]) && read.good(108, [1712, 960]) && read.good(99, [1712, 960]));
         assert!(!read.good(109, [1712, 960]) && !read.good(100, [1280, 720]));
+    }
+
+    #[test]
+    fn a_late_read_never_replaces_a_newer_one() {
+        let read = |at| Traced { at, texture: [64, 64], size: [32, 32] };
+        let mut kept = None;
+        for (at, left) in [(5, 5), (4, 5), (6, 6)] {
+            newer(&mut kept, read(at));
+            assert_eq!(kept, Some(read(left)));
+        }
     }
 
     #[test]

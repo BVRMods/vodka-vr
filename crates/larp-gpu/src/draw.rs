@@ -11371,13 +11371,13 @@ impl State {
             .collect()
     }
 
-    /// The title address of the constants a compute root table names.
-    fn constants_at(&self, slot: u8, table_offset_dwords: u32) -> Option<u64> {
+    /// The title range of the constants a compute root table names.
+    fn constants_at(&self, slot: u8, table_offset_dwords: u32) -> Option<(u64, u32)> {
         let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
             return None;
         };
         match crate::descriptor::view(table + u64::from(table_offset_dwords) * 4)? {
-            View::Constant(address, size) if size >= 8 => Some(address),
+            View::Constant(address, size) => Some((address, size)),
             _ => None,
         }
     }
