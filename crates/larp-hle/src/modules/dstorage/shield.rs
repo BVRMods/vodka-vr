@@ -1,23 +1,20 @@
-//! Two primary readers, each allowed 30 ms at +2 in a rolling 100 ms.
-//! Charge wall time (including I/O and preemption) as a conservative upper
-//! bound on CPU. A one-shot timer covers a single long decode or landing.
-//! Neither the timer nor the ledger ever accesses the scheduler.
+//! Each primary has 30 ms of processor time at +2 in a rolling 100 ms.
+//! A 60 ms wall limit backs up the coarse thread clock. Check before
+//! each unpack and landing. A single step can overrun, charged in full.
+//! File reads, recovery and scheduler locks are outside these scopes.
 
 use super::{Destination, Job, set_worker_priority};
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::ffi::c_void;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
 use windows_sys::Win32::System::Threading::{
-    CloseThreadpoolTimer, CreateThreadpoolTimer, GetCurrentThreadId, OpenThread,
-    PTP_CALLBACK_INSTANCE, PTP_TIMER, SetThreadPriority, SetThreadpoolTimer, THREAD_SET_INFORMATION,
-    THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
-    WaitForThreadpoolTimerCallbacks,
+    GetCurrentThread, GetCurrentThreadId, GetThreadTimes, OpenThread, SetThreadPriority,
+    THREAD_SET_INFORMATION, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
 };
 
-const LIMIT: Duration = Duration::from_millis(30);
+const CPU_LIMIT: Duration = Duration::from_millis(30);
+const WALL_LIMIT: Duration = Duration::from_millis(60);
 const WINDOW: Duration = Duration::from_millis(100);
 
 pub(super) fn eligible(burst: bool, reader: usize, job: &Job) -> bool {
@@ -26,167 +23,95 @@ pub(super) fn eligible(burst: bool, reader: usize, job: &Job) -> bool {
 
 #[derive(Default)]
 struct Budget {
-    spent: Duration,
-    charges: VecDeque<(Instant, Duration)>,
+    cpu: Duration,
+    wall: Duration,
+    charges: VecDeque<(Instant, Duration, Duration)>,
 }
 
 impl Budget {
-    fn remaining(&mut self, now: Instant) -> Duration {
-        while let Some(&(end, cost)) = self.charges.front() {
+    fn available(&mut self, now: Instant) -> bool {
+        while let Some(&(end, cpu, wall)) = self.charges.front() {
             if now - end < WINDOW { break; }
             self.charges.pop_front();
-            self.spent -= cost;
+            self.cpu -= cpu;
+            self.wall -= wall;
         }
-        LIMIT.saturating_sub(self.spent)
+        self.cpu < CPU_LIMIT && self.wall < WALL_LIMIT
     }
 
-    fn charge(&mut self, start: Instant, end: Instant) {
-        // Keep the full charge until the last instant leaves the window.
-        let cost = end - start;
-        self.spent += cost;
-        self.charges.push_back((end, cost));
-    }
-}
-
-struct Target {
-    thread: HANDLE,
-    armed: Mutex<bool>,
-}
-
-unsafe extern "system" fn expire(_: PTP_CALLBACK_INSTANCE, context: *mut c_void, _: PTP_TIMER) {
-    // SAFETY: a stable Box until disarm drains the callback. The handle
-    // denotes the worker, never the thread executing this callback.
-    let target = unsafe { &*context.cast::<Target>() };
-    let armed = target.armed.lock().unwrap_or_else(|e| e.into_inner());
-    if *armed {
-        // SAFETY: the worker closes its handle only after draining callbacks.
-        unsafe { SetThreadPriority(target.thread, THREAD_PRIORITY_ABOVE_NORMAL) };
-    }
-}
-
-struct Timer {
-    target: Box<Target>,
-    timer: PTP_TIMER,
-}
-
-impl Timer {
-    fn new() -> Option<Self> {
-        // SAFETY: open our own thread with only the right to set priority.
-        let thread = unsafe { OpenThread(THREAD_SET_INFORMATION, 0, GetCurrentThreadId()) };
-        if thread.is_null() { return None; }
-        let target = Box::new(Target { thread, armed: Mutex::new(false) });
-        // SAFETY: the allocation outlives the timer and all callbacks.
-        let timer = unsafe { CreateThreadpoolTimer(Some(expire), (&raw const *target).cast_mut().cast(), std::ptr::null()) };
-        if timer == 0 {
-            // SAFETY: no callback can have been scheduled.
-            unsafe { CloseHandle(thread) };
-            return None;
-        }
-        Some(Self { target, timer })
-    }
-
-    fn arm(&self, left: Duration) {
-        *self.target.armed.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        let due = -(left.as_nanos().div_ceil(100) as i64);
-        let time = FILETIME { dwLowDateTime: due as u32, dwHighDateTime: (due >> 32) as u32 };
-        // SAFETY: relative one-shot deadline in negative 100 ns ticks.
-        unsafe { SetThreadpoolTimer(self.timer, &time, 0, 0) };
-    }
-
-    fn restore(&self) {
-        if !set_worker_priority(THREAD_PRIORITY_NORMAL, false) {
-            // SAFETY: independent open of this reader, valid until drop.
-            if unsafe { SetThreadPriority(self.target.thread, THREAD_PRIORITY_NORMAL) } == 0 {
-                tracing::error!("dstorage: reader priority restoration failed on both handles");
-            }
-        }
-    }
-
-    fn disarm(&self) {
-        // Serialize with a callback already demoting us. No callback may
-        // reinstate +1 after we return to base, even across a retry sleep.
-        *self.target.armed.lock().unwrap_or_else(|e| e.into_inner()) = false;
-        self.restore();
-        // SAFETY: cancel then drain before reuse or freeing the target.
-        unsafe {
-            SetThreadpoolTimer(self.timer, std::ptr::null(), 0, 0);
-            WaitForThreadpoolTimerCallbacks(self.timer, 1);
-        }
-    }
-}
-
-impl Drop for Timer {
-    fn drop(&mut self) {
-        // Final backstop for teardown during a failed raise.
-        if *self.target.armed.lock().unwrap_or_else(|e| e.into_inner()) {
-            self.disarm();
-        }
-        // SAFETY: disarmed, all callbacks complete, both handles owned.
-        unsafe {
-            CloseThreadpoolTimer(self.timer);
-            CloseHandle(self.target.thread);
-        }
-    }
-}
-
-struct Reader {
-    budget: Budget,
-    timer: Option<Timer>,
-    started: Option<Instant>,
-    active: bool,
-}
-
-impl Reader {
-    fn raise(&mut self) {
-        let Some(timer) = &self.timer else { return };
-        let now = Instant::now();
-        let left = self.budget.remaining(now);
-        if left >= Duration::from_micros(100)
-            && set_worker_priority(THREAD_PRIORITY_HIGHEST, false)
-        {
-            self.started = Some(now);
-            timer.arm(left);
-            self.active = true;
-        } else {
-            self.active = set_worker_priority(THREAD_PRIORITY_ABOVE_NORMAL, false);
-        }
-    }
-
-    fn lower(&mut self) -> bool {
-        if !std::mem::take(&mut self.active) { return false; }
-        if let Some(start) = self.started.take() {
-            self.timer.as_ref().unwrap().disarm();
-            self.budget.charge(start, Instant::now());
-        } else {
-            self.timer.as_ref().unwrap().restore();
-        }
-        true
+    fn charge(&mut self, end: Instant, cpu: Duration, wall: Duration) {
+        // Keep the whole step until its end leaves the window.
+        self.cpu += cpu;
+        self.wall += wall;
+        self.charges.push_back((end, cpu, wall));
     }
 }
 
 thread_local! {
-    static READER: RefCell<Reader> = RefCell::new(Reader {
-        budget: Budget::default(), timer: Timer::new(), started: None, active: false,
-    });
+    static BUDGET: RefCell<Budget> = RefCell::new(Budget::default());
 }
 
-pub(super) struct Guard(std::marker::PhantomData<*mut ()>);
+// Windows reports kernel and user time in 100 ns units. Do not convert
+// cycle counts to seconds using a frequency that changes with boost.
+fn processor_time() -> Option<Duration> {
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: our own thread and four writable FILETIMEs.
+    let ok = unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) };
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    (ok != 0).then(|| Duration::from_nanos((ticks(kernel) + ticks(user)) * 100))
+}
+
+fn restore() {
+    if set_worker_priority(THREAD_PRIORITY_NORMAL, false) { return; }
+    // SAFETY: retry with an independent handle to this reader only.
+    unsafe {
+        let thread = OpenThread(THREAD_SET_INFORMATION, 0, GetCurrentThreadId());
+        if thread.is_null() || SetThreadPriority(thread, THREAD_PRIORITY_NORMAL) == 0 {
+            tracing::error!("dstorage: reader priority restoration failed on both handles");
+        }
+        if !thread.is_null() { CloseHandle(thread); }
+    }
+}
+
+pub(super) struct Guard {
+    high: Option<(Instant, Option<Duration>)>,
+    raised: bool,
+    // Restoration and accounting must run on this same worker.
+    _local: std::marker::PhantomData<*mut ()>,
+}
 
 pub(super) fn raise() -> Guard {
-    READER.with_borrow_mut(Reader::raise);
-    Guard(std::marker::PhantomData)
+    let now = Instant::now();
+    let available = BUDGET.with_borrow_mut(|budget| budget.available(now));
+    let high = if available && set_worker_priority(THREAD_PRIORITY_HIGHEST, false) {
+        Some((now, processor_time()))
+    } else {
+        None
+    };
+    Guard {
+        high,
+        raised: high.is_some() || set_worker_priority(THREAD_PRIORITY_ABOVE_NORMAL, false),
+        _local: std::marker::PhantomData,
+    }
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        READER.with_borrow_mut(Reader::lower);
+        if self.raised { restore(); }
+        if let Some((start, before)) = self.high {
+            let end = Instant::now();
+            let wall = end - start;
+            let cpu = before.zip(processor_time()).and_then(|(a, b)| b.checked_sub(a)).unwrap_or(wall);
+            BUDGET.with_borrow_mut(|budget| budget.charge(end, cpu, wall));
+        }
     }
 }
 
-pub(super) fn retry_wait(delay: Duration) {
-    let resume = super::scheduling().shield && READER.with_borrow_mut(Reader::lower);
-    std::thread::sleep(delay);
-    if resume { READER.with_borrow_mut(Reader::raise); }
+#[inline]
+pub(super) fn during<T>(enabled: bool, task: impl FnOnce() -> T) -> T {
+    let _guard = enabled.then(raise);
+    task()
 }
 
 #[cfg(test)]
@@ -213,19 +138,35 @@ mod tests {
             });
             assert!(unwind.is_err());
             assert_eq!(priority(), THREAD_PRIORITY_NORMAL);
+            BUDGET.with_borrow_mut(|b| b.charge(Instant::now(), CPU_LIMIT, CPU_LIMIT));
+            assert_eq!(during(true, priority), THREAD_PRIORITY_ABOVE_NORMAL);
+            assert_eq!(during(false, priority), THREAD_PRIORITY_NORMAL);
         }).join().unwrap();
     }
 
     #[test]
-    fn sliding_budget_charges_overruns_and_never_resets_at_a_clock_boundary() {
+    fn processor_budget_excludes_waits_but_retains_overruns_for_a_full_window() {
         let mut b = Budget::default();
         let at = Instant::now();
         let ms = Duration::from_millis;
-        b.charge(at, at + ms(20));
-        assert_eq!(b.remaining(at + ms(80)), ms(10));
-        b.charge(at + ms(90), at + ms(102));
-        assert_eq!(b.remaining(at + ms(115)), Duration::ZERO);
-        assert_eq!(b.remaining(at + ms(120)), ms(18));
-        assert_eq!(b.remaining(at + ms(202)), LIMIT);
+        b.charge(at + ms(40), ms(5), ms(40));
+        assert!(b.available(at + ms(80)));
+        b.charge(at + ms(100), ms(26), ms(26));
+        assert!(!b.available(at + ms(110)));
+        assert!(b.available(at + ms(140)));
+        assert_eq!(b.cpu, ms(26));
+        assert!(b.available(at + ms(200)));
+        assert_eq!(b.cpu, Duration::ZERO);
+    }
+
+    #[test]
+    fn cpu_and_wall_can_each_exhaust_the_allowance_before_landing() {
+        let now = Instant::now();
+        for (cpu, wall) in [(CPU_LIMIT, CPU_LIMIT), (Duration::ZERO, WALL_LIMIT)] {
+            let mut b = Budget::default();
+            b.charge(now, cpu, wall);
+            assert!(!b.available(now));
+            assert!(b.available(now + WINDOW));
+        }
     }
 }

@@ -421,7 +421,7 @@ impl Miss {
 
     // No lock held during I/O, decoding or copying to the title. Cache only
     // successful results, and never remember uninitialised destination tails.
-    pub(super) fn serve<'a>(self, request: &Request, compressed: SourceBytes<'a>) -> Result<Entry<'a>, HRESULT> {
+    pub(super) fn serve<'a>(self, request: &Request, compressed: SourceBytes<'a>, shielded: bool) -> Result<Entry<'a>, HRESULT> {
         let size = request.destination_size as usize;
         let Some((key, limit)) = self.0 else {
             // Keep retryable decodes private even with the cache disabled. A
@@ -429,7 +429,7 @@ impl Miss {
             let mut data = Scratch::intermediate(size).map_err(|_| {
                 super::fail(request, super::E_OUTOFMEMORY, "allocating zlib output")
             })?;
-            let Ok(n) = super::inflate(&compressed, &mut data) else {
+            let Ok(n) = super::shield::during(shielded, || super::inflate(&compressed, &mut data)) else {
                 return Ok(Entry::Replay(compressed));
             };
             data.truncate(n);
@@ -443,7 +443,7 @@ impl Miss {
         // #820/#827: a decoder may have written part of a block when it
         // fails, with no reliable byte count. Keep the same source alive
         // through recovery and any final replay inside into_destination.
-        if inflate_uninit(&compressed, &mut data, size).is_err() {
+        if super::shield::during(shielded, || inflate_uninit(&compressed, &mut data, size)).is_err() {
             keep_spares(releases, std::iter::once(data));
             return Ok(Entry::Replay(compressed));
         }
@@ -694,7 +694,7 @@ pub(super) mod tests {
             };
             NOTIFIED.set(None);
             LIMIT.set(Some(limit));
-            let result = execute(&request, Some(&Destination::Title)).map(drop);
+            let result = execute(&request, Some(&Destination::Title), false).map(drop);
             LIMIT.set(None);
             assert_eq!(result, expected, "{key:?} limit={limit}");
             assert_eq!(NOTIFIED.take(), Some((request.destination as usize, size)));
@@ -903,7 +903,7 @@ pub(super) mod tests {
         let (mut request, _) = memory_request(&compressed, 8192);
         request.options |= 1 << 1;
         request.intermediate_size = 8192;
-        let packed = super::super::unpacked_source(&request, 1).unwrap();
+        let packed = super::super::unpacked_source(&request, 1, false).unwrap();
         assert_eq!(packed.as_ptr(), at);
         assert_eq!(&*packed, &[0x33; 4096]);
     }
@@ -1025,7 +1025,7 @@ pub(super) mod tests {
     /// Decodes `source` through the cache on this worker, at the shard's limit.
     fn decode(source: &[u8], size: usize, limit: usize) -> Arc<Vec<u8>> {
         let (request, key) = memory_request(source, size);
-        match Miss(Some((key, limit))).serve(&request, SourceBytes::Memory(source)).unwrap() {
+        match Miss(Some((key, limit))).serve(&request, SourceBytes::Memory(source), false).unwrap() {
             Entry::Decoded(data) => data,
             _ => panic!("a valid stream is cached"),
         }
@@ -1070,7 +1070,7 @@ pub(super) mod tests {
         let mut bad = compressed(size);
         *bad.last_mut().unwrap() ^= 1;
         let (request, bad_key) = memory_request(&bad, size);
-        let entry = Miss(Some((bad_key, size))).serve(&request, SourceBytes::Memory(&bad)).unwrap();
+        let entry = Miss(Some((bad_key, size))).serve(&request, SourceBytes::Memory(&bad), false).unwrap();
         assert!(matches!(entry, Entry::Replay(_)));
         assert_eq!(spare_bytes().0, before.0.max(1));
 
@@ -1322,7 +1322,7 @@ pub(super) mod tests {
         assert!(matches!(lookup(&req), Lookup::Miss(Miss(None))));
         let mut out = vec![0; 4096];
         let req = Request { destination: out.as_mut_ptr().cast(), ..req };
-        execute(&req, Some(&Destination::Title)).unwrap();
+        execute(&req, Some(&Destination::Title), false).unwrap();
         assert_eq!(out, active.as_slice());
 
         // Both a disk promotion and a decode started before the sweep can
@@ -1334,7 +1334,7 @@ pub(super) mod tests {
         assert!(shard(&key).lock().unwrap().data.is_empty());
         report(false);
         assert!(matches!(lookup(&req), Lookup::Miss(Miss(Some(_)))));
-        execute(&req, Some(&Destination::Title)).unwrap();
+        execute(&req, Some(&Destination::Title), false).unwrap();
         assert!(matches!(lookup(&req), Lookup::Hit(hit) if hit.as_slice() == active.as_slice()));
     }
 
@@ -1565,8 +1565,8 @@ pub(super) mod tests {
         fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>, HRESULT>> {
             match lookup_with_limit(request, limit) {
                 Lookup::Hit(bytes) => Some(Ok(Entry::Decoded(bytes))),
-                Lookup::Miss(miss) => Some(super::super::unpacked_source(request, 0)
-                    .and_then(|source| miss.serve(request, source))),
+                Lookup::Miss(miss) => Some(super::super::unpacked_source(request, 0, false)
+                    .and_then(|source| miss.serve(request, source, false))),
                 Lookup::Direct => None,
             }
         }

@@ -651,7 +651,7 @@ struct Lanes {
     staging: u64,
     /// A worker waited for staging space since the last wake.
     starved: bool,
-    /// Weighted round robin: each class's virtual time (bytes × cost), and
+    /// Weighted round robin: each class's virtual time (bytes Ã— cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
     clock: [u64; 4],
@@ -1048,7 +1048,7 @@ fn land_read(
 ) {
     let mip = matches!(job.into, Some(Destination::Buffer(_)));
     let release = mip && job.staging != 0;
-    let protect = shielded || shared_boost && protect_aged && !job.burst && job.boost == ReadBoost::Urgent && mip;
+    let protect = mip && (shielded || shared_boost && protect_aged && !job.burst && job.boost == ReadBoost::Urgent);
     if shared_boost && (!protect || release) {
         set_boost(false);
     }
@@ -1058,7 +1058,9 @@ fn land_read(
         lanes.release_staging(job);
         scheduler.wake_staging(&mut lanes);
     }
-    if protect && release {
+    // The unpack guard has already ended. A shielded landing always
+    // starts a fresh budget check, even when there was no staging.
+    if protect && (release || shielded) {
         set_boost(true);
     }
     if let Some(into) = job.into.take() {
@@ -1144,8 +1146,8 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
         }
         stats::started(job.queued);
         let read = score::begin(job.request.destination as usize);
-        let mut protection = shielded.then(shield::raise);
-        let result = execute(&job.request, job.into.as_ref());
+        let result = execute(&job.request, job.into.as_ref(), shielded);
+        let mut protection = None;
         let timing = read.map(|r| (r, Instant::now()));
         // Larger hosts keep their existing boosts. On shared cores protect
         // only an actual promotion. Track failed OS changes for the retry
@@ -1155,7 +1157,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
         land_read(
             scheduler,
             &mut job,
-            shared_boost || shielded,
+            shared_boost,
             protect_aged,
             shielded,
             |boost| {
@@ -1963,7 +1965,7 @@ fn fail_with_read(request: &Request, hr: HRESULT, why: &str, read: Option<usize>
 
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
-fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
+fn execute(request: &Request, into: Option<&Destination>, shielded: bool) -> Result<Served, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
@@ -2052,8 +2054,8 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         let bytes = stored.bytes();
         if store::check() {
             let mut decoded = vec![0; size];
-            let n = unpacked_source(request, bc)
-                .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
+            let n = unpacked_source(request, bc, shielded)
+                .and_then(|source| unpack(request, bc, tables, &source, &mut decoded, shielded))
                 .ok();
             wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
         }
@@ -2069,9 +2071,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         }
         return Ok(Served::Stored);
     }
-    let source = unpacked_source(request, bc)?;
+    let source = unpacked_source(request, bc, shielded)?;
     if let Some(miss) = miss {
-        let entry = miss.serve(request, source)?;
+        let entry = miss.serve(request, source, shielded)?;
         if let inflate_cache::Entry::Decoded(bytes) = &entry {
             // The RAM cache already owns the verified prefix. Give the
             // disk writer a share only after the destination succeeded.
@@ -2091,7 +2093,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         });
     }
     write_decoded(request, into, wanted, |out| {
-        let n = unpack(request, bc, tables, &source, out)?;
+        let n = unpack(request, bc, tables, &source, out, shielded)?;
         score::unpacked(request, n);
         Ok(n)
     })
@@ -2157,12 +2159,12 @@ impl std::ops::Deref for SourceBytes<'_> {
 
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes<'_>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8, shielded: bool) -> Result<SourceBytes<'_>, HRESULT> {
     let source = read_source(request)?;
     if bc != 0 && request.options & ZLIB != 0 {
         let mut packed = Scratch::intermediate(request.intermediate_size as usize)
             .map_err(|_| fail(request, E_OUTOFMEMORY, "allocating zlib intermediate"))?;
-        let n = inflate(&source, &mut packed)
+        let n = shield::during(shielded, || inflate(&source, &mut packed))
             .map_err(|hr| fail_with_read(request, hr, "zlib before BCPack", Some(source.len())))?;
         packed.truncate(n);
         return Ok(SourceBytes::Buffered(packed));
@@ -2172,12 +2174,16 @@ fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes<'_>, HRESULT
 
 /// The last stage into `out` (the destination's size): BCPack with
 /// `tables`, else zlib. Returns the bytes it produced.
-fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+fn unpack(
+    request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8], shielded: bool,
+) -> Result<usize, HRESULT> {
     match tables {
-        Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
-            .map(|()| out.len())
-            .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
-        None => inflate(source, out).or_else(|hr| {
+        Some(tables) => shield::during(shielded, || {
+            stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
+        })
+        .map(|()| out.len())
+        .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
+        None => shield::during(shielded, || inflate(source, out)).or_else(|hr| {
             // A failed recovery must not replace the original decoder HRESULT.
             inflate_cache::recover(request, source, out)
                 .map_err(|why| fail_with_read(request, hr, &format!("zlib ({why})"), Some(source.len())))
@@ -2432,7 +2438,7 @@ fn read_exact_at(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<()
         offset,
         |buf, at| file.seek_read(buf, at),
         inflate_cache::release_decoded,
-        shield::retry_wait,
+        std::thread::sleep,
     )
 }
 
@@ -3150,8 +3156,8 @@ mod queue_tests {
             (true, false, true, ReadBoost::Urgent, false, &["base", "land"]),
             (false, true, true, ReadBoost::Normal, false, &["base", "land"]),
             (true, true, false, ReadBoost::Urgent, false, &["land"]),
-            (true, false, true, ReadBoost::None, true, &["base", "boost", "land", "base"]),
-            (false, false, true, ReadBoost::None, true, &["land", "base"]),
+            (true, false, false, ReadBoost::None, true, &["boost", "land", "base"]),
+            (false, false, false, ReadBoost::None, true, &["boost", "land", "base"]),
         ] {
             let mut lanes = test_lanes(STAGING);
             lanes.lanes.insert(1, Lane::new(2, 8));
@@ -3169,7 +3175,7 @@ mod queue_tests {
             if shielded { assert!(shield::eligible(false, 1, &job)); }
             land_read(&scheduler, &mut job, shared, protect, shielded, |up| {
                 let lanes = scheduler.lanes.try_lock().expect("no priority change under lanes");
-                if staged && calls.borrow().is_empty() {
+                if staged && !shielded && calls.borrow().is_empty() {
                     assert_eq!(lanes.staged, 8, "restore before taking the early staging lock");
                 } else {
                     assert_eq!(lanes.staged, 0);
@@ -4118,7 +4124,7 @@ mod queue_tests {
                 ..test_req(packed.len() as u32, bc << 1)
             });
             release::<File>(file.cast()); // The queue owns the remaining reference.
-            let result = execute(&request, Some(&Destination::Title));
+            let result = execute(&request, Some(&Destination::Title), false);
             drop(request);
             (result, out)
         };
@@ -4195,7 +4201,7 @@ mod queue_tests {
             };
             Scratch::read(8).unwrap().fill(0xcc);
             inflate_cache::tests::NOTIFIED.set(None);
-            let result = execute(&request, Some(&into));
+            let result = execute(&request, Some(&into), false);
             assert_eq!(result.map(drop), expected);
             assert_eq!(inflate_cache::tests::NOTIFIED.take(), None);
             assert_eq!(&*Scratch::read(8).unwrap(), &[0xcc; 8]);
@@ -4230,11 +4236,11 @@ mod queue_tests {
         };
         Scratch::read(8).unwrap().fill(0xcc);
         inflate_cache::tests::NOTIFIED.set(None);
-        assert!(matches!(execute(&request, Some(&Destination::Title)), Err(END_OF_FILE)));
+        assert!(matches!(execute(&request, Some(&Destination::Title), false), Err(END_OF_FILE)));
         assert_eq!(inflate_cache::tests::NOTIFIED.take(), None);
         assert_eq!(out, [0xa5; 8]);
         let short = Request { source_size: 3, offset: 2, ..request };
-        assert!(matches!(execute(&short, Some(&Destination::Title)), Ok(Served::Plain)));
+        assert!(matches!(execute(&short, Some(&Destination::Title), false), Ok(Served::Plain)));
         assert_eq!(inflate_cache::tests::NOTIFIED.take(), Some((out.as_ptr() as usize, 3)));
         assert_eq!(&out, b"llo\xa5\xa5\xa5\xa5\xa5");
         release::<File>(file.cast());
@@ -4371,7 +4377,7 @@ mod queue_tests {
             ..test_req(4, ZLIB)
         };
         let mut out = vec![0xa5; 65536];
-        assert_eq!(unpack(&request, 0, None, b"bad!", &mut out), Err(INVALID_DATA));
+        assert_eq!(unpack(&request, 0, None, b"bad!", &mut out, false), Err(INVALID_DATA));
         assert!(out.iter().all(|&b| b == 0xa5));
         release::<File>(file.cast());
         std::fs::remove_file(path).unwrap();
@@ -4400,13 +4406,13 @@ mod queue_tests {
             destination_size: 4,
             ..request
         };
-        assert!(matches!(execute(&overflow, Some(&Destination::Title)), Err(END_OF_FILE)));
+        assert!(matches!(execute(&overflow, Some(&Destination::Title), false), Err(END_OF_FILE)));
         assert_eq!(out, [0xa5; 4]);
         let empty = Request { source_size: 0, ..overflow };
         assert!(read_file_bytes(&empty).unwrap().is_empty());
         // A range that fits is still read, and its bytes still come back.
         let in_range = Request { offset: 1, ..overflow };
-        assert!(matches!(execute(&in_range, Some(&Destination::Title)), Ok(Served::Plain)));
+        assert!(matches!(execute(&in_range, Some(&Destination::Title), false), Ok(Served::Plain)));
         assert_eq!(&out, b"ello");
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();

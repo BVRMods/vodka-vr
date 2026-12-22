@@ -2168,7 +2168,7 @@ mod tests {
         let run = |mut req: Request| {
             let mut out = vec![0xa5; req.destination_size as usize];
             req.destination = out.as_mut_ptr().cast();
-            let served = execute(&req, Some(&Destination::Title)).unwrap();
+            let served = execute(&req, Some(&Destination::Title), false).unwrap();
             assert_eq!(&out[..payload.len()], payload);
             if req.destination_size == size {
                 assert_eq!(&out[payload.len()..], &[0xa5; 7]);
@@ -2227,7 +2227,7 @@ mod tests {
         let mut out = vec![0xa5; size as usize];
         req.destination = out.as_mut_ptr().cast();
         req.source_size -= 1;
-        assert!(execute(&req, Some(&Destination::Title)).is_err());
+        assert!(execute(&req, Some(&Destination::Title), false).is_err());
         assert!(store.queue.lock().unwrap().is_empty());
         LOCAL_STORE.set(None);
     }
