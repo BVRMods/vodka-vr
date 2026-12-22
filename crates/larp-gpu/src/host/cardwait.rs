@@ -238,7 +238,7 @@ pub(super) fn wait(event: HANDLE, awaited: Awaited, own: &[&HostList], on_slow: 
             );
             crate::stall::say(&context);
             match super::host() {
-                Some(host) => super::fail_in_flight(host, context, None, own),
+                Some(host) => super::fail_in_flight(super::ending::claim(&context), host, context, None, own),
                 None => super::fail(format_args!("{context}")),
             }
         }

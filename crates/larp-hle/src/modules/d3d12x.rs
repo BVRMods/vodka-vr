@@ -18,16 +18,27 @@ extern "system" fn create_device(
     out: *mut *const Object,
 ) -> HRESULT {
     larp_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
-    larp_gpu::on_failure(host_gpu_failed);
+    larp_gpu::on_failure(save_gpu_failure, host_gpu_failed);
     larp_gpu::on_window_gone(super::lifecycle::window_gone);
     device::create(adapter, parameters, iid, out)
 }
 
-/// A host GPU failure ends the run like a crash: reported to the crash log,
+/// The crash log gets a host GPU failure when it is found, and again with
+/// each thing learned of it: the last record of a run counts.
+fn save_gpu_failure(what: &str) {
+    larp_loader::save_crash(&gpu_failure(what));
+}
+
+fn gpu_failure(what: &str) -> String {
+    format!("larp: host GPU failure: {what}")
+}
+
+/// A host GPU failure, saved before, ends the run like a crash: printed,
 /// then the process ends as the console ends a title.
 fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-    larp_loader::log_crash(&format!("larp: host GPU failure: {what}"));
+    larp_core::logging::flush();
+    larp_loader::print_crash(&gpu_failure(what));
     super::gameinput::shutdown();
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
     // SAFETY: ends our own process.

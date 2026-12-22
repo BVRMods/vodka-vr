@@ -127,8 +127,19 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
 /// the crash log even if the launcher closed its stderr pipe.
 pub fn log_crash(text: &str) {
     larp_core::logging::flush();
+    save_crash(text);
+    print_crash(text);
+}
+
+/// The crash log's part of [`log_crash`] alone: it waits for no reader, as
+/// stderr may.
+pub fn save_crash(text: &str) {
+    append_to_log(&format!("{text}\n{}", title_output()));
+}
+
+/// The other part of [`log_crash`].
+pub fn print_crash(text: &str) {
     let text = format!("{text}\n{}", title_output());
-    append_to_log(&text);
     let _ = std::io::stderr().write_all(text.as_bytes());
 }
 
