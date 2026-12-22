@@ -2,7 +2,7 @@
 //! REUSE | FIXED. Instruction IDs, types, functions and constant IDs are
 //! stable across these passes. Do not reuse the optimiser's equality test.
 
-use super::super::{Bin, Inst, Module, Op, Term, Tree, Ty, V, map_operands};
+use super::super::{Bin, Effect, FIXED, Inst, Module, Op, REUSE, Term, Tree, Ty, V, map_operands};
 use crate::emit::bitcode::Block;
 use std::collections::HashMap;
 
@@ -19,8 +19,31 @@ struct Trace {
 }
 
 impl Module {
-    // Reads (even immutable ones), barriers, other lanes, stores and phis
-    // must match one for one. Treat unknown calls conservatively.
+    // Only a surviving read can replace a duplicate. Check its binding
+    // with real instruction IDs before making handle operands symbolic.
+    fn reusable_reads(&self, passes: u32) -> Vec<bool> {
+        let mut reusable = vec![false; self.insts.len()];
+        let effects = self.effects();
+        let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
+        for &id in self.blocks.iter().flat_map(|b| &b.body) {
+            let Op::Call(f, _) = &self.insts[id as usize].op else { continue };
+            reusable[id as usize] = match self.class(&effects, id) {
+                Effect::Pure => {
+                    (passes & (REUSE | FIXED) != 0 && self.is_host_table_read(id))
+                        || (passes & REUSE != 0
+                            && self.funcs[*f as usize].name.starts_with("dx.op.cbufferLoadLegacy."))
+                }
+                Effect::Reads => fixed
+                    .as_ref()
+                    .is_some_and(|(every, ff)| self.fixed_read(id, *every, ff)),
+                _ => false,
+            };
+        }
+        reusable
+    }
+
+    // Keep the first read, barriers, other lanes, stores and phis in order.
+    // Treat unknown calls conservatively.
     fn placement_event(&self, op: &Op) -> bool {
         match op {
             Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..)
@@ -40,7 +63,9 @@ impl Module {
         view: View<'_>,
         tree: &Tree,
         expressions: &mut HashMap<(Ty, Op), u32>,
+        placed: Option<(&Trace, &[bool])>,
     ) -> Result<Trace, String> {
+        let mut reads: HashMap<(Ty, Op), Vec<u32>> = HashMap::new();
         let n = view.insts.len();
         let mut definitions = vec![usize::MAX; n];
         let mut symbols = vec![None; n];
@@ -77,6 +102,24 @@ impl Module {
                     return Err(format!("block {b}, %{id}: operand unavailable"));
                 }
                 definitions[i] = b;
+                // A removed repeat may use a surviving read of the exact same
+                // typed expression only if that read already dominated it.
+                // A new, moved or changed first read still changes the trace.
+                if let Some((new, reusable)) = placed
+                    && matches!(op, Op::Call(..))
+                {
+                    if reusable[i] {
+                        reads.entry((inst.ty, op.clone())).or_default().push(id);
+                    } else if new.definitions[i] == usize::MAX
+                        && let Some(prior) = reads.get(&(inst.ty, op.clone()))
+                        && let Some(&first) = prior.iter().find(|&&j| {
+                            Self::dominates(&tree.idom, definitions[j as usize], b)
+                        })
+                    {
+                        symbols[i] = Some(V::Inst(first));
+                        continue;
+                    }
+                }
                 let value = if self.placement_event(&op) {
                     events[b].push((id, inst.ty, op));
                     id
@@ -128,7 +171,12 @@ impl Module {
         Ok(Trace { events, exits, definitions })
     }
 
-    pub(super) fn check_placement(&self, insts: &[Inst], blocks: &[Block]) -> Result<(), String> {
+    pub(super) fn check_placement(
+        &self,
+        insts: &[Inst],
+        blocks: &[Block],
+        passes: u32,
+    ) -> Result<(), String> {
         let tree = self.dominator_tree();
         if self.blocks.len() != blocks.len() || self.insts.len() != insts.len() {
             return Err("block or instruction table resized".into());
@@ -144,9 +192,12 @@ impl Module {
             }
         }
         let mut expressions = HashMap::new();
-        let old = self.placement_trace(View { insts, blocks }, &tree, &mut expressions)?;
         let new = self.placement_trace(
-            View { insts: &self.insts, blocks: &self.blocks }, &tree, &mut expressions,
+            View { insts: &self.insts, blocks: &self.blocks }, &tree, &mut expressions, None,
+        )?;
+        let reusable = self.reusable_reads(passes);
+        let old = self.placement_trace(
+            View { insts, blocks }, &tree, &mut expressions, Some((&new, &reusable)),
         )?;
         for (index, &b) in tree.order.iter().enumerate() {
             if old.exits[index] != new.exits[index] {
@@ -159,9 +210,9 @@ impl Module {
             for &(id, _, _) in &old.events[b] {
                 let Op::Call(f, args) = &insts[id as usize].op else { continue };
                 let name = &self.funcs[*f as usize].name;
-                // Check wave and quad calls even if the motion pass mistakenly
-                // classifies a named lane read as lane-local.
-                if !name.starts_with("dx.op.wave") && !name.starts_with("dx.op.quad")
+                // Active-lane reductions only need inputs where the call runs.
+                // Guard named lane and quad reads independently of the pass.
+                if !name.starts_with("dx.op.waveReadLaneAt") && !name.starts_with("dx.op.quad")
                     && self.reads_own_lane(*f, args)
                 {
                     continue;

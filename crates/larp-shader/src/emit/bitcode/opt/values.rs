@@ -198,7 +198,7 @@ impl Module {
             // Compare exactly the placement and reuse pass. Only report it
             // if it also survives the pressure check after final folding.
             let audit = crate::emit::PLACEMENT_AUDIT.with_borrow(|sink| {
-                sink.as_ref().map(|_| self.check_placement(&saved.0, &saved.1))
+                sink.as_ref().map(|_| self.check_placement(&saved.0, &saved.1, passes))
             });
             self.merge(passes, cfg);
             let pressure = peak.map(|before| (before, self.peak_live_scalars()));
@@ -911,11 +911,11 @@ mod tests {
         let cfg = config(&m);
         assert!(m.place_values(REUSE | FIXED, cfg));
         m.merge(REUSE | FIXED, cfg);
-        m.check_placement(&insts, &blocks).unwrap();
+        m.check_placement(&insts, &blocks, REUSE | FIXED).unwrap();
 
         let mut moved = random_group(7);
         sink_group_source(&mut moved);
-        let err = moved.check_placement(&insts, &blocks).unwrap_err();
+        let err = moved.check_placement(&insts, &blocks, REUSE | FIXED).unwrap_err();
         assert!(err.contains("waveReadLaneAt"), "{err}");
 
         let mut bad = random_group(7);
@@ -923,27 +923,141 @@ mod tests {
         let phi = bad.blocks[1].phis[1];
         let Op::Phi(edges) = &mut bad.insts[phi as usize].op else { unreachable!() };
         edges[1].0 = zero;
-        assert!(bad.check_placement(&insts, &blocks).is_err());
+        assert!(bad.check_placement(&insts, &blocks, REUSE | FIXED).is_err());
 
         let mut bad = random_group(7);
         let load = bad.insts.iter_mut().find(|i| matches!(i.op, Op::Load(_))).unwrap();
         load.op = Op::Load(zero);
-        assert!(bad.check_placement(&insts, &blocks).is_err());
+        assert!(bad.check_placement(&insts, &blocks, REUSE | FIXED).is_err());
 
         let mut bad = random_group(7);
         let store = bad.insts.iter_mut().find(|i| matches!(i.op, Op::Store(..))).unwrap();
         let Op::Store(_, value) = &mut store.op else { unreachable!() };
         *value = zero;
-        assert!(bad.check_placement(&insts, &blocks).is_err());
+        assert!(bad.check_placement(&insts, &blocks, REUSE | FIXED).is_err());
 
         let mut bad = random_group(7);
         bad.blocks[4].body.swap(0, 1); // read before the barrier
-        assert!(bad.check_placement(&insts, &blocks).is_err());
+        assert!(bad.check_placement(&insts, &blocks, REUSE | FIXED).is_err());
 
         let mut bad = random_group(7);
         let Some(Term::CondBr(c, _, _)) = &mut bad.blocks[1].term else { unreachable!() };
         *c = zero;
-        assert!(bad.check_placement(&insts, &blocks).is_err());
+        assert!(bad.check_placement(&insts, &blocks, REUSE | FIXED).is_err());
+    }
+
+    #[test]
+    fn audit_accepts_reused_table_and_constant_reads_but_rejects_changed_addresses() {
+        use crate::emit::shader::{SLOT_TABLES, Shader};
+
+        for host_table in [true, false] {
+            let mut s = Shader::new(false);
+            let entry = s.entry;
+            let end = s.m.new_block();
+            let zero = s.m.i32(0);
+            let four = s.m.i32(4);
+            let (name, ret, code, args) = if host_table {
+                let h = s.root_srv_handle(SLOT_TABLES);
+                let args = vec![h, zero, s.m.undef(s.t.i32), s.m.i8(1), four];
+                ("rawBufferLoad.f32", s.t.res_ret, 139, args)
+            } else {
+                let h = s.user_data_handle();
+                ("cbufferLoadLegacy.i32", s.t.cbuf_ret, 59, vec![h, zero])
+            };
+            let first = s.op(entry, name, Attr::ReadOnly, ret, code, &args);
+            s.m.terminate(entry, Term::Br(end));
+            let second = s.op(end, name, Attr::ReadOnly, ret, code, &args);
+            let ptr = s.m.global("result", ret, 3);
+            s.m.store(end, ptr, second);
+            s.m.terminate(end, Term::Ret);
+            let (mut insts, blocks) = (s.m.insts.clone(), s.m.blocks.clone());
+            let cfg = config(&s.m);
+            s.m.merge(REUSE, cfg);
+            assert_eq!(values_block_of(&s.m, first), entry);
+            assert_eq!(values_block_of(&s.m, second), usize::MAX);
+            s.m.check_placement(&insts, &blocks, REUSE).unwrap();
+
+            let V::Inst(id) = second else { unreachable!() };
+            let Op::Call(_, args) = &mut insts[id as usize].op else { unreachable!() };
+            args[2] = four;
+            assert!(s.m.check_placement(&insts, &blocks, REUSE).is_err());
+
+            // Even matching duplicates cannot hide a changed surviving read.
+            let V::Inst(id) = first else { unreachable!() };
+            let Op::Call(_, args) = &mut insts[id as usize].op else { unreachable!() };
+            args[2] = four;
+            assert!(s.m.check_placement(&insts, &blocks, REUSE).is_err());
+        }
+    }
+
+    #[test]
+    fn audit_requires_fixed_and_a_read_only_buffer_for_buffer_reuse() {
+        for written in [false, true] {
+            let Kit { mut m, b, reads, writes, .. } = kit();
+            let end = m.new_block();
+            let ty = m.int(32);
+            let ptr = m.global("result", ty, 3);
+            let zero = m.i32(0);
+            let first = m.call(b, reads, vec![zero, zero]);
+            m.terminate(b, Term::Br(end));
+            if written {
+                m.call(end, writes, vec![zero, first]);
+            }
+            let second = m.call(end, reads, vec![zero, zero]);
+            m.store(end, ptr, second);
+            m.terminate(end, Term::Ret);
+            let (insts, blocks) = (m.insts.clone(), m.blocks.clone());
+            // Force the same substitution even when the write forbids it.
+            let V::Inst(id) = second else { unreachable!() };
+            m.blocks[end].body.retain(|&i| i != id);
+            let mut replacements = vec![None; insts.len()];
+            replacements[id as usize] = Some(first);
+            m.rewrite_values(&replacements);
+            assert_eq!(m.check_placement(&insts, &blocks, REUSE | FIXED).is_ok(), !written);
+            assert!(m.check_placement(&insts, &blocks, REUSE).is_err());
+        }
+    }
+
+    #[test]
+    fn audit_allows_sinking_only_inputs_consumed_by_active_lanes() {
+        for (name, opcode, allowed) in [
+            ("dx.op.waveReadLaneFirst.i32", 118, true),
+            ("dx.op.waveActiveOp.i32", 119, true),
+            ("dx.op.waveReadLaneAt.i32", 117, false),
+            ("dx.op.quadReadLaneAt.i32", 122, false),
+            ("dx.op.unary.f32", 83, false),
+        ] {
+            let Kit { mut m, b, .. } = kit();
+            let ty = m.int(32);
+            let ptr = m.global("varying", ty, 3);
+            let (zero, one, code) = (m.i32(0), m.i32(1), m.i32(opcode));
+            let x = m.load(b, ptr);
+            let input = m.bin(b, Bin::Add, x, one);
+            let cond = m.cmp(b, pred::NE, x, zero);
+            let (arm, end) = (m.new_block(), m.new_block());
+            m.terminate(b, Term::CondBr(cond, arm, end));
+            let mut args = vec![code, input];
+            match opcode {
+                117 | 122 => args.push(zero),
+                119 => args.extend([zero, zero]),
+                _ => {}
+            }
+            let fty = m.func_ty(ty, vec![ty; args.len()]);
+            let f = m.function(name, fty, Some(Attr::NoUnwind), false);
+            let value = m.call(arm, f, args);
+            m.store(arm, ptr, value);
+            m.terminate(arm, Term::Br(end));
+            m.terminate(end, Term::Ret);
+            let (insts, blocks) = (m.insts.clone(), m.blocks.clone());
+            let V::Inst(id) = input else { unreachable!() };
+            m.blocks[b].body.retain(|&i| i != id);
+            m.blocks[arm].body.insert(0, id);
+            assert_eq!(m.check_placement(&insts, &blocks, REUSE).is_ok(), allowed, "{name}");
+
+            // Even for an active-lane reduction the input expression must match.
+            m.insts[id as usize].op = Op::Bin(Bin::Add, x, zero);
+            assert!(m.check_placement(&insts, &blocks, REUSE).is_err(), "{name}");
+        }
     }
 
     #[test]
