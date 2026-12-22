@@ -7,7 +7,7 @@ import ts from 'typescript'
 import { launcherScript, modules, statements } from './launcher-source.mjs'
 import {
   upscalingTabFields, titleSwitchOff, decorationResolution,
-  launchFields, dualsenseFields, advancedEngineFields, friendlyDescriptions, allowsNative, defaultUpscalerMode, renderDimensions, segmentedTitleControls,
+  launchFields, pathFields, dualsenseFields, advancedEngineFields, friendlyDescriptions, allowsNative, defaultUpscalerMode, renderDimensions, segmentedTitleControls,
   advancedGroups, runtimeHighlights, keybindGroups, sprintModeOptions, promptStyleOptions, autoCenterOptions, hdrSliderFields, autoPadLayoutControl, pathsReady,
 } from '../src/controls.ts'
 import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, systemLocale, t } from '../src/i18n.ts'
@@ -544,6 +544,19 @@ test('the shared shell keeps preparation results and cancellation available duri
   }
   assert.match(read('../src/shell.ts'), /launchNotices\(\)/)
   assert.match(read('../src/pages/settings.ts'), /renderProfileControls\(\)/)
+})
+
+test('shader replacements folder help and bundled-folder notice are translated in all 13 locales', async () => {
+  const field = pathFields.find(field => field.key === 'shaderReplace')
+  const keys = [field.help, 'This is VODKA’s bundled shader folder, already used when the setting is blank. The setting stays blank.']
+  assert.ok(read('../src/paths.ts').includes(keys[1]))
+  for (const code of languages) {
+    const catalog = (await import('../src/locales/' + code + '.ts')).default
+    for (const key of keys) {
+      assert.ok(catalog[key]?.trim(), code + ' missing ' + key)
+      assert.notEqual(catalog[key], key, code + ' untranslated ' + key)
+    }
+  }
 })
 
 test('shader progress toggle and drawer messages are translated in all 13 locales', async () => {

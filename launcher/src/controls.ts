@@ -60,7 +60,7 @@ export const pathFields: PathFieldMeta[] = [
     shortLabel: 'Shaders',
     optional: true,
     advanced: true,
-    help: 'Leave blank to use bundled shader-replace/',
+    help: 'For shader mods only. Leave blank for normal play.',
   },
 ]
 

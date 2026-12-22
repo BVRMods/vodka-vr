@@ -189,6 +189,11 @@ fn check_path(key: String, path: PathBuf) -> Reply<()> {
     reply(platform::check_path(&key, &path))
 }
 
+#[tauri::command]
+fn is_bundled_shader_dir(larp_exe: PathBuf, path: PathBuf) -> bool {
+    pcsetup::shaders::is_bundled_shader_dir(&larp_exe, &path)
+}
+
 // The mutex serializes saves. A transition to frozen waits for the last
 // writer, then releases the mutex so a late IPC cannot block the UI thread
 // (including CloseRequested) during a download.
@@ -1012,6 +1017,7 @@ fn main() {
             platform::import_launcher_settings,
             hardware_info,
             check_path,
+            is_bundled_shader_dir,
             first_run::inspect_game_dir,
             save_config,
             shortcut::create_desktop_shortcut,

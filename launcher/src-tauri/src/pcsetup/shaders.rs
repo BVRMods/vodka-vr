@@ -23,6 +23,17 @@ pub fn resolve_shader_replace_dir(config: &Config, root: &Path) -> Option<PathBu
     crate::platform::shader_dir(root)
 }
 
+/// Whether `chosen` is the folder the game uses when the setting is blank
+/// (#4278): the same folder by resolved path, so that choosing it by hand
+/// leaves the setting blank instead of changing what the warm cache is
+/// keyed by when the path is written differently.
+pub fn is_bundled_shader_dir(larp_exe: &Path, chosen: &Path) -> bool {
+    let Some(bundled) = larp_exe.parent().and_then(crate::platform::shader_dir) else {
+        return false;
+    };
+    bundled.canonicalize().is_ok_and(|bundled| chosen.canonicalize().is_ok_and(|chosen| chosen == bundled))
+}
+
 /// Common filename grammar. Only the updater accepts future sidecar types.
 pub(crate) fn shader_extension(name: &str) -> Option<&str> {
     let mut parts = name.split('.');
@@ -194,6 +205,22 @@ pub(crate) fn clean_shaders(config: &Config, root: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_folder_beside_the_core_counts_as_bundled() {
+        let temp = tempfile::tempdir().unwrap();
+        let exe = temp.path().join("vodka.exe");
+        let bundled = temp.path().join("shader-replace");
+        let other = temp.path().join("my-shaders");
+        fs::create_dir(&bundled).unwrap();
+        fs::create_dir(&other).unwrap();
+        assert!(is_bundled_shader_dir(&exe, &bundled));
+        // Written another way, it is still the same folder.
+        assert!(is_bundled_shader_dir(&exe, &temp.path().join("my-shaders/../shader-replace")));
+        assert!(!is_bundled_shader_dir(&exe, &other));
+        assert!(!is_bundled_shader_dir(&exe, &temp.path().join("missing")));
+        assert!(!is_bundled_shader_dir(Path::new(""), &bundled));
+    }
 
     #[test]
     fn promoted_sidecars_are_required_and_survive_cleanup() {
