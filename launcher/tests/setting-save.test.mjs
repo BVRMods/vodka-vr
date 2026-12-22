@@ -58,6 +58,17 @@ test('the overlay can still take F5 through F8, including the default first-pers
   assert.equal(shortcutConflict({ panel_key: 'f7' }, 'f7', 'first_person_key'), false)
 })
 
+test('reset restores a shortcut even if an action now uses its default key', () => {
+  const app = launcher(undefined, { panel_key: 'f12', first_person_key: 'off' })
+  app.bindingsState = { keys: { MoveUp: ['0x78'], MoveDown: ['F7'] } }
+  for (const [key, defaultDetail] of [['panel_key', 'f9'], ['first_person_key', 'f7']]) {
+    app.definitions.set(key, { key, defaultDetail })
+    app.saveTitleSetting(key, 'default')
+    assert.deepEqual(app.batch, { [key]: 'default' })
+    assert.equal(app.values[key], undefined)
+  }
+})
+
 const intel = { vendorId: 0x8086 }, amd = { vendorId: 0x1002 }, nvidia = { vendorId: 0x10de }
 
 function detecting(tab, saved) {

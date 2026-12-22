@@ -401,7 +401,7 @@ fn load_vram_observed(data_dir: PathBuf) -> Option<settings::VramObserved> {
 fn save_settings(state: State<'_, Launcher>, data_dir: PathBuf, changes: Values) -> Reply<Values> {
     let _lock = settings_write(&state.settings_io)?;
     reply(config::data_dir(&data_dir).and_then(|dir| {
-        if changes.keys().any(|k| matches!(k.as_str(), "menu_key" | "panel_key" | "first_person_key"))
+        if changes.iter().any(|(k, v)| v != settings::DEFAULT && matches!(k.as_str(), "menu_key" | "panel_key" | "first_person_key"))
             && let Some(config) = Config::read_saved(&state.base)?
         {
             let path = bindings::resolve_path(&config.paths.bindings, &config.paths.game_dir, &dir, &state.base);

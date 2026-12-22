@@ -1066,6 +1066,25 @@ fn panel_key_previews_saves_and_resets_without_a_frame_reset() {
 }
 
 #[test]
+fn resetting_the_overlay_key_can_reclaim_f9_from_an_action() {
+    mnk::tests::with_hotkey_bindings(|ini| {
+        let mut s = menu_with_options();
+        s.path = ini.with_file_name("settings.ini");
+        let index = s.opts.iter().position(|o| o.def.key == "panel_key").unwrap();
+        let def = s.opts[index].def;
+        change(&mut s, index, def.choice_index("f12"));
+        mnk::set_binding("MoveUp", Some(0x78)).unwrap();
+        assert!(mnk::uses_key(0x78));
+        change(&mut s, index, def.choice_index("f9"));
+        assert!(s.menu.status.as_ref().unwrap().problem);
+        change(&mut s, index, None);
+        assert!(crate::modules::gameinput::is_perf_key(0x78));
+        assert!(std::fs::read_to_string(&s.path).unwrap().contains("panel_key = default"));
+        std::fs::remove_file(s.path).unwrap();
+    });
+}
+
+#[test]
 fn f10_cannot_be_overridden_by_a_panel_key_in_the_environment() {
     if !isolated(&[("LARP_PANEL_KEY", "F10")]) { return }
     let opts = crate::settings::options(std::path::Path::new(""), &file::File::parse("panel_key = f12"));

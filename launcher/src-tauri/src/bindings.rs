@@ -886,8 +886,8 @@ pub fn check_assigned_keys(path: &Path, changes: &settings::Values) -> Result<()
     for def in settings::SETTINGS {
         let Some(value) = changes.get(def.key) else { continue };
         if !matches!(def.key, "menu_key" | "panel_key" | "first_person_key") { continue }
-        let name = if value == settings::DEFAULT { def.target.layer_default().unwrap() } else { value };
-        if matches!(name, "off" | "f10") { continue }
+        let name = value.as_str();
+        if matches!(name, settings::DEFAULT | "off" | "f10") { continue }
         if let Some(index) = def.choice_index(name) {
             let vk = def.choices[index].value as u8;
             ensure!(!bindings.keys.values().flatten().any(|k| matches_shortcut(name, vk, k)),
@@ -1008,6 +1008,21 @@ mod tests {
         let mut next = Bindings::default();
         next.keys.insert("MoveDown".into(), vec!["F1".into()]);
         assert!(check_shortcuts(&path, dir.path(), &next).is_err());
+    }
+
+    #[test]
+    fn display_reset_restores_shortcuts_even_when_actions_use_the_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bindings.ini");
+        fs::write(&path, "MoveUp = F9\nMoveDown = 0x76\n").unwrap();
+        let mut changes = settings::Values::from([
+            ("panel_key".into(), "f9".into()),
+            ("first_person_key".into(), "f7".into()),
+            ("frame_rate".into(), "default".into()),
+        ]);
+        assert!(check_assigned_keys(&path, &changes).is_err());
+        changes.values_mut().for_each(|v| *v = settings::DEFAULT.into());
+        check_assigned_keys(&path, &changes).unwrap();
     }
 
     #[test]

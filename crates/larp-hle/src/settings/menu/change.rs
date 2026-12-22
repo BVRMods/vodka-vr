@@ -89,8 +89,9 @@ impl Steps {
 
 fn shortcut_conflict(def: &Setting, value: Option<f64>) -> bool {
     use crate::modules::gameinput::{is_perf_key, menu_key, mnk};
-    let Target::PanelKey(default) = def.target else { return false };
-    let vk = value.unwrap_or_else(|| def.choices[def.choice_index(default).unwrap()].value) as u8;
+    // A reset restores the host shortcut even if it shadows an existing action.
+    let (Target::PanelKey(_), Some(value)) = (def.target, value) else { return false };
+    let vk = value as u8;
     vk != 0 && ((def.key == "menu_key" && is_perf_key(vk))
         || (def.key == "panel_key" && menu_key() == vk)
         || (vk != 0x79 && mnk::uses_key(vk)))
