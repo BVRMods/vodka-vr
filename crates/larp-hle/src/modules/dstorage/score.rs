@@ -1,0 +1,273 @@
+//! Opt-in streaming measurements. No diagnostics feature or reporting thread.
+//! A sharpening step may fan out into many concurrent reads. Attribute its
+//! latency to the last landing, so overlapping work is never added twice.
+
+use super::{Instance, File, Request};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+static SCORE: OnceLock<Mutex<Score>> = OnceLock::new();
+static HELD: AtomicU64 = AtomicU64::new(0);
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+static OLDEST: AtomicU64 = AtomicU64::new(0);
+static CLOCK: OnceLock<Instant> = OnceLock::new();
+
+pub fn enable() {
+    observe_queue();
+    SCORE.get_or_init(|| Mutex::new(Score::new(Instant::now())));
+}
+
+pub fn observe_queue() {
+    CLOCK.get_or_init(Instant::now);
+}
+
+pub(super) fn publish(oldest: Option<Instant>) {
+    if let Some(start) = CLOCK.get() {
+        OLDEST.store(oldest.map_or(0, |at| 1 + at.duration_since(*start).as_micros() as u64), Relaxed);
+    }
+}
+
+pub fn oldest_us() -> u64 {
+    match (OLDEST.load(Relaxed), CLOCK.get()) {
+        (0, _) | (_, None) => 0,
+        (stamp, Some(start)) => (start.elapsed().as_micros() as u64).saturating_sub(stamp - 1),
+    }
+}
+
+#[inline]
+pub fn enabled() -> bool {
+    SCORE.get().is_some()
+}
+
+pub fn held(levels: u8) {
+    if levels != 0 && enabled() {
+        HELD.fetch_add(u64::from(levels), Relaxed);
+    }
+}
+
+pub fn dropped(levels: u32) {
+    if levels != 0 && enabled() {
+        DROPPED.fetch_add(u64::from(levels), Relaxed);
+    }
+}
+
+struct Step {
+    since: Instant,
+    levels: u32,
+    ranges: Vec<usize>,
+    last: Option<Landing>,
+}
+
+struct Landing {
+    class: usize,
+    started: Instant,
+    decoded: Instant,
+    landed: Instant,
+}
+
+impl Landing {
+    fn phases(&self, request: Instant, swap: Instant) -> [u64; 5] {
+        [self.started - request, self.decoded - self.started, self.landed - self.decoded,
+            swap - self.landed, swap - request].map(|d| d.as_micros() as u64)
+    }
+}
+
+#[derive(Default)]
+struct Interval {
+    samples: [Vec<[u64; 5]>; 4],
+    cached: u64,
+    unmatched: u64,
+    read: u64,
+    unpacked: u64,
+    repeated: u64,
+    oldest: u64,
+    driving: f64,
+    moving: f64,
+    metres: f64,
+    late: f64,
+    held: f64,
+    dropped: f64,
+}
+
+struct Score {
+    start: Instant,
+    frame: Instant,
+    position: Option<[f32; 4]>,
+    steps: HashMap<usize, Step>,
+    // Buffer start -> (end, texture). Addresses can be recycled before swap.
+    ranges: BTreeMap<usize, (usize, usize)>,
+    seen: HashSet<(u64, u64, u32, u32, u64)>,
+    interval: Interval,
+}
+
+impl Score {
+    fn new(now: Instant) -> Self {
+        Self {
+            start: now, frame: now, position: None, steps: HashMap::new(),
+            ranges: BTreeMap::new(), seen: HashSet::new(), interval: Interval::default(),
+        }
+    }
+
+    fn finish(&mut self, key: usize, now: Instant, swapped: bool) {
+        let Some(step) = self.steps.remove(&key) else { return };
+        self.interval.late += (now - step.since.max(self.start)).as_secs_f64() * f64::from(step.levels);
+        for base in &step.ranges {
+            if self.ranges.get(base).is_some_and(|&(_, owner)| owner == key) {
+                self.ranges.remove(base);
+            }
+        }
+        if !swapped {
+            self.interval.unmatched += 1;
+        } else if let Some(last) = step.last {
+            self.interval.samples[last.class].push(last.phases(step.since, now));
+        } else if step.ranges.is_empty() {
+            self.interval.cached += 1;
+        } else {
+            self.interval.unmatched += 1;
+        }
+    }
+
+    fn tick(&mut self, now: Instant, driving: bool, moving: bool, pos: Option<[f32; 4]>) -> Option<(Interval, f64)> {
+        let dt = (now - self.frame).as_secs_f64();
+        self.frame = now;
+        let i = &mut self.interval;
+        if driving { i.driving += dt; }
+        if moving { i.moving += dt; }
+        if let (Some(a), Some(b)) = (self.position, pos) {
+            let distance = (0..3).map(|j| f64::from(a[j] - b[j]).powi(2)).sum::<f64>().sqrt();
+            if distance < 100.0 { i.metres += distance; }
+        }
+        self.position = pos;
+        // The band functions have no texture key. Integrate their observed
+        // deficits per frame separately from actual outstanding mip levels.
+        i.held += dt * HELD.swap(0, Relaxed) as f64;
+        i.dropped += dt * DROPPED.swap(0, Relaxed) as f64;
+        i.oldest = i.oldest.max(oldest_us());
+        let span = now - self.start;
+        if span < Duration::from_secs(10) { return None; }
+        for step in self.steps.values() {
+            i.late += (now - step.since.max(self.start)).as_secs_f64() * f64::from(step.levels);
+        }
+        self.start = now;
+        Some((std::mem::take(i), span.as_secs_f64()))
+    }
+}
+
+pub fn request(key: usize, levels: u32) {
+    let Some(score) = SCORE.get() else { return };
+    let mut s = score.lock().unwrap_or_else(|e| e.into_inner());
+    let since = Instant::now();
+    s.finish(key, since, false);
+    s.steps.insert(key, Step { since, levels, ranges: Vec::new(), last: None });
+}
+
+pub fn buffer(key: usize, base: usize, size: u32) {
+    let Some(score) = SCORE.get() else { return };
+    let mut s = score.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(step) = s.steps.get_mut(&key) {
+        step.ranges.push(base);
+        s.ranges.insert(base, (base.saturating_add(size as usize), key));
+    }
+}
+
+pub fn swapped(key: usize) {
+    if let Some(score) = SCORE.get() {
+        score.lock().unwrap_or_else(|e| e.into_inner()).finish(key, Instant::now(), true);
+    }
+}
+
+pub(super) struct Read {
+    started: Instant,
+    owner: Option<(usize, Instant)>,
+}
+
+pub(super) fn begin(at: usize) -> Option<Read> {
+    let s = SCORE.get()?.lock().unwrap_or_else(|e| e.into_inner());
+    let owner = s.ranges.range(..=at).next_back().and_then(|(_, &(end, key))| {
+        (at < end).then(|| (key, s.steps[&key].since))
+    });
+    Some(Read { started: Instant::now(), owner })
+}
+
+pub(super) fn landed(read: Read, class: usize, decoded: Instant) {
+    let landed = Instant::now();
+    let Some((key, since)) = read.owner else { return };
+    let mut s = SCORE.get().unwrap().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(step) = s.steps.get_mut(&key)
+        && step.since == since && step.last.as_ref().is_none_or(|last| last.landed < landed)
+    {
+        step.last = Some(Landing { class, started: read.started, decoded, landed });
+    }
+}
+
+pub(super) fn read(bytes: usize) {
+    if let Some(score) = SCORE.get() {
+        score.lock().unwrap_or_else(|e| e.into_inner()).interval.read += bytes as u64;
+    }
+}
+
+pub(super) fn unpacked(request: &Request, n: usize) {
+    let Some(score) = SCORE.get() else { return };
+    let mut s = score.lock().unwrap_or_else(|e| e.into_inner());
+    s.interval.unpacked += n as u64;
+    if let Some(source) = request.file_source() {
+        // SAFETY: the worker still holds the queued file reference.
+        let file: &Instance<File> = unsafe { &*source };
+        let key = (file.state.generation, request.offset, request.source_size, request.destination_size, request.options);
+        if !s.seen.insert(key) { s.interval.repeated += 1; }
+        // Bound memory even during extended driving sessions.
+        if s.seen.len() >= 262_144 { s.seen.clear(); }
+    }
+}
+
+fn percentiles(rows: &mut [[u64; 5]], column: usize) -> [u64; 3] {
+    if rows.is_empty() { return [0; 3]; }
+    rows.sort_unstable_by_key(|r| r[column]);
+    [50, 95, 100].map(|p| rows[(rows.len() * p).div_ceil(100) - 1][column])
+}
+
+pub fn frame(driving: bool, moving: bool, position: Option<[f32; 4]>) {
+    let Some(score) = SCORE.get() else { return };
+    let sample = score.lock().unwrap_or_else(|e| e.into_inner()).tick(Instant::now(), driving, moving, position);
+    let Some((mut i, seconds)) = sample else { return };
+    let classes = i.samples.each_mut().map(|rows| {
+        (rows.len(), [0, 1, 2, 3, 4].map(|column| percentiles(rows, column)))
+    });
+    let per_km = (i.metres > 0.0).then(|| [i.late, i.held, i.dropped].map(|v| v * 1000.0 / i.metres));
+    tracing::info!(
+        seconds, driving_s = i.driving, speed_rule_s = i.moving, metres = i.metres,
+        late_level_s = i.late, held_band_s = i.held, pressure_band_s = i.dropped, per_km = ?per_km,
+        read_Bps = (i.read as f64 / seconds) as u64, unpack_Bps = (i.unpacked as f64 / seconds) as u64,
+        redecoded = i.repeated, oldest_us = i.oldest, cached = i.cached, unmatched = i.unmatched,
+        classes = ?classes, "stream score: classes 0..3 (count, queue/read+unpack/land/swap/total us [p50,p95,max])"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_reads_charge_only_the_last_path_and_split_cross_window_debt() {
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        let mut s = Score::new(t);
+        s.steps.insert(1, Step { since: at(8), levels: 2, ranges: vec![12],
+            last: Some(Landing { class: 3, started: at(9), decoded: at(11), landed: at(12) }) });
+        s.ranges.insert(12, (16, 2));
+        assert_eq!(s.tick(at(10), true, false, None).unwrap().0.late, 4.);
+        s.finish(1, at(15), true);
+        assert_eq!(s.interval.late, 10.);
+        assert_eq!(s.interval.samples[3][0], [1, 2, 1, 3, 7].map(|n| n * 1_000_000u64));
+        assert_eq!(s.ranges[&12], (16, 2));
+    }
+
+    #[test]
+    fn nearest_rank_includes_the_tail() {
+        let mut samples: Vec<_> = (1..=20).rev().map(|n| [n; 5]).collect();
+        assert_eq!(percentiles(&mut samples, 2), [10, 19, 20]);
+        assert_eq!(percentiles(&mut [], 0), [0; 3]);
+    }
+}

@@ -38,6 +38,7 @@ use windows_sys::Win32::System::Threading::{
 
 mod inflate_cache;
 mod scratch;
+pub mod score;
 mod stats;
 mod store;
 
@@ -692,6 +693,7 @@ struct Submission {
 
 /// A read a worker runs.
 struct Job {
+    class: usize,
     lane: u64,
     seq: u64,
     burst: bool,
@@ -1116,7 +1118,9 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
             current = priority;
         }
         stats::started(job.queued);
+        let read = score::begin(job.request.destination as usize);
         let result = execute(&job.request, job.into.as_ref());
+        let timing = read.map(|r| (r, Instant::now()));
         // Larger hosts keep their existing boosts. On shared cores protect
         // only an actual promotion. Track failed OS changes for the retry
         // before sleeping above. Landing still precedes status publication:
@@ -1135,6 +1139,9 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
             },
             |into| larp_gpu::mips::landed(into, result.is_ok()),
         );
+        if let Some((read, decoded)) = timing {
+            score::landed(read, job.class, decoded);
+        }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion (larp #5461).
@@ -1309,6 +1316,7 @@ impl Lanes {
         // depth before this pop is exactly one above the published depth.
         let (remaining, stream_yield) = self.publish_pressure();
         Some(Job {
+            class,
             lane: id,
             seq,
             burst,
@@ -1404,6 +1412,7 @@ impl Lanes {
     // returns the legacy yield switch. The reader guard never enables shedding.
     fn publish_pressure(&self) -> (usize, bool) {
         let (waiting, oldest, urgent) = self.queued_pressure();
+        score::publish(oldest);
         let enabled = larp_gpu::list::update_dstorage_pressure(waiting, oldest, urgent);
         (waiting, enabled)
     }
@@ -2026,6 +2035,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             // The RAM cache already owns the verified prefix. Give the
             // disk writer a share only after the destination succeeded.
             let result = write_decoded(request, into, None, |out| entry.fill(request, out))?;
+            score::unpacked(request, bytes.len());
             if let Some(store) = wanted
                 && let Some(kept) = stats::timed(Phase::Store, || store.keep_shared(bytes))
             {
@@ -2033,9 +2043,17 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             }
             return Ok(result);
         }
-        return write_decoded(request, into, wanted, |out| entry.fill(request, out));
+        return write_decoded(request, into, wanted, |out| {
+            let n = entry.fill(request, out)?;
+            score::unpacked(request, n);
+            Ok(n)
+        });
     }
-    write_decoded(request, into, wanted, |out| unpack(request, bc, tables, &source, out))
+    write_decoded(request, into, wanted, |out| {
+        let n = unpack(request, bc, tables, &source, out)?;
+        score::unpacked(request, n);
+        Ok(n)
+    })
 }
 
 fn write_decoded(
@@ -2319,6 +2337,9 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     // SAFETY: a file object we created; the title keeps it open.
     let entry = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let result = read_exact_at(entry.reader(), out, request.offset);
+    if score::enabled() {
+        score::read(result.as_ref().map_or_else(|&(done, _)| done, |()| out.len()));
+    }
     result.map_err(|(done, hr)| fail_with_read(request, hr, "reading the source", Some(done)))
 }
 
