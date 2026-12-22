@@ -71,7 +71,6 @@ function fixture(missing = ['streamline']) {
       }
       if (command === 'save_config') { s.saved = args.config; return }
       assert.equal(command, 'start_process')
-      s.startedConfig = args.config
       assert.equal(s.runtimeBusy, false)
     },
   }
@@ -490,21 +489,4 @@ test('manual install all shares one manual deadline across IPC calls', async () 
   assert.deepEqual(s.calls, ['dlss', 'streamline'])
   assert.ok(batches[0] > 0)
   assert.equal(batches[0], batches[1])
-})
-
-test('mission workaround survives a rejected start and is consumed by just one Play', async () => {
-  const s = fixture([])
-  s.missionOnce = { guard: 'scriptRead', dataDir: 'fixture' }
-  s.config.paths.dataDir = 'fixture'
-  const invoke = s.invoke
-  s.invoke = async () => { throw Error('busy') }
-  await s.launchProcess('play')
-  assert.ok(s.missionOnce)
-  s.invoke = invoke
-  await s.launchProcess('play')
-  assert.equal(s.startedConfig.missionGuard, 'scriptRead')
-  assert.equal(s.config.missionGuard, undefined)
-  assert.equal(s.missionOnce, undefined)
-  await s.launchProcess('play')
-  assert.equal(s.startedConfig.missionGuard, undefined)
 })

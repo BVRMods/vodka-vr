@@ -207,7 +207,6 @@ function updateQuickGraphics(): void {
 export function launchNotices(): string {
   return `
       <section id="crash-card" tabindex="-1" aria-labelledby="crash-title" hidden></section>
-      <div class="callout" id="mission-recovery" role="status" hidden></div>
       <div class="update-banner" id="update-banner" role="region" aria-label="${tx('VODKA update')}" hidden></div>
       <div class="callout" id="shader-result" hidden>
         <p class="callout-text" id="shader-result-text" role="status"></p>

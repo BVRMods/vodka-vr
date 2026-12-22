@@ -278,6 +278,19 @@ fn launcher_palettes_and_legacy_colors_round_trip() {
 }
 
 #[test]
+fn retired_mission_choices_never_hide_saved_preferences() {
+    let temp = tempfile::tempdir().unwrap();
+    for choice in ["catering", "scriptRead", "unknown"] {
+        let saved = json!({"missionGuard": choice, "language": "de", "launch": {"steadierSound": true}});
+        fs::write(temp.path().join("launcher-config.json"), saved.to_string()).unwrap();
+        let config = Config::read_saved(temp.path()).unwrap().unwrap();
+        assert_eq!(config.language, "de");
+        assert!(config.launch.steadier_sound);
+        assert!(serde_json::to_value(config).unwrap().get("missionGuard").is_none());
+    }
+}
+
+#[test]
 fn unknown_json_survives_a_clean_read_but_is_dropped_on_rewrite() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

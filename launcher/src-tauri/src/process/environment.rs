@@ -546,13 +546,6 @@ fn build_for_adapter(
     if kind == Kind::Shaders {
         return Ok(child);
     }
-    if kind == Kind::Play && let Some(guard) = config.mission_guard {
-        let key = match guard {
-            crate::config::MissionGuard::Catering => "LARP_PARACHUTE_GUARD",
-            crate::config::MissionGuard::ScriptRead => "LARP_SCRIPT_NULL_GUARD",
-        };
-        child.env(key, "1");
-    }
     ctx.play(&mut child, config);
     child.args(["--console", &launch.console]);
     for (flag, value) in [

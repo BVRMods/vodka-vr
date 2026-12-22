@@ -255,22 +255,12 @@ pub struct SettingsProfile {
     pub settings: settings::Values,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum MissionGuard {
-    Catering,
-    ScriptRead,
-}
-
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Config {
     #[cfg(target_os = "linux")]
     pub(crate) linux: crate::platform::Options,
     pub paths: Paths,
-    // Personal opt-in only. Shared profiles must never turn recovery on.
-    #[serde(rename = "missionGuard", skip_serializing_if = "Option::is_none")]
-    pub mission_guard: Option<MissionGuard>,
     pub launch: LaunchOptions,
     // Missing on disk means a pre-0.9.0 save, even though new configs start migrated.
     #[serde(default, rename = "rainFixDefaultV090")]
@@ -292,7 +282,6 @@ impl Default for Config {
             #[cfg(target_os = "linux")]
             linux: Default::default(),
             paths: Paths::default(),
-            mission_guard: None,
             launch: LaunchOptions::default(),
             rain_fix_default_v090: true,
             active_profile: "Default".into(),

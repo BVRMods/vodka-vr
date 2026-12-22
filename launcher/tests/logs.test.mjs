@@ -12,7 +12,7 @@ const hooks = registerHooks({
 })
 const { state } = await import('../src/state.ts')
 const { connectViews } = await import('../src/views.ts')
-const { missionGuard, renderCrashCard, updateCrashCard } = await import('../src/pages/crash-card.ts')
+const { renderCrashCard, updateCrashCard } = await import('../src/pages/crash-card.ts')
 const { appendLogs, logsPage, runLogAction, showProcessResult } = await import('../src/pages/logs.ts')
 hooks.deregister()
 
@@ -136,20 +136,6 @@ const crash = {
   id: 'test', exitCode: 0xc0000005, faultingModule: 'driver.dll', confidence: 'likely',
   likelyCause: 'A <fault> & a warning.', nextSteps: ['Try <one>.', 'Try two.'],
 }
-
-test('only a matching image and access violation offer recovery and a safe backup', () => {
-  const site = { ...crash, faultingModule: 'larp-image-b99f876b74d4a77f.dll', faultingOffset: 0x3de5cea }
-  assert.equal(missionGuard(site), 'catering')
-  assert.equal(missionGuard({ ...site, exitCode: 0xc0000409, exceptionCode: 0xc0000005, faultingOffset: 0x3de5030 }), 'scriptRead')
-  assert.equal(missionGuard({ ...site, faultingModule: 'driver.dll' }), undefined)
-  assert.equal(missionGuard({ ...site, faultingOffset: 0x3de5ceb }), undefined)
-  assert.equal(missionGuard({ ...site, exceptionCode: 0x80000003 }), undefined)
-  state.config = { paths: { dataDir: 'fixture&data' } }
-  const html = renderCrashCard(site)
-  assert.match(html, /Make a copy of your save first/)
-  assert.match(html, /data-action="saves-backup" data-destination="fixture&amp;data"/)
-  assert.match(html, /Try on next start only/)
-})
 
 test('crash copy is escaped, conditional on confidence, ordered and honest about missing evidence', () => {
   const html = renderCrashCard(crash)

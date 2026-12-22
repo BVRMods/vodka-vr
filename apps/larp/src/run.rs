@@ -322,9 +322,9 @@ pub fn run(
     larp_loader::report_crashes();
     if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|value| value == "1") {
         if larp_loader::enable_parachute_guard(&hash, image.base()) {
-            tracing::info!("parachute and catering mission guard enabled");
+            tracing::info!("parachute mission guard enabled");
         } else {
-            tracing::warn!("parachute and catering mission guard unavailable for this title image");
+            tracing::warn!("parachute mission guard unavailable for this title image");
         }
     }
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
