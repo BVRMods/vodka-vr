@@ -455,6 +455,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_COALESCE_SENDS",
     "LARP_DROP_UNBUILT_RT",
     "LARP_TURN_LIMIT",
+    // Recovery from faults in the title's scripts (`larp-loader`).
+    "LARP_SCRIPT_GUARD",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];

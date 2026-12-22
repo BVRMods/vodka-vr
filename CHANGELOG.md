@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **DLSS Ray Reconstruction.** Reflections on water and wet roads now use the current camera and a dedicated motion guide. The reflection distance copy at resolve is adapted from @hodenbaer ([#4029](https://github.com/skuza-oss/vodka/pull/4029)).
+- **Crashes in story missions.** Two crashes should no longer end the game: the one at `+0x3de5030` when the in-game console mission starts, and the entity search at `+0x4aad563`. It is not confirmed yet that the mission can be finished afterwards. `LARP_SCRIPT_GUARD=0` turns this off. Crash reports now show the calling scripts and the script code before the fault. Based on work in the LinkoArts fork and clancy-larp by ka1qux (GPL-3.0-or-later).
 
 ## 0.9.0 - Smooth frame pacing, streaming improvements, live DLSS 5 controls and lighting fixes
 
