@@ -437,11 +437,13 @@ fn build_for_adapter(
         child.env("LARP_MIP_BIAS", bias.to_string());
     }
     // GPU crash diagnostics: the engine's device-removed data (DRED) switch,
-    // set only when on. Not managed: a `LARP_D3D12_DRED` a user set by hand
-    // is a diagnostic override and still reaches the game with this off.
-    if launch.gpu_crash_diagnostics {
-        child.env("LARP_D3D12_DRED", "1");
-    }
+    // set only when on. Not managed: a `LARP_D3D12_DRED` a user set by hand,
+    // whatever its value, is a diagnostic override and reaches the game as is.
+    let user_details = ctx
+        .inherited(gpu_details::SWITCH)
+        .map(ToOwned::to_owned)
+        .or_else(|| std::env::var_os(gpu_details::SWITCH));
+    gpu_details::apply_full(&mut child, launch, user_details.as_deref());
     // Auto inherits both overrides, including a disabled HID reader. Native
     // wins over SDL in the runtime, so reset that preference when requesting
     // SDL. Auto mode still allows HID fallback if SDL cannot open the pad.

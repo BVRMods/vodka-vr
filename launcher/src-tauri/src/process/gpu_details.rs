@@ -23,6 +23,14 @@ fn runs_left(base: &Path) -> u8 {
         .min(CLEAN_RUNS)
 }
 
+/// Sets the full details the player turned on, unless their own environment
+/// has a value.
+pub(super) fn apply_full(child: &mut Command, launch: &config::LaunchOptions, user_value: Option<&OsStr>) {
+    if launch.gpu_crash_diagnostics && user_value.is_none() {
+        child.env(SWITCH, "1");
+    }
+}
+
 /// The player's full details, a value in their own environment and the
 /// switch for this all win. Linux runners have no such data.
 fn allowed(launch: &config::LaunchOptions, user_value: Option<&OsStr>) -> bool {
@@ -47,8 +55,8 @@ pub(super) fn apply(
     on
 }
 
-/// Notes how a run ended: `crash` is its diagnosis, `None` a clean exit.
-/// Whether the next runs record details because of this one.
+/// Notes how a run ended by itself: `crash` is its diagnosis, `None` a clean
+/// exit. A run the player stopped says nothing and is not noted. Whether the next runs record details because of this one.
 pub(super) fn after_run(
     base: &Path,
     launch: &config::LaunchOptions,
@@ -56,7 +64,7 @@ pub(super) fn after_run(
     crash: Option<&str>,
 ) -> bool {
     let left = runs_left(base);
-    let failed = matches!(crash, Some("gpu" | "gpu-wait" | "watchdog"));
+    let failed = matches!(crash, Some("gpu" | "gpu-wait"));
     let next = if !launch.gpu_crash_auto {
         0
     } else if failed && allowed(launch, user_value) {
@@ -99,9 +107,10 @@ mod tests {
         let next = || switch(&launch, base, Kind::Play, None);
         let ended = |crash| after_run(base, &launch, None, crash);
         assert_eq!(next(), None);
-        assert!(!ended(None) && !ended(Some("access")));
+        // The title's watchdog alone is no evidence of a graphics failure.
+        assert!(!ended(None) && !ended(Some("access")) && !ended(Some("watchdog")));
         assert_eq!(next(), None);
-        for id in ["gpu", "gpu-wait", "watchdog"] {
+        for id in ["gpu", "gpu-wait"] {
             assert!(ended(Some(id)), "{id}");
             assert_eq!(next().as_deref(), Some("hw"));
             assert_eq!(switch(&launch, base, Kind::Shaders, None), None);
@@ -130,8 +139,19 @@ mod tests {
         // Set by hand, whatever the value: left alone and not claimed.
         assert_eq!(switch(&launch, base, Kind::Play, Some("1")), None);
         assert!(!after_run(base, &launch, Some(OsStr::new("0")), Some("gpu")));
-        // Full details: the launch itself sets them.
+        // Full details: the launch itself sets them, but not over a value
+        // set by hand.
+        let full = |launch: &config::LaunchOptions, user: Option<&str>| {
+            let mut child = Command::new("vodka.exe");
+            apply_full(&mut child, launch, user.map(OsStr::new));
+            child.get_envs().map(|(key, value)| (key.to_owned(), value.map(OsStr::to_owned))).collect::<Vec<_>>()
+        };
+        assert!(full(&launch, None).is_empty());
         launch.gpu_crash_diagnostics = true;
+        assert_eq!(full(&launch, None), [(OsStr::new(SWITCH).to_owned(), Some(OsStr::new("1").to_owned()))]);
+        for value in ["0", "off", "hw", ""] {
+            assert!(full(&launch, Some(value)).is_empty(), "{value:?}");
+        }
         assert_eq!(switch(&launch, base, Kind::Play, None), None);
         assert!(!after_run(base, &launch, None, Some("gpu")));
         // Turned off: nothing is set, and the pending runs are dropped.

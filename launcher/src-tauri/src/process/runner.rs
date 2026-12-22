@@ -272,7 +272,10 @@ impl Runner {
             // A signal delivery or wait error is a failure even after Stop.
             output.status.cancelled =
                 cancelled && result.as_ref().err().is_none_or(|e| e.is::<Cancelled>());
-            if kind == Kind::Play && result.as_ref().is_ok_and(|report| report.exit.success()) {
+            if kind == Kind::Play
+                && !output.status.cancelled
+                && result.as_ref().is_ok_and(|report| report.exit.success())
+            {
                 gpu_details::after_run(&base, &config.launch, user_details.as_deref(), None);
             }
             let message = if output.status.cancelled {

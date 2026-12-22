@@ -698,6 +698,22 @@ test('setting announcements include just the label and value while the visible d
   assert.equal(inspector.scrollTop, 0)
 })
 
+test('the light crash details are offered only where the launcher can record them', () => {
+  const s = {
+    state: { boot: {}, config: { launch: {} } }, hdrSliderFields: [], settingValue: () => 'default',
+    unlockerRelevant: () => false, renderFieldByKey: key => `[${key}]`,
+  }
+  runHandlers(s, 'fields')
+  const keys = ['gpuCrashDiagnostics', 'gpuCrashAuto']
+  for (const [platform, shown] of [[undefined, true], [{ profile: true }, true], [{ profile: false }, false]]) {
+    s.state.boot.platform = platform
+    for (const filtering of [false, true]) {
+      assert.equal(s.fields(keys, filtering).includes('[gpuCrashAuto]'), shown)
+      assert.ok(s.fields(keys, filtering).includes('[gpuCrashDiagnostics]'))
+    }
+  }
+})
+
 test('frame generation disclaimers render in the right inspector instead of inline in the left list', () => {
   const renderSrc = rust('../src/render.ts')
   const rowsSrc = rust('../src/pages/settings/rows.ts')
