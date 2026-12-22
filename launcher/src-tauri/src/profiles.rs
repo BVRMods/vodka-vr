@@ -479,11 +479,18 @@ pub(crate) fn export(config: Config, path: &Path) -> Result<()> {
         settings::load(&crate::config::data_dir(&config.paths.data_dir)?)?
     };
     let profile = snapshot(config.launch.portable(), settings);
-    let mut json = serde_json::to_vec_pretty(&ProfileFile {
+    let mut file = serde_json::to_value(&ProfileFile {
         name: config.active_profile,
         launch: profile.launch,
         settings: profile.settings,
     })?;
+    // This PC's own, so only defaults here, and 0.9.0 refuses names it does not know.
+    if let Some(launch) = file["launch"].as_object_mut() {
+        for key in ["steadierSound", "gpuCrashAuto"] {
+            launch.remove(key);
+        }
+    }
+    let mut json = serde_json::to_vec_pretty(&file)?;
     json.push(b'\n');
     settings::atomic_write(path, &json)
 }
@@ -800,10 +807,11 @@ mod tests {
         export(Config::default(), &path).unwrap();
         let file: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(file["name"], "Default");
-        assert_eq!(
-            file["launch"],
-            serde_json::to_value(crate::config::LaunchOptions::default()).unwrap()
-        );
+        let mut launch = serde_json::to_value(crate::config::LaunchOptions::default()).unwrap();
+        for key in ["steadierSound", "gpuCrashAuto"] {
+            assert!(launch.as_object_mut().unwrap().remove(key).is_some());
+        }
+        assert_eq!(file["launch"], launch);
         assert_eq!(file["settings"], serde_json::json!({}));
         let path = root.path().join("Default.json");
         let (config, values) = edit(root.path(), Config::default(), Action::Import(path)).unwrap();
@@ -903,11 +911,11 @@ mod tests {
         assert_eq!(shared["launch"]["gameLanguage"], "auto");
         assert_eq!(shared["launch"]["disableNativeMods"], false);
         assert_eq!(shared["launch"]["autoMinimize"], true);
-        assert_eq!(shared["launch"]["steadierSound"], false);
+        assert_eq!(shared["launch"].get("steadierSound"), None);
         shared["launch"]["steadierSound"] = "ignored local value".into();
         assert_eq!(shared["launch"]["autoRuntimes"], true);
         assert_eq!(shared["launch"]["gpuCrashDiagnostics"], false);
-        assert_eq!(shared["launch"]["gpuCrashAuto"], true);
+        assert_eq!(shared["launch"].get("gpuCrashAuto"), None);
         shared["launch"]["mfgUnlocker"] = serde_json::json!("Z:\\untrusted.dll");
         shared["launch"]["ultimateEdition"] = false.into();
         shared["launch"]["viceCityPack"] = false.into();

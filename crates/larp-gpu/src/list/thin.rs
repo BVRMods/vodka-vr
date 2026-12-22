@@ -3073,6 +3073,7 @@ impl Recording {
             // elided. Retire abandoned inputs before pooling that back.
             if *self.abandoned.get_mut() {
                 crate::dlssfg::discard_recording(inner.back as This);
+                super::discard_ray_distances(inner.back as This);
             }
             if !inner.closed {
                 // Left in the middle.

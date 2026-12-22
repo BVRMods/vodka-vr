@@ -172,6 +172,19 @@ impl Drop for List {
     }
 }
 
+/// What an abandoned recording would have copied for Ray Reconstruction
+/// ([`crate::rr::hit`]) never came.
+fn discard_ray_distances(this: This) {
+    if !crate::rr::hit::enabled() {
+        return;
+    }
+    let ids: Vec<u64> = {
+        let recorded = locked_recording(this);
+        recorded.host.iter().chain(recorded.earlier.iter().map(|p| &p.host)).map(|h| h.id()).collect()
+    };
+    ids.into_iter().for_each(crate::rr::hit::discard_recording);
+}
+
 /// One part of a title list cut at its waits: the waits the queue stands
 /// at, then the host list that runs once they are met.
 struct Part {

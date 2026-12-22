@@ -454,12 +454,26 @@ pub(crate) fn check_usable(source: &Path, data_dir: &Path) -> Result<()> {
     let found = playable(&saves);
     let slot = found.slots.values().next();
     let slot = slot.with_context(|| format!("No story saves in {}", source.display()))?;
-    // Where the game writes: a save container, its configuration, the profile
-    // and `saves`.
-    for dir in slot.root.ancestors().take(4) {
+    // Where the game writes: every save container, their configuration, the
+    // profile and `saves`. The game copies slots of the old configuration
+    // into its own.
+    let real = saves.join(PROFILE).join(CONFIGURATION);
+    let containers = found.slots.values().map(|slot| slot.root.as_path());
+    let parents = slot.root.ancestors().skip(1).take(3);
+    for dir in containers.chain(parents).chain(plain_dir(&real).then_some(real.as_path())) {
         tempfile::tempfile_in(dir)
             .ok()
             .with_context(|| format!("VODKA cannot write to the folder {}.", dir.display()))?;
+    }
+    // A listed file can still refuse to open.
+    for slot in found.slots.values() {
+        let live = slot.version.as_ref().unwrap_or(&slot.root);
+        for entry in fs::read_dir(live).with_context(|| format!("Reading {}", live.display()))? {
+            let path = entry?.path();
+            if data_file(&path) {
+                fs::File::open(&path).with_context(|| format!("Reading {}", path.display()))?;
+            }
+        }
     }
     Ok(())
 }
@@ -1216,6 +1230,25 @@ mod tests {
         assert_eq!(snapshot(temp.path()), before);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_with_a_save_that_does_not_open_is_not_used() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let current = temp.path().join("current");
+        let played = source.join(TITLE).join(PLAYED);
+        write(&played.join("SARC0001/save"), b"story");
+        let second = played.join("SARC0002/save");
+        write(&second, b"story");
+        check_usable(&source, &current).unwrap();
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(&second).unwrap();
+        let error = check_usable(&source, &current).unwrap_err();
+        assert!(error.to_string().contains("SARC0002"), "{error}");
+        drop(held);
+        check_usable(&source, &current).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn every_folder_the_game_writes_in_is_tried() {
@@ -1224,7 +1257,9 @@ mod tests {
         let title = temp.path().join("source").join(TITLE);
         let slot = title.join(PLAYED).join("SARC0001");
         write(&slot.join("save"), b"story");
-        for dir in slot.ancestors().take(4) {
+        let other = title.join(PLAYED).join("SARC0002");
+        write(&other.join("save"), b"story");
+        for dir in slot.ancestors().take(4).chain([other.as_path()]) {
             let mode = |mode| fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
             mode(0o555);
             // Root writes everywhere.

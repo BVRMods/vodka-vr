@@ -40,6 +40,8 @@ impl Key {
 struct Slot {
     key: Key,
     texture: ID3D12Resource,
+    /// The list ([`HostList::id`]) that copies the distances in it.
+    by: AtomicU64,
 }
 // SAFETY: immutable metadata and a free-threaded D3D resource. Both
 // recording lists retain the Arc through retirement before another write.
@@ -99,7 +101,7 @@ impl Pool {
             return None;
         }
         let texture = convert::create_texture(&crate::host::host()?.device, size, format).ok()?;
-        let slot = Arc::new(Slot { key, texture });
+        let slot = Arc::new(Slot { key, texture, by: AtomicU64::new(0) });
         self.0.push(slot.clone());
         Some(slot)
     }
@@ -122,6 +124,22 @@ static COPIES: Mutex<Option<Copies>> = Mutex::new(None);
 pub(crate) fn release() {
     let old = COPIES.lock().unwrap_or_else(|e| e.into_inner()).take();
     drop(old);
+}
+
+/// The copies of the recording in `list` never ran: the slot still holds an
+/// older frame's distances under this frame's number.
+pub(crate) fn discard_recording(list: u64) {
+    let mut guard = COPIES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(copies) = guard.as_mut() else { return };
+    for ready in &mut copies.ready {
+        forget(ready, |slot| slot.by.load(Relaxed) == list);
+    }
+}
+
+fn forget<T>(entries: &mut Recent<T>, unwritten: impl Fn(&T) -> bool) {
+    for entry in entries {
+        let _ = entry.take_if(|(.., value)| unwritten(value));
+    }
 }
 
 pub(super) fn cut(frame: u64) {
@@ -178,6 +196,7 @@ pub(crate) fn keep(list: &HostList, frame: u64, kind: Source, resource: Option<u
     }
     let Some(index) = replacement(&copies.ready[i], frame, kind) else { return };
     if let Some(slot) = record(list, copies, i, index, frame, resource, words) {
+        slot.by.store(list.id(), Relaxed);
         list.hold(Box::new(slot.clone()));
         copies.ready[i][index] = Some((frame, kind, slot));
     } else {
@@ -333,6 +352,16 @@ mod tests {
             assert_eq!(replacement(&pair, 13, Source::Water), Some(i));
             assert_eq!(recent(&pair, 12, 4), Some((12, &12)));
         }
+    }
+
+    #[test]
+    fn a_discarded_recording_leaves_the_older_distances_in_use() {
+        let mut entries: Recent<u64> = [Some((7, Source::Scene, 70)), Some((8, Source::Scene, 80))];
+        forget(&mut entries, |by| *by == 80);
+        assert_eq!(recent(&entries, 8, 4), Some((7, &70)));
+        assert_eq!(replacement(&entries, 9, Source::Scene), Some(1), "the free entry goes first");
+        forget(&mut entries, |by| *by == 80);
+        assert_eq!(recent(&entries, 8, 4), Some((7, &70)));
     }
 
     #[test]
