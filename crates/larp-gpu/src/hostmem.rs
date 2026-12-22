@@ -44,7 +44,7 @@
 //! layer's by the panel four times a second ([`now`]).
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -226,9 +226,57 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
     IN_HEAPS[place as usize].fetch_sub(bytes, Ordering::Relaxed);
 }
 
+/// Non-owning identities only. A retired layout can disappear minutes
+/// before the final placed resource releases its heap. Never call into the
+/// driver or acquire another lock while holding this table.
+struct AliasHeap {
+    heap: usize,
+    tag: usize,
+    bytes: u64,
+    retired: Option<Instant>,
+}
+
+static ALIASES: Mutex<Vec<AliasHeap>> = Mutex::new(Vec::new());
+
+pub(crate) fn alias_layout_gone(heaps: &[ID3D12Heap]) {
+    if heaps.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    let mut aliases = ALIASES.lock().unwrap_or_else(|e| e.into_inner());
+    for a in aliases.iter_mut() {
+        if heaps.iter().any(|h| h.as_raw() as usize == a.heap) {
+            a.retired = Some(now);
+        }
+    }
+}
+
+/// MiB held for less than 10 s, 10 to 60 s, and at least one minute.
+/// Round once per bucket so small objects contribute to the total.
+pub(crate) fn held_mb(now: Instant, holds: impl Iterator<Item = (Instant, u64)>) -> [u64; 3] {
+    let mut buckets = [0u64; 3];
+    for (since, bytes) in holds {
+        let index = match now.saturating_duration_since(since).as_secs() {
+            0..10 => 0,
+            10..60 => 1,
+            _ => 2,
+        };
+        buckets[index] = buckets[index].saturating_add(bytes);
+    }
+    buckets.map(|b| b >> 20)
+}
+
+fn retired_alias_mb(now: Instant, aliases: &[AliasHeap]) -> [u64; 3] {
+    held_mb(now, aliases.iter().filter_map(|a| Some((a.retired?, a.bytes))))
+}
+
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
 fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
     let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
+    if pool == Pool::AliasPool {
+        let entry = AliasHeap { heap: object.as_raw() as usize, tag: tag as usize, bytes, retired: None };
+        ALIASES.lock().unwrap_or_else(|e| e.into_inner()).push(entry);
+    }
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
@@ -296,6 +344,9 @@ impl Tag {
         if left == 0 {
             // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
+            if tag.pool == Pool::AliasPool {
+                ALIASES.lock().unwrap_or_else(|e| e.into_inner()).retain(|a| a.tag != this as usize);
+            }
             sub(tag.pool as usize, tag.place as usize, tag.bytes);
         }
         left
@@ -387,9 +438,62 @@ static START: OnceLock<Instant> = OnceLock::new();
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 
+const SNAPSHOT_MS: u64 = 120_000;
+static LAST_SNAPSHOT: AtomicU64 = AtomicU64::new(0);
+
+fn snapshot_due(last: &AtomicU64, now: u64) -> bool {
+    let previous = last.load(Ordering::Relaxed);
+    now.saturating_sub(previous) >= SNAPSHOT_MS
+        && last.compare_exchange(previous, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+}
+
+/// Only at a pressure transition or from the seconds timer. A busy table
+/// reports None. These subsets overlap their pools and must not be added.
+pub(crate) fn snapshot() -> String {
+    LAST_SNAPSHOT.fetch_max(crate::host::now_ms(), Ordering::Relaxed);
+    let instant = Instant::now();
+    let groups = crate::host::host().and_then(|h| h.video_memory_groups());
+    let card = groups.map(|[own, _]| crate::cardmem::Figures {
+        system: own[0], budget: crate::cardmem::effective_budget(own[0]), used: own[1],
+    });
+    let account = now();
+    let pools = POOLS.map(|pool| {
+        let [local, pc] = account.pools[pool as usize];
+        format!("{pool:?}={}/{}", local >> 20, pc >> 20)
+    }).join(" ");
+    let aliases = ALIASES.try_lock().ok().map(|a| retired_alias_mb(instant, &a));
+    let evicted = crate::resource::evicted_mb(instant);
+    let waiting = crate::poolheap::waiting_counts();
+    let inputs = crate::dlssfg::input_counts();
+    let [_, paging_refused, _, _] = crate::residency::async_counts();
+    let (started, finished) = crate::host::submissions();
+    format!(
+        "local_mb={:?} effective_budget_mb={:?} target_mb={:?} shared_mb={:?} shared_budget_mb={:?} \
+         pools_mb(local/pc)=[{pools}] free_mb(local/pc)={:?} age_s=[0-10,10-60,60+] \
+         retired_alias_mb={aliases:?} evicted_copy_mb={evicted:?} layouts/late_objects/reset_keys/loose_keys={waiting:?} \
+         fg_pairs(idle/in_use)={inputs:?} in_flight={} paging_refused_total={paging_refused}",
+        card.map(|f| f.used >> 20), card.map(|f| f.budget >> 20), card.map(|f| f.target() >> 20),
+        groups.map(|[_, shared]| shared[1] >> 20), groups.map(|[_, shared]| shared[0] >> 20),
+        account.free.map(|b| b >> 20), started.saturating_sub(finished),
+    )
+}
+
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
+    if snapshot_due(&LAST_SNAPSHOT, crate::host::now_ms())
+        && let Some((budget_total, space_total, used, budget)) = crate::pager::pressure_sample()
+    {
+        tracing::info!(
+            level = crate::cardmem::pressure_level(),
+            pool_mb = used >> 20,
+            pool_budget_mb = budget >> 20,
+            budget_refused_total = budget_total,
+            space_refused_total = space_total,
+            memory = %snapshot(),
+            "streaming memory"
+        );
+    }
     let force_info = mem_log_enabled();
     if !force_info && !tracing::enabled!(tracing::Level::DEBUG) {
         return;
@@ -485,5 +589,37 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
         tracing::info!("{msg}");
     } else {
         tracing::debug!("{msg}");
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn a_pressure_change_postpones_the_next_periodic_snapshot() {
+        let last = AtomicU64::new(0);
+        assert!(!snapshot_due(&last, SNAPSHOT_MS - 1));
+        assert!(snapshot_due(&last, SNAPSHOT_MS));
+        assert!(!snapshot_due(&last, SNAPSHOT_MS));
+        last.fetch_max(SNAPSHOT_MS + 10, Ordering::Relaxed);
+        assert!(!snapshot_due(&last, 2 * SNAPSHOT_MS));
+        assert!(snapshot_due(&last, 2 * SNAPSHOT_MS + 10));
+    }
+
+    #[test]
+    fn only_retired_live_heaps_count_and_small_holds_round_together() {
+        let start = Instant::now();
+        let now = start + Duration::from_secs(60);
+        let mut heaps = vec![AliasHeap { heap: 1, tag: 1, bytes: 8 << 20, retired: None }];
+        for (tag, age) in [0, 9, 10, 59, 60].into_iter().enumerate() {
+            heaps.push(AliasHeap {
+                heap: tag + 2, tag: tag + 2, bytes: if age == 60 { 2 << 20 } else { 1 << 19 },
+                retired: Some(now - Duration::from_secs(age)),
+            });
+        }
+        assert_eq!(retired_alias_mb(now, &heaps), [1, 1, 2]);
+        heaps.pop();
+        assert_eq!(retired_alias_mb(now, &heaps), [1, 1, 0]);
     }
 }

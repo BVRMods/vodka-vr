@@ -147,6 +147,12 @@ struct Layout {
     released: HashSet<u64>,
 }
 
+impl Drop for Layout {
+    fn drop(&mut self) {
+        crate::hostmem::alias_layout_gone(&self.heaps);
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// By address.
@@ -318,6 +324,15 @@ impl ResetViews {
         }
         Some(batch)
     }
+}
+
+/// A layout can still have live title objects after its reservation
+/// changes. These counts describe outstanding work, not bytes freed.
+pub(crate) fn waiting_counts() -> Option<[usize; 4]> {
+    let g = STATE.try_lock().ok()?;
+    Some(g.as_ref().map_or([0; 4], |s| [
+        s.layouts.len(), s.late.len(), s.reset.keys.len(), s.reset.loose.len(),
+    ]))
 }
 
 /// Fast negative check at each submission. Only written under STATE.

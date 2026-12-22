@@ -604,9 +604,23 @@ pub(crate) fn pressure_tick(frame: u64) {
     let shortage = shortage(refused, delta.space, budget, next_budget);
     let partial = p.level == MOST_PRESSURE && recover_near_mip()
         && valid_card.is_some_and(|f| partial_room(f, refused));
-    if let Some(level) = p.step_with_margin(Sample { refused: shortage, pool_milli, card: pressure }, partial) {
+    let changed = p.step_with_margin(Sample { refused: shortage, pool_milli, card: pressure }, partial);
+    let level = p.level;
+    if changed.is_some() {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
+    }
+    if let Some(f) = card {
+        window.world.sample(f, level);
+    }
+    let periodic = window.observe(frame, card, refused);
+    drop(g);
+    if changed.is_some() {
         tracing::info!(
+            budget_refused_total = budget_total,
+            space_refused_total = space_total,
+            memory = %crate::hostmem::snapshot(),
+            cause = ?pressure,
+            partial,
             level,
             pool_mb = used >> 20,
             budget_mb = budget >> 20,
@@ -618,12 +632,7 @@ pub(crate) fn pressure_tick(frame: u64) {
              chooses); the nearest keep their detail longest"
         );
     }
-    if let Some(f) = card {
-        window.world.sample(f, p.level);
-    }
-    if let Some((f, interval)) = window.observe(frame, card, refused) {
-        let level = p.level;
-        drop(g);
+    if let Some((f, interval)) = periodic {
         interval.world.publish();
         summary(level, used, budget, refused, f, interval);
     }

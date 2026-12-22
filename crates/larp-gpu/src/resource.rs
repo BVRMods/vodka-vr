@@ -3611,7 +3611,27 @@ fn placed_at(address: u64) -> Vec<Arc<Placed>> {
 // queue owns the original reference, never a lookup key. The last pin can
 // disappear under submit or staging locks, or during TLS destruction. It
 // must never run Resource::drop (which takes other locks) on that path.
-static EVICTED_HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
+struct Evicted {
+    owner: Held,
+    since: std::time::Instant,
+}
+
+impl Evicted {
+    fn get(&self) -> This {
+        self.owner.get()
+    }
+}
+
+static EVICTED_HELD: Mutex<Vec<Evicted>> = Mutex::new(Vec::new());
+
+pub(crate) fn evicted_mb(now: std::time::Instant) -> Option<[u64; 3]> {
+    let queue = EVICTED_HELD.try_lock().ok()?;
+    Some(crate::hostmem::held_mb(now, queue.iter().filter_map(|e| {
+        let (copy, _) = resource(e.get()).host.made.get()?;
+        Some((e.since, copy.bytes))
+    })))
+}
+
 // Publish every queue transition while holding the mutex, including
 // requeues after a snapshot. An empty check needs no lock.
 static EVICTED_PENDING: AtomicBool = AtomicBool::new(false);
@@ -3620,7 +3640,7 @@ impl Drop for Placed {
     fn drop(&mut self) {
         if let Some(this) = self.get() {
             let mut queue = EVICTED_HELD.lock().unwrap_or_else(|e| e.into_inner());
-            queue.push(Held(this));
+            queue.push(Evicted { owner: Held(this), since: std::time::Instant::now() });
             EVICTED_PENDING.store(true, Ordering::Release);
         }
     }

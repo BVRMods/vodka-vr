@@ -620,6 +620,12 @@ fn trim_old_inputs() -> bool {
 
 static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
 
+pub(crate) fn input_counts() -> Option<[usize; 2]> {
+    let pool = COPIES.try_lock().ok()?;
+    let idle = pool.iter().filter(|pair| Arc::strong_count(pair) == 1).count();
+    Some([idle, pool.len() - idle])
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum CopySlot {
     Reuse(usize),
