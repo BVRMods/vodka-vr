@@ -1071,6 +1071,7 @@ struct Feature {
     /// None for Super Resolution, or whether RR packs roughness with normals.
     packed: Option<bool>,
     last_evaluated: AtomicU64,
+    motion: Mutex<crate::rr::motion::History>,
 }
 
 impl Drop for Feature {
@@ -1294,7 +1295,11 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
         return FFX_PARAMETER;
     }
     // SAFETY: made by `create_context`; the title destroys it once.
-    drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
+    let ctx = unsafe { Box::from_raw(ctx.cast::<Context>()) };
+    if ctx.fsr.is_none() && ctx.xess.is_none() {
+        crate::rr::hit::release();
+    }
+    drop(ctx);
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
@@ -1313,6 +1318,11 @@ fn halton(index: i32, base: i32) -> f32 {
     result
 }
 
+fn phase_count(render: u32, display: u32, rr_trial: bool) -> i32 {
+    let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+    if rr_trial { count.max(32) } else { count }
+}
+
 /// `ffxQuery(context, description)`: on an FSR context the runtime's
 /// answer ([`crate::fsr::query`]), else answered here.
 pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
@@ -1321,10 +1331,12 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
     }
     // SAFETY: the title's slot, holding what `create_context` wrote.
     let ctx = if context.is_null() { std::ptr::null_mut() } else { unsafe { context.read() } };
+    let mut other_backend = false;
     if !ctx.is_null() {
         // SAFETY: made by `create_context`, alive until the title destroys
         // it.
         let ctx = unsafe { &*ctx.cast::<Context>() };
+        other_backend = ctx.fsr.is_some() || ctx.xess.is_some();
         if let Some(fsr) = &ctx.fsr
             && let Some(code) = crate::fsr::query(fsr, desc)
         {
@@ -1347,8 +1359,10 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            static TRIAL: OnceLock<bool> = OnceLock::new();
+            let trial = !other_backend && upscaler() == DLSS && crate::rr::ready()
+                && *TRIAL.get_or_init(|| std::env::var("LARP_RR_JITTER").is_ok_and(|s| s.trim() == "1"));
+            let count = phase_count(render, display, trial);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -1555,6 +1569,7 @@ fn make_feature(
         auto_exposure,
         packed,
         last_evaluated: AtomicU64::new(0),
+        motion: Mutex::default(),
     })
 }
 
@@ -1893,6 +1908,10 @@ fn evaluate_with_history(
     }
 }
 
+fn mv_scale(scale: [f32; 2]) -> [f32; 2] {
+    scale.map(|v| if v == 0.0 { 1.0 } else { v })
+}
+
 fn view_to_clip(planes: [f32; 2], fov: f32, aspect: f32, depth_inverted: bool) -> Option<[[f32; 4]; 4]> {
     let near = planes[0].min(planes[1]);
     let far = planes[0].max(planes[1]);
@@ -1931,8 +1950,9 @@ fn set_eval_common(
     map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
     map.set_f32(c"Jitter.Offset.X", jitter[0]);
     map.set_f32(c"Jitter.Offset.Y", jitter[1]);
-    map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
-    map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
+    let [sx, sy] = mv_scale(scale);
+    map.set_f32(c"MV.Scale.X", sx);
+    map.set_f32(c"MV.Scale.Y", sy);
     map.set_i32(c"Reset", i32::from(reset));
     map.set_f32(c"Sharpness", 0.0);
     map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
@@ -2263,8 +2283,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let mut ran = false;
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed) + 1;
+    let rr_frame = crate::rr::begin_upscale();
     if reset {
-        crate::rr::gbuffer::camera_cut(crate::queue::presented() + 1);
+        crate::rr::gbuffer::camera_cut(crate::queue::presented() + 1, rr_frame);
     }
     crate::list::with_state(title_list, |list, state| {
         ran = true;
@@ -2272,7 +2293,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let color_res = input_resource(list, title_color).cloned();
         let depth_res = input_resource(list, depth).cloned();
         let raw_of = |r: &Option<ID3D12Resource>| r.as_ref().map(Interface::as_raw);
-        let found = (raw_of(&color_res), raw_of(&depth_res), input(list, vectors), output(list, out));
+        let vector_res = input_resource(list, vectors);
+        let found = (raw_of(&color_res), raw_of(&depth_res), vector_res.map(Interface::as_raw), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -2321,37 +2343,69 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let combine = crate::rr::ready() && combine_rr_masks();
         let transparency = resource(TRANSPARENCY_OFFSET);
         // A repeated resource already has the reactive input's transition.
-        let state_glass = (combine && transparency != title_mask && !transparency.is_null()
+        let need_glass = combine || (crate::rr::ready() && crate::rr::motion::enabled());
+        let state_glass = (need_glass && transparency != title_mask && !transparency.is_null()
             && crate::resource::host_side(transparency).is_some())
             .then(|| read::<u32>(desc, TRANSPARENCY_STATE));
         let glass_alias = state_glass.and_then(|_| crate::resource::alias_of(transparency));
-        let (glass, restore_glass) = reactive_input(
+        let (glass, mut restore_glass) = reactive_input(
             state_glass,
             glass_alias.is_some(),
             |from, to| crate::barriers::title_transition(list, transparency as usize, u32::MAX, from, to),
             || resolved_input(list, transparency, glass_alias),
         );
-        let masks = rr_mask_pair(title_reactive, glass, |texture| {
+        let masks = rr_mask_pair(title_reactive, glass.filter(|_| combine), |texture| {
             // SAFETY: the dispatch owns its title resources throughout recording.
             let format = rr_mask_format(&unsafe { texture.GetDesc() }, render)?;
             Some((texture.clone(), format))
         });
         let combining = masks.is_some();
+        let title = if crate::rr::ready() && crate::rr::title_mode() {
+            crate::dlssfg::title_camera().and_then(|c| crate::dlssfg::View::validated(&c, planes, fov, depth_inverted))
+        } else {
+            None
+        };
+        let vtc = if crate::rr::ready() {
+            title.map(|v| crate::dlssfg::single(&v.to_clip)).or_else(|| {
+                view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted)
+            })
+        } else {
+            None
+        };
+        let camera = crate::rr::Camera { frame: rr_frame, title, projection: vtc };
         let guides = with_rr_masks(masks.unwrap_or_default(), || {
-            crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), depth_res.as_ref())
+            crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), depth_res.as_ref(), &camera)
         });
-        // Only the conversion reads the transparency texture. SR retains
-        // the original reactive input even if RR creation or evaluation fails.
-        drop(restore_glass);
-        if let Some(guides) = guides {
+        if let Some(mut guides) = guides {
             let request = FeatureRequest { packed: Some(guides.packed), ..request };
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
             if let Some(feature) = feature {
                 crate::cardzones::own(list, "layer: DLSS Ray Reconstruction");
                 let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
                 let wtv = guides.view.map(|v| v.world_to_view);
-                let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
                 let rr_reset = reset || crate::rr::switching(true);
+                if guides.specular_mv.is_none() && guides.converted
+                    && ctx.flags & (FFX_DISPLAY_RESOLUTION_MV | FFX_MV_JITTERED) == 0
+                    && depth_inverted && crate::rr::motion::enabled()
+                    && let (Some(depth), Some(vectors)) = (depth_res.as_ref(), vector_res)
+                {
+                    let inputs = crate::rr::motion::Inputs {
+                        dispatch,
+                        reset: rr_reset || feature.last_evaluated.load(Relaxed).checked_add(1) != Some(dispatch),
+                        render,
+                        projection: vtc,
+                        scale: mv_scale(scale),
+                        depth,
+                        vectors,
+                        glass: glass.or_else(|| title_reactive.filter(|_| transparency == title_mask)).and_then(|g| {
+                            // SAFETY: still in its shader-readable scope.
+                            rr_mask_format(&unsafe { g.GetDesc() }, render).map(|format| (g, format))
+                        }),
+                    };
+                    guides.check.glass = inputs.glass.is_some();
+                    guides.specular_mv = feature.motion.lock().unwrap_or_else(|e| e.into_inner()).record(list, &guides, inputs);
+                }
+                drop(restore_glass.take());
                 let generated = guides.reactive.as_ref().map(Interface::as_raw);
                 let title = if combining { generated.or(reactive) } else { reactive };
                 let rr_reactive = bias_mask::for_dispatch(true, title, generated);
@@ -2375,6 +2429,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 };
                 state.after_foreign(list);
                 list.hold(Box::new(feature));
+                guides.check.submitted(guides.hit.is_some(), guides.specular_mv.is_some());
                 evaluated_reset = result.map_err(crate::rr::eval_failed).ok();
                 if evaluated_reset.is_some() {
                     *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner()) = Some(RrPicture {
@@ -2416,6 +2471,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
         }
 
+        // Creation and gather failures also end the optional glass read before SR.
+        drop(restore_glass);
         if evaluated_reset.is_none() {
             let last_rr = *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(last) = last_rr {
@@ -2545,7 +2602,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     }
 }
 
-// SAFETY: two integers that name NGX objects; they are used under `LOCK`.
+// SAFETY: NGX objects are used under LOCK. Motion history has its own mutex.
 unsafe impl Send for Feature {}
 // SAFETY: as above.
 unsafe impl Sync for Feature {}
@@ -2600,6 +2657,14 @@ pub(crate) fn signed_jitter(jitter: [f32; 2], negate: bool) -> [f32; 2] {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn rr_jitter_trial_preserves_longer_cycles_and_the_default() {
+        for (render, count) in [(1920, 8), (1280, 18), (960, 32), (640, 72)] {
+            assert_eq!(super::phase_count(render, 1920, false), count);
+            assert_eq!(super::phase_count(render, 1920, true), count.max(32));
+        }
+    }
+
+    #[test]
     fn jitter_overrides_apply_only_to_the_selected_backend() {
         let j = [0.25, -0.5];
         for ngx in [None, Some(false), Some(true)] {
@@ -2617,7 +2682,7 @@ mod tests {
     use super::{
         Console, DLSS, Duration, FSR, Instant, Mutex, OWN, QUALITY, SR_HOLD_MOST, SrBackoff, SrIdle, SrMemory, XESS,
         feature_request, scaled_size, native_allowed, perf_quality,
-        resolved_scale, sanitize_pre_exposure,
+        resolved_scale, sanitize_pre_exposure, mv_scale,
     };
 
     #[test]
@@ -2631,6 +2696,12 @@ mod tests {
             assert_eq!(unavailable(backend, "none", &errors), "Not there: none.");
         }
         assert_eq!(unavailable(DLSS, "no hooks", &[OnceLock::new()]), "Not there: no hooks.");
+    }
+
+    #[test]
+    fn motion_scale_preserves_signed_units_and_defaults_zero_to_pixels() {
+        assert_eq!(mv_scale([0., -960.]), [1., -960.]);
+        assert_eq!(mv_scale([-1920., 0.]), [-1920., 1.]);
     }
 
     #[test]

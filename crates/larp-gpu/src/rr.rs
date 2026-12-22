@@ -7,6 +7,8 @@
 //! a short menu upscale for stale guides, or DLSS Super Resolution otherwise.
 
 mod convert;
+pub(crate) mod motion;
+pub(crate) mod hit;
 pub(crate) mod gbuffer;
 pub(crate) mod water;
 
@@ -387,7 +389,19 @@ pub(crate) struct View {
 }
 
 impl View {
-    pub(crate) fn of_constants(words: &[u32]) -> Option<View> {
+    fn from_title(v: crate::dlssfg::View) -> View {
+        use crate::dlssfg::single;
+        let view_to_world = single(&v.to_world);
+        let [x, y, z, _] = view_to_world[3];
+        View {
+            view_to_world,
+            world_to_view: single(&v.from_world),
+            position: [x, y, z],
+            scale: [v.to_clip[0][0] as f32, v.to_clip[1][1] as f32],
+        }
+    }
+
+    fn of_constants(words: &[u32]) -> Option<View> {
         if words.len() < 51 {
             return None;
         }
@@ -404,7 +418,8 @@ impl View {
         if !(rotation_rows && no_translation && transposed) {
             return None;
         }
-        let position = [w(48), w(49), w(50)];
+        // The resolve stores the origin relative to the eye.
+        let position = [-w(48), -w(49), -w(50)];
         if !position.iter().all(|p| p.is_finite()) {
             return None;
         }
@@ -418,19 +433,34 @@ impl View {
     }
 }
 
-pub(crate) fn note_view(words: &[u32]) {
+// Stamp on the title thread, before a deferred recorder can fall behind.
+// A present (including a generated one) does not advance this clock.
+static NEXT_UPSCALE: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_upscale() -> u64 {
+    NEXT_UPSCALE.load(Relaxed)
+}
+
+pub(crate) fn begin_upscale() -> u64 {
+    NEXT_UPSCALE.fetch_add(1, Relaxed)
+}
+
+pub(crate) fn note_view(words: &[u32], frame: u64) {
     if let Some(view) = View::of_constants(words) {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::info!(forward = ?view.view_to_world[2], position = ?view.position, "Ray Reconstruction: captured camera view");
         }
-        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some((view, crate::queue::presented() + 1));
+        let mut last = VIEW.lock().unwrap_or_else(|e| e.into_inner());
+        if last.as_ref().is_none_or(|(_, f)| *f <= frame) {
+            *last = Some((view, frame));
+        }
     }
 }
 
-pub(crate) fn note_hit_distance(resource: usize) {
+pub(crate) fn note_hit_distance(resource: usize, frame: u64) {
     if let Some(noted) = Noted::of(resource) {
-        *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((noted, crate::queue::presented() + 1));
+        *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((noted, frame));
     }
 }
 
@@ -461,18 +491,48 @@ fn hit_off() -> bool {
     turned_off(&OFF, "LARP_RR_HIT", Some("DARNER_RR_HIT"))
 }
 
-fn view(fresh: &std::ops::RangeInclusive<u64>) -> Option<View> {
+pub(crate) fn title_mode() -> bool {
+    static TITLE: OnceLock<bool> = OnceLock::new();
+    *TITLE.get_or_init(|| !std::env::var("LARP_RR_CAMERA").is_ok_and(|s| s.trim().eq_ignore_ascii_case("old")) && !camera_off())
+}
+
+#[derive(Default)]
+pub(crate) struct Camera {
+    pub frame: u64,
+    pub title: Option<crate::dlssfg::View>,
+    pub projection: Option<[[f32; 4]; 4]>,
+}
+
+fn view(fresh: &std::ops::RangeInclusive<u64>, camera: &Camera) -> Option<(View, u64)> {
     if camera_off() {
         return None;
     }
-    let (mut v, frame) = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
-    if !fresh.contains(&frame) {
-        return None;
-    }
+    let now = *fresh.end();
+    let (mut v, frame) = if let Some(title) = camera.title {
+        (View::from_title(title), now)
+    } else {
+        let (mut v, frame) = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
+        if title_mode() {
+            if frame != now {
+                return None;
+            }
+            v.scale = camera.projection.map_or([0.0; 2], |m| [m[0][0], m[1][1]]);
+        } else {
+            if !fresh.contains(&frame) {
+                return None;
+            }
+            // Reproduce the old offset convention for comparison.
+            for i in 0..3 {
+                v.position[i] *= -1.0;
+                v.world_to_view[3][i] *= -1.0;
+            }
+        }
+        (v, frame)
+    };
     if translation_off() {
         v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
     }
-    Some(v)
+    Some((v, frame))
 }
 
 // Both SR and RR call took() on success. This survives the periodic reset
@@ -511,6 +571,9 @@ pub(crate) fn creation_failed() {
 // a camera cut, but discard every address before a target rebuild.
 pub(crate) fn reset_guides(keep_frame: Option<u64>) {
     gbuffer::reset(keep_frame);
+    if keep_frame.is_none() {
+        hit::release();
+    }
     let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
     let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
     water::forget(|frame| Some(frame) != keep_frame);
@@ -529,7 +592,68 @@ pub(crate) fn eval_failed(code: u32) {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Check {
+    frame: u64,
+    camera: Option<u64>,
+    hit: Option<u64>,
+    water: Option<u64>,
+    water_hit: Option<u64>,
+    pub glass: bool,
+}
+
+fn checking() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag("LARP_RR_CHECK") == Some(true))
+}
+
+impl Check {
+    fn age(&self, source: Option<u64>) -> Option<u64> {
+        self.frame.checked_sub(source?)
+    }
+
+    fn missing(&self) -> bool {
+        self.hit.is_none() || (self.water.is_some() && self.water_hit.is_none())
+    }
+
+    pub(crate) fn submitted(&self, hit: bool, motion: bool) {
+        if !checking() {
+            return;
+        }
+        // Both water resolves may try. A failed candidate is not a missing
+        // guide when another resolve or a retained copy supplied it.
+        static MISSED: AtomicU64 = AtomicU64::new(0);
+        if hit::enabled() && self.missing() {
+            MISSED.fetch_add(1, Relaxed);
+        }
+        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if last.is_some_and(|t| now.duration_since(t).as_secs() == 0) {
+            return;
+        }
+        *last = Some(now);
+        let probe = motion::probe().filter(|p| motion && p.frame <= self.frame);
+        let mask = probe.filter(|p| p.has_mask);
+        tracing::info!(upscale = self.frame, camera_lag = ?self.age(self.camera),
+            hit_bound = hit && self.hit.is_some(), hit_age = ?self.age(self.hit),
+            water_bound = self.water.is_some(), water_age = ?self.age(self.water),
+            water_hit_bound = self.water_hit.is_some(), water_hit_age = ?self.age(self.water_hit),
+            missed = MISSED.load(Relaxed), refused_copies = hit::REFUSED.load(Relaxed),
+            no_traced_size = hit::NO_SIZE.load(Relaxed), busy = hit::BUSY.load(Relaxed),
+            pressure = crate::cardmem::pressure_level(),
+            specular_motion = motion, mask_bound = self.glass, mask_upscale = ?probe.map(|p| p.frame),
+            motion_samples = ?probe.map(|p| p.samples), reflection_pct = ?probe.map(|p| p.reflection_pct),
+            reflection_weight_pct = ?probe.map(|p| p.reflection_weight_pct),
+            glossy_dry = ?probe.map(|p| p.glossy_dry), dry_fallback_pct = ?probe.and_then(|p| p.dry_fallback_pct),
+            water_samples = ?probe.map(|p| p.wet), water_mask_over_01 = ?mask.map(|p| p.masked),
+            water_mask_max = ?mask.map(|p| p.max), "RR check");
+    }
+}
+
 pub(crate) struct Guides {
+    pub check: Check,
+    water: Option<convert::Water>,
     pub albedo: ID3D12Resource,
     pub specular: ID3D12Resource,
     pub normals: ID3D12Resource,
@@ -620,11 +744,14 @@ pub(crate) fn gather(
     flags: u32,
     color: Option<&ID3D12Resource>,
     depth: Option<&ID3D12Resource>,
+    camera: &Camera,
 ) -> Option<Guides> {
     STALE_GAP.set(None);
     if !ready() {
         return None;
     }
+    let now = camera.frame;
+    let [scene, water_hit] = if hit::enabled() { hit::latest(list, now, render) } else { [None, None] };
     let taken_water = water::take(render);
     let map = match map() {
         None => return fallback("LARP_RR_GBUFFER=none disables G-buffer detection"),
@@ -634,7 +761,6 @@ pub(crate) fn gather(
     if flags & FFX_HDR == 0 {
         return fallback("colour input is not HDR");
     }
-    let now = crate::queue::presented() + 1;
     let bound = if let Some(bound) = gbuffer::latest_for(render) {
         bound
     } else if let Some(other) = gbuffer::latest() {
@@ -647,19 +773,24 @@ pub(crate) fn gather(
     };
     let limit = fresh_frames();
     let fresh = now.saturating_sub(limit)..=now;
-    if !fresh.contains(&bound.frame) {
-        STALE_GAP.set(now.checked_sub(bound.frame));
+    // G-buffer and water surface turns use the present clock.
+    let present = crate::queue::presented() + 1;
+    if !(present.saturating_sub(limit)..=present).contains(&bound.frame) {
+        STALE_GAP.set(present.checked_sub(bound.frame));
         return fallback(&format!("G-buffer {} not bound in the last {limit} frames", gbuffer::pass_key(&map.pass)));
     }
     let mut held = Vec::new();
-    let mut hit_tex = None;
-    if !hit_off() {
+    let mut check = Check { frame: now, ..Check::default() };
+    check.hit = scene.as_ref().map(|s| s.0);
+    let mut hit_tex = scene.map(|s| s.1);
+    if !hit::enabled() && !hit_off() {
         let noted = HIT.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((noted, frame)) = noted
             && fresh.contains(&frame)
             && let Ok(tex) = noted.texture(list, "specular hit distance", &mut held).map_err(said_once)
             && matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 41 | 54)
         {
+            check.hit = Some(frame);
             hit_tex = Some(tex);
         }
     }
@@ -667,7 +798,10 @@ pub(crate) fn gather(
         let &addr = bound.slots.get(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
         prepared_texture(list, addr, name, &mut held, render)
     };
-    let view = view(&fresh);
+    let view = view(&fresh, camera).map(|(view, frame)| {
+        check.camera = Some(frame);
+        view
+    });
     if map.converts() {
         let mut cache: Vec<(usize, ID3D12Resource)> = Vec::new();
         let mut get_slot = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
@@ -707,14 +841,22 @@ pub(crate) fn gather(
             .specular_motion
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
+        let water_frame = taken_water.as_ref().map(|w| w.upscale);
         let water = water_inputs(list, taken_water, bound.frame, render, flags, depth);
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, view, water.as_ref()) {
+        check.water = water.as_ref().and(water_frame);
+        let water_hit = water_hit.as_ref().filter(|_| water.is_some());
+        check.water_hit = water_hit.map(|s| s.0);
+        let water_hit = water_hit.map(|s| &s.1);
+        let hits = convert::Hits { scene: hit_tex.as_ref(), water: water_hit, real: hit::enabled() };
+        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hits, color, view, water.as_ref()) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
         // The hit distance and reactive mask are made only where their input is.
         let convert::Outputs { albedo, specular, normals, hit, reactive } = made;
         return Some(Guides {
+            check,
+            water,
             albedo,
             specular,
             normals,
@@ -751,9 +893,11 @@ pub(crate) fn gather(
     let hit = hit_tex.filter(|t| {
         // SAFETY: live texture.
         let desc = unsafe { t.GetDesc() };
-        desc.Width >= u64::from(render[0]) && desc.Height >= render[1]
+        matches!(desc.Format.0, 41 | 54) && desc.Width >= u64::from(render[0]) && desc.Height >= render[1]
     });
     Some(Guides {
+        check,
+        water: None,
         albedo,
         specular,
         normals,
@@ -771,6 +915,27 @@ pub(crate) fn gather(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retained_copy_covers_a_refused_resolve_but_water_needs_its_own_distance() {
+        let mut check = Check { frame: 8, hit: Some(7), ..Check::default() };
+        assert!(!check.missing());
+        check.water = Some(8);
+        assert!(check.missing());
+        check.water_hit = Some(6);
+        assert!(!check.missing());
+        check.hit = None;
+        assert!(check.missing());
+    }
+
+    #[test]
+    fn check_distinguishes_missing_current_and_late_sources() {
+        let check = Check { frame: 17, ..Check::default() };
+        assert_eq!(check.age(None), None);
+        assert_eq!(check.age(Some(18)), None);
+        assert_eq!(check.age(Some(17)), Some(0));
+        assert_eq!(check.age(Some(15)), Some(2));
+    }
 
     #[test]
     fn fade_override_can_only_shorten_the_guide_lifetime() {
@@ -823,7 +988,7 @@ mod tests {
         let list = crate::host::host().expect("D3D12 device").new_list().unwrap();
         ASKED_OVERRIDE.store(1, Relaxed);
         STALE_GAP.set(Some(5));
-        assert!(gather(&list, [16, 16], FFX_HDR, None, None).is_none());
+        assert!(gather(&list, [16, 16], FFX_HDR, None, None, &Camera::default()).is_none());
         assert_eq!(STALE_GAP.get(), None);
     }
 
@@ -868,6 +1033,20 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_camera_uses_the_inverse_pose_and_real_lens() {
+        let camera = crate::dlssfg::Camera {
+            matrix: [[0., 1., 0., 0.], [-1., 0., 0., 0.], [0., 0., 1., 0.], [3., 7., -2., 1.]],
+            near: 0.1, far: 500., fov_degrees: 90., aspect: 2.,
+        };
+        let get = |fov| crate::dlssfg::View::validated(&camera, [500., 0.1], fov, true);
+        assert!(get(1.).is_none());
+        let view = View::from_title(get(std::f32::consts::FRAC_PI_2).unwrap());
+        assert_eq!(view.position, [3., 7., -2.]);
+        assert_eq!(view.world_to_view[3], [-7., 3., 2., 1.]);
+        assert_eq!(view.scale, [0.5, 1.]);
+    }
+
+    #[test]
     fn view_world_to_view_maps_camera_position_to_origin() {
         // 90-deg yaw rotation around Z: view_to_world rows, world_to_view = transpose.
         let r = [
@@ -892,9 +1071,9 @@ mod tests {
         }
         words[16] = 1.0f32.to_bits();
         words[21] = 1.0f32.to_bits();
-        words[48] = pos[0].to_bits();
-        words[49] = pos[1].to_bits();
-        words[50] = pos[2].to_bits();
+        words[48] = (-pos[0]).to_bits();
+        words[49] = (-pos[1]).to_bits();
+        words[50] = (-pos[2]).to_bits();
 
         let view = View::of_constants(&words).expect("valid camera constants");
         let p = [pos[0], pos[1], pos[2], 1.0f32];
