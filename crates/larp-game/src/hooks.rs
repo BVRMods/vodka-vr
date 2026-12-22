@@ -2581,6 +2581,18 @@ mod tests {
     }
 
     #[test]
+    fn speed_rule_entry_compares_the_mapped_vehicle_flag() {
+        let h = retail();
+        let f = h.stream_speed.unwrap();
+        assert_eq!(f.rva, 0x4FC_AB50);
+        assert_eq!(&f.entry[..9], &[0x38, 0xd1, 0x77, 3, 0x89, 0xc8, 0xc3, 0x80, 0x3d]);
+        let displacement = i32::from_le_bytes(f.entry[9..13].try_into().unwrap());
+        assert_eq!((f.rva + 14).wrapping_add_signed(displacement as isize), h.mip_counts.unwrap().motion + 0x1d);
+        assert_eq!(f.entry[13], 1);
+        assert!(hooks(&h.blake3[..63]).is_none());
+    }
+
+    #[test]
     fn range_allocator_rejects_indices_from_the_lower_head_through_ffff() {
         let r = retail().range_allocator.unwrap();
         let p = r.is_free_node_head;
