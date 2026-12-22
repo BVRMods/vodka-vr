@@ -673,6 +673,189 @@ mod tests {
         }
     }
 
+    // A four-lane group. Each iteration splits into two pairs, exchanges
+    // values within each pair and publishes one word per lane. After a
+    // barrier each lane reads a word written by the opposite pair.
+    fn random_group(mut seed: u32) -> Module {
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let Kit { mut m, b, .. } = kit();
+        let ty = m.int(32);
+        let void = m.void();
+        let array = m.array(4, ty);
+        let group = m.global("group", array, 3);
+        let index_ty = m.func_ty(ty, vec![ty]);
+        let read_ty = m.func_ty(ty, vec![ty, ty, ty]);
+        let fence_ty = m.func_ty(void, vec![ty, ty]);
+        for fty in [index_ty, read_ty, fence_ty] {
+            m.ptr(fty);
+        }
+        let index = m.function("dx.op.waveGetLaneIndex", index_ty, Some(Attr::ReadNone), false);
+        let read = m.function("dx.op.waveReadLaneAt.i32", read_ty, Some(Attr::NoUnwind), false);
+        let fence = m.function("dx.op.barrier", fence_ty, Some(Attr::NoDuplicate), false);
+        let (zero, one, end) = (m.i32(0), m.i32(1), m.i32(4));
+        let (op, at, sync, mode) = (m.i32(111), m.i32(117), m.i32(80), m.i32(9));
+        let lane = m.call(b, index, vec![op]);
+        let bit = 1 << (next() % 2);
+        let (split, pair) = (m.i32(bit), m.i32(3 ^ bit));
+        let peer = m.bin(b, Bin::Xor, lane, pair);
+        let other = m.bin(b, Bin::Xor, lane, split);
+        let own_ptr = m.element(b, group, lane);
+        let other_ptr = m.element(b, group, other);
+        let initial = m.i32(next());
+        let initial = m.bin(b, Bin::Add, lane, initial);
+        let [header, left, right, latch, exit] = [(); 5].map(|()| m.new_block());
+        m.terminate(b, Term::Br(header));
+        let round = m.phi(header, ty);
+        let x = m.phi(header, ty);
+        let rotated = m.bin(header, Bin::Xor, lane, round);
+        let masked = m.bin(header, Bin::And, rotated, split);
+        let cond = m.cmp(header, pred::EQ, masked, zero);
+        let salt = m.i32(next() | 1);
+        let source = m.bin(header, Bin::Mul, x, salt);
+        m.terminate(header, Term::CondBr(cond, left, right));
+        for branch in [left, right] {
+            let shared = m.bin(branch, Bin::Add, x, salt);
+            let mut value = if branch == left {
+                m.call(branch, read, vec![at, source, peer])
+            } else {
+                m.call(branch, read, vec![at, x, peer])
+            };
+            for _ in 0..(2 + next() % 8) {
+                let op = [Bin::Add, Bin::Xor, Bin::Mul, Bin::Or][(next() % 4) as usize];
+                let rhs = if next() & 1 == 0 { shared } else { m.i32(next()) };
+                value = m.bin(branch, op, value, rhs);
+            }
+            value = m.bin(branch, Bin::Xor, value, shared);
+            m.store(branch, own_ptr, value);
+            m.terminate(branch, Term::Br(latch));
+        }
+        m.call(latch, fence, vec![sync, mode]);
+        let received = m.load(latch, other_ptr);
+        m.call(latch, fence, vec![sync, mode]);
+        let inc = m.bin(latch, Bin::Add, round, one);
+        let again = m.cmp(latch, pred::IULT, inc, end);
+        m.terminate(latch, Term::CondBr(again, header, exit));
+        m.set_phi(round, vec![(zero, b), (inc, latch)]);
+        m.set_phi(x, vec![(initial, b), (received, latch)]);
+        m.store(exit, own_ptr, received);
+        m.terminate(exit, Term::Ret);
+        m
+    }
+
+    fn run_group(m: &Module) -> Vec<[u32; 4]> {
+        let mut values = vec![[None; 4]; m.insts.len()];
+        let mut group = [0; 4];
+        let mut trace = Vec::new();
+        let mut pc = [0; 4];
+        let mut from = [usize::MAX; 4];
+        // Blocks are numbered in execution order, except the common
+        // backedge. Both arms therefore reach the latch before it runs.
+        for _ in 0..64 {
+            let b = *pc.iter().min().unwrap();
+            if b == usize::MAX {
+                trace.push(group);
+                return trace;
+            }
+            let active = pc.map(|at| at == b);
+            let get = |vs: &[[Option<u32>; 4]], lane: usize, v: V| match v {
+                V::Inst(i) => vs[i as usize][lane].expect("undefined lane value"),
+                _ => m.int_value(v).unwrap() as u32,
+            };
+            let block = &m.blocks[b];
+            let mut joined = Vec::new();
+            for &id in &block.phis {
+                let Op::Phi(edges) = &m.insts[id as usize].op else { unreachable!() };
+                for lane in 0..4 {
+                    if active[lane] {
+                        let edge = edges.iter().find(|e| e.1 == from[lane]).unwrap();
+                        joined.push((id, lane, get(&values, lane, edge.0)));
+                    }
+                }
+            }
+            for (id, lane, n) in joined {
+                values[id as usize][lane] = Some(n);
+            }
+            for &id in &block.body {
+                let mut result = [None; 4];
+                for lane in 0..4 {
+                    if !active[lane] {
+                        continue;
+                    }
+                    let read = |v| get(&values, lane, v);
+                    let n = match &m.insts[id as usize].op {
+                        Op::Gep(_, _, indices) => read(indices[1]),
+                        Op::Load(p) => group[read(*p) as usize],
+                        Op::Store(p, x) => {
+                            group[read(*p) as usize] = read(*x);
+                            continue;
+                        }
+                        Op::Bin(op, a, b) => {
+                            let (a, b) = (read(*a), read(*b));
+                            match op {
+                                Bin::Add => a.wrapping_add(b),
+                                Bin::Mul => a.wrapping_mul(b),
+                                Bin::And => a & b,
+                                Bin::Or => a | b,
+                                Bin::Xor => a ^ b,
+                                _ => unreachable!(),
+                            }
+                        }
+                        Op::Cmp(pred::EQ, a, b) => u32::from(read(*a) == read(*b)),
+                        Op::Cmp(pred::IULT, a, b) => u32::from(read(*a) < read(*b)),
+                        Op::Call(f, args) => match m.funcs[*f as usize].name.as_str() {
+                            "dx.op.waveGetLaneIndex" => lane as u32,
+                            "dx.op.waveReadLaneAt.i32" => {
+                                let peer = read(args[2]) as usize;
+                                assert!(active[peer] && peer != lane);
+                                assert_eq!(active.iter().filter(|&&on| on).count(), 2);
+                                get(&values, peer, args[1])
+                            }
+                            "dx.op.barrier" => {
+                                assert_eq!(active, [true; 4]);
+                                if lane == 0 {
+                                    trace.push(group);
+                                }
+                                continue;
+                            }
+                            _ => unreachable!(),
+                        },
+                        other => panic!("unexpected group instruction {other:?}"),
+                    };
+                    result[lane] = Some(n);
+                }
+                values[id as usize] = result;
+            }
+            for lane in 0..4 {
+                if active[lane] {
+                    from[lane] = b;
+                    pc[lane] = match block.term.unwrap() {
+                        Term::Br(t) => t,
+                        Term::CondBr(c, t, f) => if get(&values, lane, c) != 0 { t } else { f },
+                        Term::Ret => usize::MAX,
+                    };
+                }
+            }
+        }
+        panic!("group did not finish")
+    }
+
+    #[test]
+    fn placement_preserves_random_four_lane_exchanges_and_group_memory() {
+        for seed in 1..=400 {
+            let plain = random_group(seed);
+            let placed = values_placed(random_group(seed));
+            let expected = run_group(&plain);
+            assert_eq!(expected.len(), 9);
+            assert_ne!(plain.write(), placed.write(), "no placement for seed {seed}");
+            assert_eq!(run_group(&placed), expected, "seed {seed}");
+        }
+    }
+
     fn shared_sum() -> Module {
         let mut k = kit();
         let ty = k.m.int(32);
