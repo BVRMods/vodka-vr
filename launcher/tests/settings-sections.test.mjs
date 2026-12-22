@@ -424,7 +424,7 @@ test('Changed combines live edits, optional paths, bindings and raw settings wit
   assert.deepEqual(changed(), ['bvh_quality', 'console', 'draw_scale', 'language', 'rememberWindowState', 'theme', 'uiScale'])
 })
 
-for (const key of ['ray_reconstruction', 'neural_rendering', 'frame_warp']) {
+for (const key of ['ray_reconstruction', 'raw_reflections', 'neural_rendering', 'frame_warp']) {
   test(`Graphics: switching ${key} back off clears the dot and Show changed count`, () => {
     const { state, changed } = resetFixture()
     state.values.motion_blur = 'off' // An explicit Off differs from Auto here.

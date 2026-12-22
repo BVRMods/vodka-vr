@@ -173,6 +173,8 @@ export default {
   "Keeps roads, floors and walls sharp when seen at a low angle. Off uses the game’s own, lower levels. After a change, the next start prepares some shaders again.": "Dar açıdan görülen yolları, zeminleri ve duvarları keskin tutar. “Kapalı”, oyunun kendi düşük düzeylerini kullanır. Değişiklikten sonra bazı gölgelendiriciler sonraki başlatmada yeniden hazırlanır.",
   "Full-detail reflections": "Tam ayrıntılı yansımalar",
   "Reflections in water and glass look sharper. Costs some FPS.": "Su ve cam üzerindeki yansımalar daha keskin görünür. Biraz FPS düşürür.",
+  "Raw reflections": "Ham yansımalar",
+  "Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on until you quit. Restart required.": "Özellikle suda daha keskin ve dolgun yansımalar. Biraz FPS düşürür. DLSS ile Işın yeniden yapılandırma gerekir ve ikisi de oyundan çıkana kadar açık kalır. Yeniden başlatma gerekir.",
   "How far away the game draws detailed objects. Lowering it raises the frame rate, most in the city.": "Uzaktaki nesnelerin sayısını azaltıp FPS'yi artırmak için bu değeri düşürün.",
   "Fewer pedestrians reduce CPU load in busy areas.": "Yoğun bölgelerde yaya sayısını azaltmak FPS'yi artırabilir.",
   "Fewer vehicles reduce CPU load in busy areas.": "Yoğun bölgelerde araç sayısını azaltmak FPS'yi artırabilir.",

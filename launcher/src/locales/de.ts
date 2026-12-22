@@ -173,6 +173,8 @@ export default {
   "Keeps roads, floors and walls sharp when seen at a low angle. Off uses the game’s own, lower levels. After a change, the next start prepares some shaders again.": "Hält Straßen, Böden und Wände bei flachem Blickwinkel scharf. „Aus“ nutzt die niedrigeren Stufen des Spiels. Nach einer Änderung werden beim nächsten Start einige Shader neu vorbereitet.",
   "Full-detail reflections": "Reflexionen mit vollen Details",
   "Reflections in water and glass look sharper. Costs some FPS.": "Spiegelungen in Wasser und Glas wirken schärfer. Kostet etwas FPS.",
+  "Raw reflections": "Rohe Reflexionen",
+  "Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on until you quit. Restart required.": "Schärfere, vollständigere Reflexionen, vor allem auf Wasser. Kostet etwas FPS. Braucht DLSS mit Ray Reconstruction, beides bleibt bis zum Beenden an. Neustart erforderlich.",
   "How far away the game draws detailed objects. Lowering it raises the frame rate, most in the city.": "Senke diesen Wert, um in der Ferne weniger Objekte anzuzeigen und die FPS zu erhöhen.",
   "Fewer pedestrians reduce CPU load in busy areas.": "Weniger Fußgänger können in belebten Gegenden die FPS erhöhen.",
   "Fewer vehicles reduce CPU load in busy areas.": "Weniger Fahrzeuge können in belebten Gegenden die FPS erhöhen.",
