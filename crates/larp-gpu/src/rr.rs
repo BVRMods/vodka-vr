@@ -461,7 +461,7 @@ fn hit_off() -> bool {
     turned_off(&OFF, "LARP_RR_HIT", Some("DARNER_RR_HIT"))
 }
 
-fn view(fresh: &std::ops::RangeInclusive<u64>) -> Option<View> {
+fn view(fresh: &std::ops::RangeInclusive<u64>) -> Option<(View, u64)> {
     if camera_off() {
         return None;
     }
@@ -472,7 +472,7 @@ fn view(fresh: &std::ops::RangeInclusive<u64>) -> Option<View> {
     if translation_off() {
         v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
     }
-    Some(v)
+    Some((v, frame))
 }
 
 // Both SR and RR call took() on success. This survives the periodic reset
@@ -529,7 +529,40 @@ pub(crate) fn eval_failed(code: u32) {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Check {
+    frame: u64,
+    camera: Option<u64>,
+    hit: Option<u64>,
+    water: Option<u64>,
+}
+
+impl Check {
+    fn age(&self, source: Option<u64>) -> Option<u64> {
+        self.frame.checked_sub(source?)
+    }
+
+    pub(crate) fn submitted(&self, hit: bool, motion: bool) {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        if !*ENABLED.get_or_init(|| env_flag("LARP_RR_CHECK") == Some(true)) {
+            return;
+        }
+        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if last.is_some_and(|t| now.duration_since(t).as_secs() == 0) {
+            return;
+        }
+        *last = Some(now);
+        tracing::info!(frame = self.frame, camera_lag = ?self.age(self.camera),
+            hit_bound = hit, hit_age = ?self.age(self.hit),
+            water_bound = self.water.is_some(), water_age = ?self.age(self.water),
+            specular_motion = motion, "RR check");
+    }
+}
+
 pub(crate) struct Guides {
+    pub check: Check,
     pub albedo: ID3D12Resource,
     pub specular: ID3D12Resource,
     pub normals: ID3D12Resource,
@@ -652,6 +685,7 @@ pub(crate) fn gather(
         return fallback(&format!("G-buffer {} not bound in the last {limit} frames", gbuffer::pass_key(&map.pass)));
     }
     let mut held = Vec::new();
+    let mut check = Check { frame: now, ..Check::default() };
     let mut hit_tex = None;
     if !hit_off() {
         let noted = HIT.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -660,6 +694,7 @@ pub(crate) fn gather(
             && let Ok(tex) = noted.texture(list, "specular hit distance", &mut held).map_err(said_once)
             && matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 41 | 54)
         {
+            check.hit = Some(frame);
             hit_tex = Some(tex);
         }
     }
@@ -667,7 +702,10 @@ pub(crate) fn gather(
         let &addr = bound.slots.get(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
         prepared_texture(list, addr, name, &mut held, render)
     };
-    let view = view(&fresh);
+    let view = view(&fresh).map(|(view, frame)| {
+        check.camera = Some(frame);
+        view
+    });
     if map.converts() {
         let mut cache: Vec<(usize, ID3D12Resource)> = Vec::new();
         let mut get_slot = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
@@ -707,7 +745,9 @@ pub(crate) fn gather(
             .specular_motion
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
+        let water_frame = taken_water.as_ref().map(|w| w.frame);
         let water = water_inputs(list, taken_water, bound.frame, render, flags, depth);
+        check.water = water.as_ref().and(water_frame);
         let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, view, water.as_ref()) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
@@ -715,6 +755,7 @@ pub(crate) fn gather(
         // The hit distance and reactive mask are made only where their input is.
         let convert::Outputs { albedo, specular, normals, hit, reactive } = made;
         return Some(Guides {
+            check,
             albedo,
             specular,
             normals,
@@ -754,6 +795,7 @@ pub(crate) fn gather(
         desc.Width >= u64::from(render[0]) && desc.Height >= render[1]
     });
     Some(Guides {
+        check,
         albedo,
         specular,
         normals,
@@ -771,6 +813,15 @@ pub(crate) fn gather(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_distinguishes_missing_current_and_late_sources() {
+        let check = Check { frame: 17, ..Check::default() };
+        assert_eq!(check.age(None), None);
+        assert_eq!(check.age(Some(18)), None);
+        assert_eq!(check.age(Some(17)), Some(0));
+        assert_eq!(check.age(Some(15)), Some(2));
+    }
 
     #[test]
     fn fade_override_can_only_shorten_the_guide_lifetime() {
