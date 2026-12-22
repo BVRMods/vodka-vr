@@ -3714,6 +3714,25 @@ fn signal_result<'a, T, E: std::fmt::Display, D: std::fmt::Display>(
     }
 }
 
+/// The last place in `text` at or before `at` that lies between characters.
+fn char_floor(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// `text` in pieces of `most` bytes (4 or more) at the most, none cut in a
+/// character.
+fn pieces(mut text: &str, most: usize) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        let (piece, rest) = text.split_at(char_floor(text, most));
+        text = rest;
+        (!piece.is_empty()).then_some(piece)
+    })
+}
+
 /// The report of a removal, and whether `data` and `notes` were cut. The
 /// launcher reads no more than 16 KB of a line and needs the reason, which it
 /// takes from the last field before the debug layer's message.
@@ -3722,7 +3741,7 @@ fn removal_text(mut text: String, data: &str, notes: &str, reason: &str) -> (Str
     let mut found = format!("{data}{notes}");
     let cut = found.len() > MOST;
     if cut {
-        found.truncate(found.floor_char_boundary(MOST));
+        found.truncate(char_floor(&found, MOST));
         found.push_str(" (cut, whole in the log)");
     }
     text.push_str(&found);
@@ -3780,15 +3799,15 @@ fn finish_failure(claim: ending::Claim, host: Option<&Host>, failure: Failure<'_
     save(&text);
     tracing::error!("{text}");
     if let Some(whole) = whole {
-        tracing::error!("device removal: DRED{whole}");
+        // (The launcher reads no more than 16 KB of a line.)
+        for (n, piece) in pieces(&whole, 12 << 10).enumerate() {
+            tracing::error!("device removal: DRED, part {}: {piece}", n + 1);
+        }
     }
     if reason.is_some() {
         log_removal_context();
     } else if stuck {
         tracing::error!("card wait: {}", removal_context());
-    }
-    if !what.is_empty() {
-        say_flights(&flights, what, true);
     }
     // The card driver's dump of the fault, if Aftermath is on: written by
     // a thread of the driver's, which the end of the process would cut off.
@@ -3802,6 +3821,10 @@ fn finish_failure(claim: ending::Claim, host: Option<&Host>, failure: Failure<'_
             VKD3D_REPORT.as_secs()
         );
         std::thread::sleep(VKD3D_REPORT);
+    }
+    // Last: the longest, and the least missed if the time runs out.
+    if !what.is_empty() {
+        say_flights(&flights, what, true);
     }
     match ON_FAILURE.get() {
         Some((_, end)) => end(&text),
@@ -4012,8 +4035,8 @@ impl DeviceFailure {
 fn host_for(usage: HostUse) -> Result<&'static Host, &'static str> {
     initialize_once(&HOST, || {
         crate::ownedslab::log_mode();
-        let host = create(usage, select_device)?;
         ending::prepare();
+        let host = create(usage, select_device)?;
         if usage == HostUse::Gameplay {
             sample_shadow_ram(false);
         }
@@ -24074,6 +24097,12 @@ mod removal_tests {
         assert!(cut && text.len() < 14 << 10);
         assert!(text.starts_with("signal failed; stopped"));
         assert!(text.ends_with(" (cut, whole in the log); device removed: Hung (0x887A0006)"));
+        // The log has all of it, in lines short enough.
+        let whole = format!("a{}", "\u{e9}".repeat(10));
+        let parts: Vec<&str> = pieces(&whole, 8).collect();
+        assert!(parts.iter().all(|p| !p.is_empty() && p.len() <= 8), "{parts:?}");
+        assert_eq!(parts.concat(), whole);
+        assert_eq!(pieces("", 8).count(), 0);
     }
 
     #[test]

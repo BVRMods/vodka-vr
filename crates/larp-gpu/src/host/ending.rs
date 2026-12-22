@@ -6,10 +6,14 @@
 //! collects, and each list in the report stays alive.
 //!
 //! The report can stand: in a driver, at a log nobody reads, at a lock of a
-//! thread that stays here. A thread started with the device ([`prepare`])
+//! thread that stays here. A thread started before the device ([`prepare`])
 //! ends the process if it takes too long, and does nothing else: no log, no
-//! lock, no clean-up. What failed is in the crash log by then ([`claim`]
-//! writes it first).
+//! lock, no clean-up. What failed is written to the crash log first
+//! ([`claim`]); a disk slower than the limit can lose even that.
+//!
+//! Without that thread nothing would end a report that stands, so then no
+//! thread stays here: each reports for itself and the first one done ends
+//! the run.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -27,6 +31,14 @@ enum Turn {
     Later,
 }
 
+impl Turn {
+    /// Whether the thread stays here for good: only where `bounded`, the end
+    /// of the process does not hang on the thread that reports.
+    fn stays(&self, bounded: bool) -> bool {
+        bounded && *self == Turn::Later
+    }
+}
+
 /// The thread that reports (0: none yet). It never changes again.
 struct Owner(AtomicU32);
 
@@ -40,7 +52,8 @@ impl Owner {
     }
 }
 
-/// Held by the only thread that ends the run.
+/// Held by the thread that ends the run (without [`prepare`]'s thread, by
+/// each that tries to).
 pub(super) struct Claim {
     /// The end is certain even if the report stands: a call may be made that
     /// is known to do so.
@@ -50,21 +63,24 @@ pub(super) struct Claim {
 }
 
 /// Makes this thread the one that reports `what`, before anything more is
-/// asked of the driver, or keeps it here until the process ends.
+/// asked of the driver, or keeps it here until the process ends. Starts
+/// nothing: a failure is no time to need a new thread.
 #[cold]
 pub(super) fn claim(what: &str) -> Claim {
     static OWNER: Owner = Owner(AtomicU32::new(0));
-    match OWNER.turn(super::thread_id()) {
-        Turn::First => {}
-        Turn::Again => terminate(),
-        Turn::Later => loop {
-            std::thread::sleep(Duration::from_secs(60));
-        },
-    }
-    let bounded = prepare();
+    let turn = OWNER.turn(super::thread_id());
+    // By every thread, so that none stays without a limit set.
     ARMED.store(true, Ordering::Release);
-    if let Some(Some(thread)) = DEADLINE.get() {
+    let deadline = DEADLINE.get().and_then(Option::as_ref);
+    if let Some(thread) = deadline {
         thread.unpark();
+    }
+    let bounded = deadline.is_some();
+    if turn == Turn::Again {
+        terminate();
+    }
+    while turn.stays(bounded) {
+        std::thread::sleep(Duration::from_secs(60));
     }
     super::HOST_FAILING.store(true, Ordering::Release);
     super::save_failure(what);
@@ -74,28 +90,27 @@ pub(super) fn claim(what: &str) -> Claim {
 static ARMED: AtomicBool = AtomicBool::new(false);
 static DEADLINE: OnceLock<Option<Thread>> = OnceLock::new();
 
-/// Starts the thread that bounds a report, once; whether it is there. Done
-/// with the device: a driver that stands may hold what a new thread needs to
+/// Starts the thread that bounds a report, once, asleep. Done before the
+/// device is made: a driver that stands may hold what a new thread needs to
 /// begin.
-pub(super) fn prepare() -> bool {
-    DEADLINE
-        .get_or_init(|| {
-            let mut limit = REPORT;
-            if super::vkd3d_reports_faults().is_some() {
-                limit += super::VKD3D_REPORT;
-            }
-            // (`crate::aftermath::wait_dump`, at its longest.)
-            if cfg!(feature = "aftermath") {
-                limit += Duration::from_secs(30);
-            }
-            std::thread::Builder::new()
-                .name("larp-gpu-end".into())
-                .stack_size(64 << 10)
-                .spawn(move || end_after(&ARMED, limit, || terminate()))
-                .map(|thread| thread.thread().clone())
-                .ok()
-        })
-        .is_some()
+pub(super) fn prepare() {
+    DEADLINE.get_or_init(|| {
+        let mut limit = REPORT;
+        if super::vkd3d_reports_faults().is_some() {
+            limit += super::VKD3D_REPORT;
+        }
+        // (`crate::aftermath::wait_dump`, at its longest.)
+        if cfg!(feature = "aftermath") {
+            limit += Duration::from_secs(30);
+        }
+        std::thread::Builder::new()
+            .name("larp-gpu-end".into())
+            .stack_size(64 << 10)
+            .spawn(move || end_after(&ARMED, limit, || terminate()))
+            .map(|thread| thread.thread().clone())
+            .inspect_err(|e| tracing::warn!(%e, "host device: a failure report has no time limit in this run"))
+            .ok()
+    });
 }
 
 fn end_after(armed: &AtomicBool, limit: Duration, end: impl FnOnce()) {
@@ -135,6 +150,17 @@ mod tests {
             turns.into_iter().map(|t| t.join().unwrap()).filter(|t| *t == Turn::First).count()
         });
         assert_eq!(first, 1);
+    }
+
+    #[test]
+    fn a_thread_stays_only_where_the_end_is_certain() {
+        assert!(Turn::Later.stays(true));
+        for turn in [Turn::First, Turn::Again] {
+            assert!(!turn.stays(true));
+        }
+        for turn in [Turn::First, Turn::Again, Turn::Later] {
+            assert!(!turn.stays(false), "{turn:?}");
+        }
     }
 
     #[test]
