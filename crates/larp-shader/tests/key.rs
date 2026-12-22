@@ -55,6 +55,22 @@ fn nvidia_output_matches_v090() {
 }
 
 #[test]
+#[ignore = "requires the regenerated release translation table"]
+fn activate_rays_matches_across_radeon_profiles() {
+    let table = manifest().expect("missing or invalid release table");
+    assert_eq!(table.sources, SOURCES_DIGEST, "regenerate the translation table");
+    let id = table.ids().iter().find(|id| short(id) == 0x39f0_e9ae_b156_a61c).unwrap();
+    let digest = |name: &str| {
+        let index = table.profiles.iter().position(|p| p.name == name).unwrap();
+        let Some(Expected::Digest(digest)) = table.expected(index as u16, id, Covered::Base) else {
+            panic!("missing ActivateRays translation for {name}");
+        };
+        digest
+    };
+    assert_eq!(digest("amd-rdna2"), digest("amd"));
+}
+
+#[test]
 fn manifest_damage_holds_for_nothing() {
     let (header, files) = fixture();
     let (text, packed, ids) = assemble(&header, &files).unwrap();

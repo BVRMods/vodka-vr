@@ -168,9 +168,10 @@ impl Module {
         if passes & REUSE == 0 || self.blocks.len() < 2 {
             return false;
         }
-        // On RDNA 2 keep lane masks in their blocks throughout placement,
-        // including the reuse walks that can substitute a dominating mask.
-        let local_masks = crate::emit::host_is_rdna2();
+        // Retain the shared masks measured on the RX 6600 for ActivateRays.
+        // Other RDNA 2 programs keep masks local during motion and reuse.
+        let hash = crate::emit::by_hash::current_hash();
+        let local_masks = crate::emit::host_is_rdna2() && hash != ACTIVATE_RAYS;
         let cfg = OptConfig {
             cse: if local_masks { CseScope::LocalLaneMasks } else { CseScope::AllCrossBlock },
             ..cfg
@@ -186,7 +187,6 @@ impl Module {
         }
         let saved = (self.insts.clone(), self.blocks.clone());
         let constants = self.consts.len();
-        let hash = crate::emit::by_hash::current_hash();
         // For ActivateRays, measured Radeon gains outweigh the SSA pressure estimate.
         let peak = (hash != ACTIVATE_RAYS).then(|| self.peak_live_scalars());
         if !self.place_values(passes, cfg) {

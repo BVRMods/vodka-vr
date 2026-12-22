@@ -1459,7 +1459,7 @@ mod tests {
             ("shader/emit/bitcode/opt.rs", "crate::emit::host_is_amd(),"),
             (
                 "shader/emit/bitcode/opt/values.rs",
-                "let local_masks = crate::emit::host_is_rdna2();",
+                "let local_masks = crate::emit::host_is_rdna2() && hash != ACTIVATE_RAYS;",
             ),
             (
                 "shader/emit/by_hash.rs",
