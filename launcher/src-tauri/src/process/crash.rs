@@ -483,4 +483,31 @@ mod tests {
         assert_eq!(unknown.confidence, Unknown);
         assert!(RULES.iter().all(|r| !r.4.is_empty()));
     }
+
+    #[test]
+    fn the_crash_reporters_breakpoint_defers_to_the_fault_it_follows() {
+        const BREAKPOINT: u32 = 0x8000_0003;
+        let av = "larp: unhandled exception 0xc0000005 at VCRUNTIME140.dll+0x1cc66 \
+                  (read 0xf8: nothing mapped there)";
+        let reporter =
+            "larp: unhandled exception 0x80000003 at larp-image-b99f876b74d4a77f.dll+0x22106e0";
+        let log = format!(
+            "unix time 18, process 42\n{av}\n  #0  VCRUNTIME140.dll+0x1cc66\n\
+             unix time 19, process 42\n{reporter}\n"
+        );
+        let record = super::super::latest_crash_record(&log, 42, 17).unwrap();
+        let code = Some(BREAKPOINT as i32);
+        let from_file = classify(code, &Diagnostics::default(), record, &Default::default(), None, None);
+        for crash in [card(BREAKPOINT, &[av, reporter], None), from_file] {
+            assert_eq!(crash.id, "access");
+            assert_eq!(crash.exit_code, Some(BREAKPOINT));
+            assert_eq!(crash.exception_code, Some(0xc000_0005));
+            assert_eq!(crash.faulting_module.as_deref(), Some("vcruntime140.dll"));
+            assert_eq!(crash.faulting_offset, Some(0x1cc66));
+        }
+        // Alone, the breakpoint is still the fault.
+        let alone = card(BREAKPOINT, &[reporter], None);
+        assert_eq!((alone.id, alone.exception_code), ("breakpoint", None));
+        assert_eq!(alone.faulting_offset, Some(0x22106e0));
+    }
 }

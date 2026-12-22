@@ -38,6 +38,20 @@ pub(super) fn archive_breakpoint(header: &str) -> bool {
         .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// The title's own crash reporter stops at this breakpoint, on its own
+/// thread, after another unhandled exception of the same process (#4901,
+/// #5072). That earlier exception is the fault; this one only follows it.
+/// Accepts the header with or without the loader's `larp: ` prefix.
+pub(super) fn crash_reporter_breakpoint(header: &str) -> bool {
+    let header = header.trim();
+    header
+        .strip_prefix("larp: ")
+        .unwrap_or(header)
+        .strip_prefix("unhandled exception 0x80000003 at larp-image-")
+        .and_then(|site| site.strip_suffix(".dll+0x22106e0"))
+        .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// Only the loader's trapping policy emits this header (YCX81, #1327).
 pub(super) fn trapped_import(line: &str) -> Option<&str> {
     let import = line
@@ -270,7 +284,17 @@ impl Diagnostics {
         let trimmed = lower.trim();
         let import_trap = kind == Kind::Play && trapped_import(&line.text).is_some();
         let gpu_failure = trimmed.starts_with("larp: host gpu failure:");
-        if import_trap
+        // Keep the exception the title's crash reporter followed, not its
+        // own breakpoint. The archive pair is still consumed once.
+        let follows_fault = crash_reporter_breakpoint(trimmed)
+            && self.fault.first().is_some_and(|header| {
+                header.starts_with("unhandled exception ") && !crash_reporter_breakpoint(header)
+            });
+        if follows_fault {
+            self.archive_failures = Default::default();
+            // Its frames must not complete the stack of that exception.
+            self.stack.collecting = false;
+        } else if import_trap
             || trimmed.starts_with("larp: unhandled exception ")
             || gpu_failure
             || trimmed.starts_with("larp: windows commit limit reached")
