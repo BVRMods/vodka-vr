@@ -50,6 +50,8 @@ impl ImageError {
 }
 
 struct Evidence<'a> {
+    // These interpreter offsets only identify a fault on the known image.
+    script_fault: Option<u64>,
     code: u32,
     module: Option<&'a str>,
     header: &'a str,
@@ -109,6 +111,8 @@ const RULES: &[Rule] = &[
     Rule("rtss-dlss-fg", |e| e.rtss_dlss_fg, Likely, RTSS_CAUSE, RTSS_STEPS),
     Rule("amd-compiler", |e| e.code == ACCESS && e.module == Some("amdxc64.dll"), Likely, "The crash occurred in the AMD shader compiler.", &[UPDATE, PROFILE]),
     Rule("frame-gen", |e| e.code == ACCESS && matches!(e.module, Some("nvwgf2umx.dll" | "sl.interposer.dll" | "mfgunlocker.dll")), Likely, "The crash occurred in a graphics driver or frame generation component.", &[FRAME_GEN, SYSTEM]),
+    Rule("mission-call", |e| e.script_fault == Some(0x3de5cea), Likely, "The game crashed while running a mission script.", &["If this happened during the catering delivery, an earlier save may help. Load a save from before the previous mission, replay that mission, save, then restart the game."]),
+    Rule("mission-read", |e| e.script_fault == Some(0x3de5030), Likely, "The game crashed while running a mission script.", &["This crash seems more common on hard disks. One player succeeded after reinstalling the game on an SSD and trying again. Please include the crash log in your report.", LOGS]),
     Rule("access", |e| e.code == ACCESS, Unknown, "The game tried to access invalid memory. The cause is unknown.", &[LOGS, SYSTEM]),
     Rule("instruction", |e| e.code == 0xc000_001d, Unknown, "The processor encountered an invalid instruction.", &[SYSTEM, "Include your CPU model in the report."]),
     Rule("breakpoint", |e| e.code == 0x8000_0003, Unknown, "The game stopped at a breakpoint or a failed internal check.", &[LOGS, VERIFY]),
@@ -146,6 +150,10 @@ pub(super) fn classify(
     });
     let module = site.map(|(name, _)| name);
     let evidence = Evidence {
+        script_fault: match (fault, site) {
+            (ACCESS, Some(("larp-image-b99f876b74d4a77f.dll", offset))) => Some(offset),
+            _ => None,
+        },
         code: fault,
         rtss_dlss_fg: fault == ACCESS
             && matches!(super::last_unhandled(&lower), Some((ACCESS, _)))
@@ -222,6 +230,23 @@ mod tests {
             d.startup_error(Kind::Play, code, &tail),
             vendor,
         )
+    }
+
+    #[test]
+    fn mission_advice_requires_the_known_image_and_primary_access_violation() {
+        let call = "larp: unhandled exception 0xc0000005 at larp-image-b99f876b74d4a77f.dll+0x3de5cea";
+        let read = "larp: unhandled exception 0xc0000005 at larp-image-b99f876b74d4a77f.dll+0x3de5030 (read 0x2c)";
+        for code in [ACCESS, 0xc0000409] {
+            let delivery = card(code, &[call], None);
+            assert_eq!(delivery.id, "mission-call");
+            assert!(delivery.next_steps[0].contains("previous mission"));
+            let load = card(code, &[read], None);
+            assert_eq!(load.id, "mission-read");
+            assert!(load.next_steps[0].contains("SSD") && load.next_steps[0].contains("crash log"));
+        }
+        assert_eq!(card(ACCESS, &[&call.replace("b99f", "b98f")], None).id, "access");
+        assert_eq!(card(ACCESS, &[&read.replace("5030", "5031")], None).id, "access");
+        assert_eq!(card(0x80000003, &[&call.replace("c0000005", "80000003")], None).id, "breakpoint");
     }
 
     #[test]
