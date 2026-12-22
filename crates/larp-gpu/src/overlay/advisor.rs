@@ -576,6 +576,12 @@ fn current_arch() -> &'static str {
         .map_or("unknown", |desc| architecture(&String::from_utf16_lossy(&desc.Description)))
 }
 
+/// Whether the card is not one known to have FP8, which DLSS presets L and M are made for: an RTX
+/// 20 or 30 has none.
+pub(crate) fn without_fp8() -> bool {
+    !matches!(current_arch(), "ada" | "blackwell")
+}
+
 // Let frame generation, neural rendering and the in-world budget settle.
 fn ready_to_stamp(world: Option<Duration>) -> bool {
     world.is_some_and(|elapsed| elapsed >= Duration::from_secs(5))
