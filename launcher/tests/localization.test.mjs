@@ -29,6 +29,73 @@ const read = file => readFileSync(new URL(file, import.meta.url), 'utf8')
 const languages = LAUNCHER_LANGUAGES.map(([code]) => code).filter(code => !['en', 'auto'].includes(code))
 globalThis.document = { documentElement: {} }
 
+test('the RTSS crash notice uses the translated Play card text', async () => {
+  const lines = [
+    'RivaTuner Statistics Server (RTSS) hooked into DLSS Frame Generation and caused the crash.',
+    'Close RTSS or set Application detection level to None for vodka.exe, then restart the game. MSI Afterburner can stay open without its overlay.',
+    'If the game still crashes, try disabling Frame Generation.',
+  ]
+  for (const lang of languages) {
+    await setLanguage(lang, null)
+    const translated = backendText(lines.join('\n'))
+    assert.equal(translated, lines.map(line => t(line)).join('\n'), lang)
+    for (const line of lines) assert.ok(!translated.includes(line), lang)
+  }
+  await setLanguage('en', null)
+})
+
+test('Aspect controls and display hints are translated in every locale', async () => {
+  const keys = [
+    settingCopy.aspectRatio.label, settingCopy.ultrawide.label, settingCopy.ultrawide.description,
+    'Black bars: {0} picture on a {1} display', 'Larger than display (downsampled)',
+    'An explicit resolution sets aspect and UI itself.',
+  ]
+  for (const lang of languages) {
+    const catalog = (await import('../src/locales/' + lang + '.ts')).default
+    for (const key of keys) {
+      assert.ok(catalog[key] && catalog[key] !== key, lang + ' ' + key)
+      assert.deepEqual(catalog[key].match(/\{\d\}/g)?.sort(), key.match(/\{\d\}/g)?.sort())
+    }
+  }
+})
+
+test('Benchmark failures keep the exit status and log name in every language', async () => {
+  const disturbed = 'Benchmark was disturbed by background load or window focus loss.'
+  const guidance = '. Open the run folder to inspect runner-errors.log.'
+  for (const lang of languages) {
+    await setLanguage(lang, null)
+    assert.notEqual(backendText(disturbed), disturbed, lang)
+    const error = backendText('VIrage failed (exit code: 1)' + guidance)
+    assert.ok(error.includes('exit code: 1') && error.includes('runner-errors.log'), lang)
+    assert.doesNotMatch(error, /VIrage failed|Open the run folder/, lang)
+    assert.doesNotMatch(backendText('VIrage produced no report' + guidance), /produced no report|Open the run folder/, lang)
+  }
+  await setLanguage('en', null)
+})
+
+test('lighting tile warnings preserve the release IDs and the repair in every locale', async () => {
+  const pack = 'shader-replace matches launcher build 123456789abc-20261220123456 (9-bit wide-tile format). The selected vodka.exe '
+  const old = pack + 'is VODKA v0.8.1 (build da4549a76632-20261219050901). Mixing tile formats across releases causes horizontal shadow striping and broken lighting. Select vodka.exe and shader-replace from the same release.'
+  const custom = pack + 'has no matching release stamp (custom/dev build). A core based on v0.8.1 or older causes horizontal shadow striping with this pack. If shadows or lighting look wrong, restore the official vodka.exe from this release.'
+  const error = 'Incompatible lighting-tile shaders: pre-v0.9.0 shaders use an 8-bit tile layout. This v0.9.0+ vodka.exe uses a 9-bit wide-tile layout. Mixing them causes horizontal shadow striping and broken lighting. Restore vodka.exe and shader-replace/ together from the same complete VODKA release.'
+  for (const lang of languages) {
+    await setLanguage(lang, null)
+    for (const text of [old, custom, error]) {
+      const message = backendText(text)
+      assert.notEqual(message, text, lang)
+      assert.ok(message.includes('vodka.exe'), lang)
+      if (text !== error) {
+        assert.ok(message.includes('123456789abc-20261220123456'), lang)
+        assert.equal(backendText('Warning: ' + text), message, lang)
+      }
+    }
+    assert.ok(backendText(old).includes('da4549a76632-20261219050901'), lang)
+    assert.ok(backendText(custom).includes('v0.8.1'), lang)
+    assert.ok(backendText(error).includes('shader-replace/'), lang)
+  }
+  await setLanguage('en', null)
+})
+
 test('native shader warnings keep the affected paths and point to the localized controls', async () => {
   const missing = 'Incomplete bundled shader pack (16 missing) in F:/old (backup)/shader-replace. This is the shader-replace folder next to the selected vodka.exe: restore it from the matching VODKA release, or select the vodka.exe of the new release in Settings → Launcher → Folders → VODKA core. Missing files: test.dxil'
   const foreign = 'Warning: found 2 foreign file(s) in shader-replace. Foreign shader packs can cause missing pipelines or a black 3D world. Open System → Health → Remove foreign shaders to clean it.'
@@ -364,15 +431,30 @@ test('PlayStation input uses one localized select and preserves effects while SD
   }
 })
 
-test('Display groups the F9 size with its switch and translates both the label and hint', async () => {
+test('Display groups the overlay shortcut with its launch switch and localizes the controls', async () => {
   const overlay = groups.display.find(([, keys]) => keys.includes('perfOverlay'))[1]
-  assert.deepEqual(overlay.slice(0, 3), ['perfOverlay', 'panel_scale', 'perf_alerts'])
+  assert.deepEqual(overlay.slice(0, 4), ['perfOverlay', 'panel_scale', 'panel_key', 'perf_alerts'])
   for (const code of languages) {
     const catalog = (await import('../src/locales/' + code + '.ts')).default
     assert.ok(catalog[settingCopy.panel_scale.label], code)
-    assert.ok(catalog[launchFields.find(field => field.key === 'perfOverlay').description]?.includes('F9'), code)
-    assert.ok(catalog[friendlyDescriptions.panel_scale]?.includes('F9'), code)
+    for (const text of [
+      launchFields.find(field => field.key === 'perfOverlay').description, friendlyDescriptions.panel_scale,
+      settingCopy.panel_key.label, friendlyDescriptions.panel_key, 'Off',
+    ]) assert.ok(catalog[text] && catalog[text] !== text, code + ' ' + text)
   }
+})
+
+test('frame pacing is translated and described the same way in F10 and the launcher', async () => {
+  const { label, description } = settingCopy.frame_pacing
+  assert.equal(friendlyDescriptions.frame_pacing, description)
+  const f10 = read('../../crates/larp-hle/src/settings/menu/catalog.rs')
+  const [, name, about] = f10.match(/"frame_pacing" => row\("([^"]+)",\s*"([^"]+)"\)/)
+  assert.deepEqual([name, about], [label, description])
+  for (const code of languages) {
+    await setLanguage(code, null)
+    for (const text of [label, description]) assert.notEqual(t(text), text, code)
+  }
+  await setLanguage('en', null)
 })
 
 test('All three performance alert modes and the F11 hint are localized', async () => {
@@ -1003,10 +1085,17 @@ test('conflict buttons name the binding they remove and distinguish multiple key
 test('aircraft bindings match F10 defaults and have translated controls', async () => {
   const runtime = read('../../crates/larp-hle/src/modules/gameinput/mnk.rs').replaceAll('\r\n', '\n')
   const aircraft = keybindGroups.find(group => group.title === 'Vehicles and aircraft').actions
+  const html = keyboardFixture().renderKeybindsTab()
+  for (const key of ['aircraftBumperYaw', 'aircraftTenkeyless']) {
+    assert.equal(html.match(new RegExp(`data-row-key="${key}"`, 'g'))?.length, 1, key)
+  }
   for (const [key, pad, binding] of [
     ['AircraftPitchForward', 'LS Up', 'Shift'],
     ['AircraftPitchBack', 'LS Down', 'Ctrl'],
     ['AircraftGear', 'LS', 'G'],
+    ['AircraftRollLeft', 'LS Left', 'none'],
+    ['AircraftRollRight', 'LS Right', 'none'],
+    ['AircraftFire', 'Air RB', 'none'],
   ]) {
     const rows = aircraft.filter(action => action.key === key)
     assert.equal(rows.length, 1, key)
@@ -1015,7 +1104,7 @@ test('aircraft bindings match F10 defaults and have translated controls', async 
     const control = runtime.split('\n').find(line => line.includes('ControlMeta { key: "' + key + '"'))
     assert.ok(control?.includes('default_text: "' + binding + '"'), key)
     assert.ok(control.includes(row.description), key)
-    assert.ok(runtime.includes('\n' + key + ' = ' + binding + '\n'), key)
+    if (binding !== 'none') assert.ok(runtime.includes('\n' + key + ' = ' + binding + '\n'), key)
     for (const code of languages) {
       const catalog = (await import('../src/locales/' + code + '.ts')).default
       for (const text of [row.label, row.description]) {
@@ -1060,6 +1149,10 @@ test('catalogs cover launcher controls, messages and runtime descriptions', asyn
     const catalog = (await import('../src/locales/' + code + '.ts')).default
     assert.deepEqual(required.filter(key => !Object.hasOwn(catalog, key) || !catalog[key].trim()), [], code)
     assert.equal(catalog.VODKA, 'VODKA', code)
+    const websiteTitle = 'Open the official VODKA website (vodka.build)'
+    assert.notEqual(catalog['Official website'], 'Official website', code)
+    assert.notEqual(catalog[websiteTitle], websiteTitle, code)
+    assert.match(catalog[websiteTitle], /\bvodka\.build\b/, code)
     for (const { tagline } of PALETTE_PRESETS) {
       assert.notEqual(catalog[tagline], tagline, code + ' untranslated ' + tagline)
     }

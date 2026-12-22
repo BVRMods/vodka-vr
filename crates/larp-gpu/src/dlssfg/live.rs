@@ -62,6 +62,11 @@ impl Observed {
         self.0.store(0, Relaxed);
     }
 
+    /// The flip clock needs only the last present, never the F10 capability checks.
+    pub(crate) fn generating(&self) -> bool {
+        self.0.load(Relaxed) != 0
+    }
+
     pub(super) fn get(&self) -> Option<(Backend, u32)> {
         let seen = self.0.load(Relaxed);
         (seen != 0).then(|| (Backend::ALL[(seen >> 8) as usize], seen & 0xff))
@@ -204,6 +209,7 @@ fn dlss_cause(nvidia: bool, xess_chosen: bool, cause: Option<Cause>, hooked: boo
     }
     // Results of sl_result.h, as in `streamline::support_error`.
     match cause {
+        Some(Cause::NotRequested) => Blocked::Startup,
         Some(Cause::Files) => Blocked::NotInstalled,
         Some(Cause::Unsupported(2)) => Blocked::Unsupported("DLSS needs a newer NVIDIA driver. Update it, then restart the game."),
         Some(Cause::Unsupported(3)) => Blocked::Unsupported("DLSS needs a newer Windows. Update it, then restart the PC."),
@@ -328,6 +334,7 @@ mod tests {
         assert_eq!(dlss_cause(true, false, Some(Cause::Unsupported(7)), false), Blocked::NeedsUnlock);
         // With a hook, or on RTX 50, the unlocker is not the remedy.
         assert!(matches!(dlss_cause(true, false, six, true), Blocked::Unsupported(_)));
+        assert_eq!(dlss_cause(true, false, Some(Cause::NotRequested), false), Blocked::Startup);
         assert_eq!(dlss_cause(true, false, Some(Cause::Files), false), Blocked::NotInstalled);
         assert_eq!(dlss_cause(true, true, None, false), Blocked::XessChosen);
         for cause in [None, six, Some(Cause::Files)] {
@@ -348,13 +355,16 @@ mod tests {
         for backend in Backend::ALL {
             for rate in 2..=4 {
                 seen.shown(backend, rate);
+                assert!(seen.generating());
                 assert_eq!(seen.get(), Some((backend, rate)));
             }
             // One picture to each of the title's is no generation.
             seen.shown(backend, 1);
+            assert!(!seen.generating());
             assert_eq!(seen.get(), None);
             seen.shown(backend, 2);
             seen.clear();
+            assert!(!seen.generating());
             assert_eq!(seen.get(), None);
         }
 

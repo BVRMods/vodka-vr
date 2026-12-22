@@ -34,6 +34,8 @@ fn playtest_migrates_legacy_launch_settings_like_gui_without_saving() {
         cfg.paths.larp_exe = root.join("larp.exe");
         cfg.launch.rt = "off".into();
         cfg.launch.subrender_workers = workers;
+        cfg.launch.rain_fix = false;
+        cfg.rain_fix_default_v090 = false;
         let path = root.join("launcher-config.json");
         let original = serde_json::to_vec(&cfg).unwrap();
         fs::write(&path, &original).unwrap();
@@ -279,6 +281,10 @@ fn auto_ultrawide_leaves_the_native_display_size_to_the_game() {
         ((3440, 1440), true, "default", None, None),
         ((2560, 1080), true, "default", None, None),
         ((1920, 1080), true, "default", None, None),
+        // Surround and portrait arrays exceed auto_res. Keep the INI in charge.
+        ((11520, 2160), true, "default", None, None),
+        ((3840, 6480), true, "default", None, None),
+        ((3840, 1600), true, "2560x1440", Some("2560x1440"), Some("2560x1440")),
         ((3840, 1600), true, "3440x1440", Some("3440x1440"), Some("3440x1440")),
         ((3840, 1600), false, "default", Some("2560x1440"), Some("3440x1440")),
         ((5120, 2160), false, "default", Some("2560x1440"), None),
@@ -293,7 +299,7 @@ fn auto_ultrawide_leaves_the_native_display_size_to_the_game() {
                 let cmd = build(&LaunchContext, &cfg, root, kind, None, true, Some(display)).unwrap();
                 let case = format!("{display:?} ultrawide={ultrawide} {resolution} {console}");
                 assert_eq!(child_env(&cmd, "LARP_RESOLUTION"), expected.map(std::ffi::OsStr::new), "{case}");
-                let toggle = if ultrawide { "1" } else { "0" };
+                let toggle = if ultrawide && resolution == "default" { "1" } else { "0" };
                 assert_eq!(child_env(&cmd, "LARP_ULTRAWIDE"), Some(std::ffi::OsStr::new(toggle)), "{case}");
             }
         }
@@ -919,6 +925,7 @@ fn every_key_prepare_command_sets_is_managed() {
     launch.dlss_int8 = "m-int8".into();
     launch.ultimate_edition = true;
     launch.allow_tearing = false;
+    launch.no_letterbox = true;
     launch.ds_input = PlayStationInput::Native;
     launch.ds_triggers = false;
     launch.ds_haptics = false;
@@ -938,6 +945,7 @@ fn every_key_prepare_command_sets_is_managed() {
     for key in [
         "LARP_RESOLUTION",
         "LARP_NO_TEARING",
+        "LARP_NO_LETTERBOX",
         "LARP_MIP_BIAS",
         "LARP_KEPT_MIPS_MB",
         "LARP_DSTORAGE_CACHE_GB",

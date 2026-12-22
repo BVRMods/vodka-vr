@@ -30,8 +30,7 @@ pub(crate) enum Action {
 }
 
 const MAX_PROFILE_BYTES: u64 = 256 * 1024;
-const TRIGGER_STRENGTHS: &[&str] = &["strong", "medium", "weak", "off"];
-const LIGHTBAR_MODES: &[&str] = &["dynamic", "off", "blue", "red", "amber", "magenta", "white"];
+use config::{LIGHTBAR_MODES, TRIGGER_STRENGTHS};
 
 #[derive(Serialize)]
 struct ProfileFile {
@@ -118,7 +117,10 @@ fn launch_hint(key: &str, default: &Value) -> String {
         "dsTriggerStrength" => choices(TRIGGER_STRENGTHS),
         "dsLightbar" => choices(LIGHTBAR_MODES),
         "subrenderWorkers" => "0, 5, 6, 7, 8".into(),
-        "streamBudget" | "cardBudget" | "keptMipsMb" => {
+        "streamBudget" | "cardBudget" => {
+            format!("{}–{}, null", config::MIN_MEMORY_BUDGET_MB, config::MAX_BUDGET_MB)
+        }
+        "keptMipsMb" => {
             format!("1–{}, null", config::MAX_BUDGET_MB)
         }
         "dstorageCacheGb" => format!("0–{}, null", config::MAX_CACHE_GB),
@@ -316,22 +318,40 @@ pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(C
         None => None,
     };
     let mut values = settings::parse(original.as_deref().unwrap_or_default());
-    let switch = |config: &mut Config, name| {
+    // F10 writes settings.ini itself, so Default can hold changes that the launcher
+    // never forked. Leaving it for another profile keeps them under a new name,
+    // unless the incoming profile or a kept one already holds the same choices.
+    // `incoming` is None on Create, where the new profile copies them.
+    let switch = |config: &mut Config, name, incoming: Option<&SettingsProfile>| {
         let outgoing = std::mem::replace(&mut config.active_profile, name);
-        if outgoing != "Default" {
-            config.profiles.insert(
-                outgoing,
-                SettingsProfile {
-                    launch: config.launch.portable(),
-                    settings: values.clone(),
-                },
-            );
-        }
+        let profile = SettingsProfile {
+            launch: config.launch.portable(),
+            settings: values.clone(),
+        };
+        let kept = if outgoing != "Default" {
+            outgoing
+        } else if let Some(incoming) = incoming
+            && (!profile.settings.is_empty() || profile.launch != LaunchOptions::default())
+            && *incoming != profile
+            && !config.profiles.values().any(|other| *other == profile)
+        {
+            // After the switch, so the incoming name is already taken.
+            (1..)
+                .map(|index| format!("Profile {index}"))
+                .find(|name| available_name(config, name).is_ok())
+                .expect("a free profile name")
+        } else {
+            return;
+        };
+        config.profiles.insert(kept, profile);
     };
     config.profiles.remove("Default");
     let selected = match action {
         Action::Import(path) => {
             let imported = read_profile(&path)?;
+            // The incoming file is validated strictly. Also migrate any
+            // legacy snapshots supplied by an older client before switching.
+            config.normalize_memory_budgets();
             let cleaned: String = imported.name.chars().filter(|c| !c.is_control()).collect();
             let shorten = |s: &str| s.trim().chars().take(40).collect::<String>();
             let mut name = shorten(&cleaned);
@@ -356,15 +376,17 @@ pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(C
                     .find(|candidate| available_name(&config, candidate).is_ok())
                     .expect("a free profile name")
             };
-            switch(&mut config, name);
-            Some(SettingsProfile {
+            let incoming = SettingsProfile {
                 launch: imported.launch,
                 settings: imported.settings,
-            })
+            };
+            switch(&mut config, name, Some(&incoming));
+            Some(incoming)
         }
         Action::Create(name) => {
             let name = available_name(&config, &name)?.to_owned();
-            switch(&mut config, name);
+            // The new profile already copies them.
+            switch(&mut config, name, None);
             None
         }
         Action::Rename(name) => {
@@ -389,7 +411,7 @@ pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(C
                     .remove(&name)
                     .context("Profile not found.")?
             };
-            switch(&mut config, name);
+            switch(&mut config, name, Some(&selected));
             Some(selected)
         }
         Action::Delete => {
@@ -444,23 +466,16 @@ pub(crate) fn export(config: Config, path: &Path) -> Result<()> {
             .is_some_and(|name| name.eq_ignore_ascii_case("launcher-config.json")),
         "Choose a different name from launcher-config.json."
     );
-    let profile = if config.active_profile == "Default" {
-        SettingsProfile::default()
+    // Default too: F10 can change settings.ini while it stays selected.
+    let settings = if config.paths.data_dir.as_os_str().is_empty() {
+        Values::new()
     } else {
-        let settings = if config.paths.data_dir.as_os_str().is_empty() {
-            Values::new()
-        } else {
-            settings::load(&crate::config::data_dir(&config.paths.data_dir)?)?
-        };
-        SettingsProfile {
-            launch: config.launch.portable(),
-            settings,
-        }
+        settings::load(&crate::config::data_dir(&config.paths.data_dir)?)?
     };
     let mut json = serde_json::to_vec_pretty(&ProfileFile {
         name: config.active_profile,
-        launch: profile.launch,
-        settings: profile.settings,
+        launch: config.launch.portable(),
+        settings,
     })?;
     json.push(b'\n');
     settings::atomic_write(path, &json)
@@ -469,6 +484,52 @@ pub(crate) fn export(config: Config, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // On Linux, loading fills paths the player left empty and records them as
+    // automatic. Compare what would be stored, as `Config::save` does.
+    fn stored(config: Config) -> Config {
+        #[cfg(target_os = "linux")]
+        return crate::platform::for_storage(&config);
+        #[cfg(not(target_os = "linux"))]
+        config
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn explicit_cache_override_survives_automatic_path_population() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let mut initial = Config::default();
+        initial.paths.cache_dir.clear();
+        initial.save(base).unwrap();
+
+        let mut loaded = Config::load(base).unwrap();
+        assert_eq!(
+            loaded.linux.automatic.get("cacheDir"),
+            Some(&loaded.paths.cache_dir)
+        );
+        assert!(
+            stored(loaded.clone())
+                .paths
+                .cache_dir
+                .as_os_str()
+                .is_empty()
+        );
+
+        let chosen = base.canonicalize().unwrap().join("custom cache");
+        std::fs::create_dir(&chosen).unwrap();
+        assert_ne!(loaded.paths.cache_dir, chosen);
+        loaded.paths.cache_dir = chosen.clone();
+        loaded.save(base).unwrap();
+
+        assert_eq!(
+            Config::read_saved(base).unwrap().unwrap().paths.cache_dir,
+            chosen
+        );
+        let reloaded = Config::load(base).unwrap();
+        assert_eq!(reloaded.paths.cache_dir, chosen);
+        assert!(!reloaded.linux.automatic.contains_key("cacheDir"));
+    }
 
     #[test]
     fn switches_and_saves_profiles_without_touching_unmanaged_settings() {
@@ -554,6 +615,132 @@ mod tests {
     }
 
     #[test]
+    fn leaving_default_keeps_changes_made_in_game() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let mut config = Config::default();
+        config.paths.data_dir = base.join("data");
+        let ini = settings::path(&config.paths.data_dir);
+        let (config, _) = edit(base, config, Action::Create("Profile 1".into())).unwrap();
+        let (config, _) = edit(base, config, Action::Select("Default".into())).unwrap();
+        // F10 writes settings.ini itself, so Default is never forked for it.
+        settings::atomic_write(&ini, b"[picture]\nframe_rate = 40\n").unwrap();
+
+        // The selected profile is out of the map during the switch: the copy must not take its name.
+        let (config, values) = edit(base, config, Action::Select("Profile 1".into())).unwrap();
+        assert_eq!(config.active_profile, "Profile 1");
+        assert!(values.is_empty());
+        assert_eq!(config.profiles["Profile 2"].settings["frame_rate"], "40");
+        assert!(!config.profiles.contains_key("Default"));
+        assert_eq!(stored(Config::load(base).unwrap()), config);
+        let (config, values) = edit(base, config, Action::Select("Profile 2".into())).unwrap();
+        assert_eq!(values["frame_rate"], "40");
+
+        // Same on import, where the imported name is taken first.
+        let (config, _) = edit(base, config, Action::Select("Default".into())).unwrap();
+        settings::atomic_write(&ini, b"[picture]\nframe_rate = 30\n").unwrap();
+        let file = base.join("Shared.json");
+        fs::write(
+            &file,
+            r#"{"name":"Profile 3","launch":{},"settings":{"frame_rate":"60"}}"#,
+        )
+        .unwrap();
+        let (config, values) = edit(base, config, Action::Import(file)).unwrap();
+        assert_eq!(config.active_profile, "Profile 3");
+        assert_eq!(values["frame_rate"], "60");
+        assert_eq!(config.profiles["Profile 4"].settings["frame_rate"], "30");
+    }
+
+    #[test]
+    fn leaving_an_untouched_default_or_copying_it_adds_no_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let mut config = Config::default();
+        config.paths.data_dir = base.join("data");
+        // Machine-local choices are not part of a profile.
+        config.launch.game_language = "fr-FR".into();
+        let file = base.join("Shared.json");
+        fs::write(&file, r#"{"name":"Shared","launch":{},"settings":{}}"#).unwrap();
+        let (config, _) = edit(base, config, Action::Import(file)).unwrap();
+        assert!(config.profiles.is_empty());
+
+        // A copy already holds the changes.
+        let (config, _) = edit(base, config, Action::Select("Default".into())).unwrap();
+        settings::atomic_write(
+            &settings::path(&config.paths.data_dir),
+            b"[picture]\nframe_rate = 40\n",
+        )
+        .unwrap();
+        let (config, values) = edit(base, config, Action::Create("Mine".into())).unwrap();
+        assert_eq!(values["frame_rate"], "40");
+        assert_eq!(config.profiles.keys().collect::<Vec<_>>(), ["Shared"]);
+    }
+
+    #[test]
+    fn leaving_default_again_with_the_same_changes_adds_no_second_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let mut config = Config::default();
+        config.paths.data_dir = base.join("data");
+        let ini = settings::path(&config.paths.data_dir);
+        let (mut config, _) = edit(base, config, Action::Create("Quality".into())).unwrap();
+        // Select Default, change the frame rate as F10 does, then leave.
+        let round_trip = |config: Config, frame_rate: &str, leave: Action| {
+            let (config, _) = edit(base, config, Action::Select("Default".into())).unwrap();
+            let change = format!("[picture]\nframe_rate = {frame_rate}\n");
+            settings::atomic_write(&ini, change.as_bytes()).unwrap();
+            edit(base, config, leave).unwrap().0
+        };
+        let quality = || Action::Select("Quality".into());
+        let names = |config: &Config| config.profiles.keys().cloned().collect::<Vec<_>>();
+
+        // The copy from the first trip already holds the same change.
+        for _ in 0..3 {
+            config = round_trip(config, "40", quality());
+            assert_eq!(names(&config), ["Profile 1"]);
+        }
+        assert_eq!(config.profiles["Profile 1"].settings["frame_rate"], "40");
+        // A different change still gets its own copy.
+        config = round_trip(config, "30", quality());
+        assert_eq!(names(&config), ["Profile 1", "Profile 2"]);
+
+        // The selected profile holds them, though it is out of the map during the switch.
+        config = round_trip(config, "30", Action::Select("Profile 2".into()));
+        assert_eq!(config.active_profile, "Profile 2");
+        assert_eq!(names(&config), ["Profile 1", "Quality"]);
+
+        // So does an imported one.
+        let file = base.join("Shared.json");
+        fs::write(
+            &file,
+            r#"{"name":"Shared","launch":{},"settings":{"frame_rate":"60"}}"#,
+        )
+        .unwrap();
+        config = round_trip(config, "60", Action::Import(file));
+        assert_eq!(config.active_profile, "Shared");
+        assert_eq!(names(&config), ["Profile 1", "Profile 2", "Quality"]);
+    }
+
+    #[test]
+    fn exporting_default_includes_changes_made_in_game() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.data_dir = root.path().join("data");
+        settings::atomic_write(
+            &settings::path(&config.paths.data_dir),
+            b"[picture]\nframe_rate = 40\n",
+        )
+        .unwrap();
+        let path = root.path().join("Default.json");
+        export(config, &path).unwrap();
+        let file: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(file["name"], "Default");
+        assert_eq!(file["settings"]["frame_rate"], "40");
+        // Export changes nothing: Default stays selected and nothing is saved.
+        assert!(!root.path().join("launcher-config.json").exists());
+    }
+
+    #[test]
     fn exports_default_without_a_configured_data_directory() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("Default.json");
@@ -599,7 +786,7 @@ mod tests {
         assert!(loaded.launch.vsync);
         assert_eq!(values["frame_rate"], "60");
         assert!(loaded.profiles.contains_key("Quality"));
-        assert_eq!(Config::load(base).unwrap(), loaded);
+        assert_eq!(stored(Config::load(base).unwrap()), loaded);
 
         let renamed = base.join("Performance.json");
         export(loaded.clone(), &renamed).unwrap();
@@ -613,7 +800,7 @@ mod tests {
         )
         .unwrap();
         assert!(edit(base, loaded.clone(), Action::Import(invalid)).is_err());
-        assert_eq!(Config::load(base).unwrap(), loaded);
+        assert_eq!(stored(Config::load(base).unwrap()), loaded);
         assert_eq!(
             settings::load(&loaded.paths.data_dir).unwrap()["frame_rate"],
             "60"
@@ -721,7 +908,7 @@ mod tests {
         let (config, _) = edit(base, config, Action::Create("Fast".into())).unwrap();
         assert!(edit(base, config.clone(), Action::Rename("éCO".into())).is_err());
         assert!(edit(base, config.clone(), Action::Select("Missing".into())).is_err());
-        assert_eq!(Config::load(base).unwrap(), config);
+        assert_eq!(stored(Config::load(base).unwrap()), config);
         assert!(export(config, &base.join("launcher-config.json")).is_err());
     }
 
@@ -797,6 +984,47 @@ mod tests {
     }
 
     #[test]
+    fn legacy_memory_budgets_stay_cleared_across_profile_switches() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        fs::write(
+            base.join("launcher-config.json"),
+            r#"{"activeProfile":"Mine","launch":{"cardBudget":8,"streamBudget":512},
+                "profiles":{"Old":{"launch":{"cardBudget":511,"streamBudget":16,"keptMipsMb":1},"settings":{}}}}"#,
+        ).unwrap();
+        let loaded = Config::load(base).unwrap();
+        assert_eq!(Config::read_saved(base).unwrap().unwrap(), stored(loaded.clone()));
+        let (old, _) = edit(base, loaded, Action::Select("Old".into())).unwrap();
+        assert_eq!(old.launch.card_budget, None);
+        assert_eq!(old.launch.stream_budget, None);
+        assert_eq!(old.launch.kept_mips_mb, Some(1));
+        let (mine, _) = edit(base, old, Action::Select("Mine".into())).unwrap();
+        assert_eq!(mine.launch.card_budget, None);
+        assert_eq!(mine.launch.stream_budget, Some(512));
+    }
+
+    #[test]
+    fn import_accepts_the_floor_and_migrates_existing_snapshots() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let path = base.join("Incoming.json");
+        fs::write(
+            &path,
+            r#"{"launch":{"cardBudget":512,"streamBudget":512,"keptMipsMb":1},"settings":{}}"#,
+        ).unwrap();
+        let mut config = Config::default();
+        config.active_profile = "Mine".into();
+        config.launch.card_budget = Some(8);
+        config.profiles.entry("Old".into()).or_default().launch.stream_budget = Some(511);
+        let (config, _) = edit(base, config, Action::Import(path)).unwrap();
+        assert_eq!(config.launch.card_budget, Some(512));
+        assert_eq!(config.launch.stream_budget, Some(512));
+        assert_eq!(config.launch.kept_mips_mb, Some(1));
+        assert_eq!(config.profiles["Mine"].launch.card_budget, None);
+        assert_eq!(config.profiles["Old"].launch.stream_budget, None);
+    }
+
+    #[test]
     fn import_errors_identify_fields_and_values_without_saving() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("test.json");
@@ -833,7 +1061,21 @@ mod tests {
                 "invalid",
                 "launch.cardBudget",
                 "-1",
-                "1–",
+                "512–",
+            ),
+            (
+                r#"{"launch":{"streamBudget":511},"settings":{}}"#,
+                "invalid",
+                "launch.streamBudget",
+                "511",
+                "512–",
+            ),
+            (
+                r#"{"launch":{"cardBudget":511},"settings":{}}"#,
+                "invalid",
+                "launch.cardBudget",
+                "511",
+                "512–",
             ),
             (
                 r#"{"launch":{"dsInput":"pad"},"settings":{}}"#,

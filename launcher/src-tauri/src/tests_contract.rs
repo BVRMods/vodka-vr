@@ -68,9 +68,10 @@ pub(crate) fn isolated(setup: impl FnOnce(&mut Command, &Path), check: impl FnOn
 #[test]
 #[cfg(windows)]
 fn empty_config_has_the_windows_wire_defaults() {
-    let defaults: serde_json::Value = serde_json::from_str(
+    let mut defaults: serde_json::Value = serde_json::from_str(
         r#"{
         "activeProfile": "Default", "profiles": {},
+        "rainFixDefaultV090": true,
         "language": "auto",
         "rememberWindowState": true,
         "theme": {"preset": "ember", "colors": {}},
@@ -85,9 +86,9 @@ fn empty_config_has_the_windows_wire_defaults() {
             "dlssPreset": "default", "dlssInt8": "off", "rt": "hardware", "mipBias": null,
             "subrenderWorkers": 0, "lazyPipelines": false, "prepareMode": "full",
             "perfOverlay": false, "hidePipelineBanner": false, "autoMinimize": true, "autoRuntimes": true,
-            "gameLanguage": "auto", "ultrawide": false, "disableNativeMods": false,
+            "gameLanguage": "auto", "ultrawide": false, "noLetterbox": false, "disableNativeMods": false,
             "allowTearing": true, "vsync": false, "asyncCompute": true,
-            "weatherFix": false, "rainFix": false, "gpuCrashDiagnostics": false,
+            "weatherFix": false, "rainFix": true, "gpuCrashDiagnostics": false,
             "dsInput": "auto", "dsTriggers": true, "dsTriggerStrength": "strong",
             "dsLightbar": "dynamic", "dsHaptics": true, "dstorageCacheGb": null,
             "useMfgUnlocker": true, "mfgUnlocker": ""
@@ -103,9 +104,10 @@ fn empty_config_has_the_windows_wire_defaults() {
         "vrControllers": true, "vrHands": true, "vrDistance": 3.0, "vrScreenWidth": 4.0,
         "vrCurved": true, "vrFollow": false, "vrSettingsMoved": false
     });
-    let mut defaults = defaults;
     defaults["launch"].as_object_mut().unwrap().extend(vr.as_object().unwrap().clone());
     assert_eq!(to_value(Config::default()).unwrap(), defaults);
+    // Deserializing a legacy file leaves the migration pending until Config::load.
+    defaults["rainFixDefaultV090"] = json!(false);
     assert_eq!(
         to_value(serde_json::from_str::<Config>("{}").unwrap()).unwrap(),
         defaults
@@ -292,6 +294,7 @@ fn unknown_json_survives_a_clean_read_but_is_dropped_on_rewrite() {
     let exe = root.join("custom.exe");
     fs::write(&exe, "").unwrap();
     let mut input = json!({
+        "rainFixDefaultV090": true,
         "future": {"value": 1}, "launch": {"future": 2},
         "paths": {"larpExe": exe, "future": 3}, "theme": {"future": 4}
     });

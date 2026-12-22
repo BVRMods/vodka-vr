@@ -167,6 +167,13 @@ pub fn removed(hash: &str) -> bool {
     program(hash).is_some_and(|p| p.role == Role::Blur || (p.role == Role::Composite && p.stage == "pixel"))
 }
 
+/// Whether the title's pipeline is a pass that is not run: the effect is
+/// taken out in VR (`crate::shader_replace`) and [`removed`] names a program
+/// of it.
+pub(crate) fn taken_out(pipeline: crate::object::This) -> bool {
+    crate::shader_replace::depth_of_field_taken_out() && crate::pipeline::evidence::any_shader(pipeline, removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

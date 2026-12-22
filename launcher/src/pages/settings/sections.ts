@@ -1,4 +1,4 @@
-import { keybindGroups, settingsTabs, vrControllerFields, vrHudFields, vrScreenFields, vrViewFields } from '../../controls'
+import { keybindGroups, neuralRenderingFields, settingsTabs, vrControllerFields, vrHudFields, vrScreenFields, vrViewFields } from '../../controls'
 import type { Definition, SettingsTab } from '../../types'
 
 export type Section = { id: SettingsTab; label: string; keys: string[] }
@@ -14,18 +14,18 @@ export const groups: Partial<Record<SettingsTab, Group[]>> = {
     ['Image quality', ['upscaler', 'upscaler_mode', 'upscaler_sharpener', 'upscaler_sharpening', 'ray_reconstruction']],
     ['Frame generation', ['frame_generation', 'frame_generator', 'useMfgUnlocker']],
     ['Input delay', ['reflex', 'frame_warp']],
-    ['Detail', ['texture_detail', 'draw_scale', 'crowd_density', 'traffic_density']],
-    ['Effects', ['motion_blur', 'depth_of_field', 'vignette', 'aim_vignette', 'dark_edges', 'heat_haze']],
-    ['Experimental', ['neural_rendering', 'neural_rendering_scale']],
+    ['Detail', ['texture_detail', 'texture_sharpness', 'anisotropic_filtering', 'full_reflections', 'draw_scale', 'crowd_density', 'traffic_density']],
+    ['Effects', ['motion_blur', 'depth_of_field', 'color_filter', 'vignette', 'aim_vignette', 'dark_edges', 'heat_haze']],
+    ['Experimental', neuralRenderingFields],
   ],
   display: [
-    ['Screen', ['display_mode', 'resolution', 'ultrawide', 'vsync', 'frame_rate']],
+    ['Screen', ['display_mode', 'aspectRatio', 'resolution', 'ultrawide', 'noLetterbox', 'vsync', 'frame_rate', 'frame_pacing']],
     ['Brightness and HDR', ['gamma', 'hdr', 'hdr_peak_brightness', 'hdr_paper_white', 'hdr_black_level', 'hdr_brightness']],
-    ['Overlays', ['perfOverlay', 'panel_scale', 'perf_alerts', 'hidePipelineBanner']],
+    ['Overlays', ['perfOverlay', 'panel_scale', 'panel_key', 'perf_alerts', 'hidePipelineBanner']],
   ],
   controls: [
     ['Mouse', ['nativeAim', 'aimSensitivity', 'sensitivity', 'invertY', 'menuMouse', 'wheelWeaponSwitch']],
-    ['Keyboard', ['keybinds', 'prompts', 'nativeActions', 'autoPadLayout', 'keyboardDriving', 'vehicleAutoCenter', 'sprintMode']],
+    ['Keyboard', ['keybinds', 'prompts', 'nativeActions', 'aircraftBumperYaw', 'aircraftTenkeyless', 'autoPadLayout', 'keyboardDriving', 'vehicleAutoCenter', 'sprintMode']],
     ['Controller', ['dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsHaptics', 'dsLightbar', 'left_stick_sensitivity', 'left_stick_curve', 'right_stick_sensitivity', 'right_stick_curve']],
   ],
   game: [
@@ -72,6 +72,7 @@ export function settingsSections(definitions: Iterable<Definition>, overrides: r
 // settings can also take effect when the game recreates its renderer.
 export const startOnly = new Set([
   'resolution', 'hdr', 'depth_of_field', 'vignette', 'aim_vignette', 'dark_edges',
-  'heat_haze', 'reflection_quality', 'prompts',
+  'heat_haze', 'reflection_quality', 'rt_local_shadows', 'prompts', 'texture_sharpness',
+  'anisotropic_filtering', 'full_reflections',
   'vr_mode', 'vr_controllers', 'vr_hands',
 ])

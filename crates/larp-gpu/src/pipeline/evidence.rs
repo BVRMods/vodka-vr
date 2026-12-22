@@ -14,6 +14,13 @@ use std::sync::{
     atomic::{AtomicU64, Ordering::Relaxed},
 };
 
+/// Whether `test` holds for the hash of one of `this`'s shaders. For
+/// `crate::dof::taken_out`; here rather than in pipeline.rs, whose whole text
+/// is part of the inline variants' cache key (`inline_v2::legacy_pass`).
+pub(crate) fn any_shader(this: crate::object::This, test: impl Fn(&str) -> bool) -> bool {
+    !this.is_null() && super::pipeline(this).shaders.iter().any(|s| test(&s.hash))
+}
+
 type Observer = fn(&str, &[(&str, u64)]);
 static SESSION: OnceLock<Session> = OnceLock::new();
 

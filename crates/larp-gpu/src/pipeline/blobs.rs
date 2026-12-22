@@ -195,7 +195,17 @@ const APP_CACHE: &str = "pipeline_library_app_cache";
 /// vkd3d-proton reads `VKD3D_CONFIG` once, when the first
 /// device is made, from this process's environment.
 pub(crate) fn prepare_host() {
-    if DIR.get().is_none() || !crate::host::on_wine() {
+    if !crate::host::on_wine() {
+        return;
+    }
+    if let Some(config) = crate::host::vkd3d_reports_faults() {
+        tracing::warn!(
+            config,
+            "vkd3d-proton: with fault or breadcrumbs in VKD3D_CONFIG it gives up on a wait for the card \
+             after 5 s and reports the device lost; keep it for a capture run, not for play"
+        );
+    }
+    if DIR.get().is_none() {
         return;
     }
     let config = std::env::var("VKD3D_CONFIG").unwrap_or_default();
@@ -1269,10 +1279,25 @@ pub(super) fn report_cache_reuse(checkpoint: &'static str) {
 /// Checkpoint a short startup even if the next sweep or normal exit
 /// never happens. The progress thread never waits for disk I/O.
 pub(super) fn startup_drained() {
-    if metadata_pending() {
+    // Even an unchanged, fully warm manifest needs a post-drain checkpoint.
+    let checkpoint = super::manifest::mode() != super::manifest::Mode::Off
+        && crate::cache_gc::startup_drained();
+    if checkpoint || metadata_pending() {
         request_save();
     }
     report_cache_reuse("startup");
+}
+
+pub(super) fn gc_idle() -> bool {
+    super::make::waiting() == 0 && super::make::making_now() == 0
+        && !super::make::bulk_building() && COUNTS.queue.load(Acquire) == 0
+        && write_failures() == 0 && !super::manifest::waiting()
+}
+
+pub(super) fn gc_removed(key: &[u8; 16]) {
+    if let Some(index) = DISK_INDEX.get() {
+        index.remove(key);
+    }
 }
 
 fn request_save() {
@@ -1285,15 +1310,18 @@ fn request_save() {
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
+    flush(Duration::from_secs(2));
+    say("the end");
+}
+
+/// Waits up to `limit` for the writers' queue to be empty.
+fn flush(limit: Duration) {
     let (lock, done) = &FLUSH;
     let held = lock.lock().unwrap_or_else(|e| e.into_inner());
     drop(
-        done.wait_timeout_while(held, Duration::from_secs(2), |_| {
-            COUNTS.queue.load(Acquire) > 0
-        })
-        .unwrap_or_else(|e| e.into_inner()),
+        done.wait_timeout_while(held, limit, |_| COUNTS.queue.load(Acquire) > 0)
+            .unwrap_or_else(|e| e.into_inner()),
     );
-    say("the end");
 }
 
 /// The counts' line, said `at` a save of the list, the end, or the
@@ -1512,7 +1540,11 @@ mod tests {
         }
         let last = &keys[0];
         queue(last, Arc::from(b"replacement".as_slice()), true);
-        end();
+        // The writers run below normal priority outside bulk builds, so a
+        // busy machine can keep them off the CPU for longer than `end`'s 2 s.
+        // Wait as `end` does, with room for that: an empty queue still
+        // needs every shard's writes.
+        flush(Duration::from_secs(60));
 
         assert_eq!(COUNTS.queue.load(Acquire), 0);
         for name in &keys {

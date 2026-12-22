@@ -113,6 +113,7 @@ const CONTROLS: &[Group] = &[
         Item::Control(Id::PromptStyle),
     ]),
     group("Driving", &[Item::Control(Id::KeyboardDriving), Item::Control(Id::VehicleAutoCenter)]),
+    group("Aircraft", &[Item::Control(Id::AircraftBumperYaw), Item::Control(Id::AircraftTenkeyless)]),
     CONTROLLER,
 ];
 
@@ -149,7 +150,8 @@ const BINDINGS: &[Group] = &[
     ]),
     group("Aircraft", &[
         bind("AircraftYawLeft"), bind("AircraftYawRight"), bind("AircraftPitchForward"),
-        bind("AircraftPitchBack"), bind("AircraftGear"),
+        bind("AircraftPitchBack"), bind("AircraftGear"), bind("AircraftRollLeft"),
+        bind("AircraftRollRight"), bind("AircraftFire"),
     ]),
     group("Phone and menus", &[
         bind("DpadRight"), bind("DpadUp"), bind("View"), bind("Menu"), bind("DpadDown"), bind("DpadLeft"),
@@ -239,11 +241,22 @@ options! {
         "frame_warp" => row("Reflex Frame Warp",
             "Experimental. Shifts each frame to your latest aim. Needs an RTX GPU and an upscaler. Works with DLSS \
              frame generation or with frame generation off."),
+        "frame_pacing" => row("Smooth frame pacing",
+            "Keeps frames evenly spaced when the game runs below the frame rate limit. May add a little input delay."),
     }
     DETAIL("Detail") {
         "texture_detail" => row("Texture quality",
             "Lower this first if you run out of VRAM. Each step down halves the resolution of streamed textures.")
             .reverse(),
+        "texture_sharpness" => row("Texture sharpness",
+            "Sharp keeps fine texture detail when upscaling. Choose Soft if metal grating or fabric shimmers. Applies \
+             after a restart.")
+            .reverse(),
+        "anisotropic_filtering" => row("16x anisotropic filtering",
+            "Keeps roads, floors and walls sharp when seen at a low angle. Off uses the game's own, lower levels. Applies \
+             after a restart, which prepares some shaders again."),
+        "full_reflections" => row("Full-detail reflections",
+            "Reflections in water and glass look sharper. Costs some FPS. Applies after a restart."),
         "draw_scale" => row("Draw distance",
             "How far away objects and grass keep their detail. Below 100%, the game also hides more small objects.")
             .slider(),
@@ -254,6 +267,8 @@ options! {
     EFFECTS("Effects") {
         "motion_blur" => row("Motion blur", "Blurs fast movement."),
         "depth_of_field" => row("Depth of field", "Blurs whatever is outside the camera's focus, mostly in cutscenes."),
+        "color_filter" => row("Colour filter",
+            "Reduces the yellow cast in the picture. 0% leaves it unchanged; 100% gives the strongest correction.").slider(),
         "vignette" => row("Vignette", "Darkens the corners of the screen."),
         "aim_vignette" => row("Aim and speed vignette", "Darkens the corners while you aim or drive fast."),
         "dark_edges" => row("Dark screen edges",
@@ -269,6 +284,30 @@ options! {
         "neural_rendering_scale" => row("Neural Rendering resolution",
             "Lower values reduce GPU work and soften fine detail. Your display resolution stays the same.")
             .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_passes" => row("Neural Rendering passes",
+            "Extra passes cost GPU time and VRAM. Cards with 8 GB or low available memory run at 1x even when you choose 2x or 3x.")
+            .when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_style" => row("Neural Rendering style",
+            "Natural keeps the game's exposure and colours. Standard and cinematic add stronger contrast and shadow darkening.")
+            .when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_strength" => row("Neural Rendering strength",
+            "Blends the neural picture with the game's own picture in linear light. Lower values keep more of the original lighting.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_detail" => row("Neural Rendering detail",
+            "Fine surface detail and micro-contrast added by DLSS 5. Lower values reduce sharpening without lowering resolution.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_local_tone" => row("Neural Rendering local tone",
+            "Local contrast and tone mapping strength applied by DLSS 5 (default 0%). Updates live without recreating the model.")
+            .slider().when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_skin_detail" => row("Neural Rendering skin detail",
+            "Detail strength on character skin: Auto follows the model default, or set 0% to 100% live without recreating the model.")
+            .when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_auto_mask" => row("Neural Rendering auto mask",
+            "Lets DLSS 5 automatically mask characters and foreground elements (default on). Updates live.")
+            .when(|v| v("neural_rendering") > 0.0),
+        "neural_rendering_preset" => row("Neural Rendering preset",
+            "Model variant: Auto lets the driver choose, A is the main model, and B is the lighter, faster model.")
+            .when(|v| v("neural_rendering") > 0.0),
     }
     SCREEN("Screen") {
         "display_mode" => row("Display mode", "Alt+Enter switches between them while you play."),
@@ -299,13 +338,15 @@ options! {
     }
     OVERLAYS("Overlays") {
         "panel_scale" => row("Performance overlay size",
-            "Size of the F9 overlay. Large sizes shrink to fit your screen.").slider(),
+            "Size of the performance overlay. Large sizes shrink to fit your screen.").slider(),
+        "panel_key" => row("Performance overlay key",
+            "Cycle the performance overlay between Off, Simple and Full. Choose Off to disable the shortcut."),
         "panel_position" => row("Performance overlay position",
-            "Choose which corner of the screen shows F9."),
+            "Choose which corner of the screen shows the performance overlay."),
         "menu_scale" => row("Settings menu size",
             "Resize the F10 menu and its text. The menu stays centered.").slider(),
         "overlay_opacity" => row("Overlay opacity",
-            "Lower values show more of the game behind F9, F10 and notices. Text stays solid.").slider(),
+            "Lower values show more of the game behind the performance overlay, settings and notices. Text stays solid.").slider(),
         "perf_alerts" => row("Performance alerts",
             "Auto warns you when VRAM, memory or shader compilation lowers your FPS. \
              Always shows what is holding your FPS back at the top of the screen."),
@@ -479,6 +520,15 @@ pub(super) fn words(key: &str) -> Words {
 
 pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
     Cow::Borrowed(match (key, text) {
+        ("panel_key", "pageup") => "Page Up",
+        ("panel_key", "pagedown") => "Page Down",
+        ("panel_key", "scrolllock") => "Scroll Lock",
+        ("panel_key", "printscreen") => "Print Screen",
+        ("panel_key", name) => {
+            let mut label = name.to_owned();
+            label[..1].make_ascii_uppercase();
+            return label.into();
+        }
         ("panel_position", "top-left") => "Top left",
         ("panel_position", "top-right") => "Top right",
         ("panel_position", "bottom-left") => "Bottom left",
@@ -525,6 +575,8 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
         (_, "on") => "On",
         (_, "boost") => "Boost",
         (_, "full") => "Full",
+        ("texture_sharpness", "sharp") => "Sharp",
+        ("texture_sharpness", "soft") => "Soft",
         (_, "native") => "Native",
         (_, "ultra quality") => "Ultra quality",
         (_, "quality") => "Quality",
@@ -533,6 +585,9 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
         (_, "ultra performance") => "Ultra performance",
         (_, "borderless") => "Borderless",
         (_, "windowed") => "Windowed",
+        ("neural_rendering_style", "natural") => "Natural",
+        ("neural_rendering_style", "standard") => "Standard",
+        ("neural_rendering_style", "cinematic") => "Cinematic",
         (_, "linear") => "Linear",
         (_, "quadratic") => "Quadratic",
         (_, "auto") => "Auto",
@@ -555,6 +610,10 @@ pub(super) fn kind(def: &Setting) -> Kind {
 
 pub(super) fn order(def: &Setting) -> Vec<usize> {
     let mut indices: Vec<_> = (0..def.choices.len()).collect();
+    // Identifiers follow launcher order, not numeric magnitude.
+    if matches!(def.key, "neural_rendering_style" | "panel_key") {
+        return indices;
+    }
     indices.sort_unstable_by(|&a, &b| def.choices[a].value.total_cmp(&def.choices[b].value));
     if entry(def.key).is_some_and(|e| e.descending) {
         indices.reverse();
@@ -583,7 +642,8 @@ mod tests {
             .collect();
         expected.extend([
             Id::AimSensitivity, Id::StickSensitivity, Id::InvertY, Id::SprintMode, Id::KeyboardDriving,
-            Id::VehicleAutoCenter, Id::NativeActions, Id::WheelWeaponSwitch, Id::AutoPadLayout,
+            Id::VehicleAutoCenter, Id::NativeActions, Id::AircraftBumperYaw, Id::AircraftTenkeyless,
+            Id::WheelWeaponSwitch, Id::AutoPadLayout,
             Id::PromptStyle, Id::ResetDefaults,
         ].map(Item::Control));
         expected.extend((0..mnk::CONTROLS.len()).map(|i| Item::Control(Id::Bind(i))));
@@ -639,10 +699,20 @@ mod tests {
             order(def).into_iter().map(|i| choice(key, def.choices[i].text)).collect::<Vec<_>>()
         };
         assert_eq!(steps("texture_detail"), ["Quarter", "Half", "Full"]);
+        assert_eq!(steps("texture_sharpness"), ["Off", "Soft", "Sharp"]);
         assert_eq!(steps("upscaler_mode"), [
             "Ultra performance", "Performance", "Balanced", "Quality", "Ultra quality", "Native",
         ]);
         assert_eq!(steps("neural_rendering_scale"), ["25%", "50%", "75%", "100%"]);
+        assert_eq!(steps("neural_rendering_passes"), ["1x", "2x", "3x"]);
+        assert_eq!(steps("neural_rendering_style"), ["Natural", "Standard", "Cinematic"]);
+        assert_eq!(steps("neural_rendering_strength"), ["20%", "40%", "60%", "80%", "100%"]);
+        assert_eq!(steps("neural_rendering_skin_detail"), ["Auto", "0%", "25%", "50%", "75%", "100%"]);
+        assert_eq!(steps("neural_rendering_auto_mask"), ["Off", "On"]);
+        assert_eq!(steps("panel_key"), [
+            "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F11", "F12", "Insert",
+            "Home", "End", "Page Up", "Page Down", "Pause", "Scroll Lock", "Print Screen", "Off",
+        ]);
         assert_eq!(steps("perf_alerts"), ["Off", "Auto", "Always"]);
         assert_eq!(steps("display_mode"), ["Windowed", "Borderless"]);
         let scales = steps("scaling_mode");
@@ -652,12 +722,15 @@ mod tests {
 
     #[test]
     fn visibility_follows_effective_values() {
+        for def in definitions().filter(|d| d.key.starts_with("neural_rendering_")) {
+            assert!(!relevant(def.key, &|_| 0.0), "{}", def.key);
+            assert!(relevant(def.key, &|key| if key == "neural_rendering" { 1.0 } else { 0.0 }), "{}", def.key);
+        }
         for (key, parent, shown_when_on) in [
             ("upscaler_mode", "upscaler", true),
             ("upscaler_sharpening", "upscaler", true),
             ("scaling_mode", "upscaler", false),
             ("frame_generator", "frame_generation", true),
-            ("neural_rendering_scale", "neural_rendering", true),
             ("gamma", "hdr", false),
             ("hdr_peak_brightness", "hdr", true),
             ("hdr_brightness", "hdr", true),

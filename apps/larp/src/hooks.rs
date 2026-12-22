@@ -26,6 +26,7 @@ fn opt_fence_wait_enabled() -> bool {
 pub fn fence_wait(blake3_hex: &str, base: usize) {
     // The title's recursive locks also wait when GPU fence detours are off.
     watchdog_lock::install(blake3_hex, base);
+    watchdog_table::install(blake3_hex, base);
     // Cache the switch before title threads run, even with the detour off.
     #[cfg(feature = "diagnostics")]
     larp_gpu::fence::waits::enabled();
@@ -54,6 +55,10 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
     }
 }
 
+const WATCHDOG_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+mod watchdog_table;
+
 /// #1889: the worker at +0x27efac enters the title's recursive lock. Its
 /// contended path at +0xa7c3ee loops immediately when +0x6180 cannot retain
 /// a semaphore slot. A failed compare normally updates the caller's snapshot
@@ -66,7 +71,6 @@ mod watchdog_lock {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
     const CALL: usize = 0xA7_C3EE;
     const WAIT: usize = 0x6180;
     const ORIGINAL: [u8; 5] = [0xE8, 0x8D, 0x9D, 0x58, 0xFF];
@@ -77,7 +81,7 @@ mod watchdog_lock {
         if !std::env::var("LARP_TITLE_WATCHDOG").is_ok_and(|s| s.trim() == "lock-retry") {
             return;
         }
-        if !BUILD.eq_ignore_ascii_case(hash) {
+        if !super::WATCHDOG_BUILD.eq_ignore_ascii_case(hash) {
             tracing::warn!("hook: lock retry unavailable for this build");
             return;
         }
@@ -578,7 +582,7 @@ fn backbuffer_budget(
     target: Option<crate::mods::UltrawideTarget>,
 ) {
     let sites = c.backbuffer_budget;
-    let early = budget_now(larp_hle::settings::output_size(), target.is_some())
+    let early = budget_now(larp_hle::settings::output_size())
         .map(|(w, h)| ((w, h), patch_backbuffer_budget(&sites, base, w, h, None)));
     // The first settings apply settles any pending resolution. Patch each
     // site once and only certify the actual output for Series S DLAA.
@@ -595,9 +599,10 @@ fn backbuffer_budget(
     });
 }
 
-/// Even a listed mode can be superseded by the Ultrawide toggle.
-fn budget_now(output: Option<(u32, u32)>, pending: bool) -> Option<(u32, u32)> {
-    output.filter(|&(w, h)| !pending && larp_game::settings::title_lists(w, h))
+/// A listed environment size always takes precedence over the Ultrawide
+/// toggle. Auto has no environment size and waits for the actual output.
+fn budget_now(output: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    output.filter(|&(w, h)| larp_game::settings::title_lists(w, h))
 }
 
 fn backbuffer_target(
@@ -1367,9 +1372,8 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
 /// `frame_game_state_ingame_tick_q` as it was.
 static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 
-/// In place of `frame_game_state_ingame_tick_q(state)`: the function,
-/// between the driver's sleep with the start of a frame's simulation and
-/// that simulation's end (`larp_gpu::reflex`).
+/// Start Reflex simulation after the driver's sleep. The frame heap flip
+/// ends it before render synchronization. Tick return covers ticks with no flip.
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
@@ -1447,7 +1451,7 @@ static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 
 #[repr(align(64))]
 struct BlockGate(std::sync::RwLock<()>);
 
-struct GlobalTableGate {
+pub(crate) struct GlobalTableGate {
     // A setter can bind other blocks and acquire several thin-list table
     // locks in arbitrary order. Only one outer rewrite may do that at once.
     writer: std::sync::Mutex<()>,
@@ -1458,10 +1462,12 @@ static GLOBAL_TABLE_GATE: GlobalTableGate = GlobalTableGate::new();
 thread_local! {
     /// Stripes this setter already holds exclusively, including its parents.
     static GLOBAL_TABLE_INSIDE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The block [`global_table_sets`] watches here, and its writes so far.
+    static GLOBAL_TABLE_SETS: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new((usize::MAX, 0)) };
 }
 
 impl GlobalTableGate {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             writer: std::sync::Mutex::new(()),
             blocks: [const { BlockGate(std::sync::RwLock::new(())) }; 64],
@@ -1469,7 +1475,7 @@ impl GlobalTableGate {
     }
 
     #[inline]
-    fn bind<D, R>(
+    pub(crate) fn bind<D, R>(
         &self,
         index: usize,
         written: impl Fn() -> bool,
@@ -1505,6 +1511,10 @@ impl GlobalTableGate {
         }
         let exclusive = gate.write().unwrap_or_else(|e| e.into_inner());
         let drained = writer.as_ref().map(|_| drain());
+        let (watched, sets) = GLOBAL_TABLE_SETS.get();
+        if watched == index {
+            GLOBAL_TABLE_SETS.set((watched, sets + 1));
+        }
         GLOBAL_TABLE_INSIDE.set(inside | bit);
         let result = bind();
         GLOBAL_TABLE_INSIDE.set(inside);
@@ -1513,6 +1523,15 @@ impl GlobalTableGate {
         drop(writer);
         result
     }
+}
+
+/// Runs `run` and counts how often this thread wrote global block `index`'s
+/// table in it. For profiling. With only one bind function hooked, every
+/// bind counts.
+pub(crate) fn global_table_sets<R>(index: usize, run: impl FnOnce() -> R) -> (R, u32) {
+    let outer = GLOBAL_TABLE_SETS.replace((index, 0));
+    let result = run();
+    (result, GLOBAL_TABLE_SETS.replace(outer).1)
 }
 
 /// First bind rewrites the shared table. A concurrent rewrite can briefly
@@ -2888,6 +2907,143 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The setup of the title's reflections as it was.
+static REFLECTION_SETUP: AtomicUsize = AtomicUsize::new(0);
+/// The addresses of the reflections' tile list slots, first list and second.
+static REFLECTION_TILES: std::sync::OnceLock<[(usize, usize); 2]> = std::sync::OnceLock::new();
+/// The second list's own objects while its slots hold the first list's.
+static OWN_TILES: [TileSlots; 2] = [const { [const { AtomicUsize::new(0) }; larp_game::hooks::ReflectionTiles::KINDS] }; 2];
+
+type TileSlots = [AtomicUsize; larp_game::hooks::ReflectionTiles::KINDS];
+
+/// Runs `setup` with the slots of `second` that hold the object of the same
+/// slot of `first` given back what they held before that, or nothing. An
+/// object of its own that `setup` leaves for the first list's goes to `own`.
+/// How many slots were shared.
+fn with_own_tiles(lists: &[(&TileSlots, &TileSlots, &TileSlots)], setup: impl FnOnce()) -> usize {
+    let each = || lists.iter().flat_map(|&(first, second, own)| first.iter().zip(second).zip(own));
+    let shares = |a: &AtomicUsize, b: &AtomicUsize| {
+        let object = b.load(Ordering::Relaxed);
+        object != 0 && object == a.load(Ordering::Relaxed)
+    };
+    let mut shared = 0;
+    for ((a, b), own) in each() {
+        if shares(a, b) {
+            b.store(own.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+            shared += 1;
+        }
+    }
+    let before: Vec<usize> = each().map(|((_, b), _)| b.load(Ordering::Relaxed)).collect();
+    setup();
+    for (((a, b), own), before) in each().zip(before) {
+        if before != 0 && shares(a, b) {
+            own.store(before, Ordering::Relaxed);
+        }
+    }
+    shared
+}
+
+/// The title makes each tile list from the object its slot holds. A second
+/// list that shared the first one's at the last level would be made from it
+/// too: one buffer for both, or the first list's released under it. At a
+/// level that needs both the passes then read tiles of the other list. So the
+/// second list gets its own object back first. Called by the frame reset and
+/// once by the title's start.
+extern "system" fn reflection_setup(reset: *const c_void) {
+    // SAFETY: the function as it was, with its argument.
+    let original: extern "system" fn(*const c_void) = unsafe { std::mem::transmute(REFLECTION_SETUP.load(Ordering::Acquire)) };
+    let Some(slots) = REFLECTION_TILES.get() else { return original(reset) };
+    // SAFETY: aligned pointer slots in the title's data, `KINDS` of each (the table is for this
+    // image). Nothing draws while the setup, which writes them itself, runs.
+    let at = |address: usize| unsafe { &*(address as *const TileSlots) };
+    let lists = [0, 1].map(|i| (at(slots[i].0), at(slots[i].1), &OWN_TILES[i]));
+    let shared = with_own_tiles(&lists, || original(reset));
+    if shared != 0 {
+        tracing::info!("reflections: {shared} shared tile list slots separated");
+    }
+}
+
+/// Detours the setup of the reflections in the image at `base`, if it is a
+/// build we have it for. Call before the title runs.
+pub fn reflection_tiles(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "reflections can break into squares after global illumination leaves ultra";
+    let Some(tiles) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.reflection_tiles) else {
+        tracing::warn!("hook: none for this build (the reflections' tile lists): {WITHOUT}");
+        return;
+    };
+    let _ = REFLECTION_TILES.set(tiles.slots.map(|(first, second)| (base + first, base + second)));
+    let f = tiles.setup;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, reflection_setup as *const () as usize, &REFLECTION_SETUP) } {
+        Ok(()) => tracing::debug!("hook: the reflections' setup at title+{:#x} (tile lists)", f.rva),
+        Err(e) => tracing::warn!("hook: the reflections' setup at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
+    }
+}
+
+#[cfg(test)]
+mod reflection_tile_tests {
+    use super::*;
+
+    /// The title's setup: each list from the object in its slot, or from a
+    /// new one; at the screen's size the second slots get the first's.
+    fn title(first: &TileSlots, second: &TileSlots, full: bool, next: &AtomicUsize) {
+        for (a, b) in first.iter().zip(second) {
+            for slot in [a, b] {
+                if slot.load(Ordering::Relaxed) == 0 && !(full && std::ptr::eq(slot, b)) {
+                    slot.store(next.fetch_add(0x10, Ordering::Relaxed), Ordering::Relaxed);
+                }
+            }
+            if full {
+                b.store(a.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[test]
+    fn the_second_list_keeps_its_own_objects_over_a_level_that_shares() {
+        let slots = || [const { AtomicUsize::new(0) }; 3];
+        let (first, second, own, next) = (slots(), slots(), slots(), AtomicUsize::new(0x100));
+        let values = |s: &TileSlots| s.each_ref().map(|v| v.load(Ordering::Relaxed));
+        let run = |full| with_own_tiles(&[(&first, &second, &own)], || title(&first, &second, full, &next));
+        assert_eq!(run(false), 0);
+        let (a, b) = (values(&first), values(&second));
+        assert!(a.iter().all(|v| !b.contains(v)));
+        for _ in 0..3 {
+            assert_eq!(run(true), 0);
+            assert_eq!((values(&second), values(&own)), (a, b));
+            // Another reset at the same level.
+            assert_eq!(run(true), 3);
+            assert_eq!((values(&second), values(&own)), (a, b));
+            assert_eq!(run(false), 3);
+            assert_eq!((values(&first), values(&second), values(&own)), (a, b, [0; 3]));
+        }
+        // No object was made or lost on the way.
+        assert_eq!(next.load(Ordering::Relaxed), 0x100 + 6 * 0x10);
+    }
+
+    #[test]
+    fn a_start_at_the_level_that_shares_gets_a_second_list_after_it() {
+        let slots = || [const { AtomicUsize::new(0) }; 3];
+        let (first, second, own, next) = (slots(), slots(), slots(), AtomicUsize::new(0x100));
+        let run = |full| with_own_tiles(&[(&first, &second, &own)], || title(&first, &second, full, &next));
+        assert_eq!(run(true), 0);
+        assert_eq!(run(false), 3);
+        assert!(first.iter().zip(&second).all(|(a, b)| a.load(Ordering::Relaxed) != b.load(Ordering::Relaxed)));
+    }
+
+    #[test]
+    fn the_slots_are_four_sets_apart() {
+        let t = larp_game::hooks::hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.reflection_tiles)
+            .expect("the build's entry");
+        let mut sets = t.slots.map(|(a, b)| [a, b]).concat();
+        sets.sort_unstable();
+        assert!(sets.iter().all(|at| at % 8 == 0));
+        assert!(sets.windows(2).all(|w| w[1] - w[0] >= larp_game::hooks::ReflectionTiles::KINDS * 8));
+    }
+}
+
 /// In place of `tex_stream_band_from_thresholds(d2, thresholds, n, scale)`:
 /// the title's band (`larp_game::hooks` `Hooks::stream_band` has its
 /// rule), less the levels the texture detail or the streaming pressure asks
@@ -3426,6 +3582,57 @@ pub fn aim_vignette(blake3_hex: &str, base: usize) {
             "hook: aim and speed vignette left out (aim_vignette): jne -> jmp at title+{aim:#x} and title+{fast:#x}"
         ),
         Err(e) => tracing::warn!("hook: aim and speed vignette not left out: {e}"),
+    }
+}
+
+const LETTERBOX_SITE: usize = 0x191_4942;
+/// The bytes before, at and after the letterbox height instruction on game build 1.0.2.1.
+const LETTERBOX_GUARDS: [(usize, &[u8]); 3] = [
+    (0x191_4932, &[0xC5, 0xFB, 0x10, 0x15, 0x92, 0xCD, 0xFA, 0x07]),
+    (LETTERBOX_SITE, &[0xC5, 0xE8, 0x59, 0xC0]),
+    (0x191_4946, &[0xC5, 0xF8, 0x13, 0x05, 0x8A, 0xCD, 0xFA, 0x07]),
+];
+
+/// The first guard whose bytes differ: its rva, the bytes found and the bytes expected.
+fn letterbox_mismatch<'a>(read: impl Fn(usize, usize) -> &'a [u8]) -> Option<(usize, &'a [u8], &'static [u8])> {
+    LETTERBOX_GUARDS.iter().find_map(|&(rva, bytes)| {
+        let found = read(rva, bytes.len());
+        (found != bytes).then_some((rva, found, bytes))
+    })
+}
+
+fn letterbox_supported(hash: &str, image_size: usize) -> bool {
+    larp_game::identify(hash).is_some()
+        && LETTERBOX_GUARDS.iter().all(|(rva, bytes)| rva + bytes.len() <= image_size)
+}
+
+/// Removes cinematic bars at startup only. The instruction that makes the letterbox height,
+/// `vmulps xmm0, xmm2, xmm0` (`c5 e8 59 c0`) at title+0x1914942, becomes
+/// `vxorps xmm0, xmm2, xmm2` (`c5 e8 57 c2`), so the height is 0. The bytes before and after it
+/// are compared first, so another build (or another mod's patch there) is left alone. Call before
+/// the title runs.
+///
+/// Found by DriveLab (codefloe.com/eswrg1243124srg/DriveLab, MIT,
+/// `src/helpers/test_letterbox_code.py`), for game build 1.0.2.1.
+pub fn letterbox(hash: &str, base: usize, image_size: usize) {
+    if !std::env::var("LARP_NO_LETTERBOX").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    if !letterbox_supported(hash, image_size) {
+        tracing::warn!("hook: letterbox height left unchanged for an unrecognized or truncated image");
+        return;
+    }
+    // SAFETY: reads of the image's code, mapped at `base`, before the title runs.
+    let read = |rva: usize, len: usize| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) };
+    if let Some((rva, found, bytes)) = letterbox_mismatch(read) {
+        tracing::warn!("hook: letterbox height not patched: title+{rva:#x} is {found:02x?}, expected {bytes:02x?} (another build?)");
+        return;
+    }
+    // SAFETY: the bytes around and at the site compared above, no title code runs yet; the
+    // write keeps the instruction's length (4 bytes, the last two changed).
+    match unsafe { larp_loader::patch(base + LETTERBOX_SITE + 2, &[0x59, 0xC0], &[0x57, 0xC2]) } {
+        Ok(()) => tracing::info!("hook: letterbox height made 0 at title+{LETTERBOX_SITE:#x} (vmulps -> vxorps; found by DriveLab)"),
+        Err(e) => tracing::warn!("hook: letterbox height not patched: {e}"),
     }
 }
 
@@ -4130,16 +4337,12 @@ mod backbuffer_budget_tests {
 
     #[test]
     fn only_listed_sizes_are_budgeted_before_the_title_runs() {
-        // Listed: the environment's size is the run's.
-        assert_eq!(budget_now(Some((1920, 1080)), false), Some((1920, 1080)));
-        assert_eq!(budget_now(Some((3840, 2160)), false), Some((3840, 2160)));
-        // 16:10: waits for the first settings apply, which takes 2560x1440
-        // when the any-resolution patches did not go in.
-        assert_eq!(budget_now(Some((2560, 1600)), false), None);
-        assert_eq!(budget_now(Some((3840, 2400)), false), None);
-        assert_eq!(budget_now(None, false), None);
-        assert_eq!(budget_now(Some((1920, 1080)), true), None);
-        assert_eq!(budget_now(Some((3840, 2160)), true), None);
+        for size in larp_game::settings::TITLE_SIZES {
+            assert_eq!(budget_now(Some(size)), Some(size));
+        }
+        assert_eq!(budget_now(Some((2560, 1600))), None);
+        assert_eq!(budget_now(Some((3840, 2400))), None);
+        assert_eq!(budget_now(None), None);
     }
 
     #[test]
@@ -4175,6 +4378,10 @@ mod backbuffer_budget_tests {
     fn budgets_include_the_actual_ultrawide_ui_and_tile_padding() {
         for (w, h, expected) in [
             (5120, 2160, 0x0B20_0000), // 5171x2182 UI after the pause map adjustment
+            (3840, 1600, 0x0880_0000),
+            (1600, 900, 0x04E0_0000),
+            (1440, 1080, 0x0640_0000),
+            (2160, 1440, 0x0660_0000),
             (5160, 2160, 0x0B40_0000),
             (3440, 1440, 0x0800_0000),
             (5120, 1440, 0x0BC0_0000),
@@ -4198,6 +4405,7 @@ mod backbuffer_budget_tests {
         for c in def.choices {
             let (w, h) = larp_game::settings::size_of(c.value);
             if !larp_game::settings::title_lists(w, h) {
+                assert!(larp_ultrawide::host_covers_size((w, h)), "{}", c.text);
                 assert_eq!(
                     larp_game::settings::ui_plane(w, h),
                     larp_ultrawide::ui_size((w, h)),
@@ -4206,5 +4414,59 @@ mod backbuffer_budget_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod letterbox_tests {
+    use super::{letterbox_mismatch, LETTERBOX_GUARDS, LETTERBOX_SITE};
+
+    /// A stand-in image covering the guarded range, filled with the expected bytes.
+    fn image() -> (usize, Vec<u8>) {
+        let start = LETTERBOX_GUARDS.iter().map(|g| g.0).min().unwrap();
+        let end = LETTERBOX_GUARDS.iter().map(|(rva, b)| rva + b.len()).max().unwrap();
+        let mut code = vec![0xCC; end - start];
+        for (rva, bytes) in LETTERBOX_GUARDS {
+            code[rva - start..rva - start + bytes.len()].copy_from_slice(bytes);
+        }
+        (start, code)
+    }
+
+    #[test]
+    fn unknown_and_truncated_images_are_rejected_before_reading_code() {
+        let hash = larp_game::KNOWN_BUILDS[0].blake3;
+        let (start, code) = image();
+        let end = start + code.len();
+        assert!(super::letterbox_supported(hash, end));
+        assert!(!super::letterbox_supported(hash, end - 1));
+        assert!(!super::letterbox_supported(&hash[..63], end));
+    }
+
+    #[test]
+    fn the_shipping_bytes_match() {
+        let (start, code) = image();
+        assert!(letterbox_mismatch(|rva, len| &code[rva - start..rva - start + len]).is_none());
+    }
+
+    #[test]
+    fn any_changed_guard_byte_leaves_the_title_alone() {
+        let (start, clean) = image();
+        for (rva, bytes) in LETTERBOX_GUARDS {
+            for i in 0..bytes.len() {
+                let mut code = clean.clone();
+                code[rva - start + i] ^= 0xFF;
+                let found = letterbox_mismatch(|r, len| &code[r - start..r - start + len]);
+                assert_eq!(found.map(|f| f.0), Some(rva), "title+{:#x} changed", rva + i);
+            }
+        }
+    }
+
+    #[test]
+    fn an_already_patched_site_is_not_patched_twice() {
+        let (start, mut code) = image();
+        let at = LETTERBOX_SITE - start;
+        code[at + 2..at + 4].copy_from_slice(&[0x57, 0xC2]);
+        let found = letterbox_mismatch(|r, len| &code[r - start..r - start + len]);
+        assert_eq!(found.map(|f| f.0), Some(LETTERBOX_SITE));
     }
 }

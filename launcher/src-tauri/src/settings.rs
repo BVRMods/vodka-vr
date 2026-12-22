@@ -58,16 +58,7 @@ fn parse_value(def: &title::Setting, value: &str) -> Option<&'static str> {
     if def.is_default_value(value) {
         return Some(DEFAULT);
     }
-    def.choices
-        .iter()
-        .find(|choice| choice.text.eq_ignore_ascii_case(value))
-        .or_else(|| {
-            let number = value.parse::<f64>().ok()?;
-            def.choices
-                .iter()
-                .find(|choice| (choice.value - number).abs() < 1e-4)
-        })
-        .map(|choice| choice.text)
+    def.choice_index(value).map(|i| def.choices[i].text)
 }
 
 pub(crate) fn parse(text: &str) -> Values {
@@ -505,6 +496,26 @@ mod tests {
     }
 
     #[test]
+    fn panel_key_shares_the_runtime_choices_and_reserves_f10() {
+        let def = definitions().into_iter().find(|d| d.key == "panel_key").unwrap();
+        assert_eq!(def.default_detail, Some("f9"));
+        assert!(!def.launch_only && !def.advanced);
+        assert_eq!(def.choices.len(), 20);
+        for choice in def.choices {
+            let changes = Values::from([("panel_key".into(), choice.into())]);
+            let saved = rewrite("", &changes).unwrap();
+            assert!(saved.contains("[picture]"));
+            assert_eq!(parse(&saved), changes);
+        }
+        assert_eq!(parse("panel_key = PgUp")["panel_key"], "pageup");
+        assert_eq!(parse("panel_key = Disabled")["panel_key"], "off");
+        for invalid in ["f10", "F10", "121"] {
+            assert!(parse(&format!("panel_key = {invalid}")).is_empty());
+            assert!(rewrite("", &Values::from([("panel_key".into(), invalid.into())])).is_err());
+        }
+    }
+
+    #[test]
     fn first_person_fov_has_a_distinct_default_and_preserves_camera_mode() {
         let key = "first_person_fov";
         let def = definitions().into_iter().find(|d| d.key == key).unwrap();
@@ -519,6 +530,26 @@ mod tests {
         }
         for invalid in ["69", "121", "90.5", "NaN"] {
             assert!(rewrite(text, &change(invalid)).is_err());
+        }
+    }
+
+    #[test]
+    fn neural_tuning_choices_round_trip_without_changing_other_preferences() {
+        let defs = definitions();
+        let controls: Vec<_> = defs.iter().filter(|d| d.key.starts_with("neural_rendering_")).collect();
+        assert_eq!(controls.len(), 9);
+        let existing = "[picture]\nframe_rate = 120\n; keep\n";
+        for def in controls {
+            assert!(!def.advanced && !def.launch_only);
+            let edit = |value: &str| Values::from([(def.key.into(), value.into())]);
+            for choice in &def.choices {
+                let saved = rewrite(existing, &edit(choice)).unwrap();
+                assert_eq!(parse(&saved)[def.key], *choice);
+                let reset = rewrite(&saved, &edit(DEFAULT)).unwrap();
+                assert!(!parse(&reset).contains_key(def.key));
+                assert!(reset.contains("frame_rate = 120") && reset.contains("; keep"));
+            }
+            assert!(rewrite(existing, &edit("invalid")).is_err());
         }
     }
 
@@ -671,19 +702,28 @@ mod tests {
     }
 
     #[test]
-    fn screen_effect_toggles_round_trip_through_settings_ini() {
+    fn screen_effects_round_trip_through_settings_ini() {
         let temp = tempfile::tempdir().unwrap();
         let edits = Values::from([
             ("depth_of_field".into(), "off".into()),
+            ("color_filter".into(), "75%".into()),
             ("vignette".into(), "off".into()),
             ("aim_vignette".into(), "off".into()),
             ("dark_edges".into(), "off".into()),
             ("heat_haze".into(), "off".into()),
         ]);
         let loaded = save(temp.path(), &edits).unwrap();
-        for key in ["depth_of_field", "vignette", "aim_vignette", "dark_edges", "heat_haze"] {
-            assert_eq!(loaded.get(key).map(String::as_str), Some("off"), "{key}");
-        }
-        assert!(rewrite("", &Values::from([("resolution".into(), "1920x1080".into())])).is_err());
+        assert_eq!(loaded, edits);
+        let filter = definitions()
+            .into_iter()
+            .find(|d| d.key == "color_filter")
+            .unwrap();
+        assert_eq!(filter.default_detail, Some("0%"));
+        assert!(
+            rewrite("", &Values::from([("color_filter".into(), "80%".into())])).is_err()
+        );
+        assert!(
+            rewrite("", &Values::from([("resolution".into(), "1920x1080".into())])).is_err()
+        );
     }
 }

@@ -77,7 +77,9 @@
 //! (`crate::host::Host::send_groups`), the waiter's list is sent after it,
 //! and D3D12 finishes and flushes a call's work at its completion
 //! (DirectX-Specs `D3D12EnhancedBarriers.md`). The layer orders only what it
-//! writes itself, the clamp's scratch ([`Wait::ClampAfter`]).
+//! writes itself, the clamp's scratch ([`Wait::ClampAfter`]), and one title
+//! pass whose own barriers do not suffice, the distant windows'
+//! ([`Wait::WindowMask`]).
 //!
 //! With diagnostics each call and each wait of the layer's own is a line of
 //! the frame dump's ops file, and the diagnostics report counts them.
@@ -1092,8 +1094,10 @@ fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
         return;
     }
     if kept.contains(&FULL) {
-        kept.clear();
-        kept.push(FULL);
+        // `FULL` covers every non-split entry; split halves keep their
+        // pairing beside it even when the merge pass is off.
+        kept.retain(|&g| has_split(g));
+        kept.insert(0, FULL);
         return;
     }
     let mut write = 0;
@@ -1152,6 +1156,7 @@ impl Read {
             self.refused += 1;
             return;
         };
+        copy.note_drawn();
         // A texture of the layer's own (an object at a loaded handle,
         // `crate::resource::HostTexture::rest`): its uses move it.
         if copy.rest().is_some() {
@@ -1392,6 +1397,10 @@ pub(crate) enum Wait {
     StructureCopyBefore,
     /// After a copy of a ray-tracing structure.
     StructureCopyAfter,
+    /// Before an indirect draw of the distant windows' emissive mask
+    /// (`PS_DistantWindowEmissivesDeferred`, `LARP_WINDOW_FENCE`): its
+    /// culling dispatch wrote both the arguments and what the shaders read.
+    WindowMask,
     /// Before the byte dump's copies (`LARP_DUMP_DRAW_BYTES`).
     #[cfg(feature = "diagnostics")]
     Dump,
@@ -1410,6 +1419,9 @@ impl Wait {
     ///   wrote its source before; the copy's read after.
     /// - After a structure copy: its write, and earlier builds, before;
     ///   anything after.
+    /// - Before a distant window draw: the culling's compute writes before;
+    ///   the argument fetch and the shaders' reads after. ALL_SHADING holds
+    ///   the compute read of the arguments by a rectangle expansion too.
     /// - Before the dump's copies: anything before; the copies after.
     ///
     /// The two structure waits name the copy's own sync. vkd3d-proton turns
@@ -1432,6 +1444,10 @@ impl Wait {
                 sync: [SYNC_COPY_RTAS | SYNC_BUILD_RTAS, SYNC_ALL],
                 access: [ACCESS_RTAS_WRITE, ACCESS_COMMON],
             },
+            Wait::WindowMask => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+            },
             #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
         }
@@ -1445,6 +1461,7 @@ impl Wait {
             Wait::CopyAfter => "after a copy on the card",
             Wait::StructureCopyBefore => "before a copy of a ray-tracing structure",
             Wait::StructureCopyAfter => "after a copy of a ray-tracing structure",
+            Wait::WindowMask => "before a distant window draw",
             Wait::Dump => "before the dump's copies of the draw above",
         }
     }
@@ -1457,6 +1474,7 @@ impl Wait {
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
             Wait::StructureCopyBefore => stats::SITE_STRUCTURE_COPY_BEFORE,
             Wait::StructureCopyAfter => stats::SITE_STRUCTURE_COPY_AFTER,
+            Wait::WindowMask => stats::SITE_WINDOW_MASK,
             Wait::Dump => stats::SITE_DUMP,
         }
     }
@@ -1488,6 +1506,10 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
 }
 
 fn record_buffers(list: &HostList, barriers: &[Buffer]) {
+    record_buffers_on(&list.list7, barriers);
+}
+
+fn record_buffers_on(list: &ID3D12GraphicsCommandList7, barriers: &[Buffer]) {
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
         NumBarriers: barriers.len() as u32,
@@ -1495,7 +1517,37 @@ fn record_buffers(list: &HostList, barriers: &[Buffer]) {
     };
     // SAFETY: Buffer matches D3D12_BUFFER_BARRIER. Callers hold the
     // resources and the slice through this call on an open list.
-    unsafe { list.list7.Barrier(&[group]) };
+    unsafe { list.Barrier(&[group]) };
+}
+
+fn card_source(compute: bool, resource: *mut core::ffi::c_void) -> Buffer {
+    let shader_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
+    // Only GPU buffer writers (UAV shaders, ClearUAV, prior copies).
+    Buffer {
+        sync: [shader_sync | SYNC_CLEAR_UAV | SYNC_COPY, SYNC_COPY],
+        access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE],
+        resource,
+        offset: 0,
+        size: u64::MAX,
+    }
+}
+
+fn card_destination(compute: bool, resource: *mut core::ffi::c_void) -> Buffer {
+    // Graphics root/table descriptors use DATA_STATIC_WHILE_SET_AT_EXECUTE.
+    let read_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_DRAW | SYNC_ALL_SHADING };
+    Buffer {
+        sync: [SYNC_COPY, read_sync],
+        access: [ACCESS_COPY_DEST, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE],
+        resource,
+        offset: 0,
+        size: u64::MAX,
+    }
+}
+
+fn reversed(mut barrier: Buffer) -> Buffer {
+    barrier.sync.reverse();
+    barrier.access.reverse();
+    barrier
 }
 
 fn card_copy_barriers_before(
@@ -1504,15 +1556,6 @@ fn card_copy_barriers_before(
     dst: *mut core::ffi::c_void,
     dst_was_readable: bool,
 ) -> ([Buffer; 2], usize) {
-    let shader_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
-    // Graphics root/table descriptors use DATA_STATIC_WHILE_SET_AT_EXECUTE, which
-    // requires SYNC_DRAW on direct lists in addition to shader/compute stages.
-    let dst_read_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_DRAW | SYNC_ALL_SHADING };
-    // Scope source waits strictly to GPU buffer writers (UAV shaders, ClearUAV,
-    // prior copies), never SYNC_ALL / ACCESS_COMMON, which drains graphics
-    // RTV/DSV/OM/RT stages and flushes all caches on every snapshot copy.
-    let writer_sync = shader_sync | SYNC_CLEAR_UAV | SYNC_COPY;
-    let writer_access = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
     let mut barriers = [Buffer {
         sync: [0, 0],
         access: [0, 0],
@@ -1522,23 +1565,11 @@ fn card_copy_barriers_before(
     }; 2];
     let mut count = 0;
     if dst_was_readable {
-        barriers[count] = Buffer {
-            sync: [dst_read_sync, SYNC_COPY],
-            access: [ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST],
-            resource: dst,
-            offset: 0,
-            size: u64::MAX,
-        };
+        barriers[count] = reversed(card_destination(compute, dst));
         count += 1;
     }
     if let Some(src) = src {
-        barriers[count] = Buffer {
-            sync: [writer_sync, SYNC_COPY],
-            access: [writer_access, ACCESS_COPY_SOURCE],
-            resource: src,
-            offset: 0,
-            size: u64::MAX,
-        };
+        barriers[count] = card_source(compute, src);
         count += 1;
     }
     (barriers, count)
@@ -1549,31 +1580,63 @@ fn card_copy_barriers_after(
     src: Option<*mut core::ffi::c_void>,
     dst: *mut core::ffi::c_void,
 ) -> ([Buffer; 2], usize) {
-    let shader_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
-    let dst_read_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_DRAW | SYNC_ALL_SHADING };
-    // CopyBufferRegion only reads `src`; only subsequent GPU buffer writes need
-    // WAR ordering after `SYNC_COPY`, never a full-GPU SYNC_ALL / ACCESS_COMMON stall.
-    let writer_sync = shader_sync | SYNC_CLEAR_UAV | SYNC_COPY;
-    let writer_access = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
-    let mut barriers = [Buffer {
-        sync: [SYNC_COPY, dst_read_sync],
-        access: [ACCESS_COPY_DEST, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE],
-        resource: dst,
-        offset: 0,
-        size: u64::MAX,
-    }; 2];
-    let mut count = 1;
+    let mut barriers = [card_destination(compute, dst); 2];
     if let Some(src) = src {
-        barriers[count] = Buffer {
-            sync: [SYNC_COPY, writer_sync],
-            access: [ACCESS_COPY_SOURCE, writer_access],
-            resource: src,
-            offset: 0,
-            size: u64::MAX,
-        };
-        count += 1;
+        barriers[1] = reversed(card_source(compute, src));
+        (barriers, 2)
+    } else {
+        (barriers, 1)
     }
-    (barriers, count)
+}
+
+type SnapshotBarriers = smallvec::SmallVec<[Buffer; 8]>;
+
+fn snapshot_barriers(
+    compute: bool,
+    sources: impl Iterator<Item = *mut core::ffi::c_void>,
+    slabs: impl Iterator<Item = *mut core::ffi::c_void>,
+) -> (SnapshotBarriers, SnapshotBarriers) {
+    let mut before = SnapshotBarriers::new();
+    // Buffer access resets across ExecuteCommandLists. Each private slab
+    // starts here with was_readable = false, including pooled slabs.
+    // Distinct shadow slices can share a source, so deduplicate by buffer.
+    let mut after: SnapshotBarriers = slabs.map(|dst| card_destination(compute, dst)).collect();
+    for src in sources {
+        if !before.iter().any(|b| b.resource == src) {
+            let barrier = card_source(compute, src);
+            before.push(barrier);
+            after.push(reversed(barrier));
+        }
+    }
+    (before, after)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn snapshot_barrier_counts<'a>(
+    compute: bool,
+    sources: impl Iterator<Item = &'a ID3D12Resource>,
+    slabs: &[ID3D12Resource],
+) -> (usize, usize) {
+    let (before, after) = snapshot_barriers(compute, sources.map(Interface::as_raw), slabs.iter().map(Interface::as_raw));
+    (before.len(), after.len())
+}
+
+/// One pair of groups around all disjoint copies. The read-only zero
+/// upload is never a UAV writer and is not in the source set.
+pub(crate) fn fed_snapshots<'a>(
+    list: &ID3D12GraphicsCommandList7,
+    sources: impl Iterator<Item = &'a ID3D12Resource>,
+    slabs: &[ID3D12Resource],
+    copy: impl FnOnce(),
+) {
+    // SAFETY: the caller supplies the open graphics or compute prelude.
+    let compute = unsafe { list.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    let (before, after) = snapshot_barriers(compute, sources.map(Interface::as_raw), slabs.iter().map(Interface::as_raw));
+    if !before.is_empty() {
+        record_buffers_on(list, &before);
+    }
+    copy();
+    record_buffers_on(list, &after);
 }
 
 /// Scoped enhanced buffer barriers before copying a GPU shadow into the list's
@@ -2281,6 +2344,33 @@ pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList7) {
     record(list, &[FULL], &[]);
 }
 
+/// Counts a dispatch in `run`: whether `limit` of them (0: no limit) went
+/// before it since the last barrier, so that one is due.
+fn run_is_full(run: &std::sync::atomic::AtomicU32, limit: u32) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if limit == 0 {
+        return false;
+    }
+    // One thread records a list at a time.
+    let before = run.load(Relaxed);
+    let full = before >= limit;
+    run.store(if full { 1 } else { before + 1 }, Relaxed);
+    full
+}
+
+/// Right before a title dispatch on `list`, direct or indirect: a full
+/// barrier after each configured run. Count a split dispatch once and
+/// carry the count across title segments in the same native list.
+/// It only orders more than the title asked for.
+pub(crate) fn before_dispatch(list: &HostList) {
+    if run_is_full(&list.compute_run, crate::vendor::policy().compute_run_limit) {
+        list.flush_pending_barriers();
+        sync_on(&list.list7);
+        #[cfg(feature = "diagnostics")]
+        recorded(list, stats::SITE_SYNC);
+    }
+}
+
 /// What `crate::barriers` keeps of a host list's draws and barrier calls
 /// (`crate::host::HostList::barrier_marks`), for the list numbered `id`
 /// ([`HostList::id`]): taken anew when the number is not the list's now.
@@ -2600,7 +2690,8 @@ pub(crate) mod stats {
     pub(crate) const TWINS_NOT: usize = 33;
     pub(crate) const SITE_STRUCTURE_COPY_BEFORE: usize = 34;
     pub(crate) const SITE_STRUCTURE_COPY_AFTER: usize = 35;
-    const COUNTERS: usize = 36;
+    pub(crate) const SITE_WINDOW_MASK: usize = 36;
+    const COUNTERS: usize = 37;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// All entries by their four values, and buffer entries by object.
@@ -2779,7 +2870,8 @@ pub(crate) mod stats {
         tracing::debug!(
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
              {:.1} after copies on the card, {:.1} before and {:.1} after copies of ray-tracing structures, {:.1} \
-             before the dump's copies, {:.1} for pipeline syncs, {:.1} after a clamp; {:.1} of these between \
+             before the dump's copies, {:.1} for pipeline syncs, {:.1} after a clamp, {:.1} before distant window \
+             draws; {:.1} of these between \
              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
              syncs seen: {:.1} 0x420, {:.1} 0x418",
             c[SITE_TITLE],
@@ -2791,6 +2883,7 @@ pub(crate) mod stats {
             c[SITE_DUMP],
             c[SITE_SYNC],
             c[SITE_CLAMP_AFTER],
+            c[SITE_WINDOW_MASK],
             c[BETWEEN_DRAWS],
             c[SYNC_420],
             c[SYNC_418],
@@ -2801,6 +2894,36 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_barrier_goes_before_the_dispatch_past_each_full_run() {
+        let run = std::sync::atomic::AtomicU32::new(0);
+        let due: Vec<u32> = (1..=10).filter(|_| run_is_full(&run, 4)).collect();
+        assert_eq!(due, [5, 9]);
+        let never = std::sync::atomic::AtomicU32::new(0);
+        assert!((0..1000).all(|_| !run_is_full(&never, 0)));
+    }
+
+    #[test]
+    fn title_dispatches_are_counted_right_before_they_are_recorded() {
+        let draw = include_str!("draw.rs").replace("\r\n", "\n");
+        for (name, call, command) in [
+            ("dispatch", "\n        crate::barriers::before_dispatch(list);\n", "list.list.Dispatch("),
+            (
+                "execute_indirect_resolved",
+                "\n        if kind == DISPATCH {\n            crate::barriers::before_dispatch(list);\n        }\n",
+                "list.list.ExecuteIndirect(",
+            ),
+        ] {
+            let (_, tail) = draw.split_once(&format!(" fn {name}(")).unwrap();
+            let (body, _) = tail.split_once("\n    }\n").unwrap();
+            let (before, after) = body.split_once(call).unwrap_or_else(|| panic!("{name} does not count its dispatches"));
+            assert!(!before.contains(command), "{name} records before it counts");
+            assert_eq!(after.matches(command).count(), 2, "{name}");
+            // Nothing may bind another pipeline or record in between.
+            assert!(!after.contains("self.bind("), "{name}");
+        }
+    }
 
     fn transition(mip: u32, slice: u32) -> Texture {
         Texture {
@@ -3387,10 +3510,11 @@ mod tests {
         let mut off = vec![g1, g2, g1];
         dedup_globals_with(&mut off, false);
         assert_eq!(off, vec![g1, g2]);
-        // Off: FULL still collapses, as before the merge pass existed.
-        let mut off_full = vec![g1, FULL, g2];
+        // Off: FULL still collapses non-split entries but keeps split halves.
+        let split = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_SPLIT], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let mut off_full = vec![g1, FULL, g2, split];
         dedup_globals_with(&mut off_full, false);
-        assert_eq!(off_full, vec![FULL]);
+        assert_eq!(off_full, vec![FULL, split]);
     }
 
     #[test]
@@ -3571,6 +3695,18 @@ mod copy_source_layout_tests {
         assert_eq!(d.sync, [SYNC_COMPUTE_SHADING, SYNC_COPY]);
         assert_eq!(d.access, [ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST]);
         assert_eq!(d.layout, [25, LAYOUT_COPY_DEST]);
+    }
+
+    #[test]
+    fn window_mask_wait_covers_the_argument_fetch_and_shader_reads() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let g = Wait::WindowMask.global();
+        assert!(g.orders_indirect());
+        assert!(g.global_takes());
+        let indirect_and_shaders = D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 | D3D12_BARRIER_SYNC_ALL_SHADING.0;
+        assert_eq!(g.sync, [D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32, indirect_and_shaders as u32]);
+        let reads = D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0;
+        assert_eq!(g.access, [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32, reads as u32]);
     }
 
     #[test]
@@ -3853,6 +3989,35 @@ mod copy_source_layout_tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn fed_prelude_orders_each_source_once_and_only_releases_fresh_slabs_after_copy() {
+        let [a, b, x, y] = [1usize, 2, 3, 4].map(|v| v as *mut core::ffi::c_void);
+        for compute in [false, true] {
+            let (before, after) = snapshot_barriers(compute, [a, b, a].into_iter(), [x, y].into_iter());
+            assert_eq!(before.len(), 2);
+            assert_eq!(after.len(), 4);
+            let shader = if compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
+            let writers = shader | SYNC_CLEAR_UAV | SYNC_COPY;
+            let reads = if compute { shader } else { shader | SYNC_DRAW };
+            for (i, src) in [a, b].into_iter().enumerate() {
+                assert_eq!(before[i].resource, src);
+                assert_eq!(before[i].sync, [writers, SYNC_COPY]);
+                assert_eq!(before[i].access, [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE]);
+                assert_eq!(after[i + 2].resource, src);
+                assert_eq!(after[i + 2].sync, [SYNC_COPY, writers]);
+                assert_eq!(after[i + 2].access, [ACCESS_COPY_SOURCE, ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST]);
+            }
+            for (i, dst) in [x, y].into_iter().enumerate() {
+                assert_eq!(after[i].resource, dst);
+                assert_eq!(after[i].sync, [SYNC_COPY, reads]);
+                assert_eq!(after[i].access, [ACCESS_COPY_DEST, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE]);
+            }
+            let (before, after) = snapshot_barriers(compute, std::iter::empty(), [x].into_iter());
+            assert!(before.is_empty());
+            assert_eq!(after.len(), 1);
         }
     }
 
