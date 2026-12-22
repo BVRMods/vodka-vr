@@ -41,6 +41,7 @@ class LauncherState {
   values: Values = {}
   definitions = new Map<string, Definition>()
   process: DiagnosticStatus | undefined
+  missionOnce?: { guard: import('./types').MissionGuard; dataDir: string }
   starting = false
   stopping = false
   editingProfile = false

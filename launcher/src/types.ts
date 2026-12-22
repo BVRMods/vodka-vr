@@ -116,7 +116,10 @@ export interface PlatformFacts {
   messages: [string, string][]
 }
 
+export type MissionGuard = 'catering' | 'scriptRead'
+
 export interface Config {
+  missionGuard?: MissionGuard
   linux?: LinuxOptions
   rainFixDefaultV090: boolean
   rememberWindowState: boolean

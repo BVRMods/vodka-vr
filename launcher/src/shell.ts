@@ -9,7 +9,7 @@ import { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, positionUpda
 import { icons, pathsReady } from './controls'
 import { flashCopied, renderNotice, setNotice, updateSyncPill } from './feedback'
 import { setLanguage, t } from './i18n'
-import { updateCrashCard } from './pages/crash-card'
+import { missionGuard, updateCrashCard } from './pages/crash-card'
 import { refreshBindings } from './pages/keybinds'
 import { logsPage, renderLogActions, runLogAction } from './pages/logs'
 import { benchmarkPage } from './pages/benchmark'
@@ -585,7 +585,13 @@ async function launchProcess(kind: ProcessKind, playAfter = false): Promise<void
           edit !== state.cacheEdit || revision !== state.updateRevision || !pathsReady(kind, state.pathStates)) return
     }
     if (kind === 'shaders') setPlayWhenDone(playAfter)
-    await invoke<void>('start_process', { config: state.config, kind, changes: {} })
+    // The one-shot choice only exists on this IPC request. It cannot
+    // leak into profile exports, unrelated saves or preparation runs.
+    const once = kind === 'play' ? state.missionOnce : undefined
+    const config = once && once.dataDir === state.config.paths.dataDir
+      ? { ...state.config, missionGuard: once.guard } : state.config
+    await invoke<void>('start_process', { config, kind, changes: {} })
+    if (once) state.missionOnce = undefined
   } catch (error) {
     if (kind === 'shaders') setPlayWhenDone(false)
     state.telemetry.startedAt = null
@@ -737,6 +743,26 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'dismiss-notice':
       setNotice()
       break
+    case 'mission-once':
+    case 'mission-keep':
+    case 'mission-off': {
+      if (state.starting || state.setupBusy || state.updateInstalling || state.savingCount || isBusyProcess()) return
+      const guard = state.process?.crash && missionGuard(state.process.crash)
+      if (name === 'mission-once' && guard) {
+        state.missionOnce = { guard, dataDir: state.config.paths.dataDir }
+      } else if (name === 'mission-off' && state.missionOnce) {
+        state.missionOnce = undefined
+      } else if (name === 'mission-off' || (name === 'mission-keep' && state.missionOnce)) {
+        try {
+          await saveConfig(undefined, { key: 'missionGuard', value: state.missionOnce?.guard })
+          state.missionOnce = undefined
+        } catch {
+          // The settings queue reports the failure. Keep the previous choice.
+        }
+      }
+      updateCrashCard()
+      break
+    }
     case 'view-crash':
       state.capturingBind = null
       selectTab('Setup')

@@ -23,7 +23,7 @@ function reportSaveFailure(error: unknown, retry?: () => Promise<void>): void {
   if (!hasStatus || !retry) setNotice(error, true)
 }
 
-type ConfigEdit = { key: 'cacheDir' | 'larpExe' | 'gameDir', value: string, gameFile?: string } | { key: 'linux', value: LinuxOptions } | { key: 'rememberWindowState', value: boolean }
+type ConfigEdit = { key: 'missionGuard', value: import('./types').MissionGuard | undefined } | { key: 'cacheDir' | 'larpExe' | 'gameDir', value: string, gameFile?: string } | { key: 'linux', value: LinuxOptions } | { key: 'rememberWindowState', value: boolean }
 
 function forkDefaultProfile(): void {
   const names = Object.keys(state.config.profiles).map(name => name.toLowerCase())
@@ -64,8 +64,11 @@ function saveConfig(flashLabel?: string, edit?: ConfigEdit, retryEdit?: () => Pr
     snapshot.paths.larpExe = state.config.paths.larpExe
     snapshot.paths.gameDir = state.config.paths.gameDir
     if (state.config.linux) snapshot.linux = structuredClone(state.config.linux)
+    if (state.config.missionGuard) snapshot.missionGuard = state.config.missionGuard
+    else delete snapshot.missionGuard
     snapshot.rememberWindowState = state.config.rememberWindowState
-    if (edit?.key === 'rememberWindowState') snapshot.rememberWindowState = edit.value
+    if (edit?.key === 'missionGuard') snapshot.missionGuard = edit.value
+    else if (edit?.key === 'rememberWindowState') snapshot.rememberWindowState = edit.value
     else if (edit?.key === 'linux') snapshot.linux = edit.value
     else if (edit) {
       snapshot.paths[edit.key] = edit.value
@@ -75,7 +78,8 @@ function saveConfig(flashLabel?: string, edit?: ConfigEdit, retryEdit?: () => Pr
       }
     }
     await invoke<void>('save_config', { config: snapshot })
-    if (edit?.key === 'rememberWindowState') state.config.rememberWindowState = edit.value
+    if (edit?.key === 'missionGuard') state.config.missionGuard = edit.value
+    else if (edit?.key === 'rememberWindowState') state.config.rememberWindowState = edit.value
     else if (edit?.key === 'linux') state.config.linux = snapshot.linux
     else if (edit) {
       state.config.paths[edit.key] = edit.value

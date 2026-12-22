@@ -103,6 +103,27 @@ fn action(config: &Config, root: &Path, kind: Kind, translate: bool) -> Command 
 }
 
 #[test]
+fn mission_recovery_is_play_only_and_selects_one_guard() {
+    use config::MissionGuard;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut config = fixture(root);
+    for (guard, expected) in [
+        (MissionGuard::Catering, "LARP_PARACHUTE_GUARD"),
+        (MissionGuard::ScriptRead, "LARP_SCRIPT_NULL_GUARD"),
+    ] {
+        config.mission_guard = Some(guard);
+        for kind in [Kind::Play, Kind::Shaders] {
+            let child = action(&config, root, kind, false);
+            for key in ["LARP_PARACHUTE_GUARD", "LARP_SCRIPT_NULL_GUARD"] {
+                let set = child.get_envs().any(|(k, v)| k == key && v == Some("1".as_ref()));
+                assert_eq!(set, kind == Kind::Play && key == expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn default_play_command() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
