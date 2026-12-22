@@ -93,6 +93,8 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+pub(crate) mod discard;
+
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
@@ -770,6 +772,10 @@ pub(crate) struct Read {
     twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
     /// Pure UAV dependencies on the legacy colour and optional plane twin.
     twin_waits: Vec<std::sync::Arc<crate::resource::Twin>>,
+    /// Whether to look for them, and the pool textures the title discards
+    /// and hands to no writer ([`discard`]).
+    discards: bool,
+    unwritten: Vec<discard::Pick>,
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
@@ -797,6 +803,8 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.says.clear();
     read.twins.clear();
     read.twin_waits.clear();
+    read.discards = discard::mode() != discard::Mode::Off;
+    read.unwritten.clear();
     read.refused = 0;
     #[cfg(feature = "diagnostics")]
     {
@@ -1162,6 +1170,9 @@ impl Read {
         if copy.rest().is_some() {
             return;
         }
+        if self.discards && discard::unwritten(r) && copy.alias_at() != 0 {
+            self.unwritten.push((self.textures.len(), r.resource));
+        }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let resource = copy.texture.as_raw();
         // Indices are only handles into this call's keep-alive list. Reuse
@@ -1520,6 +1531,23 @@ fn record_buffers_on(list: &ID3D12GraphicsCommandList7, barriers: &[Buffer]) {
     unsafe { list.Barrier(&[group]) };
 }
 
+/// Orders copies into `resources` behind earlier copies into the same bytes
+/// on this list: a zero fill, then what goes over it.
+pub(crate) fn copies_again<'a>(list: &ID3D12GraphicsCommandList7, resources: impl Iterator<Item = &'a ID3D12Resource>) {
+    let barriers: smallvec::SmallVec<[Buffer; 4]> = resources
+        .map(|resource| Buffer {
+            sync: [SYNC_COPY, SYNC_COPY],
+            access: [ACCESS_COPY_DEST, ACCESS_COPY_DEST],
+            resource: resource.as_raw(),
+            offset: 0,
+            size: u64::MAX,
+        })
+        .collect();
+    if !barriers.is_empty() {
+        record_buffers_on(list, &barriers);
+    }
+}
+
 fn card_source(compute: bool, resource: *mut core::ffi::c_void) -> Buffer {
     let shader_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
     // Only GPU buffer writers (UAV shaders, ClearUAV, prior copies).
@@ -1589,9 +1617,38 @@ fn card_copy_barriers_after(
     }
 }
 
+/// What fills the slabs of a prelude's fed snapshots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Capture {
+    Copy,
+    /// A shader reads the sources and writes the slabs.
+    Dispatch,
+}
+
+impl Capture {
+    fn source(self, compute: bool, resource: *mut core::ffi::c_void) -> Buffer {
+        let mut barrier = card_source(compute, resource);
+        if self == Self::Dispatch {
+            barrier.sync[1] = SYNC_COMPUTE_SHADING;
+            barrier.access[1] = ACCESS_SHADER_RESOURCE;
+        }
+        barrier
+    }
+
+    fn destination(self, compute: bool, resource: *mut core::ffi::c_void) -> Buffer {
+        let mut barrier = card_destination(compute, resource);
+        if self == Self::Dispatch {
+            barrier.sync[0] = SYNC_COMPUTE_SHADING;
+            barrier.access[0] = ACCESS_UNORDERED_ACCESS;
+        }
+        barrier
+    }
+}
+
 type SnapshotBarriers = smallvec::SmallVec<[Buffer; 8]>;
 
 fn snapshot_barriers(
+    by: Capture,
     compute: bool,
     sources: impl Iterator<Item = *mut core::ffi::c_void>,
     slabs: impl Iterator<Item = *mut core::ffi::c_void>,
@@ -1600,10 +1657,10 @@ fn snapshot_barriers(
     // Buffer access resets across ExecuteCommandLists. Each private slab
     // starts here with was_readable = false, including pooled slabs.
     // Distinct shadow slices can share a source, so deduplicate by buffer.
-    let mut after: SnapshotBarriers = slabs.map(|dst| card_destination(compute, dst)).collect();
+    let mut after: SnapshotBarriers = slabs.map(|dst| by.destination(compute, dst)).collect();
     for src in sources {
         if !before.iter().any(|b| b.resource == src) {
-            let barrier = card_source(compute, src);
+            let barrier = by.source(compute, src);
             before.push(barrier);
             after.push(reversed(barrier));
         }
@@ -1617,7 +1674,7 @@ pub(crate) fn snapshot_barrier_counts<'a>(
     sources: impl Iterator<Item = &'a ID3D12Resource>,
     slabs: &[ID3D12Resource],
 ) -> (usize, usize) {
-    let (before, after) = snapshot_barriers(compute, sources.map(Interface::as_raw), slabs.iter().map(Interface::as_raw));
+    let (before, after) = snapshot_barriers(Capture::Copy, compute, sources.map(Interface::as_raw), slabs.iter().map(Interface::as_raw));
     (before.len(), after.len())
 }
 
@@ -1625,13 +1682,14 @@ pub(crate) fn snapshot_barrier_counts<'a>(
 /// upload is never a UAV writer and is not in the source set.
 pub(crate) fn fed_snapshots<'a>(
     list: &ID3D12GraphicsCommandList7,
+    by: Capture,
     sources: impl Iterator<Item = &'a ID3D12Resource>,
     slabs: &[ID3D12Resource],
     copy: impl FnOnce(),
 ) {
     // SAFETY: the caller supplies the open graphics or compute prelude.
     let compute = unsafe { list.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
-    let (before, after) = snapshot_barriers(compute, sources.map(Interface::as_raw), slabs.iter().map(Interface::as_raw));
+    let (before, after) = snapshot_barriers(by, compute, sources.map(Interface::as_raw), slabs.iter().map(Interface::as_raw));
     if !before.is_empty() {
         record_buffers_on(list, &before);
     }
@@ -2248,6 +2306,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
+        if !read.unwritten.is_empty() {
+            let (copies, says) = (&read.copies, &read.says);
+            discard::pick(list, &read.textures, &mut read.unwritten, |i| &copies[says[i].0]);
+        }
         let invalidates_twin = read.publish_layouts(|at, sub, layout, written| {
             list.stated(&read.copies[at], sub, layout, written);
         });
@@ -2274,13 +2336,15 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            if read.twins.is_empty() {
+            if read.twins.is_empty() && read.unwritten.is_empty() {
                 list.note_barriers(&read.kept, &read.textures);
             } else {
                 list.note_gpu_barrier_work();
             }
             list.bump_indirect_epoch();
-            if read.twins.is_empty() && coalesce_list_barriers() {
+            if !read.unwritten.is_empty() {
+                discard::record(list, &read.kept, &read.textures, &read.unwritten, |i| &read.copies[read.says[i].0]);
+            } else if read.twins.is_empty() && coalesce_list_barriers() {
                 list.queue_barriers(&read.kept, &read.textures);
             } else {
                 record(&list.list7, &read.kept, &read.textures);
@@ -3995,8 +4059,14 @@ mod copy_source_layout_tests {
     #[test]
     fn fed_prelude_orders_each_source_once_and_only_releases_fresh_slabs_after_copy() {
         let [a, b, x, y] = [1usize, 2, 3, 4].map(|v| v as *mut core::ffi::c_void);
-        for compute in [false, true] {
-            let (before, after) = snapshot_barriers(compute, [a, b, a].into_iter(), [x, y].into_iter());
+        for (by, compute) in [
+            (Capture::Copy, false), (Capture::Copy, true), (Capture::Dispatch, false), (Capture::Dispatch, true),
+        ] {
+            let (work, reading, writing) = match by {
+                Capture::Copy => (SYNC_COPY, ACCESS_COPY_SOURCE, ACCESS_COPY_DEST),
+                Capture::Dispatch => (SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS),
+            };
+            let (before, after) = snapshot_barriers(by, compute, [a, b, a].into_iter(), [x, y].into_iter());
             assert_eq!(before.len(), 2);
             assert_eq!(after.len(), 4);
             let shader = if compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
@@ -4004,18 +4074,18 @@ mod copy_source_layout_tests {
             let reads = if compute { shader } else { shader | SYNC_DRAW };
             for (i, src) in [a, b].into_iter().enumerate() {
                 assert_eq!(before[i].resource, src);
-                assert_eq!(before[i].sync, [writers, SYNC_COPY]);
-                assert_eq!(before[i].access, [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE]);
+                assert_eq!(before[i].sync, [writers, work]);
+                assert_eq!(before[i].access, [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, reading]);
                 assert_eq!(after[i + 2].resource, src);
-                assert_eq!(after[i + 2].sync, [SYNC_COPY, writers]);
-                assert_eq!(after[i + 2].access, [ACCESS_COPY_SOURCE, ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST]);
+                assert_eq!(after[i + 2].sync, [work, writers]);
+                assert_eq!(after[i + 2].access, [reading, ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST]);
             }
             for (i, dst) in [x, y].into_iter().enumerate() {
                 assert_eq!(after[i].resource, dst);
-                assert_eq!(after[i].sync, [SYNC_COPY, reads]);
-                assert_eq!(after[i].access, [ACCESS_COPY_DEST, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE]);
+                assert_eq!(after[i].sync, [work, reads]);
+                assert_eq!(after[i].access, [writing, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE]);
             }
-            let (before, after) = snapshot_barriers(compute, std::iter::empty(), [x].into_iter());
+            let (before, after) = snapshot_barriers(by, compute, std::iter::empty(), [x].into_iter());
             assert!(before.is_empty());
             assert_eq!(after.len(), 1);
         }

@@ -1381,6 +1381,11 @@ pub(crate) struct HostTexture {
     /// in, which holds the views' reads and the copies out of it). None
     /// for a title texture's host copy.
     rest: Option<u32>,
+    /// Its title address if that lies in the alias pool (`crate::regions`
+    /// `pool_at`), else 0; and whether it lies in the pool's heap on the
+    /// host too, where others may share its memory.
+    alias_at: usize,
+    shares_pool: bool,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -1974,6 +1979,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     }
     let mut host = HostTexture::new(texture, layout, committed && !r.host.placed.load(Relaxed), None);
     host.filled = fills(&r.desc);
+    if at != 0 && crate::regions::pool_at(at).is_some() {
+        host.alias_at = at;
+        host.shares_pool = !committed;
+    }
     if !casts.is_empty() {
         use crate::formatviews::{N, add};
         add(N::Made, 1);
@@ -2283,6 +2292,8 @@ impl HostTexture {
             noted: AtomicBool::new(false),
             low: AtomicBool::new(false),
             rest,
+            alias_at: 0,
+            shares_pool: false,
         }
     }
 
@@ -2290,6 +2301,15 @@ impl HostTexture {
     /// ([`HostTexture::rest`]).
     pub(crate) fn own(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
         HostTexture::new(texture, crate::barriers::LAYOUT_COMMON, false, Some(rest))
+    }
+
+    /// The host copy, in the common layout, of a texture at title address
+    /// `at` of the alias pool, as if it lay in the pool's heap.
+    #[cfg(test)]
+    pub(crate) fn pooled_for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, at: usize) -> HostTexture {
+        let mut copy = HostTexture::new(texture, crate::barriers::LAYOUT_COMMON, false, None);
+        (copy.alias_at, copy.shares_pool) = (at, true);
+        copy
     }
 
     /// The host copy of a resource object at a loaded handle
@@ -2361,6 +2381,22 @@ impl HostTexture {
         if !self.cast_viewed.swap(true, std::sync::atomic::Ordering::Relaxed) {
             crate::formatviews::add(crate::formatviews::N::AliveViewed, 1);
         }
+    }
+
+    /// Its title address in the alias pool, or 0 ([`HostTexture::alias_at`]).
+    pub(crate) fn alias_at(&self) -> usize {
+        self.alias_at
+    }
+
+    /// Whether its memory is the pool's heap ([`HostTexture::shares_pool`]).
+    pub(crate) fn shares_pool(&self) -> bool {
+        self.shares_pool
+    }
+
+    /// Itself as a barrier entry on `sub` that leaves it in `layout`.
+    pub(crate) fn said(&self, sub: [u32; 6], layout: u32) -> crate::barriers::discard::Said {
+        let texture = windows::core::Interface::as_raw(&self.texture) as usize;
+        crate::barriers::discard::Said { texture, shape: self.shape, sub, layout }
     }
 
     /// The host texture's resource flags ([`HostTexture::flags`]).
