@@ -225,8 +225,7 @@ fn escape_beats_a_fresh_key_and_click_on_release_or_during_rebind() {
         std::fs::create_dir(&root).unwrap();
         let path = root.join("bindings.ini");
         std::fs::File::create_new(&path).unwrap();
-        let blocker = path.with_extension("ini.new");
-        std::fs::create_dir(&blocker).unwrap();
+        let blocker = mnk::block_binding_save(&path);
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
             .env(CHILD, &root)
@@ -234,7 +233,7 @@ fn escape_beats_a_fresh_key_and_click_on_release_or_during_rebind() {
             .env("LARP_MNK_BINDINGS", &path)
             .env("LARP_DATA_DIR", &path)
             .output();
-        std::fs::remove_dir(blocker).unwrap();
+        drop(blocker);
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(root).unwrap();
         let output = output.unwrap();
@@ -250,7 +249,7 @@ fn escape_beats_a_fresh_key_and_click_on_release_or_during_rebind() {
     let path = root.join("bindings.ini");
     assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
     assert_eq!(std::env::var_os("LARP_MNK_BINDINGS").as_deref(), Some(path.as_os_str()));
-    assert!(path.is_file() && path.with_extension("ini.new").is_dir());
+    assert!(path.is_file());
     assert_eq!(mnk::bindings_path(), Some(path));
 
     for (capturing, click) in [(false, false), (true, false), (true, true)] {

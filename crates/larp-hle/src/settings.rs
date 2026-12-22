@@ -589,11 +589,11 @@ fn ours_status(def: &Setting) -> String {
     }
 }
 
-fn read_settings(path: &Path) -> std::io::Result<Option<String>> {
+pub(crate) fn read_ini(path: &Path) -> std::io::Result<Option<String>> {
     match std::fs::read_to_string(path) {
         Ok(text) if text.contains('\0') => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "settings.ini contains NUL bytes (expected UTF-8)",
+            "INI file contains NUL bytes (expected UTF-8)",
         )),
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -603,7 +603,7 @@ fn read_settings(path: &Path) -> std::io::Result<Option<String>> {
 
 /// Flush a private sibling file, then check that the source has not changed
 /// while writing. Never truncate a different writer's pending .ini.new file.
-pub(crate) fn save(path: &Path, previous: Option<&str>, text: &str) -> std::io::Result<()> {
+pub(crate) fn save_ini(path: &Path, previous: Option<&str>, text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -613,8 +613,8 @@ pub(crate) fn save(path: &Path, previous: Option<&str>, text: &str) -> std::io::
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        if read_settings(path)?.as_deref() != previous {
-            return Err(std::io::Error::other("settings.ini changed while saving"));
+        if read_ini(path)?.as_deref() != previous {
+            return Err(std::io::Error::other("INI file changed while saving"));
         }
         std::fs::rename(&new, path)
     })();
@@ -632,13 +632,13 @@ fn save_choice(
     def: &Setting,
     value: &str,
 ) -> std::io::Result<()> {
-    let previous = read_settings(path)?;
+    let previous = read_ini(path)?;
     let mut pending = match &previous {
         Some(text) => file::File::parse(text),
         None => file::File::parse(&file.text()),
     };
     pending.set(def.key, value, def.page);
-    save(path, previous.as_deref(), &pending.text())?;
+    save_ini(path, previous.as_deref(), &pending.text())?;
     *file = pending;
     Ok(())
 }
@@ -648,7 +648,7 @@ fn save_choice(
 /// not create settings, initialize the F10 menu, or apply unrelated options
 /// when preparing shaders.
 pub fn prepare_options(path: &Path) {
-    let text = read_settings(path).unwrap_or_else(|e| {
+    let text = read_ini(path).unwrap_or_else(|e| {
         tracing::warn!(error = ?e.kind(), "settings: could not read the options for shader preparation, using defaults");
         None
     });
@@ -664,11 +664,11 @@ pub fn prepare_options(path: &Path) {
 /// if there is none, and says in the log what it changes. Call before the
 /// title runs.
 pub fn load(path: PathBuf) {
-    let text = match read_settings(&path) {
+    let text = match read_ini(&path) {
         Ok(Some(text)) => text,
         Ok(None) => {
             let text = file::default_text();
-            match save(&path, None, &text) {
+            match save_ini(&path, None, &text) {
                 Ok(()) => println!(
                     "settings       {} written with its defaults",
                     path.display()
@@ -2462,11 +2462,11 @@ mod tests {
         }
         save_choice(&path, &mut parsed, def, "85").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), actual.replace("80", "85"));
-        assert!(save(&path, Some(actual), "stale").is_err());
+        assert!(save_ini(&path, Some(actual), "stale").is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), actual.replace("80", "85"));
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         fs::remove_file(&path).unwrap();
-        save(&path, None, actual).unwrap();
+        save_ini(&path, None, actual).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), actual);
         fs::remove_dir_all(&root).unwrap();
     }

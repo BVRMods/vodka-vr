@@ -1170,12 +1170,18 @@ fn upsert_ini_key(text: &str, key_name: &str, aliases: &[&str], value: &str) -> 
     joined
 }
 
-fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+fn ensure_parent(path: &Path) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
+    Ok(())
+}
+
+#[cfg(test)]
+fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    ensure_parent(path)?;
     let tmp = path.with_extension("ini.new");
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, path)
@@ -1697,8 +1703,7 @@ pub(super) fn refresh_flight_keys() {
 }
 
 fn create_default_bindings(path: &Path) -> bool {
-    match path.parent().map(std::fs::create_dir_all).transpose()
-        .and_then(|_| crate::settings::save(path, None, DEFAULT_BINDINGS_INI))
+    match ensure_parent(path).and_then(|_| crate::settings::save_ini(path, None, DEFAULT_BINDINGS_INI))
     {
         Ok(()) => {
             tracing::info!(file = %path.display(), "mouse and keyboard: created default bindings.ini");
@@ -1895,22 +1900,36 @@ fn watch_bindings() {
 fn save_edit(edit: impl FnOnce(&str) -> Result<String, String>) -> Result<PathBuf, String> {
     let live = store().ok_or("bindings.ini not active")?;
     let mut raw = live.raw_text.lock().unwrap_or_else(|e| e.into_inner());
-    let disk = match std::fs::read_to_string(&live.path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => raw.clone(),
-        Err(e) => return Err(e.to_string()),
-    };
+    let previous = crate::settings::read_ini(&live.path).map_err(|e| e.to_string())?;
+    let disk = previous.as_deref().unwrap_or(&raw);
     // Only expand the unchanged settings-only file that was loaded at boot.
     // An external editor may currently be writing a different, incomplete map.
-    let text = if disk == *raw && matches!(decode_bindings(&disk), Ok((_, false, _))) {
-        edit(&with_default_keys(&disk))?
+    let text = if disk == *raw && matches!(decode_bindings(disk), Ok((_, false, _))) {
+        edit(&with_default_keys(disk))?
     } else {
-        edit(&disk)?
+        edit(disk)?
     };
     let bindings = parse_bindings(&text, true)?;
-    save_atomic(&live.path, &text).map_err(|e| e.to_string())?;
+    // A launcher or editor can change the file while we prepare the edit.
+    // Keep an absent file distinct from the in-memory text used to rebuild it.
+    if previous.is_none() {
+        ensure_parent(&live.path).map_err(|e| e.to_string())?;
+    }
+    crate::settings::save_ini(&live.path, previous.as_deref(), &text).map_err(|e| e.to_string())?;
     live.publish(&mut raw, text, bindings);
     Ok(live.path.clone())
+}
+
+#[cfg(test)]
+pub(crate) fn block_binding_save(path: &Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    // Allow a fresh read but deny replacement of the destination.
+    std::fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+        .unwrap()
 }
 
 fn mutate_key(key_name: &str, aliases: &[&str], value: &str) -> Result<PathBuf, String> {
@@ -4045,6 +4064,27 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "MoveUp = S\nAutoPadLayout = 1\n");
         set_auto_pad_layout(false).unwrap();
         assert!(!auto_pad_layout_enabled());
+
+        // An external writer can replace or create the file after F10 reads it.
+        let external = "MoveUp = Z\nAimSensitivity = 0.0012\n";
+        for missing in [false, true] {
+            if missing {
+                std::fs::remove_file(&path).unwrap();
+            }
+            let result = save_edit(|text| {
+                std::fs::write(&path, external).unwrap();
+                Ok(upsert_ini_key(text, "MoveUp", &[], "T"))
+            });
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+            assert!(result.is_err());
+            assert_ne!(forward(), vec![b'T']);
+        }
+        // Retrying against the latest file keeps the new key.
+        set_aim_sensitivity(0.0016).unwrap();
+        assert_eq!(forward(), vec![b'Z']);
+        assert_eq!(format_binding("MoveUp"), "Z");
+        assert_eq!(aim_sensitivity(), 0.0016);
+
         std::fs::write(&path, "MoveUp = S\n").unwrap();
         set_aim_sensitivity(0.0014).unwrap();
         assert_eq!(forward(), vec![b'S']);
@@ -4054,13 +4094,12 @@ mod tests {
         assert!(!saved.contains("AutoPadLayout"));
         // Block the atomic save and check that neither the live hook nor the
         // thread-local cache sees the failed edit.
-        let temp = path.with_extension("ini.new");
-        std::fs::create_dir(&temp).unwrap();
+        let blocker = block_binding_save(&path);
         assert!(set_auto_pad_layout(true).is_err());
         assert!(!auto_pad_layout_enabled());
         let result = set_aim_sensitivity(0.002);
         let step = step_aim_sensitivity(1.15);
-        std::fs::remove_dir(temp).unwrap();
+        drop(blocker);
         assert!(result.is_err());
         assert!(step.is_err());
         assert_eq!(aim_sensitivity(), 0.0014);
