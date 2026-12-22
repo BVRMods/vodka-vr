@@ -3583,6 +3583,12 @@ pub fn translator_priority() -> i32 {
     thin::priority()
 }
 
+/// Storage requests not begun (counted to 16) and the age of the oldest in
+/// milliseconds, or `None` where the title's storage does not tell.
+pub(crate) fn storage_waiting() -> Option<(u64, u64)> {
+    thin::storage_waiting()
+}
+
 /// Whether list calls are written down and translated by threads of ours
 /// (`LARP_DEFER_LISTS=1`/`auto`).
 pub(crate) fn thin_on() -> bool {

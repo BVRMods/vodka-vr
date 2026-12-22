@@ -2365,6 +2365,7 @@ fn note_transient_retry(error: &std::io::Error) {
 /// actual prefix read on error, never the size of the allocated buffer.
 #[inline]
 fn read_exact_at(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<(), (usize, HRESULT)> {
+    let _noted = larp_gpu::disk_read(out.len());
     read_exact_with(
         out,
         offset,

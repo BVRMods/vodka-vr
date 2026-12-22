@@ -241,6 +241,7 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
 }
 
 fn wait_for(fence: &ID3D12Fence, value: u64) {
+    let _noted = crate::stall::doing(crate::stall::Doing::PagingWait, value);
     let started = std::time::Instant::now();
     wait_for_untimed(fence, value);
     record_elapsed(&TIMING, T_CPU_WAIT_US, started.elapsed(), crate::host::note_hitch_us);

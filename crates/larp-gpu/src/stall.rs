@@ -14,10 +14,12 @@
 //! and the state of the locks it can look at without waiting (the guards'
 //! and the journal's: held or free, and the thread that last took each).
 //! One run stopped for 4 min 30 s with nothing said; this says who waits for
-//! whom.
+//! whom. A shorter one gets a single line ([`freeze`]).
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
+mod freeze;
+pub use freeze::{disk_read, setting_changed};
 #[cfg(feature = "diagnostics")]
 pub mod ticks;
 
@@ -52,11 +54,19 @@ pub(crate) enum Doing {
     PipelineWait,
     /// Making a pipeline on this thread (a draw or dispatch waits for it).
     PipelineMake,
+    /// Waiting for textures or buffers to be resident on the card (argument:
+    /// the fence's value).
+    PagingWait,
+    /// Reading a file for a storage request (argument: the bytes).
+    DiskRead,
+    /// A submission waiting for its lists to be translated (argument: how
+    /// many were not when it came).
+    ListWait,
 }
 
 impl Doing {
     fn from(n: u32) -> Doing {
-        const ALL: [Doing; 12] = [
+        const ALL: [Doing; 15] = [
             Doing::Nothing,
             Doing::Idle,
             Doing::GuardsLock,
@@ -69,6 +79,9 @@ impl Doing {
             Doing::WideWait,
             Doing::PipelineWait,
             Doing::PipelineMake,
+            Doing::PagingWait,
+            Doing::DiskRead,
+            Doing::ListWait,
         ];
         ALL.get(n as usize).copied().unwrap_or(Doing::Nothing)
     }
@@ -94,16 +107,20 @@ struct Slot {
     counts: [AtomicU64; 2],
 }
 
-static SLOT: [Slot; SLOTS] = [const {
-    Slot {
-        thread: AtomicU32::new(0),
-        what: AtomicU32::new(0),
-        arg: AtomicU64::new(0),
-        since: AtomicU64::new(0),
-        #[cfg(feature = "diagnostics")]
-        counts: [const { AtomicU64::new(0) }; 2],
+impl Slot {
+    const fn free() -> Slot {
+        Slot {
+            thread: AtomicU32::new(0),
+            what: AtomicU32::new(0),
+            arg: AtomicU64::new(0),
+            since: AtomicU64::new(0),
+            #[cfg(feature = "diagnostics")]
+            counts: [const { AtomicU64::new(0) }; 2],
+        }
     }
-}; SLOTS];
+}
+
+static SLOT: [Slot; SLOTS] = [const { Slot::free() }; SLOTS];
 
 /// The process's clock in milliseconds ([`now_ms`]) as the thread that
 /// watches for stalls last read it (every 100 ms): what a note stores,
@@ -177,6 +194,9 @@ fn zone(what: Doing) -> larp_tracy::Zone {
         Doing::WideWait => at!("wait: the other threads' refresh jobs"),
         Doing::PipelineWait => at!("pipeline: wait for another thread's"),
         Doing::PipelineMake => at!("pipeline: make here"),
+        Doing::PagingWait => at!("wait: residency on the card"),
+        Doing::DiskRead => at!("a file read for a storage request"),
+        Doing::ListWait => at!("wait: a submission's lists being translated"),
     })
 }
 
@@ -265,6 +285,7 @@ pub(crate) fn start() {
             let mut said: u32 = 0;
             // The last stall second the device was queried for a removal.
             let mut checked_s = 0;
+            let mut freeze = freeze::Freeze::default();
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
@@ -272,14 +293,18 @@ pub(crate) fn start() {
                 let now = crate::frame::current();
                 #[cfg(feature = "diagnostics")]
                 ticks::report(&mut last_tick_report, now);
+                let ms = since.elapsed().as_millis() as u64;
                 if now != frame {
+                    freeze.ended(frame, ms);
                     (frame, since, said, checked_s) = (now, std::time::Instant::now(), 0, 0);
                     continue;
                 }
-                let s = since.elapsed().as_secs();
+                freeze.look(ms);
+                let s = ms / 1000;
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
+                    freeze.lasts(frame, ms);
                     if said == 1 {
                         // Dump stacks at the first stall report (20 s default) so we
                         // capture deadlocks before the title's 30 s watchdog kills the
