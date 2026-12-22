@@ -308,6 +308,18 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | --- | --- |
 | `LARP_HITCH_MS=100` | Log frames of 100 ms or longer. Set to `0` to disable these reports. |
 | `LARP_LOG_HITCH_DETAIL=1` | Add a `submission detail for long frame` line to each hitch report. The three parts of `prep_ms` cover initial uploads and write tracking (`prep_setup_ms`), list refreshes and snapshots (`prep_refresh_ms`), then remaining uploads and finalization (`prep_send_ms`). The `send_*_ms` values split `prep_send_ms` into tile mappings (`tiles`), streamed mips (`mips`), texture uploads and views (`textures`), locked buffer objects (`objects`), geometry (`pieces`), buffer uploads (`buffers`), copy queue submission (`copy_queue`), GPU-side copies (`card`) and the upload signal with command list closes (`close`). `submit_lock_ms` measures acquiring the submission lock. `async_submit_ms` covers CPU work after preparation through the asynchronous queue call. `sync_submit_ms` and `relay_wait_ms` separate synchronous CPU time from relay waits. The top relay reason ranks accumulated time. Work can overlap and cross frame boundaries. |
+| `LARP_DSTORAGE_SHIELD=0` | Turn off the temporary priority boost for urgent storage reads. |
+| `LARP_SNAPSHOT_SCATTER=0` | Copy shader data snapshots one at a time instead of filling a batch with a GPU shader. |
+| `LARP_SNAPSHOT_WIPE=0` | When snapshots are copied individually, clear the padding for each one separately. This has no effect on batches filled by a GPU shader. |
+| `LARP_RESET_TARGET_VIEWS=0` | Skip cleanup of unused standalone render target views after a reset. This can keep more video memory in use. |
+| `LARP_PLACE_VALUES=0` | Disable an optimization that lets some Radeon compute shaders reuse calculations across branches. Changing this setting can make VODKA prepare shaders and pipelines again. |
+| `LARP_HELPER_AT_ENTRY` | Set to `0` to disable the early helper-lane check used by five pixel shaders on native RDNA 3 drivers. Changing this setting can make VODKA prepare shaders and pipelines again. |
+| `LARP_SCRIPT_GUARD=0` | Disable recovery from two known script crashes on game version 1.0.2.1. Use this only to reproduce a crash. |
+| `LARP_RR_SPECULAR_MOTION=0` | Stop generating motion vectors for reflections when DLSS Ray Reconstruction is active. |
+| `LARP_STREAM_SPEED_RULE` | Experimental. At driving speed, `title` (default) keeps the game's limit on texture upgrades, `soft` relaxes it when memory and the loading queue have room, and `off` removes it. |
+| `LARP_STREAM_SCORE=1` | Log how long texture updates take and how long detail is held back. Search for `stream score`. |
+| `LARP_RR_CHECK=1` | Log missing or delayed inputs to DLSS Ray Reconstruction and whether reflection motion vectors are in use. Search for `RR check`. |
+| `LARP_MESH_DRAIN` | To diagnose GPU hangs, set this to a comma-separated list of 16-digit hexadecimal mesh shader hashes or `all`. This adds waits before selected mesh draws and can slow the game. |
 | `LARP_HOST_RAM_FLOOR_MB=768` | Skip new optional GPU copies when free system memory drops below 768 MiB. Off by default. Host copies may take more memory and run slower. |
 | `LARP_THIN_PRIORITY=normal` | Restore the previous translator thread priority and Windows power policy. |
 | `LARP_THIN_PRIORITY=normal-unthrottled` | Keep translator threads at normal priority while requesting the same Windows power policy as the default demand mode. Use this to test priority inheritance separately from power throttling. |

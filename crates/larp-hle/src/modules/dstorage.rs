@@ -591,7 +591,6 @@ const MAX_BARRIER_OVERRIDES: u8 = 3;
 
 struct Scheduling {
     shield: bool,
-    wake_one: bool,
     barrier_prio: bool,
     land_protect: bool,
     topology_v2: bool,
@@ -621,7 +620,6 @@ impl Scheduling {
             shield: storage_default_on(get("LARP_DSTORAGE_SHIELD").as_deref())
                 && get("LARP_DSTORAGE_PRIORITY").is_none()
                 && !matches!(get("LARP_AUDIO_PRIORITY").as_deref().map(str::trim), Some("0" | "off")),
-            wake_one: storage_opt_in(get("LARP_DSTORAGE_WAKE_ONE").as_deref()),
             barrier_prio: storage_default_on(get("LARP_DSTORAGE_BARRIER_PRIO").as_deref()),
             land_protect: storage_default_on(get("LARP_DSTORAGE_LAND_PROTECT").as_deref()),
             topology_v2: storage_opt_in(get("LARP_DSTORAGE_TOPOLOGY_V2").as_deref()),
@@ -895,7 +893,6 @@ fn scheduler() -> Option<&'static Scheduler> {
             barrier_prio = policy.barrier_prio,
             land_protect = policy.land_protect,
             shield = policy.shield,
-            wake_one = policy.wake_one && threshold.is_none(),
             "dstorage: workers"
         );
         #[cfg(feature = "diagnostics")]
@@ -1084,7 +1081,6 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
         primary
     };
     let shield = scheduling().shield;
-    let wake_one = scheduling().wake_one;
     let allow_above_normal = crate::modules::placement::effective_frame_threads() > 16;
     let protect_aged = scheduling().land_protect && guard && reader == 0 && auto;
     let mut current = base;
@@ -1130,11 +1126,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
                 }
             }
         };
-        // A helper can decline the only wake, so hand off only in a
-        // primary-only pool. A staging refusal has its own broadcast.
-        let more = lanes.chain_wakes(wake_one) && lanes.reads_waiting();
         drop(lanes);
-        if more { scheduler.work.notify_one(); }
         let shielded = shield && shield::eligible(burst, reader, &job);
         let adaptive = adaptive_priority(auto, burst, shielded, reader);
         let priority = active_priority(base, burst, adaptive, job.boost, allow_above_normal, reader);
@@ -1448,10 +1440,6 @@ impl Lanes {
     /// woken worker could take (or, short of staging, record as starved).
     fn reads_waiting(&self) -> bool {
         self.lanes.values().any(|l| !l.reads.is_empty())
-    }
-
-    fn chain_wakes(&self, wake_one: bool) -> bool {
-        wake_one && self.burst_threshold.is_none()
     }
 
     // The scheduler lock already serializes lane fronts. Publish only scalars,
@@ -1915,18 +1903,15 @@ impl Scheduler {
     /// ([`Scheduler::enqueue`]) always wakes. A status-only batch has
     /// nothing for a worker to start: its entries are written by
     /// [`Lane::flush`] here or by the finish of an earlier read, which has
-    /// its own wakes. LARP_DSTORAGE_WAKE_ONE enables the wake chain from
-    /// @disc0veryHL (#5032) only when every waiter is a primary.
+    /// its own wakes. A backlog keeps the broadcast.
     fn submit_explicit(&self, id: u64) -> bool {
-        let wake_one = scheduling().wake_one;
         let mut lanes = self.lock();
         let wake = lanes.submit(id);
-        let single = lanes.chain_wakes(wake_one);
         // Workers recheck the lane predicate under this lock. Release it first
         // so a woken worker can start a read without contending with Submit.
         drop(lanes);
         if wake {
-            if single { self.work.notify_one(); } else { self.work.notify_all(); }
+            self.work.notify_all();
         }
         wake
     }
@@ -3125,23 +3110,6 @@ mod queue_tests {
         assert!(policy("").shield);
         assert!(!policy("LARP_AUDIO_PRIORITY").shield);
         assert!(!policy("LARP_DSTORAGE_PRIORITY").shield);
-    }
-
-    #[test]
-    fn wake_chain_is_independent_of_shield_and_requires_a_primary_only_pool() {
-        let mut lanes = test_lanes(STAGING);
-        for (shield, wake) in [(false, false), (false, true), (true, false), (true, true)] {
-            let policy = Scheduling::from_env(|key| match key {
-                "LARP_DSTORAGE_SHIELD" => Some(if shield { "1" } else { "0" }.to_owned()),
-                "LARP_DSTORAGE_WAKE_ONE" if wake => Some("1".to_owned()),
-                _ => None,
-            });
-            assert_eq!(policy.shield, shield);
-            lanes.burst_threshold = None;
-            assert_eq!(lanes.chain_wakes(policy.wake_one), wake);
-            lanes.burst_threshold = Some(4);
-            assert!(!lanes.chain_wakes(policy.wake_one));
-        }
     }
 
     #[test]
