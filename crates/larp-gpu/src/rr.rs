@@ -612,9 +612,19 @@ impl Check {
         self.frame.checked_sub(source?)
     }
 
+    fn missing(&self) -> bool {
+        self.hit.is_none() || (self.water.is_some() && self.water_hit.is_none())
+    }
+
     pub(crate) fn submitted(&self, hit: bool, motion: bool) {
         if !checking() {
             return;
+        }
+        // Both water resolves may try. A failed candidate is not a missing
+        // guide when another resolve or a retained copy supplied it.
+        static MISSED: AtomicU64 = AtomicU64::new(0);
+        if hit::enabled() && self.missing() {
+            MISSED.fetch_add(1, Relaxed);
         }
         static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -625,10 +635,12 @@ impl Check {
         *last = Some(now);
         let probe = motion::probe();
         tracing::info!(upscale = self.frame, camera_lag = ?self.age(self.camera),
-            hit_bound = hit, hit_age = ?self.age(self.hit),
+            hit_bound = hit && self.hit.is_some(), hit_age = ?self.age(self.hit),
             water_bound = self.water.is_some(), water_age = ?self.age(self.water),
             water_hit_bound = self.water_hit.is_some(), water_hit_age = ?self.age(self.water_hit),
-            missed = hit::MISSED.load(Relaxed), no_traced_size = hit::NO_SIZE.load(Relaxed), busy = hit::BUSY.load(Relaxed),
+            missed = MISSED.load(Relaxed), refused_copies = hit::REFUSED.load(Relaxed),
+            no_traced_size = hit::NO_SIZE.load(Relaxed), busy = hit::BUSY.load(Relaxed),
+            pressure = crate::cardmem::pressure_level(),
             specular_motion = motion, mask_bound = self.glass, mask_upscale = ?probe.map(|p| p.frame),
             water_samples = ?probe.map(|p| p.wet), water_mask_over_01 = ?probe.map(|p| p.masked),
             water_mask_max = ?probe.map(|p| p.max), "RR check");
@@ -899,6 +911,18 @@ pub(crate) fn gather(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retained_copy_covers_a_refused_resolve_but_water_needs_its_own_distance() {
+        let mut check = Check { frame: 8, hit: Some(7), ..Check::default() };
+        assert!(!check.missing());
+        check.water = Some(8);
+        assert!(check.missing());
+        check.water_hit = Some(6);
+        assert!(!check.missing());
+        check.hit = None;
+        assert!(check.missing());
+    }
 
     #[test]
     fn check_distinguishes_missing_current_and_late_sources() {

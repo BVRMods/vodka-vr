@@ -20,7 +20,7 @@ pub(crate) fn enabled() -> bool {
     *NEW.get_or_init(|| !super::hit_off() && !std::env::var("LARP_RR_HIT").is_ok_and(|s| s.trim().eq_ignore_ascii_case("old")))
 }
 
-pub(super) static MISSED: AtomicU64 = AtomicU64::new(0);
+pub(super) static REFUSED: AtomicU64 = AtomicU64::new(0);
 pub(super) static NO_SIZE: AtomicU64 = AtomicU64::new(0);
 pub(super) static BUSY: AtomicU64 = AtomicU64::new(0);
 
@@ -160,7 +160,7 @@ pub(crate) fn keep(list: &HostList, frame: u64, kind: Source, resource: Option<u
         list.hold(Box::new(slot.clone()));
         copies.ready[i] = Some((frame, kind, slot));
     } else {
-        MISSED.fetch_add(1, Relaxed);
+        REFUSED.fetch_add(1, Relaxed);
     }
 }
 
