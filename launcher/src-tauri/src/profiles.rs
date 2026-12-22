@@ -307,6 +307,7 @@ fn available_name<'a>(config: &Config, name: &'a str) -> Result<&'a str> {
 fn snapshot(launch: LaunchOptions, settings: Values) -> SettingsProfile {
     let mut profile = SettingsProfile { launch, settings };
     profile.store_overlay();
+    profile.store_defaults();
     profile
 }
 
@@ -1319,5 +1320,59 @@ mod tests {
         let error = edit(&file, config, Action::Import(file.clone())).unwrap_err();
         assert!(error.to_string().contains("Creating"), "{error:#}");
         assert!(!ini.exists());
+    }
+
+    #[test]
+    fn raw_reflections_off_is_omitted_from_snapshots_exports_and_loaded_configs() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let mut config = Config::default();
+        config.paths.data_dir = base.join("data");
+        let ini = settings::path(&config.paths.data_dir);
+
+        // Exporting with raw_reflections = off omits the key so 0.9.0 accepts the file.
+        settings::atomic_write(&ini, b"[picture]\nraw_reflections = off\nframe_rate = 60\n")
+            .unwrap();
+        let off_path = base.join("Off.json");
+        export(config.clone(), &off_path).unwrap();
+        let off_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&off_path).unwrap()).unwrap();
+        assert_eq!(off_json["settings"]["frame_rate"], "60");
+        assert!(off_json["settings"].get("raw_reflections").is_none());
+
+        // Switching away stores the inactive profile without raw_reflections = off.
+        let (config, _) = edit(base, config, Action::Create("OffProfile".into())).unwrap();
+        let (config, _) = edit(base, config, Action::Select("Default".into())).unwrap();
+        assert!(!config.profiles["OffProfile"].settings.contains_key("raw_reflections"));
+
+        // Leaving Default when only raw_reflections = off is present does not fork Profile 1.
+        settings::atomic_write(&ini, b"[picture]\nraw_reflections = off\n").unwrap();
+        let (config, _) = edit(base, config, Action::Select("OffProfile".into())).unwrap();
+        assert!(!config.profiles.contains_key("Profile 1"));
+
+        // raw_reflections = on is preserved on export and snapshot, and selecting OffProfile turns it off.
+        let (config, _) = edit(base, config, Action::Create("OnProfile".into())).unwrap();
+        settings::atomic_write(&ini, b"[picture]\nraw_reflections = on\n").unwrap();
+        let on_path = base.join("On.json");
+        export(config.clone(), &on_path).unwrap();
+        let on_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&on_path).unwrap()).unwrap();
+        assert_eq!(on_json["settings"]["raw_reflections"], "on");
+        let (config, values) = edit(base, config, Action::Select("OffProfile".into())).unwrap();
+        assert_eq!(config.profiles["OnProfile"].settings["raw_reflections"], "on");
+        assert!(!values.contains_key("raw_reflections"));
+
+        // Existing saved inactive profiles with raw_reflections = off are cleaned on Config::load.
+        let saved_dir = root.path().join("saved");
+        fs::create_dir_all(&saved_dir).unwrap();
+        fs::write(
+            saved_dir.join("launcher-config.json"),
+            r#"{"activeProfile":"Default","profiles":{"Clean":{"launch":{},"settings":{"raw_reflections":"off","frame_rate":"60"}},"Keep":{"launch":{},"settings":{"raw_reflections":"on"}}}}"#,
+        )
+        .unwrap();
+        let loaded = Config::load(&saved_dir).unwrap();
+        assert!(!loaded.profiles["Clean"].settings.contains_key("raw_reflections"));
+        assert_eq!(loaded.profiles["Clean"].settings["frame_rate"], "60");
+        assert_eq!(loaded.profiles["Keep"].settings["raw_reflections"], "on");
     }
 }

@@ -283,6 +283,15 @@ impl SettingsProfile {
         }
         false
     }
+
+    // Off is the default, and 0.9.0 refuses profiles carrying keys it does not know.
+    pub(crate) fn store_defaults(&mut self) -> bool {
+        if self.settings.get("raw_reflections").is_some_and(|v| v == "off") {
+            self.settings.remove("raw_reflections");
+            return true;
+        }
+        false
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -565,6 +574,7 @@ impl Config {
                 dirty |= config.migrate_overlay();
                 dirty |= Self::repair_launch_options(&mut config.launch, "active");
                 for (name, profile) in &mut config.profiles {
+                    dirty |= profile.store_defaults();
                     dirty |= Self::repair_launch_options(&mut profile.launch, name);
                 }
                 let migrated = config.migrate_profiles();
