@@ -64,6 +64,18 @@ float filtered(uint2 p, float z, float3 n, bool wet, float center, float inv_len
     return sum / count;
 }
 
+// Project into the previous frame in top-left render pixels. The
+// homogeneous w coordinate is zero at infinity.
+bool project_motion(float3 ray, float k, float2 ndc, out float2 pixels) {
+    float4 v = float4(ray, k);
+    float3 prev = float3(dot(old_right, v), dot(old_up, v), dot(old_back, v));
+    pixels = 0.0;
+    if (!(prev.z < -0.0001)) return false;
+    float2 previous_ndc = prev.xy * old_lens / -prev.z;
+    pixels = (previous_ndc - ndc) * float2(0.5, -0.5) * float2(extent);
+    return all(isfinite(pixels));
+}
+
 float2 reflected(uint2 p, float2 surface) {
     if ((sources & 8u) == 0u || glass[p] > 0.0) return surface;
     float4 nr = normal_roughness[p];
@@ -75,15 +87,22 @@ float2 reflected(uint2 p, float2 surface) {
     if (!(d > 0.0) || !isfinite(d)) return surface;
     float2 ndc = (float2(p) + 0.5) / float2(extent) * float2(2, -2) + float2(-1, 1);
     float3 ray = float3(ndc / lens, -1.0);
+    float fallback = saturate((nr.a - 0.45) / 0.20);
+    // A moving reflector does not follow the static-camera projection.
+    // On water the title vector can describe the ground underneath.
+    if (!wet) {
+        float2 rigid;
+        if (!project_motion(ray, rcp(z), ndc, rigid)) return surface;
+        float error_px = length(rigid - surface * pixel_scale);
+        fallback = max(fallback, smoothstep(0.75, 1.25, error_px));
+        if (fallback >= 1.0) return surface;
+    }
     float k = filtered(p, z, nr.xyz, wet, d, rsqrt(dot(ray, ray)));
-    float4 virtual_point = float4(ray, k);
-    float3 prev = float3(dot(old_right, virtual_point), dot(old_up, virtual_point), dot(old_back, virtual_point));
-    if (prev.z >= -0.0001) return surface;
-    float2 previous_ndc = prev.xy * old_lens / -prev.z;
-    // NGX reads previous minus current in top-left pixels after MV.Scale.
-    float2 mv = (previous_ndc - ndc) * float2(0.5, -0.5) * float2(extent) / pixel_scale;
+    float2 pixels;
+    if (!project_motion(ray, k, ndc, pixels)) return surface;
+    float2 mv = pixels / pixel_scale;
     if (!all(isfinite(mv)) || any(abs(mv) > 65504.0)) return surface;
-    return lerp(mv, surface, saturate((nr.a - 0.45) / 0.20));
+    return lerp(mv, surface, fallback);
 }
 
 [numthreads(8, 8, 1)]

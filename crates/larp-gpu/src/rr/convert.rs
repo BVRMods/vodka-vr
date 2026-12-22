@@ -1159,7 +1159,12 @@ mod tests {
             t
         };
         let depth = fill(DXGI_FORMAT_R32_FLOAT, 0.5f32.to_le_bytes().repeat(ROW));
-        let surface = fill(DXGI_FORMAT_R16G16_FLOAT, [0x00, 0x38, 0, 0].repeat(ROW));
+        // Static geometry moves +2 pixels at scale -2. The last two
+        // samples disagree by one and three pixels respectively.
+        let mut vectors = [0, 0xbc, 0, 0].repeat(ROW);
+        vectors[6 * 4 + 1] = 0xb8;
+        vectors[7 * 4 + 1] = 0x38;
+        let surface = fill(DXGI_FORMAT_R16G16_FLOAT, vectors);
         let mut nr = [0, 0, 0, 0, 0, 0x3c, 0, 0].repeat(ROW);
         nr[7] = 0x3c; // First pixel is fully rough.
         let normals = fill(FORMAT, nr);
@@ -1191,10 +1196,10 @@ mod tests {
         }
         submit_and_wait(device, &list);
         for i in [0, 2] {
-            assert_eq!(first_of(&frames[i], 4), [0.5; ROW]);
+            assert_eq!(first_of(&frames[i], 4), [-1., -1., -1., -1., -1., -1., -0.5, 0.5]);
         }
         let mv = first_of(&frames[1], 4);
-        assert_eq!(mv[0], 0.5);
+        assert_eq!(mv[0], -1.);
         // Sky counts even at the centre. The rough first pixel is excluded.
         for (x, &value) in mv.iter().enumerate().skip(1) {
             let ndc = (x as f32 + 0.5) / 4. - 1.;
@@ -1205,7 +1210,13 @@ mod tests {
                 3 => 4. / 5.,
                 _ => 1.,
             };
-            assert!((value + finite * 2. / z).abs() < 0.001, "pixel {x}: {value}");
+            let mirror = -finite * 2. / z;
+            let expected = match x {
+                6 => 0.5 * (mirror - 0.5),
+                7 => 0.5,
+                _ => mirror,
+            };
+            assert!((value - expected).abs() < 0.001, "pixel {x}: {value}");
         }
         list.release();
     }
