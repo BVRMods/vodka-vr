@@ -38,7 +38,7 @@ pub(crate) struct Chain<'a> {
     pub targets: Targets<'a>,
     pub render: [u32; 2],
     pub jitter: [f32; 2],
-    pub serial: u16,
+    pub serial: u64,
     pub water: Option<water::Inputs<'a>>,
     pub glass: Option<glass::Inputs<'a>>,
     pub motion: Option<ChainMotion<'a>>,

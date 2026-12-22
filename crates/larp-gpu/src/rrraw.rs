@@ -166,8 +166,9 @@ pub(crate) enum Binding {
     Read,
     /// It writes it.
     Write,
-    /// Its bindings do not tell: it was seen in an earlier program, the view is of another part of
-    /// the texture, or another view of the program's uses it the other way.
+    /// Its bindings do not tell ([`binding_of`]): it was seen in an earlier program, the program does
+    /// not use the view, the view is of another part of the texture, or another view of the
+    /// program's uses it the other way.
     None,
 }
 
@@ -223,49 +224,43 @@ fn part(unordered: bool, words: Option<&[u32; 10]>) -> Part {
 }
 
 thread_local! {
-    /// The textures whose first subresource the program at hand has bound both to read and to write
-    /// ([`disputed`]).
-    static DISPUTED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The views of the program at hand that are not of another part of their texture: the texture,
+    /// whether to write it, and what they are of. Empty outside [`behind_program`].
+    static USED: std::cell::RefCell<Vec<(usize, bool, Part)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Runs `run`, what a pass of ours does behind a title program whose textures are all in `views`.
-/// One it may both read and write tells no layout by its binding ([`Binding::None`]): which of the
-/// two views the program used is not known.
+/// Runs `run`, what a pass of ours does behind a title program that uses the views `views` and no
+/// other. What it had them for tells the layouts it left ([`binding_of`]).
 pub(crate) fn behind_program<T>(views: impl Iterator<Item = View>, run: impl FnOnce() -> T) -> T {
-    let mut before = DISPUTED.replace(disputed(views));
-    let result = run();
-    DISPUTED.with_borrow_mut(|now| std::mem::swap(now, &mut before));
-    result
-}
-
-fn disputed(views: impl Iterator<Item = View>) -> Vec<usize> {
-    let mut seen: Vec<(usize, bool)> = Vec::new();
-    let mut disputed = Vec::new();
-    for view in views {
+    let used = views.filter_map(|view| {
         let (resource, unordered, words) = match view {
             View::Shader(resource, words) => (resource, false, words),
             View::Unordered(resource, _, words) => (resource, true, words),
-            _ => continue,
+            _ => return None,
         };
-        if resource == 0 || part(unordered, words.as_ref()) == Part::Other {
-            continue;
-        }
-        if seen.contains(&(resource, !unordered)) && !disputed.contains(&resource) {
-            disputed.push(resource);
-        }
-        seen.push((resource, unordered));
-    }
-    disputed
+        let part = part(unordered, words.as_ref());
+        (resource != 0 && part != Part::Other).then_some((resource, unordered, part))
+    });
+    let mut before = USED.replace(used.collect());
+    let result = run();
+    USED.with_borrow_mut(|now| std::mem::swap(now, &mut before));
+    result
 }
 
-/// What the binding of a view of title texture `title` tells.
+/// What the binding of a view of title texture `title` tells of its first subresource: only that
+/// the program at hand used it so, by a view of its own of that very part, and no view of its that
+/// may be of it the other way. A descriptor that merely lies in its tables tells nothing, and of
+/// two views that disagree it is not known which one it used.
 fn binding_of(title: This, unordered: bool, words: Option<&[u32; 10]>) -> Binding {
-    if part(unordered, words) != Part::First || DISPUTED.with_borrow(|all| all.contains(&(title as usize))) {
-        Binding::None
-    } else if unordered {
-        Binding::Write
-    } else {
-        Binding::Read
+    let title = title as usize;
+    let told = part(unordered, words) == Part::First && USED.with_borrow(|used| {
+        used.contains(&(title, unordered, Part::First))
+            && !used.iter().any(|&(resource, other, _)| resource == title && other != unordered)
+    });
+    match (told, unordered) {
+        (false, _) => Binding::None,
+        (true, true) => Binding::Write,
+        (true, false) => Binding::Read,
     }
 }
 
@@ -1424,6 +1419,9 @@ fn prepare() {
     made(HostPass::Water, layers::prepare());
     made(HostPass::Alpha, layers::prepare());
     made(HostPass::Distance, distance::prepare().and_then(|()| hit::prepare()));
+    if let Err(why) = indirect::warm() {
+        tracing::warn!("LARP_RR_RAW_INDIRECT refused=\"{why}\"");
+    }
     if state::words_asked()
         && let Err(why) = energy::prepare_counts()
     {
@@ -1583,11 +1581,14 @@ fn hit_chain(
         .map(|traced| (traced.distance.clone(), traced.owners.clone()))
         .ok_or("the trace of this frame is no longer held")?;
     let _readable = readable(list, [&copies.0, &copies.1].map(|copy| (copy, Binding::None)))?;
-    record_surface_chain(list, &trace, depth, diffuse_albedo, targets, jitter, token, Some(surfaces::FrameKey::Legacy(frame)))
+    let key = Some(surfaces::FrameKey::Legacy(frame));
+    record_surface_chain(list, &trace, depth, diffuse_albedo, targets, jitter, token, u64::from(token.serial), key)
 }
 
 /// Records the optional layers with the matched trace's frame key and keeps their
-/// title-resource transitions active until all guide passes have been recorded.
+/// title-resource transitions active until all guide passes have been recorded. `serial`: what the
+/// card reports on these distances by ([`state::stamped`]).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn record_surface_chain(
     list: &HostList,
     trace: &hit::Matched,
@@ -1596,16 +1597,18 @@ pub(crate) fn record_surface_chain(
     targets: guides::Targets<'_>,
     jitter: [f32; 2],
     token: Token,
+    serial: u64,
     key: Option<surfaces::FrameKey>,
 ) -> Result<(), &'static str> {
     let render = trace.view.render;
     let surface_guides = token.raw && token.knobs.guides;
-    let held = key.filter(|_| surface_guides).map(surfaces::take_for_eval).unwrap_or_default();
+    let held = key.filter(|_| surface_guides)
+        .map(|key| surfaces::take_for_eval(key, &surfaces::Place::of(list))).unwrap_or_default();
     let policy = if surface_guides { surfaces::GuidePolicy::Surfaces } else { surfaces::GuidePolicy::Off };
     let mut layers = held.layers(list, surfaces::Scene { depth, render, grid: trace.grid, diffuse_albedo, policy });
     let inputs = ChainInputs { water: layers.water.take(), glass: layers.glass.take(), motion: None };
     let (water, glass) = (inputs.water.is_some(), inputs.glass.is_some());
-    let result = record_chain(list, trace, depth, targets, render, jitter, token.serial, inputs);
+    let result = record_chain(list, trace, depth, targets, render, jitter, serial, inputs);
     drop(layers);
     result.map(|_| surfaces::note_recorded(water, glass))
 }
@@ -1624,7 +1627,7 @@ fn record_chain<'a>(
     targets: guides::Targets<'a>,
     render: [u32; 2],
     jitter: [f32; 2],
-    serial: u16,
+    serial: u64,
     inputs: ChainInputs<'a>,
 ) -> Result<guides::ChainOutput<'a>, &'static str> {
     guides::record_chain(list, guides::Chain {
@@ -1850,35 +1853,52 @@ mod tests {
         const TITLE: usize = 0x1000;
         let title = TITLE as This;
         let told = |unordered: bool| if unordered { Binding::Write } else { Binding::Read };
+        let read = |words| View::Shader(TITLE, words);
+        let write = |words| View::Unordered(TITLE, 0, words);
         for unordered in [false, true] {
-            assert_eq!(binding_of(title, unordered, None), told(unordered), "the view a null description makes");
+            // Behind a program that uses the very view asked for.
+            let of = |words: Option<[u32; 10]>| {
+                let view = if unordered { write(words) } else { read(words) };
+                behind_program([view].into_iter(), || binding_of(title, unordered, words.as_ref()))
+            };
+            assert_eq!(of(None), told(unordered), "the view a null description makes");
             for array in [false, true] {
-                assert_eq!(binding_of(title, unordered, words(unordered, array, [0; 3]).as_ref()), told(unordered));
+                assert_eq!(of(words(unordered, array, [0; 3])), told(unordered));
                 for other in [[1, 0, 0], [0, 0, 1]].into_iter().chain(array.then_some([0, 1, 0])) {
                     assert_eq!(part(unordered, words(unordered, array, other).as_ref()), Part::Other, "{other:?}");
-                    assert_eq!(binding_of(title, unordered, words(unordered, array, other).as_ref()), Binding::None);
+                    assert_eq!(of(words(unordered, array, other)), Binding::None);
                 }
             }
             let mut unknown = words(unordered, false, [0; 3]).unwrap();
             unknown[1] = 0;
-            assert_eq!(binding_of(title, unordered, Some(&unknown)), Binding::None);
+            assert_eq!(of(Some(unknown)), Binding::None);
+            let sure_beside_it = behind_program(
+                [if unordered { read(Some(unknown)) } else { write(Some(unknown)) }, if unordered { write(None) } else { read(None) }]
+                    .into_iter(),
+                || binding_of(title, unordered, None),
+            );
+            assert_eq!(sure_beside_it, if part(!unordered, Some(&unknown)) == Part::Unknown { Binding::None } else { told(unordered) });
         }
 
-        let read = |words| View::Shader(TITLE, words);
-        let write = |words| View::Unordered(TITLE, 0, words);
         let both = || [binding_of(title, false, None), binding_of(title, true, None)];
-        let (sure, unsure) = ([Binding::Read, Binding::Write], [Binding::None; 2]);
+        let (reads, writes, unsure) =
+            ([Binding::Read, Binding::None], [Binding::None, Binding::Write], [Binding::None; 2]);
         for (views, expected) in [
             (vec![read(None), write(None)], unsure),
             (vec![write(None), read(None)], unsure),
             (vec![read(None), read(None), View::Shader(TITLE + 1, None), write(words(true, false, [0; 3]))], unsure),
-            (vec![read(None), read(None), View::Unordered(TITLE + 1, 0, None)], sure),
+            // Of the view it does not use nothing is known, whatever its tables hold.
+            (vec![read(None), read(None), View::Unordered(TITLE + 1, 0, None)], reads),
+            (vec![write(None), View::Shader(TITLE + 1, None)], writes),
+            (vec![View::Shader(TITLE + 1, None), View::Unordered(TITLE + 2, 0, None)], unsure),
+            (vec![], unsure),
             // A mip chain the program writes one level of and reads another.
-            (vec![read(words(false, false, [1, 0, 0])), write(None)], sure),
-            (vec![read(None), write(words(true, false, [1, 0, 0]))], sure),
+            (vec![read(words(false, false, [1, 0, 0])), write(None)], writes),
+            (vec![read(None), write(words(true, false, [1, 0, 0]))], reads),
+            (vec![read(words(false, false, [1, 0, 0])), write(words(true, false, [1, 0, 0]))], unsure),
         ] {
             assert_eq!(behind_program(views.into_iter(), both), expected);
-            assert_eq!(both(), sure, "and nothing of it is left for the next program");
+            assert_eq!(both(), unsure, "and nothing of it is left for the next program");
         }
     }
 
@@ -1886,9 +1906,11 @@ mod tests {
     fn an_input_is_the_first_subresource_and_nothing_that_was_written_through_an_alias() {
         let texture = stable_texture([4, 4], DXGI_FORMAT_R32_UINT).unwrap();
         let copy = Arc::new(HostTexture::new_for_test(texture, crate::barriers::LAYOUT_COMMON));
-        let bound = |unordered, words: Option<[u32; 10]>| Bound {
-            copy: copy.clone(), title: std::ptr::null(), unordered,
-            binding: binding_of(std::ptr::null(), unordered, words.as_ref()), words,
+        const TITLE: usize = 0x1000;
+        let bound = |unordered, words: Option<[u32; 10]>| {
+            let view = if unordered { View::Unordered(TITLE, 0, words) } else { View::Shader(TITLE, words) };
+            let binding = behind_program([view].into_iter(), || binding_of(TITLE as This, unordered, words.as_ref()));
+            Bound { copy: copy.clone(), title: std::ptr::null(), unordered, binding, words }
         };
         for unordered in [false, true] {
             assert!(bound(unordered, None).into_input(false).is_ok());
@@ -1944,21 +1966,13 @@ mod tests {
         let source = f.texture([2, 1], format, 4, &bytes_u32([33, 44]), energy::GUIDES_READ, false);
         let target = f.texture([2, 1], format, 4, &bytes_u32([11, 22]), energy::GUIDES_READ, false);
         let uploads = std::mem::replace(&mut f.list, list.list.clone());
-        let (upload, mapped) = host.upload_buffer(crate::hostmem::Pool::Bind, 8).unwrap();
-        // SAFETY: a mapped buffer of eight bytes.
-        unsafe { std::ptr::copy_nonoverlapping([0u32, 1].as_ptr(), mapped.cast::<u32>(), 2) };
-        let copy_dest = D3D12_RESOURCE_STATE_COPY_DEST;
-        let counts = hit::make_buffer(&host.device, 8, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, copy_dest).unwrap();
-        // SAFETY: an open list and live buffers.
-        unsafe {
-            list.list.CopyBufferRegion(&counts, 0, &upload, 0, 8);
-            list.list.ResourceBarrier(&[crate::host::transition(&counts, copy_dest, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)]);
-        }
+        let counts = indirect::tests::words(&list, &[0, 1, 1, 1, 1]);
         let copy = Arc::new(HostTexture::new_for_test(source, crate::barriers::LAYOUT_SHADER_RESOURCE));
         let mut seen = Vec::new();
         let mut reads = Vec::new();
         for offset in [0, 4] {
-            indirect::prepare(&list, &counts, offset).unwrap().run(&list, || {
+            let asked = indirect::Asked { args: (&counts, 8), stride: 12, records: 1, count: Some((&counts, offset)) };
+            indirect::prepare(&list, &asked, true).unwrap().run(&list, || {
                 seen.push(indirect::condition().unwrap());
                 copy_to_stable(&list, (&copy, Binding::Read), &target, [2, 1], format).unwrap();
             });

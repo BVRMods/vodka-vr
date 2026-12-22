@@ -1,5 +1,5 @@
 // Ported from larp-more-better v0.8.1 (GPL-3.0-or-later); the raw reflections are Beer by Foxhound's.
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed}};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -64,6 +64,17 @@ pub(crate) enum Alias {
     Stale,
 }
 
+/// Of a view of a texture whose memory `source` has in the title. What the title read through it is
+/// in the copy the layer made of that one, or in the one `resolve` makes now. What it wrote through
+/// it is not where the title looks for it (as `Bound::into_input` has it).
+fn alias_state<T: Copy>(source: Option<T>, kind: Kind, used_by_title: bool, resolve: impl FnOnce(T) -> bool) -> Alias {
+    match source {
+        None => Alias::None,
+        Some(source) if kind == Kind::Shader && (used_by_title || resolve(source)) => Alias::Live,
+        Some(_) => Alias::Stale,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Use {
     Read,
@@ -95,14 +106,9 @@ impl TitleView {
         let this = resource as This;
         let copy = own_memory(|| crate::resource::host_copy(this))?;
         let binding = binding_of(this, kind == Kind::Unordered, words.as_ref());
-        let alias = match crate::resource::alias_of(this) {
-            None => Alias::None,
-            Some(_) if used_by_title => Alias::Live,
-            Some(source) if kind == Kind::Shader && crate::texture::alias(list, this, source) => {
-                Alias::Live
-            }
-            Some(_) => Alias::Stale,
-        };
+        let alias = alias_state(crate::resource::alias_of(this), kind, used_by_title, |source| {
+            crate::texture::alias(list, this, source)
+        });
         Some(Self {
             copy,
             kind,
@@ -464,6 +470,7 @@ struct GlassResolve {
     owners: Option<TitleView>,
 }
 
+/// What the copies hold for a frame.
 #[derive(Clone, Default)]
 pub(crate) struct Held {
     water: Option<WaterPrepass>,
@@ -475,7 +482,7 @@ pub(crate) struct Held {
     glass_seen: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum FrameKey {
     Boot { generation: u64, sequence: u64 },
     Legacy(u64),
@@ -641,6 +648,9 @@ fn snapshot(list: &HostList, key: FrameKey, role: Role, view: &TitleView) -> Res
     if unsafe { list.list.GetType() } != D3D12_COMMAND_LIST_TYPE_DIRECT {
         return Err("a raw reflection surface was made on a compute list");
     }
+    if view.alias == Alias::Stale {
+        return Err("a raw reflection surface was written through an alias");
+    }
     let source = view.resource();
     // SAFETY: a live resource.
     let desc = unsafe { source.GetDesc() };
@@ -730,49 +740,189 @@ fn snapshot(list: &HostList, key: FrameKey, role: Role, view: &TitleView) -> Res
     })
 }
 
-static FRAMES: Mutex<Vec<(FrameKey, Held)>> = Mutex::new(Vec::new());
+/// What a program of the title's did to the copies of its surfaces.
+#[derive(Clone)]
+enum Change {
+    /// All of a surface was copied, or none of what is there now is of one picture.
+    Water(Option<WaterPrepass>),
+    Owners(Option<TitleView>),
+    Glass(Option<GlassResolve>),
+    /// It ran, and nothing was copied: what an earlier program of the frame left is still there.
+    WaterKept,
+    GlassKept,
+}
 
-fn frames() -> MutexGuard<'static, Vec<(FrameKey, Held)>> {
+/// Where something is recorded: the list, and when the title called for the recording it is of.
+#[derive(Clone, Default)]
+pub(crate) struct Place {
+    list: u64,
+    called: Option<crate::list::Called>,
+}
+
+impl Place {
+    pub(crate) fn of(list: &HostList) -> Self {
+        Self { list: list.id(), called: crate::list::translating() }
+    }
+
+    fn called(&self) -> u64 {
+        self.called.as_ref().map_or(0, |called| called.load(Acquire))
+    }
+
+    /// Where it stands among what the card comes to before `reader`, which is being recorded now;
+    /// none if nothing says that it does.
+    fn ahead_of(&self, reader: &Self) -> Option<u64> {
+        let same = self.list == reader.list
+            || self.called.as_ref().zip(reader.called.as_ref()).is_some_and(|(own, other)| Arc::ptr_eq(own, other));
+        if same {
+            return Some(u64::MAX);
+        }
+        let (own, reader) = (self.called(), reader.called());
+        // (One the title has not called for yet comes behind all it has.)
+        (own != 0 && (reader == 0 || own < reader)).then_some(own)
+    }
+}
+
+/// What the lists of the frames did to the copies. A list may be thrown away, and then the card
+/// never does it: so it counts for an evaluate only from a list that was sent, or that is sure to
+/// come ahead of the evaluate's own ([`Place::ahead_of`]).
+struct Frames {
+    sent: Vec<(FrameKey, Held)>,
+    /// Of lists that were neither sent nor thrown away yet.
+    unsent: Vec<Unsent>,
+}
+
+struct Unsent {
+    frame: FrameKey,
+    place: Place,
+    changes: Vec<Change>,
+    /// Its list tells what becomes of it ([`Fate`]).
+    told: bool,
+}
+
+static FRAMES: Mutex<Frames> = Mutex::new(Frames { sent: Vec::new(), unsent: Vec::new() });
+
+fn frames() -> MutexGuard<'static, Frames> {
     FRAMES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn held_of(frames: &mut Vec<(FrameKey, Held)>, frame: FrameKey) -> &mut Held {
-    let at = match frames.iter().position(|(key, _)| *key == frame) {
-        Some(at) => at,
-        None => {
-            if frames.len() == FRAMES_KEPT {
-                let (_, held) = frames.remove(0);
-                held.note_unused();
+impl Frames {
+    fn held_of(&mut self, frame: FrameKey) -> &mut Held {
+        let at = match self.sent.iter().position(|(key, _)| *key == frame) {
+            Some(at) => at,
+            None => {
+                if self.sent.len() == FRAMES_KEPT {
+                    // (The last to come may be an old frame's, whose list was thrown away late.)
+                    let oldest = (0..FRAMES_KEPT).min_by_key(|&at| self.sent[at].0).unwrap_or(0);
+                    self.sent.remove(oldest).1.note_unused();
+                }
+                self.sent.push((frame, Held::default()));
+                self.sent.len() - 1
             }
-            frames.push((frame, Held::default()));
-            frames.len() - 1
+        };
+        &mut self.sent[at].1
+    }
+
+    fn record(&mut self, frame: FrameKey, place: &Place, change: Change) {
+        match self.unsent.iter_mut().find(|unsent| unsent.frame == frame && unsent.place.list == place.list) {
+            Some(unsent) => unsent.changes.push(change),
+            None => self.unsent.push(Unsent { frame, place: place.clone(), changes: vec![change], told: false }),
         }
-    };
-    &mut frames[at].1
+    }
+
+    /// The list `list` was sent, or thrown away. Lists are sent in the card's order.
+    fn settle(&mut self, frame: FrameKey, list: u64, sent: bool) {
+        let Some(at) = self.unsent.iter().position(|unsent| unsent.frame == frame && unsent.place.list == list) else {
+            return;
+        };
+        let unsent = self.unsent.remove(at);
+        let held = self.held_of(frame);
+        for change in unsent.changes {
+            if sent {
+                held.note_superseded(&change);
+                held.apply(change);
+            } else {
+                held.miss(&change);
+            }
+        }
+    }
+
+    /// What the copies hold for `frame` when the card comes to `reader`.
+    fn seen(&self, frame: FrameKey, reader: &Place) -> Held {
+        let mut held = self.sent.iter().find(|(key, _)| *key == frame).map(|(_, held)| held.clone()).unwrap_or_default();
+        let mut ahead = Vec::new();
+        for unsent in self.unsent.iter().filter(|unsent| unsent.frame == frame) {
+            match unsent.place.ahead_of(reader) {
+                Some(order) => ahead.push((order, unsent)),
+                None => unsent.changes.iter().for_each(|change| held.miss(change)),
+            }
+        }
+        ahead.sort_by_key(|&(order, _)| order);
+        for change in ahead.into_iter().flat_map(|(_, unsent)| &unsent.changes) {
+            held.apply(change.clone());
+        }
+        held
+    }
 }
 
-fn captured(frame: FrameKey, update: impl FnOnce(&mut Held)) {
-    update(held_of(&mut frames(), frame));
+/// Of one list's changes for one frame, on that list: dropped with it, they never happened.
+struct Fate {
+    frame: FrameKey,
+    list: u64,
+    sent: bool,
+}
+
+impl Fate {
+    fn told(mut self, sent: bool) {
+        self.sent = sent;
+    }
+}
+
+impl Drop for Fate {
+    fn drop(&mut self) {
+        frames().settle(self.frame, self.list, self.sent);
+    }
+}
+
+fn tell_fate(list: &HostList, frame: FrameKey) {
+    let id = list.id();
+    let new = frames().unsent.iter_mut()
+        .find(|unsent| unsent.frame == frame && unsent.place.list == id)
+        .is_some_and(|unsent| !std::mem::replace(&mut unsent.told, true));
+    if new {
+        let fate = Fate { frame, list: id, sent: false };
+        list.after_signal(move |fence| fate.told(fence.value != u64::MAX));
+    }
 }
 
 impl Held {
-    fn merge(&mut self, later: Self) {
-        if later.water_seen {
-            WATER_SUPERSEDED.fetch_add(u64::from(self.water.is_some()), Relaxed);
-            self.water = later.water;
-            self.water_seen = true;
+    fn apply(&mut self, change: Change) {
+        self.miss(&change);
+        match change {
+            Change::Water(water) => self.water = water,
+            Change::Owners(owners) => self.water_owners = owners,
+            Change::Glass(glass) => self.glass = glass,
+            Change::WaterKept | Change::GlassKept => {}
         }
-        if later.water_owners_seen {
-            self.water_owners = later.water_owners;
-            self.water_owners_seen = true;
+    }
+
+    /// The program ran in this frame, or was to. Where nothing else of the frame made it, the
+    /// copies are an older one's.
+    fn miss(&mut self, change: &Change) {
+        match change {
+            Change::Water(_) | Change::WaterKept => self.water_seen = true,
+            Change::Owners(_) => self.water_owners_seen = true,
+            Change::Glass(_) | Change::GlassKept => self.glass_seen = true,
         }
-        if later.glass_seen {
-            GLASS_SUPERSEDED.fetch_add(u64::from(self.glass.is_some()), Relaxed);
-            self.glass = later.glass;
-            self.glass_seen = true;
-        }
+    }
+
+    fn note_superseded(&self, change: &Change) {
+        match change {
+            Change::Water(_) => WATER_SUPERSEDED.fetch_add(u64::from(self.water.is_some()), Relaxed),
+            Change::Glass(_) => GLASS_SUPERSEDED.fetch_add(u64::from(self.glass.is_some()), Relaxed),
+            _ => 0,
+        };
     }
 
     fn is_empty(&self) -> bool {
@@ -783,7 +933,6 @@ impl Held {
         WATER_UNUSED.fetch_add(u64::from(self.water.is_some()), Relaxed);
         GLASS_UNUSED.fetch_add(u64::from(self.glass.is_some()), Relaxed);
     }
-
 }
 
 fn view_of(list: &HostList, lookup: Lookup<'_>, slot: Slot, kind: Kind) -> Option<TitleView> {
@@ -804,8 +953,9 @@ pub(crate) fn note(
     lookup: Lookup<'_>,
     bias: impl FnOnce() -> Option<Bias>,
 ) -> bool {
-    note_views(
+    let noted = note_views(
         frame,
+        &Place::of(list),
         program,
         |slot, kind| {
             let view = view_of(list, lookup, slot, kind)?;
@@ -823,7 +973,9 @@ pub(crate) fn note(
                 .ok()
         },
         bias,
-    )
+    );
+    tell_fate(list, frame);
+    noted
 }
 
 fn role_of(program: u64, slot: Slot) -> Option<Role> {
@@ -841,6 +993,7 @@ fn role_of(program: u64, slot: Slot) -> Option<Role> {
 
 fn note_views(
     frame: FrameKey,
+    place: &Place,
     program: u64,
     view: impl Fn(Slot, Kind) -> Option<TitleView>,
     bias: impl FnOnce() -> Option<Bias>,
@@ -848,6 +1001,7 @@ fn note_views(
     if !frame.current() {
         return false;
     }
+    let captured = |change| frames().record(frame, place, change);
     match program {
         state::WATER | state::WATER_SSR => {
             let parts = [
@@ -855,53 +1009,34 @@ fn note_views(
             ];
             let copied = parts.iter().any(Option::is_some);
             let [Some(surface), Some(depth), Some(hit)] = parts else {
-                captured(frame, |held| {
-                    held.water_seen = true;
-                    // A part of it lies over what an earlier program of the frame left.
-                    held.water = held.water.take().filter(|_| !copied);
-                });
+                // A part of it lies over what an earlier program of the frame left.
+                captured(if copied { Change::Water(None) } else { Change::WaterKept });
                 return false;
             };
             let Some(bias) = bias() else {
-                captured(frame, |held| {
-                    held.merge(Held { water_seen: true, ..Held::default() });
-                });
+                captured(Change::Water(None));
                 dropped(&WATER_DROPPED, "water", "the roughness bias has no retained backing");
                 return false;
             };
-            captured(frame, |held| {
-                held.merge(Held {
-                    water: Some(WaterPrepass { surface, depth, hit, bias }),
-                    water_seen: true,
-                    ..Held::default()
-                });
-            });
+            captured(Change::Water(Some(WaterPrepass { surface, depth, hit, bias })));
             WATER_CAPTURED.fetch_add(1, Relaxed);
             true
         }
         state::WATER_RESOLVE => {
             let owners = view(WATER_OWNERS, Kind::Shader);
             let noted = owners.is_some();
-            captured(frame, |held| {
-                held.water_owners_seen = true;
-                held.water_owners = owners;
-            });
+            captured(Change::Owners(owners));
             noted
         }
         state::ALPHA_RESOLVE => {
             let parts = [view(GLASS_LAYER, Kind::Shader), view(GLASS_DISTANCE, Kind::Shader)];
             let copied = parts.iter().any(Option::is_some);
             let [Some(layer), Some(distance)] = parts else {
-                captured(frame, |held| {
-                    held.glass_seen = true;
-                    held.glass = held.glass.take().filter(|_| !copied);
-                });
+                captured(if copied { Change::Glass(None) } else { Change::GlassKept });
                 return false;
             };
             let owners = view(GLASS_OWNERS, Kind::Shader);
-            captured(frame, |held| {
-                held.merge(Held { glass: Some(GlassResolve { layer, distance, owners }), glass_seen: true, ..Held::default() });
-            });
+            captured(Change::Glass(Some(GlassResolve { layer, distance, owners })));
             GLASS_CAPTURED.fetch_add(1, Relaxed);
             true
         }
@@ -909,22 +1044,13 @@ fn note_views(
     }
 }
 
-fn lookup_frame(frames: &[(FrameKey, Held)], frame: FrameKey) -> Held {
-    frames.iter().find(|(key, _)| *key == frame).map(|(_, held)| held.clone()).unwrap_or_default()
-}
-
-pub(crate) fn take(frame: FrameKey) -> Held {
-    if !frame.current() {
-        return Held::default();
-    }
-    lookup_frame(&frames(), frame)
-}
-
-/// What an evaluate reads: this frame's surfaces, and those of the frame before for what this
-/// frame's lists have not been recorded yet. Both name the same copies, which the card has
-/// written by the time the evaluate runs. What this frame had and could not be captured is left
-/// out: the copies hold an older one's then.
-pub(crate) fn take_for_eval(frame: FrameKey) -> Held {
+/// What an evaluate recorded at `reader` reads: this frame's surfaces, and those of the frame
+/// before for what no list of this frame was to make so far. Both name the same copies, which the
+/// card has written by the time the evaluate runs. What this frame had and could not be captured,
+/// or is on a list that was thrown away or may yet be, is left out: the copies hold an older one's.
+pub(crate) fn take_for_eval(frame: FrameKey, reader: &Place) -> Held {
+    let frames = frames();
+    let take = |frame: FrameKey| if frame.current() { frames.seen(frame, reader) } else { Held::default() };
     let mut held = take(frame);
     if let Some(before) = frame.before() {
         let before = take(before);
@@ -947,9 +1073,10 @@ pub(crate) fn take_for_eval(frame: FrameKey) -> Held {
 pub(crate) fn clear() {
     SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     let mut frames = frames();
-    for (_, held) in frames.drain(..) {
+    for (_, held) in frames.sent.drain(..) {
         held.note_unused();
     }
+    frames.unsent.clear();
 }
 
 pub(crate) fn note_predicated_capture() {
@@ -960,19 +1087,6 @@ pub(crate) fn note_predicated_capture() {
 pub(crate) fn test_owners_copy() -> Arc<HostTexture> {
     let texture = super::super::stable_texture([2, 2], DXGI_FORMAT_R32_UINT).unwrap();
     Arc::new(HostTexture::new_for_test(texture, barriers::LAYOUT_COMMON))
-}
-
-#[cfg(test)]
-pub(crate) fn test_capture_owners(key: FrameKey) {
-    captured(key, |held| {
-        held.water_owners_seen = true;
-        held.water_owners = Some(TitleView::of_copy(test_owners_copy(), Kind::Shader));
-    });
-}
-
-#[cfg(test)]
-pub(crate) fn test_has_owners(key: FrameKey) -> bool {
-    take(key).water_owners.is_some()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1292,7 +1406,7 @@ mod tests {
     #[test]
     fn rrraw_snapshots_outlive_the_title_surface_and_are_empty_behind_a_skipped_program() {
         use super::super::super::energy::{GUIDES_READ, tests::{Fixture, bytes_u32}};
-        use super::super::super::{hit, indirect};
+        use super::super::super::indirect;
         let host = crate::host::host().unwrap();
         let list = host.new_list().unwrap();
         let mut f = Fixture::on_device(host.device.clone());
@@ -1300,16 +1414,11 @@ mod tests {
         let first = f.texture([2, 1], format, 4, &bytes_u32([0x11223344, 0x55667788]), GUIDES_READ, false);
         let second = f.texture([2, 1], format, 4, &bytes_u32([0xdeadbeef, 0x0badf00d]), GUIDES_READ, false);
         let uploads = std::mem::replace(&mut f.list, list.list.clone());
-        let (upload, mapped) = host.upload_buffer(crate::hostmem::Pool::Bind, 8).unwrap();
-        // SAFETY: a mapped buffer of eight bytes.
-        unsafe { std::ptr::copy_nonoverlapping([0u32, 1].as_ptr(), mapped.cast::<u32>(), 2) };
-        let copy_dest = D3D12_RESOURCE_STATE_COPY_DEST;
-        let counts = hit::make_buffer(&host.device, 8, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, copy_dest).unwrap();
-        // SAFETY: an open list and live buffers.
-        unsafe {
-            list.list.CopyBufferRegion(&counts, 0, &upload, 0, 8);
-            list.list.ResourceBarrier(&[crate::host::transition(&counts, copy_dest, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)]);
-        }
+        let counts = indirect::tests::words(&list, &[0, 1, 1, 1, 1]);
+        let gate = |offset| {
+            let asked = indirect::Asked { args: (&counts, 8), stride: 12, records: 1, count: Some((&counts, offset)) };
+            indirect::prepare(&list, &asked, true).unwrap()
+        };
         let view = |texture: &ID3D12Resource| {
             TitleView::of_copy(Arc::new(HostTexture::new_for_test(texture.clone(), SHADER_RESOURCE)), Kind::Shader)
         };
@@ -1320,15 +1429,15 @@ mod tests {
         assert_ne!(held.resource().as_raw(), first.as_raw());
         reads.push(f.read(held.resource(), 4, GUIDES_READ));
         // Frame 2: the program runs behind a count of zero.
-        indirect::prepare(&list, &counts, 0).unwrap().run(&list, || {
+        gate(0).run(&list, || {
             snapshot(&list, key(2), Role::WaterSurface, &view(&second)).unwrap();
         });
         reads.push(f.read(held.resource(), 4, GUIDES_READ));
         // Frame 3: behind a count of one; a second, skipped program of that frame leaves it alone.
-        indirect::prepare(&list, &counts, 4).unwrap().run(&list, || {
+        gate(4).run(&list, || {
             snapshot(&list, key(3), Role::WaterSurface, &view(&second)).unwrap();
         });
-        indirect::prepare(&list, &counts, 0).unwrap().run(&list, || {
+        gate(0).run(&list, || {
             snapshot(&list, key(3), Role::WaterSurface, &view(&first)).unwrap();
         });
         reads.push(f.read(held.resource(), 4, GUIDES_READ));
@@ -1357,23 +1466,15 @@ mod tests {
     #[test]
     fn a_clear_that_was_never_sent_leaves_no_older_frame_behind_a_skipped_copy() {
         use super::super::super::energy::{GUIDES_READ, tests::{Fixture, bytes_u32}};
-        use super::super::super::{hit, indirect};
+        use super::super::super::indirect;
         let host = crate::host::host().unwrap();
         let [older, discarded, list] = std::array::from_fn(|_| host.new_list().unwrap());
         let mut f = Fixture::on_device(host.device.clone());
         let format = DXGI_FORMAT_R32G32_UINT;
         let layer = f.texture([1, 1], format, 8, &bytes_u32([5, 6]), GUIDES_READ, false);
         let uploads = std::mem::replace(&mut f.list, list.list.clone());
-        let (upload, mapped) = host.upload_buffer(crate::hostmem::Pool::Bind, 4).unwrap();
-        // SAFETY: a mapped buffer of four bytes.
-        unsafe { mapped.cast::<u32>().write_unaligned(0) };
-        let copy_dest = D3D12_RESOURCE_STATE_COPY_DEST;
-        let count = hit::make_buffer(&host.device, 4, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, copy_dest).unwrap();
-        // SAFETY: an open list and live buffers.
-        unsafe {
-            list.list.CopyBufferRegion(&count, 0, &upload, 0, 4);
-            list.list.ResourceBarrier(&[crate::host::transition(&count, copy_dest, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)]);
-        }
+        // No groups in y: the card has nothing to run.
+        let args = indirect::tests::words(&list, &[1, 0, 1]);
         let view = || TitleView::of_copy(Arc::new(HostTexture::new_for_test(layer.clone(), SHADER_RESOURCE)), Kind::Shader);
         let key = |sequence| FrameKey::Boot { generation: 0, sequence };
         let role = Role::GlassLayer;
@@ -1384,7 +1485,8 @@ mod tests {
         drop(discarded);
         let untold = TitleView { binding: Binding::None, ..view() };
         assert!(snapshot(&list, key(11), role, &untold).is_err());
-        indirect::prepare(&list, &count, 0).unwrap().run(&list, || {
+        let asked = indirect::Asked { args: (&args, 0), stride: 12, records: 1, count: None };
+        indirect::prepare(&list, &asked, true).unwrap().run(&list, || {
             snapshot(&list, key(11), role, &view()).unwrap();
         });
         let after = f.read(held.resource(), 8, GUIDES_READ);
@@ -1455,40 +1557,163 @@ mod tests {
             return;
         }
         let key = |sequence| FrameKey::Boot { generation: state::boot_generation(), sequence };
-        frames().clear();
-        captured(key(70), |held| {
-            held.water_owners = Some(TitleView::of_copy(test_owners_copy(), Kind::Shader));
-            held.water_owners_seen = true;
-        });
-        assert!(take_for_eval(key(70)).water_owners.is_some());
-        assert!(take_for_eval(key(71)).water_owners.is_some());
-        assert!(take_for_eval(key(72)).water_owners.is_none());
+        let view = || TitleView::of_copy(test_owners_copy(), Kind::Shader);
+        let glass = || Change::Glass(Some(GlassResolve { layer: view(), distance: view(), owners: None }));
+        let [made, reader] = [1, 2].map(|list| Place { list, called: None });
+        let send = |frame, place: &Place, changes: Vec<Change>| {
+            let mut frames = frames();
+            changes.into_iter().for_each(|change| frames.record(frame, place, change));
+            frames.settle(frame, place.list, true);
+        };
+        let take = |frame| take_for_eval(frame, &reader);
+        send(key(70), &made, vec![Change::Owners(Some(view()))]);
+        assert!(take(key(70)).water_owners.is_some());
+        assert!(take(key(71)).water_owners.is_some());
+        assert!(take(key(72)).water_owners.is_none());
 
         // The program of this frame ran and could not be captured: the copies are an older frame's.
-        let view = || TitleView::of_copy(test_owners_copy(), Kind::Shader);
-        captured(key(80), |held| {
-            held.merge(Held {
-                water_owners: Some(view()), water_owners_seen: true,
-                glass: Some(GlassResolve { layer: view(), distance: view(), owners: None }), glass_seen: true,
-                ..Held::default()
-            });
-        });
-        let waits = take_for_eval(key(81));
+        send(key(80), &made, vec![Change::Owners(Some(view())), glass()]);
+        let waits = take(key(81));
         assert!(waits.glass.is_some() && waits.water_owners.is_some(), "not recorded yet: as the frame before left them");
         let none = |_, _| None;
-        assert!(!note_views(key(81), state::ALPHA_RESOLVE, none, || None));
-        let refused = take_for_eval(key(81));
+        let note = |frame, program, view: &dyn Fn(Slot, Kind) -> Option<TitleView>| {
+            note_views(frame, &reader, program, view, || None)
+        };
+        assert!(!note(key(81), state::ALPHA_RESOLVE, &none));
+        let refused = take(key(81));
         assert!(refused.glass.is_none() && refused.water_owners.is_some(), "each for itself");
-        assert!(!note_views(key(81), state::WATER_RESOLVE, none, || None));
-        assert!(take_for_eval(key(81)).water_owners.is_none());
-        assert!(take_for_eval(key(82)).glass.is_none(), "nor is it the next frame's");
+        assert!(!note(key(81), state::WATER_RESOLVE, &none));
+        assert!(take(key(81)).water_owners.is_none());
+        assert!(take(key(82)).glass.is_none(), "nor is it the next frame's");
         // One part of it was copied over what an earlier program of the frame left: that is gone.
         let part = |slot, _| (slot == GLASS_LAYER).then(view);
         let whole = |slot, _| (slot != GLASS_OWNERS).then(view);
-        assert!(note_views(key(83), state::ALPHA_RESOLVE, whole, || None) && take_for_eval(key(83)).glass.is_some());
-        assert!(!note_views(key(83), state::ALPHA_RESOLVE, none, || None) && take_for_eval(key(83)).glass.is_some());
-        assert!(!note_views(key(83), state::ALPHA_RESOLVE, part, || None) && take_for_eval(key(83)).glass.is_none());
-        frames().clear();
+        assert!(note(key(83), state::ALPHA_RESOLVE, &whole) && take(key(83)).glass.is_some());
+        assert!(!note(key(83), state::ALPHA_RESOLVE, &none) && take(key(83)).glass.is_some());
+        assert!(!note(key(83), state::ALPHA_RESOLVE, &part) && take(key(83)).glass.is_none());
+        clear();
+    }
+
+    /// Frame N left its glass in the copies, and it was sent. In N + 1 all of the glass is captured
+    /// again, on a list of its own: what an evaluate on another list finds goes by that list.
+    #[test]
+    fn a_surface_counts_only_from_a_list_that_is_sent_ahead_of_the_evaluate() {
+        if !state::tests::alone("LARP_TEST_RR_RAW_DISCARDED", &[]) {
+            return;
+        }
+        let host = crate::host::host().unwrap();
+        let mut f = Fixture::on_device(host.device.clone());
+        let made = |f: &mut Fixture, texel: u8| {
+            let mut texture = |format, bytes: usize| {
+                let texture = f.texture([1, 1], format, bytes, &vec![texel; bytes], GUIDES_READ, false);
+                TitleView::of_copy(Arc::new(HostTexture::new_for_test(texture, SHADER_RESOURCE)), Kind::Shader)
+            };
+            GlassResolve { layer: texture(DXGI_FORMAT_R32G32_UINT, 8), distance: texture(DXGI_FORMAT_R16G16_FLOAT, 4), owners: None }
+        };
+        let key = |sequence| FrameKey::Boot { generation: state::boot_generation(), sequence };
+        // As the program's own binding would: the copy on `list`, then what `note` makes of it.
+        let capture = |list: &HostList, sequence, glass: &GlassResolve| {
+            let copied = |slot, _| {
+                let (role, view) = match slot {
+                    GLASS_LAYER => (Role::GlassLayer, &glass.layer),
+                    GLASS_DISTANCE => (Role::GlassDistance, &glass.distance),
+                    _ => return None,
+                };
+                Some(snapshot(list, key(sequence), role, view).unwrap())
+            };
+            assert!(note_views(key(sequence), &Place::of(list), state::ALPHA_RESOLVE, copied, || None));
+            tell_fate(list, key(sequence));
+        };
+        let glass_for = |list: &HostList, sequence| take_for_eval(key(sequence), &Place::of(list)).glass.is_some();
+        let (old, new) = (made(&mut f, 1), made(&mut f, 2));
+        f.run();
+
+        let [first, discarded, evaluate] = std::array::from_fn(|_| host.new_list().unwrap());
+        capture(&first, 90, &old);
+        assert!(glass_for(&first, 90) && !glass_for(&evaluate, 90), "it may never be sent");
+        first.close();
+        host.wait_for_test(&[&first]);
+        assert!(glass_for(&evaluate, 90) && glass_for(&evaluate, 91), "nothing of 91 is known yet");
+        capture(&discarded, 91, &new);
+        assert!(glass_for(&discarded, 91), "behind it on its own list it is there");
+        assert!(!glass_for(&evaluate, 91), "elsewhere nothing says so");
+        discarded.close();
+        drop(discarded);
+        assert!(!glass_for(&evaluate, 91), "the copies are still those of 90");
+        assert!(!glass_for(&evaluate, 92), "and no later frame takes them for 91's");
+        assert!(frames().unsent.is_empty());
+        // Made again on a list that is sent, it is there.
+        let again = host.new_list().unwrap();
+        capture(&again, 91, &new);
+        again.close();
+        host.wait_for_test(&[&again]);
+        assert!(glass_for(&evaluate, 91) && glass_for(&evaluate, 92));
+        // What a list still says after the copies were forgotten changes nothing.
+        let late = host.new_list().unwrap();
+        capture(&late, 93, &new);
+        clear();
+        late.close();
+        drop(late);
+        assert!(frames().sent.is_empty() && frames().unsent.is_empty());
+        evaluate.close();
+    }
+
+    #[test]
+    fn a_list_the_title_called_for_first_is_ahead_whichever_is_translated_first() {
+        let place = |list, called| Place { list, called: Some(Arc::new(AtomicU64::new(called))) };
+        let evaluate = place(1, 5);
+        assert_eq!(place(2, 4).ahead_of(&evaluate), Some(4));
+        assert_eq!(place(3, 6).ahead_of(&evaluate), None, "called for behind it");
+        assert_eq!(place(4, 0).ahead_of(&evaluate), None, "not called for: it may never be");
+        assert_eq!(evaluate.ahead_of(&evaluate), Some(u64::MAX));
+        let part = Place { list: 9, ..evaluate.clone() };
+        assert_eq!(part.ahead_of(&evaluate), Some(u64::MAX), "another list of the same recording");
+        // One recorded ahead of its submission comes behind all that was called for.
+        let early = place(5, 0);
+        assert_eq!((place(6, 7).ahead_of(&early), place(7, 0).ahead_of(&early)), (Some(7), None));
+        // Nothing is known of a list the title records itself.
+        let direct = |list| Place { list, called: None };
+        assert_eq!((direct(8).ahead_of(&evaluate), direct(8).ahead_of(&direct(9))), (None, None));
+        assert_eq!(direct(8).ahead_of(&direct(8)), Some(u64::MAX));
+
+        // Two of a frame ahead of it, translated in the other order: the later one's stays.
+        let key = FrameKey::Legacy(0x1eaf);
+        let view = || TitleView::of_copy(test_owners_copy(), Kind::Shader);
+        let (whole, mut frames) = (view(), Frames { sent: Vec::new(), unsent: Vec::new() });
+        frames.record(key, &place(11, 3), Change::Owners(Some(whole.clone())));
+        frames.record(key, &place(10, 2), Change::Owners(Some(view())));
+        frames.record(key, &place(12, 6), Change::Owners(None));
+        let owners = |frames: &Frames| frames.seen(key, &evaluate).water_owners.map(|view| view.copy);
+        assert!(Arc::ptr_eq(&owners(&frames).unwrap(), &whole.copy));
+        frames.settle(key, 10, true);
+        frames.settle(key, 11, false);
+        assert!(owners(&frames).is_some_and(|copy| !Arc::ptr_eq(&copy, &whole.copy)), "it was thrown away");
+    }
+
+    #[test]
+    fn what_was_written_through_an_alias_is_no_surface() {
+        let state = |source, kind, by_title, resolves| alias_state(source, kind, by_title, |()| resolves);
+        for by_title in [false, true] {
+            for resolves in [false, true] {
+                assert_eq!(state(Some(()), Kind::Unordered, by_title, resolves), Alias::Stale);
+                let read = if by_title || resolves { Alias::Live } else { Alias::Stale };
+                assert_eq!(state(Some(()), Kind::Shader, by_title, resolves), read);
+                assert_eq!(state(None, Kind::Unordered, by_title, resolves), Alias::None);
+            }
+        }
+        // The water's distances, bound so: they are not copied, and no layout is asked for.
+        let host = crate::host::host().unwrap();
+        let list = host.new_list().unwrap();
+        let mut f = Fixture::on_device(host.device.clone());
+        let texture = f.texture([1, 1], DXGI_FORMAT_R16G16_FLOAT, 4, &[0; 4], READ, true);
+        let view = |alias| TitleView {
+            alias, ..TitleView::of_copy(Arc::new(HostTexture::new_for_test(texture.clone(), UNORDERED)), Kind::Unordered)
+        };
+        let key = FrameKey::Boot { generation: 0, sequence: 1 };
+        assert_eq!(snapshot(&list, key, Role::WaterHit, &view(Alias::Stale)).err(),
+            Some("a raw reflection surface was written through an alias"));
+        assert!(snapshot(&list, key, Role::WaterHit, &view(Alias::None)).is_ok());
+        list.close();
     }
 
     #[test]
@@ -1824,9 +2049,10 @@ mod tests {
     fn rrraw_surfaces_hold_each_frame_apart_and_forget_the_oldest() {
         let base = 0x5afe_0000_0000u64;
         for frame in 0..=FRAMES_KEPT as u64 {
-            held_of(&mut frames(), FrameKey::Legacy(base + frame)).water_owners = None;
+            frames().held_of(FrameKey::Legacy(base + frame)).water_owners = None;
         }
         let kept: Vec<u64> = frames()
+            .sent
             .iter()
             .filter_map(|(key, _)| match key {
                 FrameKey::Legacy(key) if (base..=base + FRAMES_KEPT as u64).contains(key) => Some(*key),
@@ -1835,7 +2061,7 @@ mod tests {
             .collect();
         assert!(!kept.contains(&base));
         assert!(kept.contains(&(base + FRAMES_KEPT as u64)));
-        let absent = take(FrameKey::Legacy(base));
+        let absent = take_for_eval(FrameKey::Legacy(base), &Place::default());
         assert!(absent.water.is_none() && absent.glass.is_none());
     }
 

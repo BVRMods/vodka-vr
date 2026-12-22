@@ -412,7 +412,7 @@ impl<'a> MismatchSlot<'a> {
         self.copy(list);
         self.ring.slots.lock().unwrap_or_else(|e| e.into_inner())[self.index] =
             Slot::Recording(Some(serial));
-        move |fence| self.submitted(super::state::submitted_stamp_serial(serial), fence)
+        move |fence| self.submitted(serial, fence)
     }
 }
 

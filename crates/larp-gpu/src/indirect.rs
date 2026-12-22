@@ -406,6 +406,18 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 
 /// The clamp compiled from `source`.
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+    let root = root_signature(device)?;
+    let pso = make_pass(device, source, &root)?;
+    Ok(Clamp { root, pso })
+}
+
+/// A compute pipeline over arguments from `source`, with `root`: made by any `D3DCompile`, so
+/// `source` keeps to what [`SOURCE`] does.
+pub(crate) fn make_pass(
+    device: &ID3D12Device,
+    source: &str,
+    root: &ID3D12RootSignature,
+) -> windows::core::Result<ID3D12PipelineState> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -433,25 +445,23 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
                     errors.GetBufferSize(),
                 )
             };
-            tracing::warn!("argument clamp: its shader did not compile: {}", String::from_utf8_lossy(text));
+            tracing::warn!("argument pass: its shader did not compile: {}", String::from_utf8_lossy(text));
         }
         return Err(e);
     }
     let code = code.ok_or_else(windows::core::Error::empty)?;
-    let root = root_signature(device)?;
     // SAFETY: the blob's own bytes.
     unsafe {
         let bytes =
             std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
+        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(root),
             CS: D3D12_SHADER_BYTECODE {
                 pShaderBytecode: bytes.as_ptr().cast(),
                 BytecodeLength: bytes.len(),
             },
             ..Default::default()
-        })?;
-        Ok(Clamp { root, pso })
+        })
     }
 }
 

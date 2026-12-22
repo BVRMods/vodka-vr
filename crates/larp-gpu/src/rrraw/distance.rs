@@ -33,7 +33,7 @@ pub(crate) fn record(
     output: &ID3D12Resource,
     render: [u32; 2],
     jitter: [f32; 2],
-    serial: u16,
+    serial: u64,
 ) -> Result<(), &'static str> {
     plan(trace, depth, normals, output, render, jitter, serial)?.record(list);
     Ok(())
@@ -52,7 +52,7 @@ pub(crate) fn plan<'a>(
     output: &'a ID3D12Resource,
     render: [u32; 2],
     jitter: [f32; 2],
-    serial: u16,
+    serial: u64,
 ) -> Result<Plan<'a>, &'static str> {
     let (reads, [output], words) = bindings(trace, depth, normals, output, render, jitter)?;
     let mismatch = mismatch_ring()?.acquire()?;
@@ -66,7 +66,7 @@ pub(crate) fn plan<'a>(
     Ok(Plan {
         pass,
         mismatch,
-        serial: super::state::stamp_serial(serial),
+        serial,
     })
 }
 
@@ -606,7 +606,7 @@ mod tests {
             fixture.dispatch_with_slot(&mut f, &pass, jitter, &slot);
             slot.finish(&f.list, serial)(crate::host::QueueFence {
                 queue: 0,
-                value: serial.into(),
+                value: serial,
             });
             hits.push(f.read(&fixture.output, 2, GUIDES_READ));
             if view == first {
@@ -660,7 +660,7 @@ mod tests {
             let submitted = slot.finish(&f.list, serial);
             submitted(crate::host::QueueFence {
                 queue: 0,
-                value: u64::from(serial),
+                value: serial,
             });
         }
         assert_eq!(fixture.feedback.poll(|_| 0).unwrap(), None);

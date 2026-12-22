@@ -747,15 +747,39 @@ struct BeerWork {
     frame: BootFrame,
     recorded: BeerPasses,
     completed: BeerPasses,
-    hit: bool,
-    reconstructed: bool,
-    stamp: Option<bool>,
     stamp_logged: Option<(bool, bool, u32, u32)>,
     pending_reports: usize,
-    outcome: Outcome,
-    /// The texels of the picture `outcome` is about.
-    shown: u64,
+    /// What the frame shows.
+    picture: Picture,
+    /// Of a pass all its pictures share.
     failure: Option<Taint>,
+}
+
+/// One upscale of a frame, with all that is true of it alone: what another one of the same frame
+/// was made from says nothing about it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Picture {
+    /// Its evaluate ([`evaluate_id`]); 0 for one Ray Reconstruction did not make.
+    id: u64,
+    outcome: Outcome,
+    /// Why its own distances could not be recorded.
+    failure: Option<&'static str>,
+    texels: u64,
+    /// Whether the trace its distances came from was the frame's own, once the card said so.
+    stamp: Option<bool>,
+}
+
+impl Picture {
+    /// What evaluate `id` of Ray Reconstruction made, with this frame's distances or without.
+    pub(crate) fn cleaned(id: u64, distances: bool, failure: Option<&'static str>) -> Self {
+        Self { id, outcome: Outcome::reconstructed(distances), failure, ..Self::default() }
+    }
+}
+
+/// A number for one evaluate of Ray Reconstruction, by which the card reports on its distances.
+pub(crate) fn evaluate_id() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Relaxed) + 1
 }
 
 /// What became of the title's unfiltered reflections in the picture one submitted frame shows: the
@@ -794,14 +818,15 @@ enum Judged {
 impl BeerWork {
     /// `late`: nothing more is waited for.
     fn judged(&self, late: bool) -> Judged {
-        let unstamped = self.outcome == Outcome::Served && self.failure.is_none() && self.stamp.is_none();
+        let outcome = self.picture.outcome;
+        let unstamped = outcome == Outcome::Served && self.failure().is_none() && self.picture.stamp.is_none();
         if self.pending_reports > 0 || unstamped {
             return if late { Judged::Gap } else { Judged::Later };
         }
         if self.completed.programs & program_bit(OPAQUE) == 0 {
             return Judged::Gap;
         }
-        match (self.outcome, self.failure) {
+        match (outcome, self.failure()) {
             (Outcome::None | Outcome::Held | Outcome::Menu, _) => Judged::Gap,
             (Outcome::Unfiltered, _) => Judged::Unfiltered,
             (Outcome::Served, None) if self.raw() => Judged::Clean,
@@ -810,22 +835,37 @@ impl BeerWork {
         }
     }
 
+    /// What is wrong with the picture the frame shows.
+    fn failure(&self) -> Option<Taint> {
+        self.failure
+            .or(self.picture.failure.map(Taint::Refused))
+            .or((self.picture.stamp == Some(false)).then_some(Taint::Stamp))
+    }
+
+    fn hit(&self) -> bool {
+        self.picture.outcome == Outcome::Served
+    }
+
+    fn reconstructed(&self) -> bool {
+        matches!(self.picture.outcome, Outcome::Served | Outcome::Flawed)
+    }
+
     fn evaluated(self) -> bool {
-        self.hit && self.reconstructed && self.failure.is_none()
+        self.hit() && self.failure().is_none()
     }
 
     fn raw(self) -> bool {
-        self.evaluated() && self.completed.ready() && self.stamp == Some(true) && self.pending_reports == 0
+        self.evaluated() && self.completed.ready() && self.picture.stamp == Some(true) && self.pending_reports == 0
     }
 
     fn present_row(self) -> Row {
         let engaged = self.raw();
         let ready = if self.pending_reports == 0 { self.completed.ready() } else { self.recorded.ready() };
-        let reason = if let Some(failure) = self.failure {
+        let reason = if let Some(failure) = self.failure() {
             Reason::Tainted(failure)
         } else if engaged {
             Reason::None
-        } else if self.evaluated() && ready && self.stamp != Some(false) {
+        } else if self.evaluated() && ready {
             Reason::StampPending
         } else {
             Reason::RrRefused
@@ -838,12 +878,12 @@ impl BeerWork {
             siblings_bound: self.recorded.siblings.count_ones(),
             energy_dispatches: self.recorded.energy,
             layer_dispatches: self.recorded.layers,
-            hit_bound: self.hit,
-            stamp_mismatch: u32::from(self.stamp == Some(false)),
-            frames_without_rr: u32::from(!self.reconstructed),
+            hit_bound: self.hit(),
+            stamp_mismatch: u32::from(self.picture.stamp == Some(false)),
+            frames_without_rr: u32::from(!self.reconstructed()),
             engaged,
-            tainted: u32::from(self.failure.is_some()),
-            taint: self.failure,
+            tainted: u32::from(self.failure().is_some()),
+            taint: self.failure(),
             ..Row::UNARMED
         }
     }
@@ -853,7 +893,7 @@ impl BeerWork {
     }
 
     fn log_stamp_verdict(&mut self) {
-        if let Some(matched) = self.stamp && self.pending_reports == 0 {
+        if let Some(matched) = self.picture.stamp && self.pending_reports == 0 {
             let raw = self.raw();
             let (layers_ok, layers_attempted) = self.layer_counts();
             let verdict = (matched, raw, layers_ok, layers_attempted);
@@ -864,7 +904,8 @@ impl BeerWork {
                 frame = self.frame.sequence, generation = self.frame.generation,
                 serial = self.frame.id, matched, raw, energy = self.completed.energy,
                 layers_ok, layers_attempted,
-                hit = self.hit, reconstructed = self.reconstructed, siblings = self.completed.siblings,
+                evaluate = self.picture.id,
+                hit = self.hit(), reconstructed = self.reconstructed(), siblings = self.completed.siblings,
                 "LARP_RR_RAW_STAMP_VERDICT"
             );
         }
@@ -884,6 +925,8 @@ const REPORTED_BACK: u64 = 3;
 const REPORTS_LATE: u64 = 32;
 /// Frames kept.
 const KEPT: u64 = 64;
+/// Reports kept for evaluates nothing is known of yet: more than are ever under way.
+const EARLY: usize = 32;
 
 struct Beer {
     /// Traced frames in a row whose reflections were not cleaned with their own distances.
@@ -898,6 +941,8 @@ struct Beer {
     next_id: u64,
     frames: std::collections::VecDeque<BeerWork>,
     reports: std::collections::VecDeque<BootReport>,
+    /// What the card said of evaluates before their list's own report of them.
+    early: std::collections::VecDeque<(u64, bool)>,
 }
 
 struct BootReport {
@@ -922,6 +967,7 @@ impl Beer {
         Self {
             failing: 0, uncleaned: 0, cleaned: false, judged_to: 0, generation: 1, next_id: 0,
             frames: std::collections::VecDeque::new(), reports: std::collections::VecDeque::new(),
+            early: std::collections::VecDeque::new(),
         }
     }
 
@@ -947,8 +993,7 @@ impl Beer {
         self.frames.retain(|work| work.frame.sequence.saturating_add(KEPT) >= sequence);
         self.frames.push_back(BeerWork {
             frame, recorded: BeerPasses::default(), completed: BeerPasses::default(),
-            hit: false, reconstructed: false, stamp: None, stamp_logged: None, pending_reports: 0,
-            outcome: Outcome::None, shown: 0, failure: None,
+            stamp_logged: None, pending_reports: 0, picture: Picture::default(), failure: None,
         });
         frame
     }
@@ -979,13 +1024,29 @@ impl Beer {
         }
     }
 
+    /// The card is done with the distances of evaluate `id`. The frame that shows its picture; none
+    /// where a larger one, or a later one of its size, lies over it, or its list was thrown away.
     fn completed_stamp(&mut self, id: u64, matched: bool) -> Option<&mut BeerWork> {
-        let work = self.frames.iter_mut().find(|work| work.frame.id == id)?;
-        work.stamp = Some(work.stamp.unwrap_or(true) && matched);
-        if !matched {
-            work.failure.get_or_insert(Taint::Stamp);
-        }
+        let Some(at) = self.frames.iter().position(|work| work.picture.id == id) else {
+            // (Its list may just be being sent.)
+            self.early.truncate(EARLY - 1);
+            self.early.push_front((id, matched));
+            return None;
+        };
+        let work = &mut self.frames[at];
+        work.picture.stamp = Some(work.picture.stamp.unwrap_or(true) && matched);
         Some(work)
+    }
+
+    /// `picture`, of `size`, was sent in `frame`: it is the one the frame shows if none larger was.
+    fn show(&mut self, frame: BootFrame, size: [u32; 2], picture: Picture) {
+        let early = self.early.iter().find(|(id, _)| *id == picture.id).map(|&(_, matched)| matched);
+        if let Some(work) = self.work(frame) {
+            work.show(size, Picture { stamp: early, ..picture });
+            if early.is_some() {
+                work.log_stamp_verdict();
+            }
+        }
     }
 
     /// Judges every frame up to [`REPORTED_BACK`] behind the last present, each once and in the
@@ -1031,6 +1092,7 @@ impl Beer {
         self.next_generation();
         self.frames.clear();
         self.reports.clear();
+        self.early.clear();
     }
 
     fn work(&mut self, frame: BootFrame) -> Option<&mut BeerWork> {
@@ -1148,12 +1210,17 @@ pub(crate) fn poll_boot_reports() {
 
 /// A pass of `frame` could not be recorded on `list`; it counts for the frame the list is sent in.
 pub(crate) fn boot_refused(list: &crate::host::HostList, frame: BootFrame, why: &'static str) {
+    log_refused(why);
+    boot_note(list, frame, BootNote::Refused(why));
+}
+
+/// Something of a raw frame could not be recorded.
+pub(crate) fn log_refused(why: &'static str) {
     static REFUSED: AtomicU64 = AtomicU64::new(0);
     let n = REFUSED.fetch_add(1, Relaxed) + 1;
     if n <= 8 || n.is_power_of_two() {
         tracing::warn!(n, why, "LARP_RR_RAW_REFUSED");
     }
-    boot_note(list, frame, BootNote::Refused(why));
 }
 
 impl Outcome {
@@ -1164,27 +1231,23 @@ impl Outcome {
 }
 
 impl BeerWork {
-    /// A picture of `size` was sent.
-    fn show(&mut self, size: [u32; 2], outcome: Outcome) {
+    /// `picture`, of `size`, was sent.
+    fn show(&mut self, size: [u32; 2], picture: Picture) {
         let texels = u64::from(size[0]) * u64::from(size[1]);
-        if texels >= self.shown {
-            (self.shown, self.outcome) = (texels, outcome);
-            self.hit = outcome == Outcome::Served;
-            self.reconstructed = matches!(outcome, Outcome::Served | Outcome::Flawed);
+        if texels >= self.picture.texels {
+            self.picture = Picture { texels, ..picture };
         }
     }
 }
 
-/// How the upscale of `frame` to `size` that was just sent ended.
-pub(crate) fn boot_evaluated(frame: BootFrame, size: [u32; 2], outcome: Outcome) {
+/// The upscale of `frame` to `size` that was just sent left `picture`.
+pub(crate) fn boot_evaluated(frame: BootFrame, size: [u32; 2], picture: Picture) {
     let mut beer = beer();
     if !boot_mode() || frame.generation != beer.generation {
         return;
     }
     let frame = submitted_boot_frame(&mut beer, frame);
-    if let Some(work) = beer.work(frame) {
-        work.show(size, outcome);
-    }
+    beer.show(frame, size, picture);
 }
 
 /// `list` has a picture of `size` that Ray Reconstruction did not make, for the frame it is sent in.
@@ -1192,7 +1255,7 @@ pub(crate) fn boot_shown(list: &crate::host::HostList, size: [u32; 2], outcome: 
     let Some(frame) = boot_frame() else { return };
     list.after_signal(move |fence| {
         if fence.queue == crate::queues::GRAPHICS && fence.value != u64::MAX {
-            boot_evaluated(frame, size, outcome);
+            boot_evaluated(frame, size, Picture { outcome, ..Picture::default() });
         }
     });
 }
@@ -1242,14 +1305,26 @@ struct Ending {
     raised: bool,
     /// The last present there was when a frame began behind that reset, which is over by then.
     reset: Option<u64>,
-    /// The title's filter ran on the card since.
+    /// The title's own settings are in force, seen so at every present since this one.
+    valid: Option<Valid>,
+    /// How often they came into force: the number of the last [`Valid`].
+    eras: u64,
+    /// The title's filter ran on the card in the [`Self::valid`] of now.
     filtered: bool,
     /// Dispatches of [`FILTERS`] and [`TRACES`] that were sent, in order.
     sent: std::collections::VecDeque<Dispatched>,
 }
 
+#[derive(Clone, Copy)]
+struct Valid {
+    era: u64,
+    since: u64,
+}
+
 struct Dispatched {
     program: u64,
+    /// The [`Valid`] it was recorded in, for one of [`FILTERS`].
+    era: Option<u64>,
     fence: crate::host::QueueFence,
     /// For one whose size is the card's: whether it had any.
     count: Option<ReadCount>,
@@ -1257,7 +1332,27 @@ struct Dispatched {
 
 impl Ending {
     const fn new() -> Self {
-        Self { why: "", waited: 0, raised: false, reset: None, filtered: false, sent: std::collections::VecDeque::new() }
+        Self {
+            why: "", waited: 0, raised: false, reset: None, valid: None, eras: 0, filtered: false,
+            sent: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Whether the title's own settings are in force at this present. Where they are not, no
+    /// filter that ran before counts any more, nor one that was recorded before they are again.
+    fn settle(&mut self, turned: bool, presented: u64) {
+        if !turned || self.reset.is_none() {
+            (self.valid, self.filtered) = (None, false);
+        } else if self.valid.is_none() {
+            self.eras += 1;
+            self.valid = Some(Valid { era: self.eras, since: presented });
+        }
+    }
+
+    /// What a filter recorded now can prove. Nothing so soon after the settings came into force:
+    /// the title may have written down that frame before.
+    fn era(&self, presented: u64) -> Option<u64> {
+        self.valid.filter(|valid| presented >= valid.since + REPORTED_BACK).map(|valid| valid.era)
     }
 
     /// Takes what the card is done with. True if it traced reflections since the last time.
@@ -1271,7 +1366,7 @@ impl Ending {
             }
             let next = self.sent.pop_front().unwrap();
             if next.count.is_none_or(|read| read() == Some(true)) {
-                self.filtered |= FILTERS.contains(&next.program);
+                self.filtered |= next.era.is_some() && next.era == self.valid.map(|valid| valid.era);
                 traced |= TRACES.contains(&next.program);
             }
         }
@@ -1363,23 +1458,29 @@ pub(crate) fn watched(program: u64) -> bool {
 /// run it with anything to do. (`super::indirect::condition`: the count of an indirect one.)
 pub(crate) fn filter_ran(list: &crate::host::HostList, program: u64) {
     let count = super::indirect::condition().map(|count| Box::new(move || count.nonempty()) as ReadCount);
-    list.after_signal(move |fence| filter_sent(program, fence, count));
+    let era = filter_era(program);
+    list.after_signal(move |fence| filter_sent(program, era, fence, count));
 }
 
-fn filter_sent(program: u64, fence: crate::host::QueueFence, count: Option<ReadCount>) {
+/// Of a dispatch that is being recorded ([`Ending::era`]).
+fn filter_era(program: u64) -> Option<u64> {
+    FILTERS.contains(&program).then(|| ending().era(crate::queue::presented())).flatten()
+}
+
+fn filter_sent(program: u64, era: Option<u64>, fence: crate::host::QueueFence, count: Option<ReadCount>) {
     if fence.value == u64::MAX || !watching() {
         return;
     }
     let mut ending = ending();
     // One sent this soon may have been written down ahead of the reset.
     if ending.reset.is_some_and(|reset| crate::queue::presented() >= reset + REPORTED_BACK) {
-        ending.sent.push_back(Dispatched { program, fence, count });
+        ending.sent.push_back(Dispatched { program, era, fence, count });
     }
 }
 
 /// Every present: true once, when the title filters its reflections itself again. That takes its
-/// frame reset to be over, its own settings to be in force and its filter to have run on the card
-/// since. Where that takes too long the run stays as it is, for good ([`OVERDUE`]).
+/// frame reset to be over, its own settings to be in force, and its filter to have run on the card
+/// in a frame recorded with them. Where that takes too long the run stays as it is, for good ([`OVERDUE`]).
 pub(super) fn finish() -> bool {
     finish_with(crate::host::capture_completed)
 }
@@ -1389,8 +1490,9 @@ fn finish_with(completed: impl Fn(usize) -> u64) -> bool {
         return false;
     }
     let mut ending = ending();
+    ending.settle(SWITCH.get().is_none_or(|switch| (switch.turned)()), crate::queue::presented());
     let traced = ending.poll(completed);
-    if ending.reset.is_some() && ending.filtered && SWITCH.get().is_none_or(|switch| (switch.turned)()) {
+    if ending.filtered {
         WATCHING.store(false, Relaxed);
         ending.sent.clear();
         let _ = STOOD_DOWN.set(ending.why);
@@ -1490,27 +1592,8 @@ pub(crate) fn ever_armed() -> bool {
     WAS_ARMED.load(Relaxed)
 }
 
-pub(crate) fn stamp_serial(serial: u16) -> u64 {
-    if boot_mode()
-        && let Some(work) = beer().frames.iter().rev().find(|work| work.frame.token.serial == serial)
-    {
-        return work.frame.id;
-    }
-    u64::from(serial)
-}
-
-/// The recorded evaluate may have started before the previous present. Associate
-/// the stamp readback with the app frame the command list actually entered.
-pub(crate) fn submitted_stamp_serial(serial: u64) -> u64 {
-    if boot_mode() {
-        let mut beer = beer();
-        if let Some(frame) = beer.frames.iter().find(|work| work.frame.id == serial).map(|work| work.frame) {
-            return submitted_boot_frame(&mut beer, frame).id;
-        }
-    }
-    serial
-}
-
+/// The card compared the trace an evaluate's distances came from. `serial`: the evaluate's
+/// [`evaluate_id`], or the token's serial where the title is hooked.
 pub(crate) fn stamped(serial: u64, matched: bool) {
     if boot_mode() {
         let mut beer = beer();
@@ -3046,10 +3129,10 @@ pub fn probe() -> Probe {
         let beer = beer();
         let submitted = crate::queue::presented();
         if let Some(work) = beer.frames.iter().filter(|work| {
-            work.frame.generation == beer.generation && work.frame.sequence <= submitted && work.stamp.is_some()
+            work.frame.generation == beer.generation && work.frame.sequence <= submitted && work.picture.stamp.is_some()
         }).max_by_key(|work| work.frame.sequence) {
             probe.engaged = work.raw();
-            probe.reason = work.failure.map_or(
+            probe.reason = work.failure().map_or(
                 if work.raw() { Reason::None } else { Reason::RrRefused },
                 Reason::Tainted,
             );
@@ -3137,9 +3220,8 @@ pub(crate) mod tests {
             }
         }
         for &(size, outcome) in shown {
-            work.show(size, outcome);
+            work.show(size, Picture { outcome, stamp: Some(true), ..Picture::default() });
         }
-        work.stamp = Some(true);
     }
 
     /// Frame `sequence` was sent: it traced reflections, and its upscale ended with `outcome`.
@@ -3219,7 +3301,7 @@ pub(crate) mod tests {
             // Upscaled without Ray Reconstruction, and nothing traced.
             for sequence in 109..2000 {
                 let frame = beer.frame(sequence, Knobs::BOOT);
-                beer.work(frame).unwrap().show(SIZE, Outcome::Unfiltered);
+                beer.show(frame, SIZE, Picture { outcome: Outcome::Unfiltered, ..Picture::default() });
                 assert_eq!(beer.judge(sequence), None);
             }
             // Nothing upscaled, or nothing at all.
@@ -3408,7 +3490,7 @@ pub(crate) mod tests {
     /// finds in the count of an indirect one.
     fn dispatched(program: u64, value: u64, count: Option<bool>) {
         let fence = crate::host::QueueFence { queue: crate::queues::GRAPHICS, value };
-        filter_sent(program, fence, count.map(|ran| Box::new(move || Some(ran)) as ReadCount));
+        filter_sent(program, filter_era(program), fence, count.map(|ran| Box::new(move || Some(ran)) as ReadCount));
     }
 
     /// Ray Reconstruction and DLSS stay on whatever is chosen, and nothing says that raw
@@ -3470,7 +3552,7 @@ pub(crate) mod tests {
         assert!(!reads() && !isolating());
         assert_eq!((boot_frame(), role_of(OPAQUE)), (None, None));
         assert!(history_epoch() > epoch, "the unfiltered history is dropped");
-        boot_evaluated(old, [2560, 1440], Outcome::Served);
+        boot_evaluated(old, [2560, 1440], served(1));
         assert!(beer().frames.is_empty(), "a list of before that comes late counts for nothing");
 
         // Its settings are in force, but the reset is not over, and no filter of its ran.
@@ -3491,12 +3573,30 @@ pub(crate) mod tests {
         assert!(!finish_with(|_| u64::MAX) && !ending().filtered, "and says nothing once it is gone");
         TURNED.store(false, Relaxed);
         assert!(!finish_with(|_| 11), "it filtered, with settings that are not the title's own");
+        dispatched(SPATIAL_FILTER, 12, Some(true));
+        TURNED.store(true, Relaxed);
+        assert!(!finish_with(|_| 11), "the settings are, but nothing filtered with them");
+        assert!(!finish_with(|_| 12), "one from before them, finished behind them, says nothing");
+        dispatched(SPATIAL_FILTER, 13, Some(true));
+        crate::queue::present_for_test(REPORTED_BACK - 1);
+        dispatched(SPATIAL_FILTER, 14, Some(true));
+        assert!(!finish_with(|_| 14), "so soon it may have been written down ahead of them");
+        crate::queue::present_for_test(1);
+        dispatched(SPATIAL_FILTER, 15, Some(true));
+        assert!(!finish_with(|_| 14));
+        TURNED.store(false, Relaxed);
+        assert!(!finish_with(|_| 14), "the settings are lost again before it is done");
+        TURNED.store(true, Relaxed);
+        crate::queue::present_for_test(REPORTED_BACK);
+        assert!(!finish_with(|_| 15), "and what came back are others");
         held();
         assert!(status().contains("Switching to"), "{}", status());
 
+        crate::queue::present_for_test(REPORTED_BACK);
+        dispatched(COMPUTE_TRACE, 16, Some(true));
         let epoch = history_epoch();
-        TURNED.store(true, Relaxed);
-        assert!(finish_with(|_| 11) && !finish_with(|_| 11));
+        assert!(!finish_with(|_| 15));
+        assert!(finish_with(|_| 16) && !finish_with(|_| 16));
         assert!(!running() && !watching() && !overdue() && history_epoch() > epoch);
         assert_eq!(stood_down(), Some("Ray Reconstruction refused a frame"));
         assert!(status().contains("filters are back"), "{}", status());
@@ -3729,9 +3829,7 @@ pub(crate) mod tests {
         let mut beer = Beer::new();
         let frame = beer.frame(123, Knobs::BOOT);
         let work = beer.work(frame).unwrap();
-        work.hit = true;
-        work.reconstructed = true;
-        work.stamp = Some(true);
+        work.picture = Picture { stamp: Some(true), ..served(1) };
         work.completed.energy = 1;
         work.completed.siblings = program_bit(OPAQUE) | program_bit(MATERIAL);
         for recorded in [true, false] {
@@ -3746,13 +3844,12 @@ pub(crate) mod tests {
         let mut beer = Beer::new();
         let frame = beer.frame(123, Knobs::BOOT);
         let work = beer.work(frame).unwrap();
-        work.hit = true;
-        work.reconstructed = true;
+        work.picture = served(1);
         assert!(!work.raw());
         work.completed.energy = 1;
         work.completed.siblings = program_bit(OPAQUE) | program_bit(MATERIAL);
         assert!(!work.raw());
-        assert!(beer.completed_stamp(frame.id, true).unwrap().raw());
+        assert!(beer.completed_stamp(1, true).unwrap().raw());
     }
 
     #[test]
@@ -3763,8 +3860,7 @@ pub(crate) mod tests {
         work.completed.energy = 1;
         work.completed.layers = 2;
         work.completed.siblings = program_bit(OPAQUE) | program_bit(MATERIAL);
-        work.hit = true;
-        work.reconstructed = true;
+        work.picture = served(1);
 
         work.recorded = work.completed;
         let row = work.present_row();
@@ -3790,10 +3886,10 @@ pub(crate) mod tests {
         assert_eq!((row.siblings_bound, row.energy_dispatches, row.layer_dispatches), (2, 1, 2));
         assert!(!row.engaged);
 
-        let matched = beer.completed_stamp(frame.id, true).unwrap().present_row();
+        let matched = beer.completed_stamp(1, true).unwrap().present_row();
         assert_eq!(matched.reason, Reason::None);
         assert!(matched.engaged);
-        let mismatch = beer.completed_stamp(frame.id, false).unwrap().present_row();
+        let mismatch = beer.completed_stamp(1, false).unwrap().present_row();
         assert_eq!(mismatch.reason, Reason::Tainted(Taint::Stamp));
         assert!(mismatch.token && mismatch.hit_bound && !mismatch.engaged);
         assert_eq!(mismatch.stamp_mismatch, 1);
@@ -3801,15 +3897,103 @@ pub(crate) mod tests {
 
     #[test]
     fn rr_raw_beer_never_credits_missing_energy_hit_or_ngx_result() {
-        for (energy, hit, reconstructed) in [(0, true, true), (1, false, true), (1, true, false)] {
+        for (energy, outcome) in [(0, Outcome::Served), (1, Outcome::Flawed), (1, Outcome::Unfiltered)] {
             let mut beer = Beer::new();
             let frame = beer.frame(124, Knobs::BOOT);
             let work = beer.work(frame).unwrap();
             work.completed.energy = energy;
-            work.hit = hit;
-            work.reconstructed = reconstructed;
+            work.picture = Picture { outcome, ..served(1) };
             work.completed.siblings = program_bit(OPAQUE) | program_bit(MATERIAL);
-            assert!(!beer.completed_stamp(frame.id, true).unwrap().raw());
+            assert!(!beer.completed_stamp(1, true).unwrap().raw());
+        }
+    }
+
+    const INSET: [u32; 2] = [640, 360];
+
+    /// Of evaluate `id`, with the frame's own distances as far as the CPU knows.
+    fn served(id: u64) -> Picture {
+        Picture { id, outcome: Outcome::Served, ..Picture::default() }
+    }
+
+    /// A whole raw frame with the picture it shows (evaluate 1) and an inset (2), sent in either
+    /// order, and what the card says of the distances of each, in the order of `stamps`.
+    fn with_inset(large_first: bool, inset: Picture, stamps: &[(u64, bool)]) -> BeerWork {
+        let mut beer = Beer::new();
+        sent_with(&mut beer, 1, &WHOLE, &[]);
+        let frame = beer.frame(1, Knobs::BOOT);
+        let mut shown = [(SIZE, served(1)), (INSET, inset)];
+        if !large_first {
+            shown.reverse();
+        }
+        for (size, picture) in shown {
+            beer.show(frame, size, picture);
+        }
+        for &(id, matched) in stamps {
+            beer.completed_stamp(id, matched);
+        }
+        *beer.work(frame).unwrap()
+    }
+
+    #[test]
+    fn beer_takes_a_stamp_only_for_the_picture_it_is_about() {
+        for large_first in [false, true] {
+            let judged = |stamps: &[(u64, bool)]| {
+                let work = with_inset(large_first, served(2), stamps);
+                assert_eq!(work.present_row().engaged, work.raw());
+                (work.judged(false), work.present_row().reason)
+            };
+            let mismatched = (Judged::Flawed, Reason::Tainted(Taint::Stamp));
+            assert_eq!(judged(&[]), (Judged::Later, Reason::StampPending));
+            assert_eq!(judged(&[(2, true)]), (Judged::Later, Reason::StampPending), "the inset's matched, its own is not in");
+            assert_eq!(judged(&[(2, false)]), (Judged::Later, Reason::StampPending));
+            for reports in [[(1, true), (2, false)], [(2, false), (1, true)]] {
+                assert_eq!(judged(&reports), (Judged::Clean, Reason::None), "the inset's does not taint it: {reports:?}");
+            }
+            for reports in [[(1, false), (2, true)], [(2, true), (1, false)]] {
+                assert_eq!(judged(&reports), mismatched, "nor vouch for it: {reports:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn beer_takes_a_refusal_only_for_the_evaluate_it_is_about() {
+        let refused = |id| Picture { outcome: Outcome::Flawed, failure: Some("no camera"), ..served(id) };
+        for large_first in [false, true] {
+            let work = with_inset(large_first, refused(2), &[(1, true)]);
+            assert_eq!((work.judged(false), work.failure()), (Judged::Clean, None));
+        }
+        let mut shown = [(SIZE, refused(1)), (INSET, served(2))];
+        for _ in 0..2 {
+            let mut beer = Beer::new();
+            sent_with(&mut beer, 1, &WHOLE, &[]);
+            let frame = beer.frame(1, Knobs::BOOT);
+            for (size, picture) in shown {
+                beer.show(frame, size, picture);
+            }
+            beer.completed_stamp(2, true);
+            let work = beer.work(frame).unwrap();
+            assert_eq!((work.judged(false), work.failure()), (Judged::Flawed, Some(Taint::Refused("no camera"))));
+            shown.reverse();
+        }
+        // What the frame's own passes lack counts for whichever it shows.
+        let mut work = with_inset(true, served(2), &[(1, true)]);
+        work.failure = Some(Taint::Refused("no energy"));
+        assert_eq!(work.judged(false), Judged::Flawed);
+    }
+
+    #[test]
+    fn beer_takes_a_stamp_that_comes_ahead_of_its_lists_report() {
+        for (matched, expected) in [(true, Judged::Clean), (false, Judged::Flawed)] {
+            let mut beer = Beer::new();
+            sent_with(&mut beer, 1, &WHOLE, &[]);
+            let frame = beer.frame(1, Knobs::BOOT);
+            assert!(beer.completed_stamp(7, matched).is_none());
+            for lost in 100..100 + EARLY as u64 - 1 {
+                assert!(beer.completed_stamp(lost, false).is_none(), "of a list that was thrown away");
+            }
+            beer.show(frame, SIZE, served(7));
+            assert_eq!(beer.work(frame).unwrap().judged(false), expected);
+            assert_eq!(beer.early.len(), EARLY);
         }
     }
 
@@ -3817,11 +4001,13 @@ pub(crate) mod tests {
     fn rr_raw_beer_late_stamp_never_taints_the_current_frame() {
         let mut beer = Beer::new();
         let old = beer.frame(124, Knobs::BOOT);
+        beer.show(old, SIZE, served(1));
         beer.generation += 1;
         let new = beer.frame(125, Knobs::BOOT);
-        assert_eq!(beer.completed_stamp(old.id, false).unwrap().failure, Some(Taint::Stamp));
-        assert_eq!(beer.work(new).unwrap().failure, None);
-        assert_eq!(beer.work(new).unwrap().stamp, None);
+        beer.show(new, SIZE, served(2));
+        assert_eq!(beer.completed_stamp(1, false).unwrap().failure(), Some(Taint::Stamp));
+        assert_eq!(beer.work(new).unwrap().failure(), None);
+        assert_eq!(beer.work(new).unwrap().picture.stamp, None);
     }
 
     #[test]

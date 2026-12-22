@@ -16166,6 +16166,26 @@ impl State {
             setup_failed("no host signature");
             return false;
         }
+        // Whether the card will find anything to do in it, from what it runs. A pipeline of its
+        // own, so ahead of the title's.
+        let raw_gate = if kind == DISPATCH {
+            let (stride, records) = match parts {
+                Some(_) => (crate::indirect::PART_BYTES as u32, active_parts),
+                None => (exec_stride, max),
+            };
+            raw_gate(list, p, &crate::rrraw::indirect::Asked {
+                args: (bounded, at),
+                stride,
+                records,
+                count: counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at))),
+            })
+        } else {
+            None
+        };
+        if matches!(raw_gate, Some(Ok(_))) {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+        }
         let sig_kind = if parts.is_some() { DISPATCH } else { exec_kind };
         let sig_stride = if parts.is_some() { crate::indirect::PART_BYTES as u32 } else { exec_stride };
         if self.last_sig.2.is_none() || self.last_sig.0 != sig_kind || self.last_sig.1 != sig_stride {
@@ -16253,23 +16273,6 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
-        let raw_gate = if kind == DISPATCH && crate::rrraw::armed() {
-            counter.as_ref().zip(p.raw_program()).and_then(|((counter, address), program)| {
-                crate::rrraw::state::role_of(program)?;
-                Some(if crate::rrraw::indirect::supported(program) {
-                    crate::rrraw::indirect::prepare(list, &counter.buffer, counter.offset(*address))
-                } else {
-                    Err("the raw indirect program requires a known dispatch count")
-                })
-            })
-        } else if kind == DISPATCH && crate::rrraw::state::watching() {
-            counter.as_ref().zip(p.raw_program()).filter(|&(_, program)| crate::rrraw::state::watched(program))
-                .map(|((counter, address), _)| {
-                    crate::rrraw::indirect::prepare(list, &counter.buffer, counter.offset(*address))
-                })
-        } else {
-            None
-        };
         if kind == DISPATCH {
             crate::barriers::before_dispatch(list);
         }
@@ -16295,20 +16298,13 @@ impl State {
                 self.sent.forget(true, param);
             }
         } else {
+            let count = match &raw_gate {
+                Some(Ok(gate)) => Some(gate.count()),
+                _ => counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at))),
+            };
             unsafe {
                 list.list.ExecuteIndirect(
-                    signature,
-                    max,
-                    bounded,
-                    at,
-                    match &raw_gate {
-                        Some(Ok(gate)) => Some(gate.buffer()),
-                        _ => counter.as_ref().map(|(s, _)| &s.buffer),
-                    },
-                    match &raw_gate {
-                        Some(Ok(_)) => 0,
-                        _ => counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-                    },
+                    signature, max, bounded, at, count.map(|(buffer, _)| buffer), count.map_or(0, |(_, at)| at),
                 )
             }
         }
@@ -16328,22 +16324,43 @@ impl State {
                             crate::rrraw::state::boot_refused(list, frame, why);
                         }
                     }
-                    None if counter.is_none() => self.raw_dispatched(list, p),
                     None => {}
                 }
-            } else if crate::rrraw::state::watching() {
-                match raw_gate {
-                    Some(Ok(gate)) => gate.run(list, || Self::raw_watched(list, p)),
-                    None if counter.is_none() => Self::raw_watched(list, p),
-                    // Without its count nothing says that it ran.
-                    _ => {}
-                }
+            } else if crate::rrraw::state::watching()
+                // Without it nothing says that it had anything to do.
+                && let Some(Ok(gate)) = raw_gate
+            {
+                gate.run(list, || Self::raw_watched(list, p));
             }
             self.keep_rr_water(list, p, rr_frame);
         } else {
             inc_drawn();
         }
         true
+    }
+}
+
+/// What tells the raw reflection passes behind an indirect dispatch of `p` whether it had anything
+/// to do; None where they have no use for it.
+fn raw_gate(
+    list: &HostList,
+    p: &HostPipeline,
+    asked: &crate::rrraw::indirect::Asked<'_>,
+) -> Option<Result<crate::rrraw::indirect::Gate, &'static str>> {
+    use crate::rrraw::{indirect, state};
+    if crate::rrraw::armed() {
+        let program = p.raw_program().filter(|&program| state::role_of(program).is_some())?;
+        let predicated = indirect::supported(program);
+        Some(if predicated || asked.count.is_none() {
+            indirect::prepare(list, asked, predicated)
+        } else {
+            Err("the raw indirect program requires a known dispatch count")
+        })
+    } else if state::watching() {
+        p.raw_program().filter(|&program| state::watched(program))
+            .map(|_| indirect::prepare(list, asked, false))
+    } else {
+        None
     }
 }
 

@@ -2481,6 +2481,31 @@ pub(crate) struct Recording {
     /// it from the queued or look at its list of ours: a second submission
     /// that names it meanwhile waits ([`Placed::waits`]).
     placer: AtomicU64,
+    /// When the title called for it to run ([`Called`]); none in a run without raw reflections.
+    called: Option<Called>,
+}
+
+/// When the title handed a recording to a queue, counted over all of them; 0 as long as it has not.
+/// Of two on one queue the lower one's list runs first, whichever is translated first.
+pub(crate) type Called = Arc<AtomicU64>;
+
+static CALLS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// [`Recording::called`] of what this thread is translating.
+    static TRANSLATING: std::cell::RefCell<Option<Called>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Of the recording this thread is translating, if it is at one.
+pub(crate) fn translating() -> Option<Called> {
+    TRANSLATING.with_borrow(Clone::clone)
+}
+
+fn call(recording: &Recording) {
+    if let Some(called) = &recording.called {
+        // (One that is handed over twice has run by its first time.)
+        let _ = called.compare_exchange(0, CALLS.fetch_add(1, AcqRel) + 1, AcqRel, Acquire);
+    }
 }
 
 #[derive(Default)]
@@ -2609,6 +2634,7 @@ impl Recording {
             appended: AtomicBool::new(false),
             chain_words: AtomicU64::new(0),
             placer: AtomicU64::new(0),
+            called: crate::rrraw::ever_armed().then(Called::default),
         }
     }
 
@@ -3964,6 +3990,7 @@ impl Batch {
                 evaluates.push((slots.len(), l));
             }
             if let Some(recording) = front.recording.clone() {
+                call(&recording);
                 if !recording.done() {
                     pending.push(recording.clone());
                 }
@@ -5143,11 +5170,15 @@ fn translate(list: This, stream: &[u64], recording: &Recording) -> (u64, bool) {
     let mut progress = Progress { calls: 0, skip: recording.abandoned.load(Acquire), counts: ChunkCounts::default() };
     let mut commands = commands(stream);
     let mut closed = false;
+    let outer = recording.called.as_ref().map(|called| TRANSLATING.replace(Some(called.clone())));
     // SAFETY: `list` is always a non-thin back `List` owned exclusively by
     // this translator. The borrow ends with each run of calls, before a call
     // that takes the list itself and so makes its own.
     while let Some((op, w)) = translate_run(unsafe { super::recording(list) }, &mut commands, recording, &mut progress) {
         closed |= translate_call(list, op, w, recording);
+    }
+    if let Some(outer) = outer {
+        TRANSLATING.set(outer);
     }
     (progress.calls, closed)
 }
@@ -5830,6 +5861,27 @@ mod scheduler_tests {
         assert_eq!(Translation::finish(&mut a, None), [back]);
         drop(a);
         assert_eq!(Translation::finish(&mut b, None), [back]);
+    }
+
+    /// What tells a list of ours which others the card comes to first ([`Called`]).
+    #[test]
+    fn recordings_are_counted_in_the_order_they_are_submitted() {
+        let records: Vec<_> = (0..3).map(|_| {
+            let mut rec = job(false);
+            Arc::get_mut(&mut rec).unwrap().called = Some(Called::default());
+            rec.mark_empty_done();
+            rec
+        }).collect();
+        let fronts: Vec<_> = records.iter().map(|r| front_of(r.clone())).collect();
+        let lists: Vec<This> = fronts.iter().map(|f| (&raw const **f).cast()).collect();
+        let called = |i: usize| records[i].called.as_ref().unwrap().load(Acquire);
+        drop(Batch::close(&[lists[2], lists[0]], false, &order()));
+        let first = [called(2), called(0)];
+        assert!(first[0] != 0 && first[0] < first[1]);
+        assert_eq!(called(1), 0, "not submitted yet");
+        drop(Batch::close(&[lists[1], lists[2]], false, &order()));
+        assert!(called(1) > first[1]);
+        assert_eq!([called(2), called(0)], first, "it has run by its first time");
     }
 
     #[test]
