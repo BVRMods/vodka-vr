@@ -364,6 +364,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_GPU_DETILE",
     "LARP_DLSS_KEEP_SR",
     "LARP_RR_HOLD_FRAMES",
+    "LARP_RR_HIT",
     "LARP_RR_CAMERA",
     "LARP_RR_CHECK",
     "LARP_DLSS_BIAS_MASK",

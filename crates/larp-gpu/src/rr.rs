@@ -7,6 +7,7 @@
 //! a short menu upscale for stale guides, or DLSS Super Resolution otherwise.
 
 mod convert;
+pub(crate) mod hit;
 pub(crate) mod gbuffer;
 pub(crate) mod water;
 
@@ -553,6 +554,9 @@ pub(crate) fn creation_failed() {
 // a camera cut, but discard every address before a target rebuild.
 pub(crate) fn reset_guides(keep_frame: Option<u64>) {
     gbuffer::reset(keep_frame);
+    if keep_frame.is_none() {
+        hit::release();
+    }
     let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
     let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
     water::forget(|frame| Some(frame) != keep_frame);
@@ -577,6 +581,7 @@ pub(crate) struct Check {
     camera: Option<u64>,
     hit: Option<u64>,
     water: Option<u64>,
+    water_hit: Option<u64>,
 }
 
 impl Check {
@@ -599,6 +604,8 @@ impl Check {
         tracing::info!(frame = self.frame, camera_lag = ?self.age(self.camera),
             hit_bound = hit, hit_age = ?self.age(self.hit),
             water_bound = self.water.is_some(), water_age = ?self.age(self.water),
+            water_hit_bound = self.water_hit.is_some(), water_hit_age = ?self.age(self.water_hit),
+            missed = hit::MISSED.load(Relaxed), no_traced_size = hit::NO_SIZE.load(Relaxed), busy = hit::BUSY.load(Relaxed),
             specular_motion = motion, "RR check");
     }
 }
@@ -701,6 +708,8 @@ pub(crate) fn gather(
     if !ready() {
         return None;
     }
+    let now = crate::queue::presented() + 1;
+    let [mut hit_tex, water_hit] = if hit::enabled() { hit::take(list, now, render) } else { [None, None] };
     let taken_water = water::take(render);
     let map = match map() {
         None => return fallback("LARP_RR_GBUFFER=none disables G-buffer detection"),
@@ -710,7 +719,6 @@ pub(crate) fn gather(
     if flags & FFX_HDR == 0 {
         return fallback("colour input is not HDR");
     }
-    let now = crate::queue::presented() + 1;
     let bound = if let Some(bound) = gbuffer::latest_for(render) {
         bound
     } else if let Some(other) = gbuffer::latest() {
@@ -729,8 +737,8 @@ pub(crate) fn gather(
     }
     let mut held = Vec::new();
     let mut check = Check { frame: now, ..Check::default() };
-    let mut hit_tex = None;
-    if !hit_off() {
+    check.hit = hit_tex.as_ref().map(|_| now);
+    if !hit::enabled() && !hit_off() {
         let noted = HIT.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((noted, frame)) = noted
             && fresh.contains(&frame)
@@ -791,7 +799,10 @@ pub(crate) fn gather(
         let water_frame = taken_water.as_ref().map(|w| w.frame);
         let water = water_inputs(list, taken_water, bound.frame, render, flags, depth);
         check.water = water.as_ref().and(water_frame);
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, view, water.as_ref()) {
+        let water_hit = water_hit.as_ref().filter(|_| check.water == Some(now));
+        check.water_hit = water_hit.map(|_| now);
+        let hits = convert::Hits { scene: hit_tex.as_ref(), water: water_hit, real: hit::enabled() };
+        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hits, color, view, water.as_ref()) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
@@ -835,7 +846,7 @@ pub(crate) fn gather(
     let hit = hit_tex.filter(|t| {
         // SAFETY: live texture.
         let desc = unsafe { t.GetDesc() };
-        desc.Width >= u64::from(render[0]) && desc.Height >= render[1]
+        matches!(desc.Format.0, 41 | 54) && desc.Width >= u64::from(render[0]) && desc.Height >= render[1]
     });
     Some(Guides {
         check,

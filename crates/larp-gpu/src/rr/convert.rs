@@ -86,6 +86,7 @@ Texture2D<float> transparency_in : register(t7);
 Texture2D<float4> water_in : register(t8);
 Texture2D<float> water_depth_in : register(t9);
 Texture2D<float> depth_in : register(t10);
+Texture2D<float> water_hit_in : register(t11);
 RWTexture2D<float4> albedo_out : register(u0);
 RWTexture2D<float4> specular_out : register(u1);
 RWTexture2D<float4> normals_out : register(u2);
@@ -133,11 +134,16 @@ float3 view_ray(uint2 pixel) {
     return normalize(ndc.x / scale_x * right + ndc.y / scale_y * up - back);
 }
 
+float distance_guide(float d) {
+    return isfinite(d) && d > 0.0 ? min(d, 65504.0) : 65504.0;
+}
+
 void scene(uint3 id) {
     if ((flags & 1u) != 0u) {
         uint2 hit_size;
         hit_in.GetDimensions(hit_size.x, hit_size.y);
-        hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        float d = hit_in[min(id.xy * hit_size / uint2(width, height), max(hit_size, 1u) - 1u)];
+        hit_out[id.xy] = (flags & 32u) != 0u ? distance_guide(d) : d;
     }
     if ((flags & 2u) != 0u) {
         float bias;
@@ -212,8 +218,10 @@ void water(uint2 pixel) {
     specular_out[pixel] = float4(EnvBRDFApprox2(float3(0.02, 0.02, 0.02), roughness * roughness, n_dot_v), 1.0);
     normals_out[pixel] = float4(n, roughness);
     if ((flags & 1u) != 0u) {
-        // That of the ground's reflections, not of these.
-        hit_out[pixel] = 0.0;
+        uint2 size;
+        water_hit_in.GetDimensions(size.x, size.y);
+        float d = water_hit_in[min(pixel * size / uint2(width, height), max(size, 1u) - 1u)];
+        hit_out[pixel] = (flags & 32u) != 0u ? distance_guide(d) : 0.0;
     }
 }
 
@@ -241,8 +249,8 @@ void keep_water(uint3 id : SV_DispatchThreadID) {
 
 /// The 32-bit root constants at `b0`.
 const CONSTANTS: u32 = 16;
-/// The table's shader resource views, `t0..t10`, from its start.
-const SRVS: u32 = 11;
+/// The table's shader resource views, `t0..t11`, from its start.
+const SRVS: u32 = 12;
 /// The table's unordered access views, `u0..u6`, after the SRVs: the [`GUIDES`], then the kept
 /// water's depth and surface ([`super::water`]).
 const UAVS: u32 = 7;
@@ -700,11 +708,18 @@ impl Table {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct Hits<'a> {
+    pub scene: Option<&'a ID3D12Resource>,
+    pub water: Option<&'a ID3D12Resource>,
+    pub real: bool,
+}
+
 /// Fills the conversion's views, a null one for each input and output this frame has not.
 fn make_views(
     table: &Table,
     inputs: &[Input<'_>; 4],
-    hit: Option<&ID3D12Resource>,
+    hits: Hits<'_>,
     color: Option<&ID3D12Resource>,
     masks: &crate::dlss::RrMasks,
     water: Option<&Water>,
@@ -715,7 +730,8 @@ fn make_views(
     for (i, input) in (0..).zip(inputs) {
         table.srv(i, Some(input.texture), view_format(input));
     }
-    table.srv(4, hit, own(hit, DXGI_FORMAT_R32_FLOAT));
+    table.srv(4, hits.scene, own(hits.scene, DXGI_FORMAT_R32_FLOAT));
+    table.srv(11, hits.water, own(hits.water, HIT_FORMAT));
     table.srv(5, color, own(color, FORMAT));
     for (i, mask) in (6..).zip(masks) {
         let (resource, format) = mask.as_ref().map_or((None, REACTIVE_FORMAT), |(r, f)| (Some(r), *f));
@@ -739,6 +755,7 @@ const GUIDES: [Guide; 5] = [Guide::Albedo, Guide::Specular, Guide::Normals, Guid
 #[derive(Clone, Copy, Debug, Default)]
 struct Has {
     hit: bool,
+    real: bool,
     reactive: bool,
     masks: [bool; 2],
     /// The turn the water was kept in.
@@ -747,9 +764,8 @@ struct Has {
 
 impl Has {
     fn flags(self) -> u32 {
-        let Has { hit, reactive, masks, water } = self;
-        // Bit 5 is free.
-        [hit, reactive, reactive && masks[0], reactive && masks[1], water.is_some(), false]
+        let Has { hit, real, reactive, masks, water } = self;
+        [hit, reactive, reactive && masks[0], reactive && masks[1], water.is_some(), real]
             .into_iter()
             .rev()
             .fold(water.unwrap_or(0), |flags, bit| flags << 1 | u32::from(bit))
@@ -828,7 +844,7 @@ pub(super) fn record(
     render: [u32; 2],
     kinds: Kinds,
     inputs: &[Input<'_>; 4],
-    hit: Option<&ID3D12Resource>,
+    hits: Hits<'_>,
     color: Option<&ID3D12Resource>,
     view: Option<super::View>,
     water: Option<&Water>,
@@ -837,11 +853,12 @@ pub(super) fn record(
         return Err("host device unavailable".to_owned());
     };
     let made = made(&host.device, kinds)?;
-    let outputs = targets(&host.device, render, [hit.is_some(), color.is_some()])?;
+    let hit = hits.scene.is_some() || hits.water.is_some();
+    let outputs = targets(&host.device, render, [hit, color.is_some()])?;
     let present = [Some(&outputs.albedo), Some(&outputs.specular), Some(&outputs.normals), outputs.hit.as_ref(), outputs.reactive.as_ref()];
     let table = Table::new(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
     let masks = crate::dlss::take_rr_masks();
-    make_views(&table, inputs, hit, color, &masks, water, &present);
+    make_views(&table, inputs, hits, color, &masks, water, &present);
     for (texture, _) in masks.iter().flatten() {
         list.keep(texture);
     }
@@ -849,7 +866,8 @@ pub(super) fn record(
         list.keep(texture);
     }
     let has = Has {
-        hit: hit.is_some(),
+        hit,
+        real: hits.real,
         reactive: color.is_some(),
         masks: masks.each_ref().map(Option::is_some),
         water: water.map(|w| w.turn),
@@ -974,7 +992,7 @@ mod tests {
             let flags_of = |has| constants([1280, 720], None, has)[15];
             assert_eq!(flags_of(Has { reactive: true, masks, ..Has::default() }), flags);
             assert_eq!(flags_of(Has { hit: true, masks, ..Has::default() }), 1);
-            assert_eq!(flags_of(Has { hit: true, reactive: true, masks, water: Some(2) }), flags + 17 + (2 << 6));
+            assert_eq!(flags_of(Has { hit: true, real: false, reactive: true, masks, water: Some(2) }), flags + 17 + (2 << 6));
         }
         assert_eq!(Has { water: Some(0), ..Has::default() }.flags(), 16);
     }
@@ -1096,7 +1114,8 @@ mod tests {
             // The second time for the water of another frame than was kept last.
             for wet in [true, false] {
                 let water = water(if wet { turn } else { (turn + 1) % TURNS });
-                let made = record(&list, size, kinds, &inputs, scene.then_some(&scene_hit), None, None, Some(&water)).unwrap();
+                let hits = Hits { scene: scene.then_some(&scene_hit), real: true, water: None };
+                let made = record(&list, size, kinds, &inputs, hits, None, None, Some(&water)).unwrap();
                 assert_eq!(made.hit.is_some(), scene);
                 let hit = made.hit.as_ref().map(|hit| copied(&list, device, hit));
                 seen.push((scene, wet, copied(&list, device, &made.albedo), hit));
@@ -1119,7 +1138,7 @@ mod tests {
             let water: [bool; ROW] = first_of(&albedo, 8).map(|red| red == 0.0);
             assert_eq!(water, if wet { is_water } else { [false; ROW] }, "{case}");
             if let Some(hit) = hit {
-                assert_eq!(first_of(&hit, 2), water.map(|w| if w { 0.0 } else { 7.0 }), "{case}");
+                assert_eq!(first_of(&hit, 2), water.map(|w| if w { 65504.0 } else { 7.0 }), "{case}");
             }
         }
         list.release();
@@ -1186,18 +1205,18 @@ mod tests {
     }
 
     #[test]
-    fn ring_holds_eighteen_views_a_slot() {
-        assert_eq!(VIEWS, 18);
-        assert_eq!(ring_descriptors(RING_SLOTS), 18 * RING_SLOTS as u32);
-        assert_eq!(ring_descriptors(2 * RING_SLOTS), 36 * RING_SLOTS as u32);
+    fn ring_holds_all_views_of_each_slot() {
+        assert_eq!(VIEWS, 19);
+        assert_eq!(ring_descriptors(RING_SLOTS), 19 * RING_SLOTS as u32);
+        assert_eq!(ring_descriptors(2 * RING_SLOTS), 38 * RING_SLOTS as u32);
     }
 
     #[test]
     fn a_slot_starts_a_whole_slot_of_views_after_the_one_before() {
         let step = 32;
         assert_eq!(slot_offset(0, step), 0);
-        assert_eq!(slot_offset(1, step), 18 * 32);
-        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 18 * 32);
+        assert_eq!(slot_offset(1, step), 19 * 32);
+        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 19 * 32);
     }
 
     #[test]
@@ -1276,8 +1295,8 @@ mod tests {
         let kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
         ready(&host.device, kinds);
         let list = host.new_list().unwrap();
-        let first = record(&list, size, kinds, &inputs, None, None, None, None).unwrap();
-        let second = record(&list, size, kinds, &inputs, None, Some(&textures[0]), None, None).unwrap();
+        let first = record(&list, size, kinds, &inputs, Hits::default(), None, None, None).unwrap();
+        let second = record(&list, size, kinds, &inputs, Hits::default(), Some(&textures[0]), None, None).unwrap();
         assert!(first.hit.is_none() && first.reactive.is_none());
         assert!(second.reactive.is_some(), "a colour input makes the reactive mask");
         assert_eq!(first.albedo, second.albedo, "the guides are kept, not made again");

@@ -10412,7 +10412,7 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        self.observe_rr_dispatch(p);
+        self.observe_rr_dispatch(list, p);
         let asked = [x, y, z];
         let groups = if threads { groups_of(p, asked) } else { asked };
         let ([x, y, z], clamped) = clamp_direct_dispatch(groups, p.group_base.is_some());
@@ -11370,7 +11370,7 @@ impl State {
         }
     }
 
-    fn observe_rr_dispatch(&self, p: &HostPipeline) {
+    fn observe_rr_dispatch(&self, list: &HostList, p: &HostPipeline) {
         if !crate::rr::ready() {
             return;
         }
@@ -11380,7 +11380,30 @@ impl State {
                 crate::rr::note_view(&words);
             }
         }
-        if p.indirect.rr_hit_distance
+        if (p.indirect.rr_view || p.indirect.water_resolve || p.indirect.rr_water_fallback || p.indirect.rr_water)
+            && crate::rr::hit::enabled() && crate::dlss::upscaler() == crate::dlss::DLSS
+        {
+            use crate::rr::hit::{self, Source};
+            if p.indirect.rr_water {
+                hit::water_prepass(self.resolve_table_resource(true, 1, 120));
+            } else {
+                let (kind, source) = if p.indirect.rr_view {
+                    (Source::Scene, self.resolve_table_resource(true, 1, 16))
+                } else {
+                    // Water does not necessarily occupy the opaque resolve's
+                    // slot. Only accept a read of the ray prepass output.
+                    let source = hit::water_source().filter(|&resource| {
+                        p.stages.iter().any(|s| s.translated().used.iter().any(|u| {
+                            u.kind == ResourceType::Srv && u.root == RootType::Table && u.slot == 1
+                                && self.resolve_table_resource(true, 1, u.table_offset_dwords) == Some(resource)
+                        }))
+                    });
+                    (if p.indirect.water_resolve { Source::Water } else { Source::WaterFallback }, source)
+                };
+                hit::keep(list, kind, source, &self.probe_view_words(true, 0, 1032, 0, 2));
+            }
+        }
+        if p.indirect.rr_hit_distance && !crate::rr::hit::enabled()
             && let Some(resource) = self.resolve_table_resource(true, 1, 56)
         {
             crate::rr::note_hit_distance(resource);
@@ -16049,7 +16072,7 @@ impl State {
             self.counted.last_indirect = Some(current);
         }
         if exec_kind == DISPATCH {
-            self.observe_rr_dispatch(p);
+            self.observe_rr_dispatch(list, p);
         }
         // Only buffer-storing or replaced pipelines can modify buffers read by
         // subsequent draws. For graphics/mesh draws `bind` already bumped
