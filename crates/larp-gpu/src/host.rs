@@ -25631,14 +25631,17 @@ mod target_views_and_card_before_tests {
 
     #[test]
     fn standalone_card_checks_reuse_lists_of_the_submitting_queue_type() {
-        use super::{CardChecks, Host};
+        use super::{CardChecks, Host, new_tail_list_if_needed};
         use crate::queues::{COMPUTE, GRAPHICS};
+        use std::time::{Duration, Instant};
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+        use windows::core::Interface;
 
         let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
         let compute = D3D12_COMMAND_LIST_TYPE_COMPUTE;
-        // SAFETY: local WARP objects only. No list is ever submitted to a queue.
+        // SAFETY: local WARP objects. Each pair stays alive until its queue
+        // signals completion, before it can return to the pool.
         unsafe {
             let Ok(adapter) = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) else {
                 eprintln!("no WARP adapter: skipped");
@@ -25658,16 +25661,30 @@ mod target_views_and_card_before_tests {
             assert_eq!(pair.1.GetType(), compute);
             let compute_list = pair.1.clone();
             pool.push(pair);
-            for (queue, compute_type, expected) in [
-                (GRAPHICS, compute, &graphics_list),
-                (COMPUTE, direct, &graphics_list),
-                (COMPUTE, compute, &compute_list),
+            for (queue, compute_type, queue_type, expected) in [
+                (GRAPHICS, compute, direct, &graphics_list),
+                (COMPUTE, direct, direct, &graphics_list),
+                (COMPUTE, compute, compute, &compute_list),
             ] {
-                let pair = pool.take(&device, queue, compute_type);
+                let pair = new_tail_list_if_needed(false, || pool.take(&device, queue, compute_type)).unwrap();
                 assert_eq!(&pair.1, expected);
+                let submit: ID3D12CommandQueue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: queue_type, ..Default::default() })
+                    .unwrap();
+                assert_eq!(pair.1.GetType(), submit.GetDesc().Type);
                 pair.0.Reset().unwrap();
                 pair.1.Reset(&pair.0, None).unwrap();
                 pair.1.Close().unwrap();
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                submit.ExecuteCommandLists(&[Some(pair.1.cast().unwrap())]);
+                submit.Signal(&fence, 1).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while fence.GetCompletedValue() == 0 {
+                    assert!(Instant::now() < deadline, "standalone list timed out on {queue_type:?}");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                device.GetDeviceRemovedReason().unwrap();
+                assert_eq!(fence.GetCompletedValue(), 1);
                 pool.push(pair);
             }
         }
