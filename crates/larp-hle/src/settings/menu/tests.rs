@@ -1000,9 +1000,38 @@ fn overlay_environment_does_not_replace_the_saved_mode() {
     let text = "perf_overlay = simple\n";
     std::fs::write(&path, text).unwrap();
     crate::settings::load(path.clone());
-    cycle_overlay();
     assert_eq!(perf::size(), Size::Full);
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    for mode in [Size::Off, Size::Simple, Size::Full] {
+        cycle_overlay();
+        assert_eq!(perf::size(), mode);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn overlay_cycles_through_failed_saves_and_recovers() {
+    if !isolated(&[("LARP_PERF_OVERLAY", "")]) { return }
+    use larp_gpu::overlay::perf::{self, Size};
+    let path = std::env::temp_dir().join(format!("larp-overlay-locked-{}.ini", std::process::id()));
+    let text = "perf_overlay = simple\n";
+    std::fs::write(&path, text).unwrap();
+    crate::settings::load(path.clone());
+    // Refuse writes deterministically, including when running with elevated permissions.
+    std::fs::write(&path, b"\0").unwrap();
+    for mode in [Size::Full, Size::Off, Size::Simple] {
+        cycle_overlay();
+        assert_eq!(perf::size(), mode);
+        let guard = state();
+        let s = guard.as_ref().unwrap();
+        let opt = option(s, "perf_overlay").unwrap();
+        assert_eq!(change::effective(s, opt), Some(mode as u32 as f64));
+        assert_eq!(opt.wanted, Some(Size::Simple as usize));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "\0");
+    }
+    std::fs::write(&path, text).unwrap();
+    cycle_overlay();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "perf_overlay = full\n");
     std::fs::remove_file(path).unwrap();
 }
 

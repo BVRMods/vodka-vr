@@ -39,6 +39,10 @@ pub(super) fn waits_for_start(s: &State, opt: &Opt, saved: Pick) -> bool {
 }
 
 pub(super) fn effective(s: &State, opt: &Opt) -> Option<f64> {
+    // A shortcut can change the session even if the file was locked.
+    if opt.def.target == Target::PerfOverlay && s.menu.shown_index(Item::Option(opt.def.key)).is_none() {
+        return Some(larp_gpu::overlay::perf::size() as u32 as f64);
+    }
     if let Some((_, value)) = opt.env {
         return Some(value);
     }
@@ -188,7 +192,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     }
     s.menu.status = None;
     if opt.wanted == to {
-        if previews(opt.def) {
+        if previews(opt.def) || opt.def.target == Target::PerfOverlay {
             ours(opt.def, opt.written());
         }
         return;
@@ -208,7 +212,12 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
             ours(def, opt.written());
         }
         s.menu.report(Err("Could not save settings.ini. Check file access and try again.".into()), "");
-        tracing::warn!(path = %s.path.display(), %e, "settings: menu choice not saved");
+        if def.target == Target::PerfOverlay {
+            static NOTE: std::sync::Once = std::sync::Once::new();
+            NOTE.call_once(|| tracing::warn!(path = %s.path.display(), %e, "Could not save the performance overlay mode"));
+        } else {
+            tracing::warn!(path = %s.path.display(), %e, "settings: menu choice not saved");
+        }
         return;
     }
     opt.wanted = to;
