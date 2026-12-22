@@ -568,6 +568,14 @@ pub(crate) struct Parts<'a> {
     pub mesh_stride: u32,
 }
 
+/// `LARP_PLACE_VALUES` (default on; `0`, `off` or `false` turns it off): on a
+/// Radeon card, a compute program that repeats much of its arithmetic in
+/// sibling branches makes it once (`super::bitcode::opt::values`).
+pub(crate) fn place_values() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_switch_on("LARP_PLACE_VALUES"))
+}
+
 enum Stop {
     /// A phi whose incoming value has no DXIL form was read: redo with it missing.
     Retry(Value, Why),

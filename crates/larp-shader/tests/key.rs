@@ -306,9 +306,21 @@ fn each_later_switch_when_set_changes_signature() {
     if let Ok(mode) = std::env::var("TEST_TRANSLATOR") {
         let s = emit::effective_settings();
         assert_eq!(s.custom(), mode != "clean");
+        if mode == "clean" {
+            // Recreate the settings before the placement switch was introduced.
+            let mut previous = s.clone();
+            previous
+                .switches
+                .retain(|(name, _)| *name != "LARP_PLACE_VALUES");
+            previous
+                .later
+                .retain(|(name, _)| *name != "LARP_PLACE_VALUES");
+            assert_eq!(emit::signature_of(&s), emit::signature_of(&previous));
+        }
         println!("signature {}", hex(&emit::signature_of(&s)));
         return;
     }
+    assert!(LATER_SWITCHES.contains(&"LARP_PLACE_VALUES"));
     let test = "each_later_switch_when_set_changes_signature";
     let clean = child(test, "clean", None);
     for &name in LATER_SWITCHES {
@@ -502,31 +514,31 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     ("emit/bitcode/opt.rs", "current", "TABLE", EnvCache("LARP_ADA_FEEDBACK")),
     (
         "emit/bitcode/opt.rs",
-        "optimise_with_profile_and_branches",
+        "optimise_with_limits",
         "EXEC",
         EnvCache("LARP_EXEC_CLEANUP"),
     ),
     (
         "emit/bitcode/opt.rs",
-        "optimise_with_profile_and_branches",
+        "optimise_with_limits",
         "TEXTURES",
         EnvCache("LARP_MATERIAL_READS"),
     ),
     (
         "emit/bitcode/opt.rs",
-        "optimise_with_profile_and_branches",
+        "optimise_with_limits",
         "FORWARD",
         EnvCache("LARP_FORWARD_RAW_LANES"),
     ),
     (
         "emit/bitcode/opt.rs",
-        "optimise_with_profile_and_branches",
+        "optimise_with_limits",
         "OPTIONS",
         EnvCache("LARP_REMATERIALIZE"),
     ),
     (
         "emit/bitcode/opt.rs",
-        "optimise_with_profile_and_branches",
+        "optimise_with_limits",
         "INPUTS",
         EnvCache("LARP_LOCAL_INPUTS"),
     ),
@@ -604,6 +616,12 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     ("emit/key.rs", "manifest", "TABLE", Memo),
     ("emit/key.rs", "module", "FACTS", Setting("facts")),
     ("emit/key.rs", "module", "SETTINGS_GEN", Memo),
+    (
+        "emit/lower.rs",
+        "place_values",
+        "ON",
+        EnvCache("LARP_PLACE_VALUES"),
+    ),
     ("emit/lower.rs", "tls", "PROMOTE_CBVS_DISABLED", ThreadScope),
     ("emit/lower.rs", "tls", "ABI_SHRINK", ThreadScope),
     (

@@ -1611,6 +1611,7 @@ mod tests {
             ),
             ("shader/emit/shader/nonuniform.rs", "lower::host_is_amd(),"),
             ("shader/emit/shader/nonuniform.rs", "lower::host_is_rdna2(),"),
+            ("shader/emit/shader.rs", "&& super::host_is_amd()"),
             ("shader/emit/shader.rs", "pub fn set_view_heap_limit(null_slot: u32) {"),
             ("shader/emit/shader.rs", "pub fn set_view_title_limit(null_slot: u32) {"),
             ("shader_replace.rs", "larp_shader::emit::host_is_amd(),"),

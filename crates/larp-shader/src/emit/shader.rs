@@ -1014,6 +1014,13 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
+    fn should_place_shared(&self) -> bool {
+        self.threads.is_some()
+            && self.mesh.is_none()
+            && super::host_is_amd()
+            && super::lower::place_values()
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
@@ -1051,6 +1058,7 @@ impl Shader {
         }
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
+            self.m.place_shared = self.should_place_shared();
             self.m.optimise(passes);
             if (self.threads.is_some() || self.pixel)
                 && self.mesh.is_none()
@@ -1737,6 +1745,45 @@ fn packed_signature_rows_follow_semantic_name_offsets() {
 mod tests {
     use super::*;
     use crate::emit::bitcode::{Bin, Term};
+
+    #[test]
+    fn shared_values_only_for_radeon_compute() {
+        use crate::emit::{set_host_amd, set_host_nvidia};
+
+        // Each child gets fresh host flags and a fresh switch cache.
+        const CHILD: &str = "TEST_PLACE_VALUES";
+        if let Ok(mode) = std::env::var(CHILD) {
+            let mut compute = Shader::new(false);
+            compute.threads = Some([64, 1, 1]);
+            for amd in [false, true] {
+                set_host_nvidia(!amd);
+                set_host_amd(amd);
+                assert_eq!(compute.should_place_shared(), amd && mode == "default");
+                assert!(!Shader::new(true).should_place_shared());
+                assert!(!Shader::new(false).should_place_shared());
+            }
+            return;
+        }
+        for mode in ["default", "disabled"] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "emit::shader::tests::shared_values_only_for_radeon_compute",
+            ])
+            .env(CHILD, mode)
+            .env_remove("LARP_PLACE_VALUES");
+            if mode == "disabled" {
+                cmd.env("LARP_PLACE_VALUES", "0");
+            }
+            let output = cmd.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
 
     fn slow_op(
         s: &mut Shader,

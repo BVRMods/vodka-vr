@@ -341,6 +341,9 @@ pub(crate) struct Module {
     /// A pixel program ([`Self::set_pixel_stage`]): what the passes of
     /// `LARP_GFX_REG_OPT` are for.
     pixel_stage: bool,
+    /// A compute program for a Radeon card, whose repeated values are placed
+    /// once (`opt::values`; `LARP_PLACE_VALUES`).
+    pub(crate) place_shared: bool,
     /// `LARP_ABI_WIDE_LOADS` and `LARP_GFX_REG_OPT` as this module takes
     /// them (`None`: as the environment says); tests set both ways.
     abi_wide: Option<bool>,

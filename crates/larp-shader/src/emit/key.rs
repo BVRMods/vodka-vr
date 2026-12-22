@@ -42,6 +42,7 @@ pub const LATER_SWITCHES: &[&str] = &[
     "LARP_SUBMERGED_VOLUME_COLUMNS",
     "LARP_SUN_TILE_PACK",
     "LARP_WATER_TAPS",
+    "LARP_PLACE_VALUES",
 ];
 pub const EMULATION: &[&str] = &[
     "LARP_VIEW_LIMIT",

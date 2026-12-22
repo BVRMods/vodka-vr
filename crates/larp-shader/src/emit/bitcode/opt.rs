@@ -64,6 +64,7 @@ use crate::emit::shader::{
 
 mod amd_branches;
 mod guarded;
+mod values;
 use amd_branches::AmdBranches;
 
 /// Dead-code elimination.
@@ -2125,6 +2126,24 @@ impl Module {
         profile: crate::emit::by_hash::OptProfile,
         branches: AmdBranches,
     ) {
+        self.optimise_with_limits(
+            passes,
+            profile,
+            branches,
+            values::MIN_MERGED,
+            values::MIN_SHARE,
+        );
+    }
+
+    /// Returns whether the module kept the shared value placement.
+    fn optimise_with_limits(
+        &mut self,
+        passes: u32,
+        profile: crate::emit::by_hash::OptProfile,
+        branches: AmdBranches,
+        least_merged: usize,
+        least_share: usize,
+    ) -> bool {
         if passes & DEAD != 0 {
             self.relax_class_products();
         }
@@ -2302,6 +2321,9 @@ impl Module {
             }
             self.narrow_raw_loads();
         }
+        // Placement ends with a merge that can expose another negated branch.
+        let placed =
+            self.place_shared && self.place_shared_values(passes, cfg, least_merged, least_share);
         self.finish_control_flow(passes, branches);
         if passes & DEAD != 0 {
             if passes & REUSE != 0
@@ -2342,6 +2364,7 @@ impl Module {
         if crate::emit::by_hash::current_hash() == ROAD_MATERIAL {
             self.road_normal_gradients();
         }
+        placed
     }
 
     /// The road material ([`ROAD_MATERIAL`]) reads the normals of its four
@@ -15824,15 +15847,15 @@ mod pr3145_tests {
     use super::*;
 
     /// `main` with one block and a function of each kind of effect.
-    struct Kit {
-        m: Module,
-        b: usize,
-        pure: V,
-        reads: V,
-        writes: V,
+    pub(super) struct Kit {
+        pub(super) m: Module,
+        pub(super) b: usize,
+        pub(super) pure: V,
+        pub(super) reads: V,
+        pub(super) writes: V,
     }
 
-    fn kit() -> Kit {
+    pub(super) fn kit() -> Kit {
         let mut m = Module::default();
         let i32t = m.int(32);
         let void = m.void();
@@ -17486,6 +17509,7 @@ mod pr3145_tests {
     #[test]
     fn every_pass_leaves_what_random_programs_store() {
         let mut removed = 0;
+        let mut placements = 0;
         for seed in 1..=400u64 {
             let plain = random_program(seed);
             let inputs: Vec<Vec<u32>> = (0..6u32)
@@ -17535,8 +17559,35 @@ mod pr3145_tests {
                 }
                 m.write();
             }
+            // Small random programs rarely meet either production threshold.
+            let mut placed = random_program(seed);
+            placed.place_shared = true;
+            let profile = crate::emit::by_hash::current_opt_profile();
+            if placed.optimise_with_limits(ALL, profile, AmdBranches::Plain, 0, 0) {
+                placements += 1;
+            }
+            // Placement can leave a branch on a negated test, which AMD's
+            // driver can take the wrong way (`branch_on_plain_conditions`).
+            for (block, _) in placed
+                .blocks
+                .iter()
+                .zip(placed.reached())
+                .filter(|(_, r)| *r)
+            {
+                if let Some(Term::CondBr(c, t, f)) = block.term {
+                    assert!(
+                        t == f || placed.bool_not(c).is_none(),
+                        "seed {seed}, negated branch"
+                    );
+                }
+            }
+            for (i, want) in inputs.iter().zip(&expected) {
+                assert_eq!(&run(&placed, i), want, "seed {seed}, shared values");
+            }
+            placed.write();
         }
         // The programs are of the wasteful kind: the passes find work.
+        assert!(placements > 0, "no random program exercised placement");
         assert!(removed > 4000, "{removed} instructions removed");
     }
 
