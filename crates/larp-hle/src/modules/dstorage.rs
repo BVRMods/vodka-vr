@@ -1001,6 +1001,12 @@ impl ReadBoost {
     }
 }
 
+// The shield replaces the primary boost only. Helpers still use their
+// existing urgent-read policy and never exceed normal.
+fn adaptive_priority(auto: bool, burst: bool, shield: bool, reader: usize) -> bool {
+    auto && (burst || !shield && reader < 2)
+}
+
 // On shared CPUs only reader zero may match the frame threads, and only
 // for an aged read. Preserve the two leading primaries on larger hosts.
 fn active_priority(base: i32, burst: bool, adaptive: bool, boost: ReadBoost, large: bool, reader: usize) -> i32 {
@@ -1080,7 +1086,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
         primary
     };
     let shield = shield_enabled();
-    let adaptive = !shield && auto && (burst || reader < 2);
+    let adaptive = adaptive_priority(auto, burst, shield, reader);
     let allow_above_normal = crate::modules::placement::effective_frame_threads() > 16;
     let protect_aged = scheduling().land_protect && guard && reader == 0 && adaptive;
     let mut current = base;
@@ -3311,6 +3317,22 @@ mod queue_tests {
             assert_eq!(active_priority(-1, true, true, boost, false, 2), if urgent { 0 } else { -1 });
             assert_eq!(active_priority(-1, false, false, boost, false, 0), -1);
         }
+    }
+
+    #[test]
+    fn shield_keeps_the_urgent_helper_lift_on_shared_cpus() {
+        for reader in [2, 3] {
+            let adaptive = adaptive_priority(true, true, true, reader);
+            for (class, age) in [(1, 25), (2, 8), (3, 8)] {
+                let boost = ReadBoost::for_read(true, 1, class, Duration::from_millis(age), false, true);
+                assert_eq!(boost, ReadBoost::Urgent);
+                assert_eq!(active_priority(-1, true, adaptive, boost, false, reader), THREAD_PRIORITY_NORMAL);
+            }
+            assert_eq!(active_priority(-1, true, adaptive, ReadBoost::Normal, false, reader), -1);
+        }
+        assert!(!adaptive_priority(false, true, true, 2));
+        assert!(!adaptive_priority(true, false, true, 0));
+        assert!(adaptive_priority(true, false, false, 0));
     }
 
     #[test]
