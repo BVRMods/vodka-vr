@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 static SCORE: OnceLock<Mutex<Score>> = OnceLock::new();
 static HELD: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+static BARRIER_OVERRIDES: AtomicU64 = AtomicU64::new(0);
+static SYNC_OVERRIDES: AtomicU64 = AtomicU64::new(0);
 static OLDEST: AtomicU64 = AtomicU64::new(0);
 static CLOCK: OnceLock<Instant> = OnceLock::new();
 
@@ -50,6 +52,21 @@ pub fn held(levels: u8) {
 pub fn dropped(levels: u32) {
     if levels != 0 && enabled() {
         DROPPED.fetch_add(u64::from(levels), Relaxed);
+    }
+}
+
+pub(super) fn barrier_override(lane: u64) {
+    if enabled() {
+        BARRIER_OVERRIDES.fetch_add(1, Relaxed);
+        if lane == 16 {
+            SYNC_OVERRIDES.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+pub(super) fn sync_status(us: u64) {
+    if let Some(score) = SCORE.get() {
+        score.lock().unwrap_or_else(|e| e.into_inner()).interval.sync_status.push(us);
     }
 }
 
@@ -110,6 +127,8 @@ struct Interval {
     shield: Shield,
     // Indexed by whether any query returned pending before first success.
     notices: [Vec<[u64; 2]>; 2],
+    // Submit-to-status-write durations (us) for lane 16 (packfile sync read).
+    sync_status: Vec<u64>,
     samples: [Vec<[u64; 5]>; 4],
     cached: u64,
     unmatched: u64,
@@ -310,12 +329,26 @@ fn notice_summary(rows: &mut [[u64; 2]]) -> NoticeSummary {
     (rows.len(), percentiles(rows, 0), percentiles(rows, 1), hist)
 }
 
+fn scalar_summary(values: &mut [u64]) -> (usize, [u64; 3], BTreeMap<u64, u64>) {
+    let hist = buckets(values.iter().copied());
+    let pct = if values.is_empty() {
+        [0; 3]
+    } else {
+        values.sort_unstable();
+        [50, 95, 100].map(|p| values[(values.len() * p).div_ceil(100) - 1])
+    };
+    (values.len(), pct, hist)
+}
+
 pub fn frame(driving: bool, moving: bool, position: Option<[f32; 4]>) {
     let Some(score) = SCORE.get() else { return };
     let sample = score.lock().unwrap_or_else(|e| e.into_inner()).tick(Instant::now(), driving, moving, position);
     let Some((mut i, seconds)) = sample else { return };
     let [never_polled, recycled, errors, empty] = super::notice::counts();
     let [first_ready, pending] = i.notices.each_mut().map(|rows| notice_summary(rows));
+    let sync_status = scalar_summary(&mut i.sync_status);
+    let barrier_overrides = BARRIER_OVERRIDES.swap(0, Relaxed);
+    let sync_overrides = SYNC_OVERRIDES.swap(0, Relaxed);
     let total_us_hist = i.samples.each_ref().map(|rows| histogram(rows));
     let classes = i.samples.each_mut().map(|rows| {
         (rows.len(), [0, 1, 2, 3, 4].map(|column| percentiles(rows, column)))
@@ -332,6 +365,7 @@ pub fn frame(driving: bool, moving: bool, position: Option<[f32; 4]>) {
         notice_pending = ?pending, notice_first_ready = ?first_ready,
         notice_never_polled = never_polled, notice_recycled = recycled,
         notice_errors = errors, notice_empty = empty,
+        sync_status = ?sync_status, barrier_overrides, sync_overrides,
         total_us_hist = ?total_us_hist, classes = ?classes, "stream score: classes 0..3 (count, queue/read+unpack/land/swap/total us [p50,p95,max])"
     );
 }
@@ -435,5 +469,14 @@ mod tests {
         let mut samples: Vec<_> = (1..=20).rev().map(|n| [n; 5]).collect();
         assert_eq!(percentiles(&mut samples, 2), [10, 19, 20]);
         assert_eq!(percentiles::<5>(&mut [], 0), [0; 3]);
+    }
+
+    #[test]
+    fn scalar_summary_reports_percentiles_and_buckets() {
+        let mut values: Vec<u64> = (1..=20).rev().collect();
+        let (n, pct, hist) = scalar_summary(&mut values);
+        assert_eq!((n, pct), (20, [10, 19, 20]));
+        assert_eq!(hist.values().sum::<u64>(), 20);
+        assert_eq!(scalar_summary(&mut []), (0, [0; 3], Default::default()));
     }
 }

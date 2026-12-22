@@ -593,10 +593,10 @@ const STAGING: u64 = 32 << 20;
 /// winner before `Lanes::start_read` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
 
-// Only favor the tail of an already-polled realtime barrier (#3791).
-// Give the weighted realtime winner at least every fourth realtime turn.
-const BARRIER_AGE_US: u64 = 50_000;
-const BARRIER_TAIL: usize = 32;
+// Order realtime (class 3) queues FIFO so the title's 16-slot streaming ring
+// drains in retirement order, while serving any other polled realtime queue
+// (synchronous packfile reads) at once, up to three times before the FIFO
+// winner gets a turn (#3791).
 const MAX_BARRIER_OVERRIDES: u8 = 3;
 
 struct Scheduling {
@@ -1188,7 +1188,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
         drop(protection.take());
         // Declare this guard last so even an unwind releases lanes first.
         let mut finished = shield::lock(&scheduler.lanes, &mut protection);
-        finished.finish_at(&job, result.map(drop), done_us);
+        let sync_us = finished.finish_at(&job, result.map(drop), done_us);
         scheduler.wake_staging(&mut finished);
         if finished.finished_waiters > 0 {
             scheduler.finished.notify_all();
@@ -1196,6 +1196,13 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
         if let Some(guard) = protection {
             drop(finished);
             drop(guard);
+            if let Some(us) = sync_us {
+                score::sync_status(us);
+            }
+            lanes = scheduler.lock();
+        } else if let Some(us) = sync_us {
+            drop(finished);
+            score::sync_status(us);
             lanes = scheduler.lock();
         } else {
             lanes = finished;
@@ -1239,42 +1246,43 @@ impl Lanes {
         self.start_for(false, false, &Condvar::new())
     }
 
-    // Only lane fronts can move. Reads behind the first status neither
-    // help it complete nor count toward its remaining tail. Check age
-    // once, and only when a polled, fitting candidate actually exists.
-    fn polled_realtime(&self, fits: impl Fn(u64) -> bool, now: impl FnOnce() -> u64) -> Option<u64> {
-        let (first, _, id) = self.lanes.iter().filter_map(|(&id, lane)| {
-            if lane.class != 3 {
+    // Only lane fronts can move. Reads behind the first status do not help it
+    // complete. Because class 3 drains in FIFO order, ring slots behind the
+    // head are never polled, so any other polled class-3 lane is a synchronous
+    // packfile read and runs immediately without blocking behind the ring head.
+    fn polled_realtime(&self, winner: u64, fits: impl Fn(u64) -> bool) -> Option<u64> {
+        let (_, _, id) = self.lanes.iter().filter_map(|(&id, lane)| {
+            if lane.class != 3 || id == winner {
                 return None;
             }
             let (seq, request, ..) = lane.reads.front()?;
             let (barrier, status) = lane.statuses.front()?;
-            if seq >= barrier || lane.reads.get(BARRIER_TAIL).is_some_and(|r| r.0 < *barrier)
-                || !fits(staging_bytes(request))
-            {
+            if seq >= barrier || !fits(staging_bytes(request)) {
                 return None;
             }
             Some((status.first_poll()?, *seq, id))
         }).min()?;
-        (now().saturating_sub(first) >= BARRIER_AGE_US).then_some(id)
+        Some(id)
     }
 
     /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
+    /// its lane that has started the fewest bytes (or earliest submission for
+    /// realtime queues when `barrier_prio` is active), if the staging buffer
     /// has room for it (or nothing else holds any). If the winning lane's
     /// front request exceeds remaining staging, allows up to `MAX_HOL_BYPASS`
     /// smaller front requests from other lanes to bypass, then pauses bypasses
     /// until in-flight staging drains enough for the blocked winner (or
     /// `staged == 0` for oversized requests).
     fn start_read(&mut self, burst: bool, guard: bool) -> Option<Job> {
-        self.start_read_with_clock(burst, guard, poll_clock_us)
-    }
-
-    fn start_read_with_clock(&mut self, burst: bool, guard: bool, now: impl FnOnce() -> u64) -> Option<Job> {
         let clock = self.clock;
         let staged = self.staged;
         let staging = self.staging;
-        let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
+        let barrier_prio = self.barrier_prio;
+        // The title's 16-slot streaming ring creates one realtime (class 3) queue per slot and
+        // retires slots strictly in FIFO order; ordering class 3 by `seq` avoids WRR HoL blocking.
+        let key = |l: &Lane, seq: u64| {
+            (clock[l.class], l.class, if barrier_prio && l.class == 3 { 0 } else { l.clock }, seq)
+        };
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
         // A full worker probe must never transfer one request's wait to a
@@ -1328,18 +1336,18 @@ impl Lanes {
         };
         // Never replace a staging bypass, a capped front or a different
         // priority class. Charge the actual read but keep new arrivals
-        // at the weighted winner's virtual time, even during an override.
+        // at the winner's virtual time, even during an override.
         let mut id = ordinary;
         let mut arrival_floor = None;
         if self.barrier_prio {
             if can_bypass && ordinary == winner && self.barrier_overrides < MAX_BARRIER_OVERRIDES
                 && self.lanes[&ordinary].class == 3
-                && let Some(candidate) = self.polled_realtime(fits, now)
-                && candidate != ordinary
+                && let Some(candidate) = self.polled_realtime(ordinary, fits)
             {
                 id = candidate;
                 arrival_floor = Some(self.lanes[&ordinary].clock);
                 self.barrier_overrides += 1;
+                score::barrier_override(candidate);
             } else if ordinary == winner && self.lanes[&ordinary].class == 3 {
                 self.barrier_overrides = 0;
             }
@@ -1387,11 +1395,12 @@ impl Lanes {
         self.finish_at(job, result, 0);
     }
 
-    fn finish_at(&mut self, job: &Job, result: Result<(), HRESULT>, done_us: u64) {
+    fn finish_at(&mut self, job: &Job, result: Result<(), HRESULT>, done_us: u64) -> Option<u64> {
         if !job.burst {
             self.busy_primaries -= 1;
         }
         self.staged -= job.staging;
+        let mut sync_us = None;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             if done_us != 0 {
                 // Completions can arrive out of order, even across status
@@ -1407,9 +1416,10 @@ impl Lanes {
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
             }
-            lane.flush();
+            sync_us = lane.flush(job.lane);
         }
         self.publish_pressure();
+        sync_us
     }
 
     /// Moves a queue's enqueued commands to the workers (on the title's
@@ -1452,6 +1462,7 @@ impl Lanes {
                 }
                 Command::Status(mut status) => {
                     status.submitted = submitted.stamp;
+                    status.submitted_at = score::enabled().then_some(submitted.at);
                     status.done_us = std::mem::take(&mut lane.unmarked_done_us);
                     lane.statuses.push_back((seq, status));
                 }
@@ -1460,7 +1471,7 @@ impl Lanes {
         batch.destinations.clear();
         batch.limit = lane.room();
         drop(batch);
-        lane.flush();
+        let _ = lane.flush(id);
         let (waiting, _) = self.publish_pressure();
         stats::depth(waiting);
         waiting != 0
@@ -1532,14 +1543,15 @@ impl Lane {
     }
 
     /// Writes the status entries whose earlier reads have all finished.
-    fn flush(&mut self) {
+    fn flush(&mut self, lane_id: u64) -> Option<u64> {
+        let mut sync_us = None;
         while let Some(&(seq, _)) = self.statuses.front() {
             let waiting = self.reads.front().map(|r| r.0);
             if waiting.into_iter().chain(self.running.first_key_value().map(|r| *r.0)).any(|s| s < seq) {
-                return;
+                return sync_us;
             }
             let Some((_, status)) = self.statuses.pop_front() else {
-                return;
+                return sync_us;
             };
             let later = self.failures.split_off(&seq);
             let first = std::mem::replace(&mut self.failures, later)
@@ -1550,8 +1562,12 @@ impl Lane {
                 slot.publish(status.generation, status.done_us, result, poll_clock_us);
             }
             status.entry().store(result, Ordering::Release);
+            if lane_id == 16 && let Some(at) = status.submitted_at {
+                sync_us = Some(at.elapsed().as_micros() as u64);
+            }
             stats::status_written(status.submitted);
         }
+        sync_us
     }
 }
 
@@ -1784,6 +1800,7 @@ struct Status {
     index: u32,
     /// When the title submitted it.
     submitted: Stamp,
+    submitted_at: Option<Instant>,
     generation: u64,
     done_us: u64,
 }
@@ -1837,6 +1854,7 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
             array,
             index,
             submitted: Stamp::now(),
+            submitted_at: None,
             generation,
             done_us: 0,
         }),
@@ -2923,7 +2941,7 @@ mod queue_tests {
     fn push_array(lanes: &mut Lanes, id: u64, state: StatusArray) -> Status {
         let generation = state.begin(0).unwrap();
         let array: Array = Instance::create(Object::new("dstorage status array", &STATUS_VTABLE), state).cast();
-        let status = || Status { array, index: 0, submitted: Stamp::now(), generation, done_us: 0 };
+        let status = || Status { array, index: 0, submitted: Stamp::now(), submitted_at: None, generation, done_us: 0 };
         let observer = status();
         add_ref_instance(array);
         lanes.lanes[&id].unsubmitted.lock().unwrap().push(Command::Status(status()));
@@ -3041,6 +3059,71 @@ mod queue_tests {
     }
 
     #[test]
+    fn realtime_fifo_drains_older_batch_before_newer_slots_and_serves_polled_sync_lane_immediately() {
+        // 1. With barrier_prio on, FIFO drains older ring slot (lane 1) ahead
+        //    of newly arrived slot (lane 2) even after lane 1 accrued lane clock.
+        let mut lanes = test_lanes(1024);
+        lanes.barrier_prio = true;
+        for id in [1, 2, 3] {
+            lanes.lanes.insert(id, Lane::new(2, 128));
+        }
+        for _ in 0..8 {
+            push_read(&mut lanes, 1, 64);
+        }
+        let head_status = push_status(&mut lanes, 1);
+        let first = lanes.start_read(true, false).unwrap();
+        assert_eq!(first.lane, 1);
+        lanes.finish(&first, Ok(()));
+        push_read(&mut lanes, 2, 16);
+        let second = lanes.start_read(true, false).unwrap();
+        assert_eq!(second.lane, 1);
+        lanes.finish(&second, Ok(()));
+
+        // 2. A small polled lane (lane 3) wins at once even while the FIFO winner
+        //    (lane 1) is also polled.
+        assert_eq!(head_status.state().result(0, || 10_000), E_PENDING);
+        push_read(&mut lanes, 3, 16);
+        let sync_small = push_status(&mut lanes, 3);
+        assert_eq!(sync_small.state().result(0, || 10_000), E_PENDING);
+        let escaped = lanes.start_read(true, false).unwrap();
+        assert_eq!(escaped.lane, 3);
+        assert_eq!(lanes.barrier_overrides, 1);
+        lanes.finish(&escaped, Ok(()));
+
+        // 3. A polled lane with > 32 reads wins at once, and the fourth
+        //    realtime start returns to the FIFO winner (lane 1).
+        for _ in 0..40 {
+            push_read(&mut lanes, 3, 16);
+        }
+        let sync_large = push_status(&mut lanes, 3);
+        assert_eq!(sync_large.state().result(0, || 10_000), E_PENDING);
+        lanes.barrier_overrides = 0;
+        for expected in [3, 3, 3, 1] {
+            let job = lanes.start_read(true, false).unwrap();
+            assert_eq!(job.lane, expected);
+            lanes.finish(&job, Ok(()));
+        }
+        assert_eq!(lanes.barrier_overrides, 0);
+
+        // 4. Turning barrier_prio off restores weighted per-lane clock order.
+        let mut wrr = test_lanes(1024);
+        wrr.barrier_prio = false;
+        for id in [1, 2] {
+            wrr.lanes.insert(id, Lane::new(2, 128));
+        }
+        for _ in 0..4 {
+            push_read(&mut wrr, 1, 64);
+        }
+        let first_wrr = wrr.start_read(true, false).unwrap();
+        assert_eq!(first_wrr.lane, 1);
+        wrr.finish(&first_wrr, Ok(()));
+        push_read(&mut wrr, 2, 16);
+        let second_wrr = wrr.start_read(true, false).unwrap();
+        assert_eq!(second_wrr.lane, 2);
+        wrr.finish(&second_wrr, Ok(()));
+    }
+
+    #[test]
     fn storage_topology_v2_requires_an_explicit_opt_in() {
         for value in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("unknown")] {
             assert!(!storage_opt_in(value));
@@ -3076,13 +3159,13 @@ mod queue_tests {
     }
 
     #[test]
-    fn only_stale_polled_realtime_tails_override_the_weighted_winner() {
-        for (enabled, polled, reads, age, expected) in [
-            (false, true, 1, 50_000, 1),
-            (true, false, 1, 50_000, 1),
-            (true, true, 32, 49_999, 1),
-            (true, true, 32, 50_000, 2),
-            (true, true, 33, 50_000, 1),
+    fn polled_realtime_lanes_override_the_fifo_winner_immediately() {
+        for (enabled, polled, reads, expected) in [
+            (false, true, 1, 1),
+            (true, false, 1, 1),
+            (true, true, 1, 2),
+            (true, true, 32, 2),
+            (true, true, 40, 2),
         ] {
             let (mut lanes, status) = realtime_barrier(reads, enabled);
             // This read is on the other side of the barrier.
@@ -3091,8 +3174,7 @@ mod queue_tests {
             if polled {
                 assert!(!is_complete(status.array, 0));
             }
-            let now = status.first_poll().unwrap_or(0) + age;
-            let job = lanes.start_read_with_clock(true, false, || now).unwrap();
+            let job = lanes.start_read(true, false).unwrap();
             assert_eq!(job.lane, expected);
             assert_eq!(lanes.barrier_overrides, u8::from(expected == 2));
             lanes.finish(&job, Ok(()));
@@ -3101,7 +3183,7 @@ mod queue_tests {
             let (mut lanes, status) = realtime_barrier(1, true);
             lanes.lanes.get_mut(&1).unwrap().class = class;
             assert!(!is_complete(status.array, 0));
-            assert_eq!(lanes.start_read_with_clock(true, false, || unreachable!()).unwrap().lane, 1);
+            assert_eq!(lanes.start_read(true, false).unwrap().lane, 1);
         }
     }
 
@@ -3110,7 +3192,7 @@ mod queue_tests {
         let (mut lanes, status) = realtime_barrier(8, true);
         assert_eq!(status.state().result(0, || 20), E_PENDING);
         for expected in [2, 2, 2, 1] {
-            let job = lanes.start_read_with_clock(true, false, || 50_020).unwrap();
+            let job = lanes.start_read(true, false).unwrap();
             assert_eq!(job.lane, expected);
             assert_eq!(lanes.lane_now[3], 0);
             lanes.finish(&job, Ok(()));
@@ -3120,7 +3202,7 @@ mod queue_tests {
         assert_eq!(lanes.barrier_overrides, 0);
         push_read(&mut lanes, 1, 32);
         lanes.lanes.get_mut(&1).unwrap().bypasses = MAX_HOL_BYPASS;
-        assert_eq!(lanes.start_read_with_clock(true, false, || unreachable!()).unwrap().lane, 1);
+        assert_eq!(lanes.start_read(true, false).unwrap().lane, 1);
     }
 
     #[test]
@@ -3133,7 +3215,7 @@ mod queue_tests {
             push_read(&mut lanes, 3, 3);
         }
         for expected in [3, 2, 3, 2, 3, 2, 3, 1] {
-            let job = lanes.start_read_with_clock(true, false, || 50_020).unwrap();
+            let job = lanes.start_read(true, false).unwrap();
             assert_eq!(job.lane, expected);
             lanes.finish(&job, Ok(()));
         }
@@ -3153,7 +3235,7 @@ mod queue_tests {
             }
             let status = push_status(&mut lanes, 3);
             assert!(!is_complete(status.array, 0));
-            let job = lanes.start_read_with_clock(true, false, || u64::MAX).unwrap();
+            let job = lanes.start_read(true, false).unwrap();
             assert_eq!(job.lane, expected);
             assert_eq!(lanes.staged, 48);
             assert_eq!(lanes.lanes[&1].bypasses, usize::from(expected == 2));
@@ -3170,7 +3252,7 @@ mod queue_tests {
         let older = push_status(&mut lanes, 3);
         assert_eq!(older.state().result(0, || 10), E_PENDING);
         assert_eq!(status.state().result(0, || 20), E_PENDING);
-        let next = |lanes: &mut Lanes| lanes.start_read_with_clock(true, false, || 50_020).unwrap();
+        let next = |lanes: &mut Lanes| lanes.start_read(true, false).unwrap();
         let other = next(&mut lanes);
         assert_eq!(other.lane, 3);
         lanes.finish(&other, Ok(()));
@@ -3179,7 +3261,7 @@ mod queue_tests {
         let b = next(&mut lanes);
         assert_eq!((a.lane, b.lane), (2, 2));
         assert!(a.seq < b.seq);
-        assert!(lanes.polled_realtime(|_| true, || u64::MAX).is_none());
+        assert!(lanes.polled_realtime(1, |_| true).is_none());
         assert_eq!(next(&mut lanes).lane, 1);
         lanes.finish(&b, Err(E_INVALIDARG));
         assert!(!is_complete(status.array, 0));
@@ -3605,7 +3687,7 @@ mod queue_tests {
         };
         // The leading status frees a slot when enqueue auto-submits the full batch.
         let array = test_status_array();
-        let status = Status { array, index: 0, submitted: Stamp::now(), generation: 0, done_us: 0 };
+        let status = Status { array, index: 0, submitted: Stamp::now(), submitted_at: None, generation: 0, done_us: 0 };
         scheduler.enqueue(1, &pending, Command::Status(status));
         compare_destination_scans(&scheduler.lock());
         for i in 0..65 {
@@ -3698,6 +3780,7 @@ mod queue_tests {
             array,
             index: 0,
             submitted: Stamp::now(),
+            submitted_at: None,
             generation: 0,
             done_us: 0,
         };
@@ -3930,7 +4013,7 @@ mod queue_tests {
         }
         push_read(&mut lanes, HIGH_A, 6 << 20);
         let array = test_status_array();
-        let status = || Status { array, index: 0, submitted: Stamp::now(), generation: 0, done_us: 0 };
+        let status = || Status { array, index: 0, submitted: Stamp::now(), submitted_at: None, generation: 0, done_us: 0 };
         // The observer and queued status each own a reference, including on panic.
         let observer = status();
         add_ref_instance(array);
@@ -4599,7 +4682,7 @@ mod queue_tests {
         lanes.lanes.insert(2, Lane::new(1, 8));
         let s = test_scheduler(lanes);
         let array = test_status_array();
-        let status = || Status { array, index: 0, submitted: Stamp::now(), generation: 0, done_us: 0 };
+        let status = || Status { array, index: 0, submitted: Stamp::now(), submitted_at: None, generation: 0, done_us: 0 };
         let observer = status();
         // Status alone with nothing before it: written by the flush in Submit.
         add_ref_instance(array);
