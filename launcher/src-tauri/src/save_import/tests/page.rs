@@ -198,6 +198,22 @@ fn manual_and_update_backups_preserve_dates_and_do_not_migrate_config() {
 }
 
 #[test]
+fn no_backup_is_ever_removed() {
+    let temp = tempfile::tempdir().unwrap();
+    let title = temp.path();
+    write(&title.join(LEGACY), b"now");
+    for day in 1..=30u64 {
+        let id = format!("saves-backup-v1-{}", day * 86_400_000_000_000);
+        let record = serde_json::json!({ "id": id, "reason": "Manual backup", "slots": 1 });
+        write(&title.join(&id).join(LEGACY), b"old");
+        write(&title.join(&id).join("backup.json"), &serde_json::to_vec(&record).unwrap());
+    }
+    let latest = backup::snapshot(title, Reason::Manual).unwrap();
+    backup::restore(title, &latest.id).unwrap();
+    assert_eq!(backup::list(title).unwrap().len(), 32);
+}
+
+#[test]
 fn restore_rejects_paths_missing_records_and_partial_trees_without_displacing_progress() {
     let temp = tempfile::tempdir().unwrap();
     let title = temp.path();

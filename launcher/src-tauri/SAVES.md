@@ -12,10 +12,7 @@ records the directory ID, reason and number of readable story slots. Older
 `saves-backup-<Unix nanoseconds>/` directories contain the tree directly.
 The launcher can restore both layouts.
 
-After a successful backup, the launcher keeps the ten newest managed backups
-and all backups less than 24 hours old. The count may therefore exceed ten.
-Cleanup skips older-format backups and directories with missing or invalid
-records. Browsing the list never triggers cleanup.
+The launcher never deletes a backup.
 
 Manual backups and launcher updates copy into a temporary directory on the
 save volume. Updates take a snapshot after package verification, before
