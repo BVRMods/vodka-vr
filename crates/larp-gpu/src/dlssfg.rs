@@ -652,6 +652,22 @@ fn take_old<T>(pool: &mut Vec<Arc<T>>, old: impl Fn(&T) -> bool) -> smallvec::Sm
     pool.extract_if(.., |copies| Arc::strong_count(copies) == 1 && old(copies)).collect()
 }
 
+// At a real scale change, return unused targets before allocating the new
+// size. A busy recorder or an outstanding present can defer this to the
+// ordinary age sweep. Never discard a pending list or change its epoch.
+pub(crate) fn scale_changed() {
+    if trim_old_inputs() {
+        retire_idle_pairs(&COPIES, crate::host::retire);
+    }
+}
+
+fn retire_idle_pairs<T>(pool: &Mutex<Vec<Arc<T>>>, retire: impl FnMut(Arc<T>)) {
+    let Ok(mut locked) = pool.try_lock() else { return };
+    let old = take_old(&mut locked, |_| true);
+    drop(locked);
+    old.into_iter().for_each(retire);
+}
+
 /// Inputs by title list until submission, or `None` if the upscale or
 /// the input copy failed.
 static PENDING: Mutex<Vec<(usize, Option<Inputs>)>> = Mutex::new(Vec::new());
@@ -3755,6 +3771,24 @@ mod tests {
         in_flight.pop();
         assert_eq!(copy_slot(&pool, |&key| key == last), Some(CopySlot::Reuse(last)));
         assert_eq!(copy_slot(&pool, |&key| key == 0), Some(CopySlot::Replace(last)));
+    }
+
+    #[test]
+    fn scale_reset_skips_busy_recorders_and_retires_only_pool_owned_pairs_off_lock() {
+        let held = Arc::new(1);
+        let pool = std::sync::Mutex::new(vec![held.clone(), Arc::new(2)]);
+        let busy = pool.lock().unwrap();
+        super::retire_idle_pairs(&pool, |_| panic!("busy pool"));
+        drop(busy);
+        let mut retired = Vec::new();
+        super::retire_idle_pairs(&pool, |pair| {
+            assert_eq!(pool.try_lock().unwrap().len(), 1);
+            retired.push(*pair);
+        });
+        assert_eq!(retired, [2]);
+        drop(held);
+        super::retire_idle_pairs(&pool, |pair| retired.push(*pair));
+        assert_eq!(retired, [2, 1]);
     }
 
     #[test]
