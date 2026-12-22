@@ -5091,6 +5091,80 @@ mod tests {
         })
     }
 
+    /// The bundled road program with its real container, one cache for all
+    /// three starts: Sharp uses the replacement, Off the translation, Sharp
+    /// again the replacement. In each, threads that make the first programs of
+    /// the run at once all get the same choice, a draw with a quad sample mask
+    /// gets the translation's variant and the next one the base program again.
+    #[test]
+    #[ignore = "set VODKA_ROAD_CDXIL to the title's d4f7cbbbf181e452 container and LARP_SHADER_REPLACE to the built folder"]
+    fn packaged_road_switches_by_sharpness_and_quad_mask_with_one_cache() {
+        const CHILD: &str = "LARP_TEST_ROAD_SWITCH";
+        let dir = std::env::temp_dir().join(format!("larp-road-{}", std::process::id()));
+        let Ok(sharpness) = std::env::var(CHILD) else {
+            let digests: Vec<String> = ["0", "2", "0"].iter().map(|sharpness| {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture", "--ignored"])
+                    .env(CHILD, sharpness)
+                    .env("LARP_TEST_ROAD_CACHE", &dir)
+                    .env_remove("LARP_MIP_BIAS")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "{sharpness}: {stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                stdout.lines().find_map(|l| l.split_once("ROAD ")).unwrap().1.to_owned()
+            }).collect();
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert_eq!(digests[0], digests[2]);
+            let (sharp, off) = (digests[0].split_once(' ').unwrap(), digests[1].split_once(' ').unwrap());
+            assert_ne!(sharp.0, off.0);
+            assert_eq!(sharp.1, off.1, "the quad mask variant is the translation's in both");
+            return;
+        };
+        let sharp = sharpness == "0";
+        crate::shader_cache::use_shader_cache(std::env::var_os("LARP_TEST_ROAD_CACHE").unwrap().into());
+        crate::shader_replace::open().unwrap();
+        crate::sampler::ask_texture_sharpness(sharpness.parse().unwrap());
+        let bytes = std::fs::read(std::env::var_os("VODKA_ROAD_CDXIL").unwrap()).unwrap();
+        // The first lookups of the process, while one of them probes the card.
+        assert_eq!(larp_shader::emit::view_heap_limit(), 0);
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let shader = super::super::Shader {
+                        stage: "pixel",
+                        hash: "d4f7cbbbf181e452".to_owned(),
+                        cull: false,
+                        container: bytes.clone(),
+                        builder_spilled: Default::default(),
+                        translated: Default::default(),
+                        compile_started: Default::default(),
+                        unreplaced: Default::default(),
+                        quad: Default::default(),
+                    };
+                    start.wait();
+                    assert_eq!(shader.translated().unwrap().replaced, sharp);
+                });
+            }
+        });
+        let shader = super::super::shader("pixel", &bytes);
+        assert_eq!(shader.hash, "d4f7cbbbf181e452");
+        let digest = |quad| blake3::hash(&shader.dxil_bytes(quad, false).unwrap()).to_hex().to_string();
+        let base = digest(false);
+        assert_eq!(shader.translated().unwrap().replaced, sharp);
+        let quad = digest(true);
+        assert!(!shader.quad_translated().unwrap().replaced);
+        assert_ne!(base, quad);
+        assert_eq!(digest(false), base);
+        assert_eq!(shader.translated().unwrap().replaced, sharp);
+        println!("ROAD {base} {quad}");
+    }
+
     #[test]
     fn skipped_hash_lookup_matches_the_uncached_selection() {
         let hash = "abcdef0123456789";

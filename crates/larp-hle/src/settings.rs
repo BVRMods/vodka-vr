@@ -650,6 +650,14 @@ fn save_choice(
     Ok(())
 }
 
+/// The title's own option, which also chooses between a program and its
+/// replacement (`larp_gpu::upscaler_bias_is_whole`). Told at the start only.
+fn note_manual_mip_bias(o: &Opt) {
+    if o.def.key == "manual_mip_bias" {
+        larp_gpu::ask_manual_mip_bias(o.written());
+    }
+}
+
 /// Offline preparation needs the options that change shaders or pipelines as
 /// gameplay has them, before the first cache lookup and before the device. Do
 /// not create settings, initialize the F10 menu, or apply unrelated options
@@ -661,9 +669,11 @@ pub fn prepare_options(path: &Path) {
     });
     let file = file::File::parse(text.as_deref().unwrap_or_default());
     for o in options(path, &file) {
-        if matches!(o.def.target, Target::ScreenEffect(_) | Target::AnisotropicFiltering) {
+        // The sharpness chooses between a program and its replacement.
+        if matches!(o.def.target, Target::ScreenEffect(_) | Target::AnisotropicFiltering | Target::TextureSharpness) {
             ours(o.def, o.written());
         }
+        note_manual_mip_bias(&o);
     }
 }
 
@@ -703,6 +713,7 @@ pub fn load(path: PathBuf) {
             larp_gpu::frame::configure_fps(o.written().map(|v| v.round() as u32));
             note_frame_cap(o.written());
         }
+        note_manual_mip_bias(o);
     }
     larp_gpu::cardmem::observe_settings(&path, vram_choices);
     install(path, file, opts);
@@ -2232,6 +2243,55 @@ mod tests {
         std::fs::write(&path, format!("[picture]\ntexture_sharpness = soft\nanisotropic_filtering = {other}\n")).unwrap();
         load(path.clone());
         assert_eq!(larp_gpu::sampler_options(), expected);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Whether the textures keep the title's upscaler bias whole chooses
+    /// between a program and its replacement: the game and the offline
+    /// preparation must get the same answer from the file and the variables.
+    #[test]
+    fn preparation_and_the_game_agree_on_the_upscaler_bias() {
+        const CHILD: &str = "LARP_TEST_WHOLE_BIAS";
+        const NAMES: [&str; 2] = ["LARP_SECONDARY_MIP_BIAS", "LARP_MIP_BIAS"];
+        let cases: [([Option<&str>; 2], &str, bool); 10] = [
+            ([None, None], "", true),
+            ([None, None], "texture_sharpness = sharp\n", true),
+            ([None, None], "texture_sharpness = soft\n", false),
+            ([None, None], "texture_sharpness = off\n", false),
+            ([Some("soft"), None], "texture_sharpness = sharp\n", false),
+            ([Some("off"), None], "", false),
+            ([Some("sharp"), None], "texture_sharpness = off\n", true),
+            ([None, None], "[untested]\nmanual_mip_bias = -0.5\n", false),
+            ([None, None], "[untested]\nmanual_mip_bias = 0\n", true),
+            ([None, Some("-0.5")], "", false),
+        ];
+        let Ok(case) = std::env::var(CHILD) else {
+            for n in 0..cases.len() * 2 {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.args(["--exact", std::thread::current().name().unwrap(), "--nocapture"]).env(CHILD, n.to_string());
+                for (name, value) in NAMES.iter().zip(cases[n / 2].0) {
+                    match value {
+                        Some(value) => child.env(name, value),
+                        None => child.env_remove(name),
+                    };
+                }
+                let output = child.output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "{:?}: {stdout}{}",
+                    cases[n / 2],
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+        let n = case.parse::<usize>().unwrap();
+        let (_, text, whole) = cases[n / 2];
+        let path = std::env::temp_dir().join(format!("larp-whole-bias-{}.ini", std::process::id()));
+        std::fs::write(&path, format!("[picture]\n{text}")).unwrap();
+        if n % 2 == 0 { load(path.clone()) } else { prepare_options(&path) }
+        assert_eq!(larp_gpu::upscaler_bias_is_whole(), whole);
         std::fs::remove_file(path).unwrap();
     }
 

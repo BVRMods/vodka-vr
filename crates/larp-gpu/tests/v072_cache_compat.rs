@@ -150,7 +150,7 @@ fn pipeline_keys() {
                 "fn folder()",
             ),
         ],
-        "55b5d8094b1e19c7d87da746f38b74cc611097513e0951392718cd0262ee1428",
+        "1119186be6a310fdb4205c91bf77116f48e532130ce80f2c46a630494e8a8b49",
     );
     pin(
         "pipeline keys",
@@ -227,7 +227,7 @@ fn replacement_inputs() {
             section(build, "fn compile(", "fn stage_replacements(").to_owned(),
             section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
         ]),
-        "d845efa0bcc3dda7fffa712dfd479619adb6a61c035c1a68eac5a4eebe1bb92c",
+        "ddac433ab5753d64d722171e3842c86d6ce0041d9e0814252a3956449bf924f8",
     );
 }
 
@@ -289,7 +289,7 @@ fn shipped_replacements() {
             (name, digest)
         })
         .collect();
-    assert_eq!(expected.len(), 183);
+    assert_eq!(expected.len(), 184);
     let mut names = Vec::new();
     for path in files(&dir) {
         let name = path
@@ -331,10 +331,20 @@ fn shipped_replacements() {
             "v0.7.2 SHA-256 mismatch: {name}"
         );
     }
+    // The host recognizes the road program it guards by the digest in its
+    // container. With a stale one it would take ours for a player's own file.
+    let road = fs::read(dir.join("d4f7cbbbf181e452.pixel.dxil")).unwrap();
+    let digest: Vec<String> = road[4..20].iter().map(|b| format!("0x{b:02x}")).collect();
+    assert!(
+        include_str!("../src/shader_replace.rs").contains(&digest.join(", ")),
+        "update ROADS in shader_replace.rs: {}",
+        digest.join(", ")
+    );
 }
 
 // Updated 926c46bab3b86bd6.compute.dxil and the 13 guarded ray-query
-// replacement shaders with Windows SDK 10.0.26100.0 DXC. Other files come from
+// replacement shaders with Windows SDK 10.0.26100.0 DXC. Added d4f7cbbbf181e452.pixel.dxil
+// (the concrete road, #4431) with the same DXC. Other files come from
 // the published vodka-win64.zip (SHA-256
 // 1409b689d96a380bb0b36298226e581eb538212732ccae8a753325f211e23760).
 const SHA256SUMS: &str = "\
@@ -487,6 +497,7 @@ b7b10ce45f054ac86f7d5e4c524d55e67a01d48d0c2b350028c74867930dc70e  ca91c1392fd098
 feed89dd705e4d041f46e688c748a56a0597a36de34e21262eaf180f7eecc93c  caf96a3229145fa6.compute.dxil
 157563441e3f0547aeafd7fcfd46d77bf24ecff93b8ea67d0564b701447a2f20  caf96a3229145fa6.compute.views
 b196ea9da16d79f8669f2d38a8e82a7369ba243d256c89c695481e771c6cc09a  d3c330847c597f3c.compute.dxil
+2459df97bb09358d0453929d70fc875ea67427d55c1929b14a4f42307dbb01c9  d4f7cbbbf181e452.pixel.dxil
 04b49cb90ad78491be59d04952abc188f7d3899f99829cb695341975ce7f9d73  d50c03da6d935d87.compute.dxil
 7ef577d66712aa1179396624ad5dc4103d117ee22e2a63710f37737e358b7f80  d50c03da6d935d87.compute.views
 b7b10ce45f054ac86f7d5e4c524d55e67a01d48d0c2b350028c74867930dc70e  d5f6125b52723fc9.compute.dxil
