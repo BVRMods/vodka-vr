@@ -1508,6 +1508,7 @@ export default {
   "Frame Warp reach": "帧变换最大旋转角度",
   "Experimental. Adjusts the camera just before display without moving the HUD. Requires an NVIDIA RTX GPU, nvngx_latewarp.dll (install via Get Runtimes under System) and an active upscaler. Works without Frame Generation or with DLSS Frame Generation. FSR and XeSS Frame Generation are unsupported. Off by default.": "实验性功能。在画面显示前的最后一刻调整相机视角，保持 HUD 位置不变。需要 NVIDIA RTX 显卡和 nvngx_latewarp.dll（可在“系统 → 运行库”中一键安装），并须启用超分辨率。可以关闭帧生成，也可以搭配 DLSS 帧生成使用。不支持 FSR 或 XeSS 帧生成。默认关闭。",
   "Frame Warp with Frame Generation requires DLSS Frame Generation.": "如需同时使用帧变换和帧生成，请选择 DLSS 帧生成。",
+  "Frame Warp is paused with TAAU. Choose DLSS, FSR or XeSS.": "使用 TAAU 时，帧变换会暂停。请选择 DLSS、FSR 或 XeSS。",
   "Limits how far Frame Warp can rotate each frame. The default of 1.9° matches the NGX single-pass gather kernel. Higher values may cause artifacts at the edges of the screen.": "限制每帧画面的旋转角度。默认值 1.9° 与 NGX 单遍采样内核的范围一致。更高的值可能会导致屏幕边缘出现伪影。",
   "Refresh": "刷新",
   "Reload": "重新加载",

@@ -1389,6 +1389,7 @@ export default {
   "Frame Warp reach": "نطاق دوران Frame Warp",
   "Experimental. Adjusts the camera just before display without moving the HUD. Requires an NVIDIA RTX GPU, nvngx_latewarp.dll (install via Get Runtimes under System) and an active upscaler. Works without Frame Generation or with DLSS Frame Generation. FSR and XeSS Frame Generation are unsupported. Off by default.": "ميزة تجريبية تضبط زاوية الكاميرا قبل العرض مباشرةً من دون تحريك واجهة اللعب. تتطلب بطاقة NVIDIA RTX وملف nvngx_latewarp.dll (ثبّته من النظام ← مكونات التشغيل) وتفعيل رفع الدقة. تعمل من دون توليد الإطارات أو مع توليد الإطارات بتقنية DLSS. لا تدعم توليد الإطارات بتقنيتَي FSR وXeSS. معطّلة افتراضيًا.",
   "Frame Warp with Frame Generation requires DLSS Frame Generation.": "لاستخدام Frame Warp مع توليد الإطارات، اختر توليد الإطارات بتقنية DLSS.",
+  "Frame Warp is paused with TAAU. Choose DLSS, FSR or XeSS.": "يتوقف Frame Warp مؤقتًا عند استخدام TAAU. اختر DLSS أو FSR أو XeSS.",
   "Limits how far Frame Warp can rotate each frame. The default of 1.9° matches the NGX single-pass gather kernel. Higher values may cause artifacts at the edges of the screen.": "يحدّد أقصى زاوية يمكن أن يدير بها Frame Warp كل إطار. تتوافق القيمة الافتراضية 1.9° مع نواة التجميع أحادية التمريرة في NGX. قد تظهر عيوب بصرية عند حواف الشاشة مع القيم الأعلى.",
   "Refresh": "تحديث",
   "Reload": "إعادة التحميل",

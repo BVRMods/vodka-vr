@@ -1395,6 +1395,7 @@ export default {
   "Frame Warp reach": "Alcance de Frame Warp",
   "Experimental. Adjusts the camera just before display without moving the HUD. Requires an NVIDIA RTX GPU, nvngx_latewarp.dll (install via Get Runtimes under System) and an active upscaler. Works without Frame Generation or with DLSS Frame Generation. FSR and XeSS Frame Generation are unsupported. Off by default.": "Experimental. Ajusta la cámara justo antes de mostrar la imagen sin mover el HUD. Requiere una GPU NVIDIA RTX, nvngx_latewarp.dll (instálalo en Sistema → Runtimes) y un reescalador activo. Funciona sin generación de fotogramas o con la de DLSS. No admite la generación de fotogramas de FSR ni de XeSS. Desactivado por defecto.",
   "Frame Warp with Frame Generation requires DLSS Frame Generation.": "Para usar Frame Warp con la generación de fotogramas, selecciona la de DLSS.",
+  "Frame Warp is paused with TAAU. Choose DLSS, FSR or XeSS.": "Frame Warp está en pausa con TAAU. Elige DLSS, FSR o XeSS.",
   "Limits how far Frame Warp can rotate each frame. The default of 1.9° matches the NGX single-pass gather kernel. Higher values may cause artifacts at the edges of the screen.": "Limita el ángulo de giro de cada fotograma. El valor predeterminado de 1,9° corresponde al núcleo de muestreo de una sola pasada de NGX. Los valores superiores pueden causar artefactos en los bordes de la pantalla.",
   "Reload": "Recargar",
   "Reload / Cancel / Melee": "Recargar / Cancelar / Cuerpo a cuerpo",

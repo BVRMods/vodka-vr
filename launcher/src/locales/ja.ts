@@ -1317,6 +1317,7 @@ export default {
   "Frame Warp reach": "フレームワープの最大回転角",
   "Experimental. Adjusts the camera just before display without moving the HUD. Requires an NVIDIA RTX GPU, nvngx_latewarp.dll (install via Get Runtimes under System) and an active upscaler. Works without Frame Generation or with DLSS Frame Generation. FSR and XeSS Frame Generation are unsupported. Off by default.": "試験的な機能です。HUD を動かさずに、表示直前にカメラの視点を補正します。NVIDIA RTX GPU と nvngx_latewarp.dll（システム → ランタイム取得からインストール）が必要です。アップスケーラーを有効にしてください。フレーム生成をオフにするか、DLSS フレーム生成を使用してください。FSR と XeSS のフレーム生成には対応していません。初期設定はオフです。",
   "Frame Warp with Frame Generation requires DLSS Frame Generation.": "フレームワープとフレーム生成を併用するには、DLSS フレーム生成を選択してください。",
+  "Frame Warp is paused with TAAU. Choose DLSS, FSR or XeSS.": "TAAU の使用中はフレームワープが一時停止します。DLSS、FSR、XeSS のいずれかを選択してください。",
   "Limits how far Frame Warp can rotate each frame. The default of 1.9° matches the NGX single-pass gather kernel. Higher values may cause artifacts at the edges of the screen.": "各フレームの回転角度を制限します。初期値の 1.9° は NGX のシングルパスギャザーカーネルに合わせた値です。これより大きい値にすると、画面の端に映像の乱れが生じることがあります。",
   "Refresh": "更新",
   "Reload": "再読み込み",

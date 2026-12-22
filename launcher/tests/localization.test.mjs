@@ -516,6 +516,21 @@ test('Frame Warp and reach show localized requirements and preserve degree choic
     assert.ok(row.includes(esc(help)) && /1[.,]9/.test(help), code)
     assert.ok(row.includes(esc(t('Auto ({0})', '1.9'))), code)
     for (const choice of reach.choices) assert.ok(row.includes('<option value="' + choice + '">'), code)
+
+    // A saved preference stays on and switchable and says when upscaling pauses it.
+    // The generator conflict is warned on the Frame Generation row, so this row keeps its description.
+    const paused = 'Frame Warp is paused with TAAU. Choose DLSS, FSR or XeSS.'
+    assert.notEqual(t(paused), paused, code)
+    for (const [generator, upscaler, reason] of [['xess', 'off', paused], ['dlss', 'off', paused], ['xess', 'fsr']]) {
+      Object.assign(values, { frame_generator: generator, upscaler })
+      const kept = state.renderTitleSettingRow(warp)
+      assert.match(kept, /data-title-switch="frame_warp"[^>]* checked>/, code)
+      assert.doesNotMatch(kept, /data-title-switch="frame_warp"[^>]* disabled/, code)
+      assert.ok(!kept.includes(esc(t(hint))), code)
+      assert.equal(kept.includes(esc(description)), !reason, code)
+      if (reason) assert.equal(kept.split('<p class="setting-desc">' + esc(t(reason)) + '</p>').length, 2, code)
+    }
+    Object.assign(values, { frame_generator: 'dlss', upscaler: 'fsr' })
     delete values.frame_warp
   }
 })

@@ -1389,6 +1389,7 @@ export default {
   "Frame Warp reach": "Frame Warp dönüş sınırı",
   "Experimental. Adjusts the camera just before display without moving the HUD. Requires an NVIDIA RTX GPU, nvngx_latewarp.dll (install via Get Runtimes under System) and an active upscaler. Works without Frame Generation or with DLSS Frame Generation. FSR and XeSS Frame Generation are unsupported. Off by default.": "Deneysel özellik. Görüntü ekrana gelmeden hemen önce HUD’ı hareket ettirmeden kamera açısını ayarlar. NVIDIA RTX ekran kartı, nvngx_latewarp.dll (Sistem → Bileşenler bölümünden yükleyin) ve etkin bir çözünürlük yükseltici gerekir. Kare oluşturma kapalıyken veya DLSS Kare Oluşturma ile çalışır. FSR ve XeSS ile kare oluşturmayı desteklemez. Varsayılan olarak kapalıdır.",
   "Frame Warp with Frame Generation requires DLSS Frame Generation.": "Frame Warp’ı kare oluşturma ile birlikte kullanmak için DLSS Kare Oluşturma’yı seçin.",
+  "Frame Warp is paused with TAAU. Choose DLSS, FSR or XeSS.": "TAAU kullanılırken Frame Warp duraklatılır. DLSS, FSR veya XeSS seçin.",
   "Limits how far Frame Warp can rotate each frame. The default of 1.9° matches the NGX single-pass gather kernel. Higher values may cause artifacts at the edges of the screen.": "Her karenin döndürülebileceği en yüksek açıyı belirler. Varsayılan 1,9° değeri, NGX’in tek geçişli örnek toplama çekirdeğine karşılık gelir. Daha yüksek değerler ekran kenarlarında görüntü bozulmalarına yol açabilir.",
   "Refresh": "Yenile",
   "Reload": "Yeniden yükle",

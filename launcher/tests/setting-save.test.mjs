@@ -407,6 +407,45 @@ test('FSR and XeSS block Frame Warp only while generating frames and allow clear
   }
 })
 
+test('a saved Frame Warp preference says it is paused without upscaling and stays switchable', () => {
+  const pausedHint = 'Frame Warp is paused with TAAU. Choose DLSS, FSR or XeSS.'
+  const upscalerHint = 'Choose DLSS, FSR or XeSS to adjust this.'
+  const generatorHint = 'Frame Warp with Frame Generation requires DLSS Frame Generation.'
+  const app = launcher(nvidia, { upscaler: 'dlss', frame_generator: 'fsr', frame_generation: '2x', frame_warp: 'on' })
+  app.config = { launch: {} }
+  // The handlers run in another realm, so compare plain copies.
+  const dim = (target, key) => ({ ...target.getFieldDimState(key) })
+  const warp = () => dim(app, 'frame_warp')
+  const reach = () => dim(app, 'frame_warp_reach')
+  // The Frame Generation row already warns about the generator, so the switch does not repeat it.
+  assert.deepEqual(warp(), { disabled: false })
+  assert.deepEqual(reach(), { disabled: true, offHint: generatorHint })
+  // Both requirements fail: the switch says it is paused and reach names the upscaler first.
+  app.saveTitleSetting('upscaler', 'off')
+  assert.deepEqual(warp(), { disabled: false, offHint: pausedHint })
+  assert.deepEqual(reach(), { disabled: true, offHint: upscalerHint })
+  app.saveTitleSetting('frame_generation', 'off')
+  assert.deepEqual(warp(), { disabled: false, offHint: pausedHint })
+  assert.deepEqual(reach(), { disabled: true, offHint: upscalerHint })
+  for (const upscaler of ['default', 'dlss', 'fsr', 'xess']) {
+    app.saveTitleSetting('upscaler', upscaler)
+    assert.deepEqual(warp(), { disabled: false }, upscaler)
+    assert.deepEqual(reach(), { disabled: false }, upscaler)
+  }
+  assert.equal(app.settingValue('frame_warp'), 'on')
+  // Once switched off, the existing requirement hints return.
+  app.saveTitleSetting('upscaler', 'off')
+  app.saveTitleSetting('frame_warp', 'off')
+  assert.deepEqual(warp(), { disabled: true, offHint: upscalerHint })
+  app.saveTitleSetting('upscaler', 'dlss')
+  assert.deepEqual(warp(), { disabled: false })
+  assert.deepEqual(reach(), { disabled: true, offHint: 'Turn on {0} first.' })
+  // Other GPUs keep their existing behavior: the saved switch stays clearable without a pause note.
+  const other = launcher(amd, { upscaler: 'off', frame_warp: 'on' })
+  other.config = { launch: {} }
+  assert.deepEqual(dim(other, 'frame_warp'), { disabled: false })
+})
+
 test('Frame Warp reports GPU and upscaler requirements before generator conflicts', () => {
   for (const [gpu, upscaler, hint] of [
     [amd, 'fsr', friendlyDescriptions.frame_warp],
