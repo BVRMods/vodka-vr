@@ -2268,6 +2268,50 @@ fn startup_hold(adaptive: bool, warm: impl FnOnce(), clamp: impl FnOnce()) {
     clamp();
 }
 
+/// How long the driver's cache is being checked at startup, for the line at
+/// the top. The queue is empty then, so nothing else says what the title
+/// waits for, which can be a minute. A check of a moment is not shown.
+#[derive(Default)]
+struct CacheCheck {
+    since: Option<Instant>,
+    shown: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CacheLine {
+    None,
+    /// Shown already, with the same second.
+    Stays,
+    Show(u64),
+    Ended,
+}
+
+impl CacheCheck {
+    const FROM: Duration = Duration::from_secs(1);
+
+    fn tick(&mut self, checking: bool, now: Instant) -> CacheLine {
+        if !checking {
+            self.since = None;
+            return if self.shown.take().is_some() { CacheLine::Ended } else { CacheLine::None };
+        }
+        let elapsed = now.saturating_duration_since(*self.since.get_or_insert(now));
+        if elapsed < Self::FROM {
+            return CacheLine::None;
+        }
+        let s = elapsed.as_secs();
+        if self.shown.replace(s) == Some(s) { CacheLine::Stays } else { CacheLine::Show(s) }
+    }
+}
+
+fn cache_check_panel(s: u64) -> larp_overlay::Notice {
+    larp_overlay::Notice::Progress {
+        headline: "Checking the driver's shader cache".into(),
+        detail: Some(format!("{}:{:02}, this can take over a minute", s / 60, s % 60)),
+        done: None,
+        warning: None,
+    }
+}
+
 /// Include both the title's creation calls and the subsequent host wait in
 /// the first cache check, even if the initial menu queue drained earlier.
 pub fn with_render_phase_preloads<R>(create_and_wait: impl FnOnce() -> R) -> R {
@@ -2622,6 +2666,8 @@ fn progress(baseline: ProgressCounts) {
         let mut shown = None;
         let mut window = ProgressWindow::new(baseline);
         let mut stall = StallWatch::default();
+        let mut cache_check = CacheCheck::default();
+        let quiet = hide_banner || matches!(banner.as_str(), "off" | "0");
         let trace_activity = std::env::var_os("LARP_PSO_ACTIVITY").is_some_and(|v| v == "1");
         let mut last_activity = None;
         loop {
@@ -2634,6 +2680,18 @@ fn progress(baseline: ProgressCounts) {
             let counts = ProgressCounts::sample();
             let text = window.tick(counts, waiting, of, LISTING.load(Ordering::Acquire));
             let hold = HOLD.load(Ordering::Relaxed);
+            // Before the queue's line, which it takes the place of.
+            let checking = !quiet && WARMING_CACHE.load(Ordering::Relaxed) && drivercache::adaptive();
+            let cache_line = cache_check.tick(checking, Instant::now());
+            match cache_line {
+                CacheLine::Show(s) => {
+                    shown = None;
+                    crate::overlay::show_progress(cache_check_panel(s));
+                }
+                CacheLine::Ended => crate::overlay::hide_top(),
+                CacheLine::Stays | CacheLine::None => {}
+            }
+            let cache_line = matches!(cache_line, CacheLine::Show(_) | CacheLine::Stays);
             if trace_activity && !hold {
                 let activity = SteadyActivity {
                     finished, waiting, making: making_now(), made_here: MADE_HERE.load(Ordering::Relaxed),
@@ -2678,7 +2736,8 @@ fn progress(baseline: ProgressCounts) {
                 empty_since = None;
             }
             let at_phases = AT_PHASES.load(Ordering::Relaxed);
-            let visible = pipeline_banner_visible(&banner, hide_banner, hold, at_phases, waiting, of);
+            let visible =
+                !cache_line && pipeline_banner_visible(&banner, hide_banner, hold, at_phases, waiting, of);
             // Read the actual admission decision, including its recovery
             // thresholds. Never poll Windows or hold QUEUE during rendering.
             let pressure = if visible && waiting != 0 && bulk_building() {
@@ -4303,6 +4362,28 @@ mod tests {
             assert_eq!(creations.get(), 1);
             assert!(!WARMING_CACHE.load(Ordering::Relaxed));
         }
+    }
+
+    #[test]
+    fn the_cache_check_has_a_timed_line_of_its_own() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut check = CacheCheck::default();
+        assert_eq!(check.tick(false, at(0)), CacheLine::None);
+        // Over in a moment: no line, so none to take away.
+        assert_eq!(check.tick(true, at(0)), CacheLine::None);
+        assert_eq!(check.tick(true, at(750)), CacheLine::None);
+        assert_eq!(check.tick(false, at(1_000)), CacheLine::None);
+        // Counted from its own start, once a second.
+        assert_eq!(check.tick(true, at(5_000)), CacheLine::None);
+        assert_eq!(check.tick(true, at(6_000)), CacheLine::Show(1));
+        assert_eq!(check.tick(true, at(6_250)), CacheLine::Stays);
+        assert_eq!(check.tick(true, at(72_000)), CacheLine::Show(67));
+        assert_eq!(check.tick(false, at(72_250)), CacheLine::Ended);
+        assert_eq!(check.tick(false, at(72_500)), CacheLine::None);
+        assert!(matches!(cache_check_panel(67), larp_overlay::Notice::Progress {
+            detail: Some(detail), done: None, warning: None, ..
+        } if detail.starts_with("1:07")));
     }
 
     #[test]

@@ -359,9 +359,9 @@ fn cache_inventory(dir: &std::path::Path) -> Option<Vec<(String, u64)>> {
 }
 
 /// The driver's cache files this program had mapped, for the launcher, which
-/// shows their size and can clear them. The driver names files by a hash it
-/// does not document, and two programs' names were seen one apart, so names
-/// alone do not tell whose a file is. No two programs had one file mapped.
+/// shows how much they take. An estimate and no claim to the files: the
+/// driver names them by a hash it does not document and may share or reuse
+/// them, so nothing deletes a file because it is listed here.
 const OWN_FILES: &str = "driver-cache-files.txt";
 static LIST: OnceLock<std::path::PathBuf> = OnceLock::new();
 
@@ -398,6 +398,15 @@ fn remember_files(dir: &std::path::Path, list: &std::path::Path, views: &[CacheV
     let part = list.with_extension("tmp");
     std::fs::write(&part, new)?;
     std::fs::rename(&part, list)
+}
+
+/// Called with [`STATE`] held, so that no two threads write the list.
+fn note_files(views: &[CacheView]) {
+    if let (Some(dir), Some(list)) = (cache_dir(), LIST.get())
+        && let Err(error) = remember_files(&dir, list, views)
+    {
+        tracing::debug!(%error, "driver shader cache: the list of its files was not written");
+    }
 }
 
 /// What the driver's folder holds for a probe to map.
@@ -823,6 +832,7 @@ fn warm_views(
         false
     });
     if action == WarmAction::Skip {
+        note_files(&views);
         return false;
     }
     let run_probe = matches!(action, WarmAction::Probe | WarmAction::ProbeMapped);
@@ -857,6 +867,9 @@ fn warm_views(
         skipped, elapsed_ms = started.elapsed().as_millis(),
         "driver shader cache: startup warm-map"
     );
+    // Now, not at a later look: the title may be closed before one, and a look
+    // finds no view fresh that was trimmed here.
+    note_files(&views);
     !fresh.is_empty()
 }
 
@@ -944,12 +957,8 @@ fn run(schedule: Schedule, mut adaptive: bool) {
         let skipped = if trim { trim_views(done, &fresh, retrim, take_out) } else { 0 };
         // A fresh cache may first reach full size after the startup probe.
         state.publish_warm();
-        // Views mapped at startup were trimmed there and are not fresh here.
-        if (look.is_some() || !fresh.is_empty())
-            && let (Some(dir), Some(list)) = (cache_dir(), LIST.get())
-            && let Err(error) = remember_files(&dir, list, &views)
-        {
-            tracing::debug!(%error, "driver shader cache: the list of its files was not written");
+        if look.is_some() || !fresh.is_empty() {
+            note_files(&views);
         }
         let trimmed = trim && (!fresh.is_empty() || retrim && earlier != 0);
         if trial && early {
