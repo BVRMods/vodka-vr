@@ -66,7 +66,7 @@ fn crash_file(report: &RunReport, root: &Path, data_dir: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn crash_evidence(report: &RunReport, root: &Path, data_dir: &Path) -> (String, FaultStack) {
+pub(super) fn crash_evidence(report: &RunReport, root: &Path, data_dir: &Path) -> (String, FaultStack) {
     let diagnostics = &report.diagnostics;
     let mut tail = diagnostics.fault.join("\n");
     let stack = &diagnostics.stack;
@@ -74,7 +74,7 @@ fn crash_evidence(report: &RunReport, root: &Path, data_dir: &Path) -> (String, 
     // Stderr wins. A truncated stack can only be completed by the same
     // child's record, with the same fault header and the same frame prefix.
     // That record also has the half of a fault and its crash reporter that
-    // stderr lost.
+    // stderr lost, however many frames either has.
     let only_reporter = tail.lines().next().is_some_and(crash_reporter_breakpoint);
     let unexplained = report.exit.code() == Some(BREAKPOINT as i32) && reporter(&tail).is_none();
     let whole = stack.frames.len() == FaultStack::LIMIT && !only_reporter && !unexplained;
@@ -96,11 +96,14 @@ fn crash_evidence(report: &RunReport, root: &Path, data_dir: &Path) -> (String, 
     } else if only_reporter && header.is_some_and(|header| !crash_reporter_breakpoint(header)) {
         joined(&mut record, &tail);
         (record, file_stack)
-    } else if header == tail.lines().next() && file_stack.frames.starts_with(&stack.frames) {
-        joined(&mut tail, &record);
-        (tail, file_stack)
     } else {
-        (tail, stack.clone())
+        let same = header == tail.lines().next();
+        // Of another fault in the file, the reporter may be that one's.
+        if same || header.is_some_and(crash_reporter_breakpoint) {
+            joined(&mut tail, &record);
+        }
+        let longer = same && file_stack.frames.starts_with(&stack.frames);
+        (tail, if longer { file_stack } else { stack.clone() })
     }
 }
 

@@ -443,6 +443,11 @@ impl Diagnostics {
 
     fn observe_card_wait(&mut self, trace: &str) {
         const KEPT: usize = 16;
+        // The end of a wait may be among what the runtime's log lost.
+        if trace.starts_with("[logging: dropped ") {
+            self.card_waits.clear();
+            return;
+        }
         let Some(said) = trace.strip_prefix("warn larp_gpu::host::cardwait: card wait ") else {
             return;
         };

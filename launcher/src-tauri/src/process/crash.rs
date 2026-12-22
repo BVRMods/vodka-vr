@@ -457,10 +457,12 @@ mod tests {
             // far, or the words are the title's or another module's.
             let quoted = format!("title said: {stuck}");
             let other = stuck.replace("cardwait", "other");
+            let dropped = "[logging: dropped 3 events while output was slow]";
             for lines in [
                 vec![fault],
                 vec![&*early, fault],
                 vec![&*stuck, &*late, fault],
+                vec![&*stuck, dropped, fault],
                 vec![&*quoted, fault],
                 vec![&*other, fault],
             ] {

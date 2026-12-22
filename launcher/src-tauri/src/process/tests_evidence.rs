@@ -1262,6 +1262,8 @@ fn a_fault_and_its_crash_reporter_are_joined_from_stderr_and_the_crash_file() {
     let lines: Vec<_> = av.lines().collect();
     let faults = format!("unix time 18, process 42\n{av}");
     let both = format!("{faults}unix time 19, process 42\n{REPORTER}\nunix time 20, process 42\n{REPORTER}\n");
+    let alone = format!("unix time 19, process 42\n{REPORTER}\n");
+    let fewer = format!("unix time 18, process 42\n{}\n{alone}", lines[..3].join("\n"));
     let card = |log: &str, stderr: &[&str]| {
         fs::write(data.join("crashes.log"), log).unwrap();
         let report = rtss_report(BREAK_EXIT.unwrap() as u32, stderr);
@@ -1272,15 +1274,21 @@ fn a_fault_and_its_crash_reporter_are_joined_from_stderr_and_the_crash_file() {
     let reporter = [REPORTER];
     for (log, stderr) in [
         (&both, &lines[..]), (&both, &lines[..1]), (&both, &lines[..3]), (&both, &reporter[..]), (&both, &lines[..0]),
-        (&faults, &reporter[..]),
+        (&faults, &reporter[..]), (&alone, &lines[..]), (&fewer, &lines[..]),
     ] {
         let card = card(log, stderr);
-        assert_eq!(card["id"], "access", "{stderr:?}");
+        assert_eq!(card["id"], "access", "{log} {stderr:?}");
         assert_eq!((&card["exitCode"], &card["exceptionCode"]), (&0x8000_0003_u32.into(), &0xc000_0005_u32.into()));
         assert_eq!(card["faultingModule"], "vcruntime140.dll");
     }
-    // Nothing says the crash reporter came.
+    // Nothing says the crash reporter came, or it followed another fault.
     assert_eq!(card(&faults, &lines)["id"], "breakpoint");
+    let other = both.replace("VCRUNTIME140.dll+0x1cc66", "other.dll+0x1");
+    assert_eq!(card(&other, &lines)["id"], "breakpoint");
+    // The frames of stderr stay where the file has fewer.
+    fs::write(data.join("crashes.log"), &fewer).unwrap();
+    let (_, stack) = crash_evidence(&rtss_report(BREAK_EXIT.unwrap() as u32, &lines), temp.path(), temp.path());
+    assert_eq!(stack.frames.len(), diagnostics(&lines).stack.frames.len());
 }
 
 #[test]
