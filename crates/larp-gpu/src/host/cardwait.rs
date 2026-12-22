@@ -254,14 +254,17 @@ impl Stood {
 /// The waits under way: the seconds each has stood with nothing done by the
 /// card, and one more (0: a free place). Read by the crash report, which may
 /// neither lock nor wait, and which must not take a wait for one under way
-/// that ended: a line in the log can be lost, a place here cannot. Waits
-/// beyond these are not noted.
+/// that ended: a line in the log can be lost, a place here cannot. A wait
+/// that finds none free is left out, and counted ([`LEFT_OUT`]).
 static STANDING: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 
 /// The place of one wait, free again when dropped.
 struct Place<'a> {
     of: &'a [AtomicU64],
     at: Option<&'a AtomicU64>,
+    left_out: bool,
 }
 
 impl Place<'_> {
@@ -273,6 +276,10 @@ impl Place<'_> {
                     .of
                     .iter()
                     .find(|p| p.compare_exchange(0, s + 1, Relaxed, Relaxed).is_ok());
+                if self.at.is_none() && !std::mem::replace(&mut self.left_out, true) {
+                    let waits = LEFT_OUT.fetch_add(1, Relaxed) + 1;
+                    crate::stall::later(move || tracing::warn!(waits, "card wait: left out of the crash report's table"));
+                }
             }
         }
     }
@@ -328,7 +335,7 @@ pub(super) fn wait(event: HANDLE, awaited: Awaited, own: &[&HostList], on_slow: 
     let bound = bound();
     let mut on_slow = Some(on_slow);
     let mut stood = Stood::default();
-    let mut place = Place { of: &STANDING, at: None };
+    let mut place = Place { of: &STANDING, at: None, left_out: false };
     // All the time since the last look at the clock, so no gap goes unseen.
     let mut seen = start;
     let mut took = || {
@@ -451,7 +458,7 @@ mod tests {
     #[test]
     fn only_a_wait_under_way_is_said_to_stand() {
         let of = [const { AtomicU64::new(0) }; 2];
-        let place = || Place { of: &of, at: None };
+        let place = || Place { of: &of, at: None, left_out: false };
         let (mut a, mut b, mut c) = (place(), place(), place());
         assert_eq!(standing(&of), None);
         a.note(0);
@@ -461,6 +468,7 @@ mod tests {
         // No room: left out, and never in another's place.
         c.note(90);
         assert_eq!(standing(&of), Some(27));
+        assert!(c.left_out && !a.left_out && !b.left_out);
         drop(c);
         // The long one ended, the other is a short one so far.
         drop(a);

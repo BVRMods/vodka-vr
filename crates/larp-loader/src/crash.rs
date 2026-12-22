@@ -552,7 +552,7 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
     if is_fatal(fault.ExceptionCode) {
         match first_chance_verdict(&FIRST_CHANCE_SITES, fault.ExceptionCode, fault.ExceptionAddress as usize) {
             // SAFETY: as above.
-            FirstChance::Report => unsafe { report("first-chance exception", info, false) },
+            FirstChance::Report => unsafe { report("first-chance exception", info, false, None) },
             FirstChance::Quiet => {}
             FirstChance::Repeated(n) => report_repeated(fault.ExceptionCode as u32, fault.ExceptionAddress as usize, n),
         }
@@ -630,8 +630,11 @@ fn first_chance_verdict(sites: &[FirstChanceSite], code: i32, at: usize) -> Firs
 /// # Safety
 /// `info` comes from the system, for an exception being dispatched.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
+    // Asked once, before anything waits or is written: the wait may end or go
+    // on meanwhile, and the file and stderr must say the same.
+    let card_wait = CARD_WAIT.get().and_then(|seconds| seconds());
     // SAFETY: forwarded from the caller.
-    unsafe { report("unhandled exception", info, true) };
+    unsafe { report("unhandled exception", info, true, card_wait) };
 }
 
 /// Diagnostic pointers may be stale. Let Windows check the source range and
@@ -967,7 +970,7 @@ fn report_tls(array: usize, index: u32, mut line: impl FnMut(&str)) -> Option<bo
 
 /// # Safety
 /// See [`report_unhandled`].
-unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
+unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool, card_wait: Option<u64>) {
     // SAFETY: the system passes valid exception pointers.
     let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
     if record.ExceptionCode == HEAP_CORRUPTION {
@@ -1005,7 +1008,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
             );
             return;
         }
-        report_details(what, record, context, to_file, &mut line);
+        report_details(what, record, context, to_file, card_wait, &mut line);
     });
 }
 
@@ -1015,6 +1018,7 @@ fn report_details(
     record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD,
     context: &CONTEXT,
     to_file: bool,
+    card_wait: Option<u64>,
     line: &mut impl FnMut(&str),
 ) {
     let code = record.ExceptionCode;
@@ -1047,7 +1051,7 @@ fn report_details(
         line(fixed!(256, "  {pso}").as_str());
     }
     // The launcher reads this line, right behind the header.
-    if to_file && let Some(s) = CARD_WAIT.get().and_then(|seconds| seconds()) {
+    if let Some(s) = card_wait {
         line(fixed!(80, "  card wait under way: {s} s").as_str());
     }
     line(
@@ -1888,9 +1892,14 @@ mod report_tests {
             assert_eq!(log.matches(&evidence).count(), 3);
             assert!(log.find("larp: unhandled exception").unwrap() < log.find(&evidence).unwrap());
             assert!(log.find(&evidence).unwrap() < log.find("  rax ").unwrap());
-            let wait = "\n  card wait under way: 27 s\n";
-            assert_eq!(log.matches(wait).count(), 3);
-            assert!(log.find(wait).unwrap() < log.find("  rax ").unwrap());
+            // Asked once for each report: the same in the file and on stderr.
+            for text in [&*log, &*String::from_utf8_lossy(&output.stderr)] {
+                assert_eq!(text.matches("\n  card wait under way: ").count(), 3);
+                for s in 27..30 {
+                    assert!(text.contains(&format!("\n  card wait under way: {s} s\n")), "{s}: {text}");
+                }
+            }
+            assert!(log.find("  card wait ").unwrap() < log.find("  rax ").unwrap());
             assert!(log.contains("  #0  "));
             assert!(log.contains("  title said: first\n  title said: second\n"));
             assert!(log.contains("(C++ .J = 0x8007000e thrown)"));
@@ -1899,7 +1908,10 @@ mod report_tests {
         larp_core::logging::init();
         log_crashes_to(path.into());
         note_title_output("first\nsecond");
-        card_wait_from(|| Some(27));
+        card_wait_from(|| {
+            static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(27);
+            Some(ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        });
         let image = throw_image(&[(".J", 0)]);
         let value = 0x8007_000e_u32;
         // SAFETY: zero is valid for these structures. The zero stack pointer
