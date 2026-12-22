@@ -97,14 +97,15 @@ pub(crate) fn heap_priority(device: &ID3D12Device, heap: &ID3D12Heap, active: bo
     priority(device, heap, name, heap_class(active), first);
 }
 
-fn large_budget(budget: Option<u64>) -> bool {
-    budget.is_some_and(|b| b >= crate::cardmem::SHARE_UNDER)
+fn prioritize_committed(budget: Option<u64>, sharing: impl FnOnce() -> bool) -> bool {
+    budget.is_some_and(|b| b != 0) && !sharing()
 }
 
-/// Only for committed writable textures. On tight budgets avoid also
-/// prioritizing standalone fallbacks over streamed data and the shared heap.
+/// Follow the same run-wide choice as the shared heap, including an
+/// explicit sharing override. A later budget dip cannot change the backing.
+/// Until the first valid sample, share_pool's false is only provisional.
 pub(crate) fn committed_target(device: &ID3D12Device, texture: &ID3D12Resource) {
-    if large_budget(crate::cardmem::figures().map(|f| f.budget)) {
+    if prioritize_committed(crate::cardmem::figures().map(|f| f.budget), crate::cardmem::share_pool) {
         static FIRST: std::sync::Once = std::sync::Once::new();
         priority(device, texture, "Textures/writable", D3D12_RESIDENCY_PRIORITY_HIGH, &FIRST);
     }
@@ -347,13 +348,16 @@ mod tests {
     }
 
     #[test]
-    fn committed_priority_requires_a_confirmed_large_budget() {
-        let threshold = crate::cardmem::SHARE_UNDER;
-        for b in [None, Some(0), Some(threshold - 1)] {
-            assert!(!large_budget(b));
+    fn committed_priority_tracks_the_sharing_decision_across_budget_changes() {
+        for budget in [None, Some(0)] {
+            assert!(!prioritize_committed(budget, || panic!("no usable figures")));
         }
-        assert!(large_budget(Some(threshold)));
-        assert!(large_budget(Some(12 << 30)));
+        // Automatic sharing stays latched across a dip. Explicit sharing
+        // and disabling sharing use the same decision at either budget.
+        for budget in [12 << 30, 9953 << 20, 8 << 30, 12 << 30] {
+            assert!(prioritize_committed(Some(budget), || false));
+            assert!(!prioritize_committed(Some(budget), || true));
+        }
     }
 
     #[test]
