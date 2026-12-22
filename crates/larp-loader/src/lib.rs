@@ -44,7 +44,7 @@ mod tls_watch;
 mod windows;
 
 pub use crash::{
-    locate, log_crash, log_crashes_to, note_title_output, print_crash, report_crashes, report_unhandled,
+    card_wait_from, locate, log_crash, log_crashes_to, note_title_output, print_crash, report_crashes, report_unhandled,
     report_unhandled_crashes, save_crash, PsoContext, PsoPhase, PsoKind, PsoStage, with_pso_context,
 };
 pub use frame_batch_take::enable_frame_batch_take;

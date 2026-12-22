@@ -3390,6 +3390,12 @@ pub fn on_failure(save: fn(&str), end: fn(&str) -> !) {
     let _ = ON_FAILURE.set((save, end));
 }
 
+/// The seconds the longest wait for the card under way has stood with nothing
+/// done by it, from 5 s on. Plain loads: for the crash report.
+pub fn card_wait_standing() -> Option<u64> {
+    cardwait::standing_now()
+}
+
 fn save_failure(what: &str) {
     if let Some((save, _)) = ON_FAILURE.get() {
         save(what);

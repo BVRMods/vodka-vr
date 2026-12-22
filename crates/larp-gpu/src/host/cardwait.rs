@@ -251,6 +251,51 @@ impl Stood {
     }
 }
 
+/// The waits under way: the seconds each has stood with nothing done by the
+/// card, and one more (0: a free place). Read by the crash report, which may
+/// neither lock nor wait, and which must not take a wait for one under way
+/// that ended: a line in the log can be lost, a place here cannot. Waits
+/// beyond these are not noted.
+static STANDING: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+/// The place of one wait, free again when dropped.
+struct Place<'a> {
+    of: &'a [AtomicU64],
+    at: Option<&'a AtomicU64>,
+}
+
+impl Place<'_> {
+    fn note(&mut self, s: u64) {
+        match self.at {
+            Some(at) => at.store(s + 1, Relaxed),
+            None => {
+                self.at = self
+                    .of
+                    .iter()
+                    .find(|p| p.compare_exchange(0, s + 1, Relaxed, Relaxed).is_ok());
+            }
+        }
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        if let Some(at) = self.at {
+            at.store(0, Relaxed);
+        }
+    }
+}
+
+/// The most of [`STANDING`], from 5 s on.
+fn standing(of: &[AtomicU64]) -> Option<u64> {
+    let most = of.iter().map(|p| p.load(Relaxed)).max()?;
+    most.checked_sub(1).filter(|&s| s >= 5)
+}
+
+pub(super) fn standing_now() -> Option<u64> {
+    standing(&STANDING)
+}
+
 /// Whether `event` is set, or is within `ms`.
 fn signalled(event: HANDLE, ms: u32, what: &str) -> bool {
     // SAFETY: the caller of [`wait`] owns this event for the duration of it.
@@ -283,6 +328,7 @@ pub(super) fn wait(event: HANDLE, awaited: Awaited, own: &[&HostList], on_slow: 
     let bound = bound();
     let mut on_slow = Some(on_slow);
     let mut stood = Stood::default();
+    let mut place = Place { of: &STANDING, at: None };
     // All the time since the last look at the clock, so no gap goes unseen.
     let mut seen = start;
     let mut took = || {
@@ -300,6 +346,7 @@ pub(super) fn wait(event: HANDLE, awaited: Awaited, own: &[&HostList], on_slow: 
         let Some(host) = super::host() else { continue };
         let reached = look(host);
         let stands = stood.slice(took(), reached, bound);
+        place.note(stood.still);
         let due = reports_due(stood.all);
         if due > said || stands {
             said = due;
@@ -325,11 +372,12 @@ pub(super) fn wait(event: HANDLE, awaited: Awaited, own: &[&HostList], on_slow: 
         crate::stall::say(&text);
         let reached = look(host);
         match stood.last_look(took(), reached, || signalled(event, 0, what)) {
-            Look::Moved => {}
+            Look::Moved => place.note(0),
             Look::Finished => break,
             Look::Stands => super::fail_in_flight(super::ending::claim(&text), host, text, None, own),
         }
     }
+    drop(place);
     let elapsed = start.elapsed();
     if elapsed >= Duration::from_secs(1) {
         // (Behind the lines that said this wait, by the same way.)
@@ -398,6 +446,34 @@ mod tests {
             assert!(!stood.slice(took, reached, Some(30)));
             assert_eq!(stand(&mut stood, reached), 30);
         }
+    }
+
+    #[test]
+    fn only_a_wait_under_way_is_said_to_stand() {
+        let of = [const { AtomicU64::new(0) }; 2];
+        let place = || Place { of: &of, at: None };
+        let (mut a, mut b, mut c) = (place(), place(), place());
+        assert_eq!(standing(&of), None);
+        a.note(0);
+        a.note(27);
+        b.note(4);
+        assert_eq!(standing(&of), Some(27));
+        // No room: left out, and never in another's place.
+        c.note(90);
+        assert_eq!(standing(&of), Some(27));
+        drop(c);
+        // The long one ended, the other is a short one so far.
+        drop(a);
+        assert_eq!(standing(&of), None);
+        b.note(20);
+        assert_eq!(standing(&of), Some(20));
+        // The card went on.
+        b.note(0);
+        assert_eq!(standing(&of), None);
+        drop(b);
+        let mut d = place();
+        d.note(8);
+        assert_eq!(of[0].load(Relaxed), 9);
     }
 
     #[test]

@@ -98,6 +98,17 @@ pub fn with_pso_context<T>(context: PsoContext, call: impl FnOnce() -> T) -> T {
     call()
 }
 
+/// The seconds the graphics card has been waited for at this moment, if it is
+/// ([`card_wait_from`]).
+static CARD_WAIT: std::sync::OnceLock<fn() -> Option<u64>> = std::sync::OnceLock::new();
+
+/// Has the report of an unhandled exception say whether a wait for the card
+/// was under way. `seconds` runs in the fault handler: it may only read plain
+/// values, with no lock, wait or allocation.
+pub fn card_wait_from(seconds: fn() -> Option<u64>) {
+    let _ = CARD_WAIT.set(seconds);
+}
+
 /// The file crash reports are appended to, besides being printed.
 static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 // Opening a path can allocate. Keep an append handle ready for SEH.
@@ -1035,6 +1046,10 @@ fn report_details(
     if let Ok(Some(pso)) = PSO.try_with(std::cell::Cell::get) {
         line(fixed!(256, "  {pso}").as_str());
     }
+    // The launcher reads this line, right behind the header.
+    if to_file && let Some(s) = CARD_WAIT.get().and_then(|seconds| seconds()) {
+        line(fixed!(80, "  card wait under way: {s} s").as_str());
+    }
     line(
         fixed!(
             256,
@@ -1873,6 +1888,9 @@ mod report_tests {
             assert_eq!(log.matches(&evidence).count(), 3);
             assert!(log.find("larp: unhandled exception").unwrap() < log.find(&evidence).unwrap());
             assert!(log.find(&evidence).unwrap() < log.find("  rax ").unwrap());
+            let wait = "\n  card wait under way: 27 s\n";
+            assert_eq!(log.matches(wait).count(), 3);
+            assert!(log.find(wait).unwrap() < log.find("  rax ").unwrap());
             assert!(log.contains("  #0  "));
             assert!(log.contains("  title said: first\n  title said: second\n"));
             assert!(log.contains("(C++ .J = 0x8007000e thrown)"));
@@ -1881,6 +1899,7 @@ mod report_tests {
         larp_core::logging::init();
         log_crashes_to(path.into());
         note_title_output("first\nsecond");
+        card_wait_from(|| Some(27));
         let image = throw_image(&[(".J", 0)]);
         let value = 0x8007_000e_u32;
         // SAFETY: zero is valid for these structures. The zero stack pointer
