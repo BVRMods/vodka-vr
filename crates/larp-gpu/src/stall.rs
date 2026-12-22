@@ -262,7 +262,9 @@ pub(crate) fn start() {
             let mut last_tick_report = since;
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
-            let mut said = 0;
+            let mut said: u32 = 0;
+            // The last stall second the device was queried for a removal.
+            let mut checked_s = 0;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
@@ -271,7 +273,7 @@ pub(crate) fn start() {
                 #[cfg(feature = "diagnostics")]
                 ticks::report(&mut last_tick_report, now);
                 if now != frame {
-                    (frame, since, said) = (now, std::time::Instant::now(), 0);
+                    (frame, since, said, checked_s) = (now, std::time::Instant::now(), 0, 0);
                     continue;
                 }
                 let s = since.elapsed().as_secs();
@@ -285,9 +287,25 @@ pub(crate) fn start() {
                         stacks("no frame begun");
                     }
                 }
+                if removal_check_due(said, s, checked_s) {
+                    checked_s = s;
+                    // A removal that no other thread reports (the relay
+                    // blocked in the D3D12 runtime) ends the run here, as
+                    // a GPU failure, before the title's watchdog does.
+                    crate::host::fail_if_removed_in_stall(s, frame);
+                }
             }
         });
     });
+}
+
+/// Whether the stall thread queries the device for a removal now: once a
+/// second from the first stall report on, until a frame begins again. A
+/// removal can show only seconds after that report (a fence reading
+/// UINT64_MAX 28 s into a stall in #4124), and the title's watchdog ends
+/// the run at 30 s, so checking only at the reports would miss it.
+fn removal_check_due(said: u32, s: u64, checked_s: u64) -> bool {
+    said > 0 && s > checked_s
 }
 
 /// What prints every thread's stack (`larp_loader::dump_stacks`,
@@ -418,4 +436,33 @@ fn stall_report_identifies_a_live_driver_cache_probe() {
     assert!(head.starts_with("stall: no frames; probing_driver_cache=true;"));
     let (head, _) = report("no frames", false);
     assert!(head.starts_with("stall: no frames; probing_driver_cache=false;"));
+}
+
+#[cfg(test)]
+mod removal_check_tests {
+    use super::removal_check_due;
+
+    #[test]
+    fn no_removal_check_before_the_stall_is_said() {
+        assert!(!removal_check_due(0, 19, 0));
+        assert!(!removal_check_due(0, 25, 0));
+    }
+
+    #[test]
+    fn removal_is_checked_every_second_between_the_reports() {
+        // The stall thread's 100 ms ticks from the first report (20 s) to
+        // the title's watchdog (30 s): the removal in #4124 showed at 28 s.
+        let (mut said, mut checked_s, mut checked) = (0, 0, Vec::new());
+        for tick in 0..=300u64 {
+            let s = tick / 10;
+            if said == 0 && s >= 20 {
+                said = 1;
+            }
+            if removal_check_due(said, s, checked_s) {
+                checked_s = s;
+                checked.push(s);
+            }
+        }
+        assert_eq!(checked, (20..=30).collect::<Vec<_>>());
+    }
 }

@@ -61,13 +61,10 @@ pub(super) fn wait(event: HANDLE, what: &str, on_slow: impl FnOnce()) {
                 result.0
             ));
         }
-        // SAFETY: a plain query on the live device.
-        if let Some(host) = super::host()
-            && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
-        {
-            super::fail(format_args!(
-                "host GPU device removed while waiting for {what}"
-            ));
+        if let Some(host) = super::host() {
+            super::fail_if_removed(host, || {
+                format!("host GPU device removed while waiting for {what}")
+            });
         }
         let elapsed = start.elapsed();
         if bound.is_some_and(|bound| elapsed >= bound) {

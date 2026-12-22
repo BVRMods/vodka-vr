@@ -3565,6 +3565,70 @@ pub(crate) fn fail_without_device(what: &str) -> ! {
     finish_failure(None, Failure { text: what.into(), reason: None, runs: &[] })
 }
 
+/// For the stall watchdog ([`crate::stall`]): if no frame has begun for `s`
+/// seconds and the device is already removed, the run ends here as a host
+/// GPU failure. Without this check, a removal that happens while the
+/// relay is blocked inside the D3D12 runtime is never reported, and the
+/// title's own 30 s watchdog ends the run instead.
+pub(crate) fn fail_if_removed_in_stall(s: u64, frame: u64) {
+    // The watchdog must not create (or block on creating) the device: with
+    // no published host nothing has been submitted that could be removed.
+    let Some(host) = HOST.get().and_then(|h| h.as_ref().ok()) else { return };
+    fail_if_removed(host, || stall_removal_text(s, frame));
+}
+
+fn stall_removal_text(s: u64, frame: u64) -> String {
+    format!(
+        "host GPU device removed while no frame began for {s} s (frame {frame}), submissions started {}, finished {}",
+        started(),
+        finished(),
+    )
+}
+
+/// Ends the run with `text` if the device is removed, with the lists of the
+/// flights in the line, so that the report names what the card stood in.
+fn fail_if_removed(host: &Host, text: impl FnOnce() -> String) {
+    // SAFETY: a plain query.
+    if let Err(reason) = unsafe { host.device.GetDeviceRemovedReason() } {
+        fail_in_flight(host, text(), Some(reason));
+    }
+}
+
+/// Ends the run on a failure found by a thread that has no submission of
+/// its own: the flights are taken out of the line, as the relay does where
+/// it finds a removal, so that their lists outlive the report.
+#[cold]
+fn fail_in_flight(host: &Host, text: String, reason: Option<windows::core::Error>) -> ! {
+    // Two threads may find the same failure. Only the first has the lists:
+    // the other gives it the time to write its report and end the run.
+    static REPORTING: AtomicBool = AtomicBool::new(false);
+    if REPORTING.swap(true, Ordering::Relaxed) {
+        std::thread::sleep(DRED_WAIT);
+    }
+    let items = take_line();
+    let flights = items.as_deref().map(flights_of).unwrap_or_default();
+    match &items {
+        Some(_) => say_flights(&flight_snapshot(&flights, 3), "in the line at the failure", true),
+        None => tracing::error!("in the line at the failure: line of flights unavailable"),
+    }
+    let runs = flight_runs(&flights);
+    finish_failure(Some(host), failure_details(text, reason, &runs))
+}
+
+/// Everything in the line, for a run that ends: no settle goes on after it.
+/// The line is held for moments only, so it is asked for a tenth of a
+/// second; a thread that stands with it held is not waited for (`None`).
+fn take_line() -> Option<Vec<Late>> {
+    for _ in 0..20 {
+        if let Ok(mut line) = LINE.try_lock() {
+            line.settling = true;
+            return Some(std::mem::take(&mut line.line));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    None
+}
+
 /// A failed operation or a fence reading UINT64_MAX can report removal
 /// before the device query does. Prefer the device's more specific reason.
 #[cold]
@@ -23844,6 +23908,21 @@ mod removal_tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn stall_removal_names_the_stall_and_the_submissions() {
+        let text = stall_removal_text(20, 61700);
+        assert!(text.starts_with("host GPU device removed while no frame began for 20 s (frame 61700)"), "{text}");
+        assert!(text.contains("submissions started ") && text.contains(", finished "), "{text}");
+    }
+
+    #[test]
+    fn stall_removal_check_never_creates_the_host() {
+        // Library tests run without a hardware host (see the drawn-manifest
+        // test in pipeline/created.rs); the stall check must keep it so.
+        fail_if_removed_in_stall(20, 1);
+        assert!(!hardware_host_attempted(), "the stall watchdog created the host");
+    }
+
+    #[test]
     fn successful_signal_never_queries_or_reports() {
         let sent = signal_result(
             Ok::<_, &str>(42), |_| -> Option<&str> { panic!("queried") }, &[], |_| panic!("failed"),
@@ -24114,11 +24193,15 @@ unsafe fn append_breadcrumbs(
             "; {list} stopped at command {done} of {} ({})", p.BreadcrumbCount, op_text(history[done as usize])
         ));
         let run = index.map(|i| runs[i]);
+        // Without markers (`LARP_D3D12_DRED=hw`) the list's pipelines are all
+        // that names a program.
+        if (done == 0 || !history.contains(&D3D12_AUTO_BREADCRUMB_OP_SETMARKER))
+            && let Some(r) = run
+        {
+            let pipelines = describe_pipelines(r.record.try_pipelines().as_deref());
+            stopped.push_str(&format!(", its pipelines {pipelines}"));
+        }
         if done == 0 {
-            if let Some(r) = run {
-                let pipelines = describe_pipelines(r.record.try_pipelines().as_deref());
-                stopped.push_str(&format!(", its pipelines {pipelines}"));
-            }
             continue;
         }
         // The k-th marker command is the k-th note.
