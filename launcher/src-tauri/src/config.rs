@@ -95,7 +95,7 @@ pub struct LaunchOptions {
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
     pub prepare_mode: String,
-    // Migration input only. Drop it once imported into the active or saved profile.
+    // Older profiles encode Full here. Only settings.ini controls the active mode.
     #[serde(rename = "perfOverlay", skip_serializing_if = "Option::is_none")]
     pub legacy_perf_overlay: Option<bool>,
     pub hide_pipeline_banner: bool,
@@ -255,6 +255,22 @@ pub struct SettingsProfile {
     pub settings: settings::Values,
 }
 
+impl SettingsProfile {
+    // Keep one representation per snapshot. Full fits the old launcher flag
+    // exactly. Other explicit choices stay in the settings map.
+    pub(crate) fn store_overlay(&mut self) -> bool {
+        if self.settings.get("perf_overlay").is_some_and(|v| v == "full") {
+            self.settings.remove("perf_overlay");
+            self.launch.legacy_perf_overlay = Some(true);
+            return true;
+        }
+        if self.settings.contains_key("perf_overlay") || self.launch.legacy_perf_overlay == Some(false) {
+            return self.launch.legacy_perf_overlay.take().is_some();
+        }
+        false
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Config {
@@ -330,12 +346,7 @@ impl Config {
     pub(crate) fn migrate_overlay(&mut self) -> bool {
         let mut dirty = false;
         for profile in self.profiles.values_mut() {
-            if let Some(on) = profile.launch.legacy_perf_overlay.take() {
-                if on {
-                    profile.settings.entry("perf_overlay".into()).or_insert_with(|| "full".into());
-                }
-                dirty = true;
-            }
+            dirty |= profile.store_overlay();
         }
         if let Some(on) = self.launch.legacy_perf_overlay {
             if on && let Err(error) = data_dir(&self.paths.data_dir).and_then(|dir| settings::migrate_overlay(&dir)) {
@@ -1127,9 +1138,11 @@ mod tests {
         config.profiles.insert("New".into(), old);
         assert!(config.migrate_overlay());
         assert_eq!(settings::load(&config.paths.data_dir).unwrap()["perf_overlay"], "full");
-        assert_eq!(config.profiles["Old"].settings["perf_overlay"], "full");
+        assert_eq!(config.launch.legacy_perf_overlay, None);
+        assert_eq!(config.profiles["Old"].launch.legacy_perf_overlay, Some(true));
+        assert!(!config.profiles["Old"].settings.contains_key("perf_overlay"));
         assert_eq!(config.profiles["New"].settings["perf_overlay"], "simple");
-        assert!(!serde_json::to_string(&config).unwrap().contains("perfOverlay"));
+        assert_eq!(config.profiles["New"].launch.legacy_perf_overlay, None);
         assert!(!config.migrate_overlay());
         config.launch.legacy_perf_overlay = Some(true);
         let path = settings::path(&config.paths.data_dir);
