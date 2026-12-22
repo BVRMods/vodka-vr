@@ -145,7 +145,7 @@ mod texture;
 mod titleviews;
 mod planes;
 mod stall;
-pub use stall::{disk_read, settings_applied};
+pub use stall::{disk_read, notices_from, settings_applied};
 #[cfg(feature = "diagnostics")]
 pub use stall::ticks;
 pub mod streamed;

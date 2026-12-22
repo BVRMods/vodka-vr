@@ -402,8 +402,9 @@ static STACKS: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 /// What has something to log now and then ([`notices_from`]).
 static NOTICES: std::sync::OnceLock<fn() -> Option<String>> = std::sync::OnceLock::new();
 
-/// Keeps `take`, asked at each look of the stall thread.
-pub(crate) fn notices_from(take: fn() -> Option<String>) {
+/// Has the stall thread ask `take` for something to log at each look, ten times a second: for code that runs
+/// where it may not log itself.
+pub fn notices_from(take: fn() -> Option<String>) {
     let _ = NOTICES.set(take);
 }
 
