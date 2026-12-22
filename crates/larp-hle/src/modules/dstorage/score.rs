@@ -53,6 +53,8 @@ pub fn dropped(levels: u32) {
     }
 }
 
+const STEP_TIMEOUT: Duration = Duration::from_secs(30);
+
 struct Step {
     since: Instant,
     levels: u32,
@@ -109,6 +111,7 @@ struct Interval {
     samples: [Vec<[u64; 5]>; 4],
     cached: u64,
     unmatched: u64,
+    open: usize,
     read: u64,
     unpacked: u64,
     repeated: u64,
@@ -142,13 +145,16 @@ impl Score {
 
     fn finish(&mut self, key: usize, now: Instant, swapped: bool) {
         let Some(step) = self.steps.remove(&key) else { return };
-        self.interval.late += (now - step.since.max(self.start)).as_secs_f64() * f64::from(step.levels);
+        let deadline = step.since + STEP_TIMEOUT;
+        let end = now.min(deadline);
+        self.interval.late += end.saturating_duration_since(step.since.max(self.start)).as_secs_f64()
+            * f64::from(step.levels);
         for base in &step.ranges {
             if self.ranges.get(base).is_some_and(|&(_, owner)| owner == key) {
                 self.ranges.remove(base);
             }
         }
-        if !swapped {
+        if !swapped || now >= deadline {
             self.interval.unmatched += 1;
         } else if let Some(last) = step.last {
             self.interval.samples[last.class].push(last.phases(step.since, now));
@@ -177,11 +183,20 @@ impl Score {
         i.oldest = i.oldest.max(oldest_us());
         let span = now - self.start;
         if span < Duration::from_secs(10) { return None; }
+        // Sweep only at report boundaries. A delayed frame cannot charge a
+        // missing swap past its deadline. Use finish to release ranges too.
+        let expired: Vec<_> = self.steps.iter()
+            .filter_map(|(&key, step)| (now - step.since >= STEP_TIMEOUT).then_some(key))
+            .collect();
+        for key in expired {
+            self.finish(key, now, false);
+        }
+        self.interval.open = self.steps.len();
         for step in self.steps.values() {
-            i.late += (now - step.since.max(self.start)).as_secs_f64() * f64::from(step.levels);
+            self.interval.late += (now - step.since.max(self.start)).as_secs_f64() * f64::from(step.levels);
         }
         self.start = now;
-        Some((std::mem::take(i), span.as_secs_f64()))
+        Some((std::mem::take(&mut self.interval), span.as_secs_f64()))
     }
 }
 
@@ -285,7 +300,7 @@ pub fn frame(driving: bool, moving: bool, position: Option<[f32; 4]>) {
         seconds, driving_s = i.driving, speed_rule_s = i.moving, metres = i.metres,
         late_level_s = i.late, held_band_s = i.held, pressure_band_s = i.dropped, per_km = ?per_km,
         read_Bps = (i.read as f64 / seconds) as u64, unpack_Bps = (i.unpacked as f64 / seconds) as u64,
-        redecoded = i.repeated, oldest_us = i.oldest, cached = i.cached, unmatched = i.unmatched,
+        redecoded = i.repeated, oldest_us = i.oldest, cached = i.cached, unmatched = i.unmatched, open_steps = i.open,
         shield_raises = i.shield.raises, shield_cpu_us = i.shield.cpu.as_micros() as u64,
         shield_wall_us = i.shield.wall.as_micros() as u64, shield_expiries = i.shield.expiries,
         shield_refusals = i.shield.refusals,
@@ -310,6 +325,34 @@ mod tests {
         assert_eq!(s.interval.late, 10.);
         assert_eq!(s.interval.samples[3][0], [1, 2, 1, 3, 7].map(|n| n * 1_000_000u64));
         assert_eq!(s.ranges[&12], (16, 2));
+    }
+
+    #[test]
+    fn missing_swaps_expire_once_and_stop_charging_at_the_deadline() {
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        let mut s = Score::new(t);
+        s.steps.insert(1, Step { since: at(2), levels: 2, ranges: vec![12, 20], last: None });
+        s.ranges.insert(12, (16, 1));
+        s.ranges.insert(20, (24, 2));
+        let first = s.tick(at(20), false, false, None).unwrap().0;
+        assert_eq!((first.open, first.unmatched, first.late), (1, 0, 36.));
+        let second = s.tick(at(37), false, false, None).unwrap().0;
+        assert_eq!((second.open, second.unmatched, second.late), (0, 1, 24.));
+        assert!(!s.ranges.contains_key(&12));
+        assert_eq!(s.ranges[&20], (24, 2));
+        s.finish(1, at(38), true);
+        let last = s.tick(at(47), false, false, None).unwrap().0;
+        assert_eq!((last.open, last.unmatched, last.late), (0, 0, 0.));
+    }
+
+    #[test]
+    fn a_swap_past_the_deadline_before_the_next_sweep_is_unmatched() {
+        let t = Instant::now();
+        let mut s = Score::new(t);
+        s.steps.insert(1, Step { since: t, levels: 1, ranges: vec![], last: None });
+        s.finish(1, t + STEP_TIMEOUT + Duration::from_secs(1), true);
+        assert_eq!((s.interval.cached, s.interval.unmatched, s.interval.late), (0, 1, 30.));
     }
 
     #[test]
