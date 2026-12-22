@@ -67,6 +67,12 @@ fn reuse<T>(slots: &mut Vec<Arc<T>>, pressure: u32, matches: impl Fn(&T) -> bool
     Some(slot)
 }
 
+// A partial working set can flicker between fallback and reflection
+// motion every time a list stays in flight. Budget only the spare.
+fn can_grow(count: usize, pressure: u32, fits_budget: impl FnOnce() -> bool) -> bool {
+    count < 3 || (count == 3 && pressure == 0 && fits_budget())
+}
+
 impl Pool {
     pub(super) fn output(&mut self, list: &HostList, size: [u32; 2]) -> Option<ID3D12Resource> {
         let slot = self.reserve(Key::new(size, DXGI_FORMAT_R16G16_FLOAT))?;
@@ -83,18 +89,13 @@ impl Pool {
         if let Some(slot) = reuse(&mut self.0, pressure, |s| s.key == key) {
             return Some(slot);
         }
-        if pressure != 0 {
-            return None;
-        }
-        if self.0.len() >= 4 {
-            BUSY.fetch_add(1, Relaxed);
-            return None;
-        }
         let Key { size, format, .. } = key;
-        let bytes = u64::from(size[0]) * u64::from(size[1]) * 8;
-        if crate::cardmem::pressure_figures(crate::cardmem::figures())
-            .is_some_and(|m| m.used.saturating_add(bytes) > m.target())
-        {
+        if !can_grow(self.0.len(), pressure, || {
+            let bytes = u64::from(size[0]) * u64::from(size[1]) * 8;
+            crate::cardmem::pressure_figures(crate::cardmem::figures())
+                .is_none_or(|m| m.used.saturating_add(bytes) <= m.target())
+        }) {
+            BUSY.fetch_add(1, Relaxed);
             return None;
         }
         let texture = convert::create_texture(&crate::host::host()?.device, size, format).ok()?;
@@ -335,6 +336,18 @@ mod tests {
             assert!(reuse(&mut slots, 0, |s| *s == key).is_none());
             slots.push(Arc::new(key));
             assert_eq!(*reuse(&mut slots, 3, |s| *s == key).unwrap(), key);
+        }
+    }
+
+    #[test]
+    fn a_cold_pool_can_fill_under_pressure_but_only_a_spare_needs_headroom() {
+        for level in [3, 2, 1, 0, 4] {
+            for count in 0..3 {
+                assert!(can_grow(count, level, || false));
+            }
+            assert!(!can_grow(3, level, || false));
+            assert_eq!(can_grow(3, level, || true), level == 0);
+            assert!(!can_grow(4, level, || true));
         }
     }
 
