@@ -558,7 +558,7 @@ impl Drop for DeferredBytes<'_> {
 
 struct ReleaseBatch {
     heaps: Vec<(Kind, Heap)>,
-    reservation: Option<DeferredBytes<'static>>,
+    _reservation: Option<DeferredBytes<'static>>,
     /// Let go only because the PC is short of memory: `crate::ram` counts it.
     relief: bool,
 }
@@ -609,7 +609,7 @@ fn retire_heaps(heaps: Vec<(Kind, Heap)>) {
     let reservation =
         reserve_release(&PENDING_RELEASE, bytes, CARD_SHORT.load(Ordering::Relaxed), crate::cardmem::figures());
     let deferred = reservation.is_some();
-    let batch = ReleaseBatch { heaps, reservation, relief: false };
+    let batch = ReleaseBatch { heaps, _reservation: reservation, relief: false };
     if deferred && let Some(tx) = reaper() {
         let _ = tx.try_send(batch);
     }
@@ -631,7 +631,7 @@ fn defer_heap(kind: Kind, heap: Heap, relief: bool) -> Option<Heap> {
         Some(heap)
     };
     let Some(reservation) = reserve_release(&PENDING_RELEASE, heap.size, false, None) else { return refused(heap) };
-    let batch = ReleaseBatch { heaps: vec![(kind, heap)], reservation: Some(reservation), relief };
+    let batch = ReleaseBatch { heaps: vec![(kind, heap)], _reservation: Some(reservation), relief };
     use std::sync::mpsc::TrySendError::{Disconnected, Full};
     match tx.try_send(batch) {
         Ok(()) => None,
@@ -951,7 +951,7 @@ pub(crate) fn trim_idle_card_spare() {
             let bytes = heap.size;
             // Keep hostmem charged through destruction. On refusal remove
             // the heap before ReleaseBatch::drop can uncharge or destroy it.
-            let batch = ReleaseBatch { heaps: vec![(kind, heap)], reservation: None, relief: false };
+            let batch = ReleaseBatch { heaps: vec![(kind, heap)], _reservation: None, relief: false };
             queue.offer(batch, bytes).map(|mut back| back.heaps.pop().unwrap().1)
         });
     }

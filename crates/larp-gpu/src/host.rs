@@ -24224,10 +24224,20 @@ mod removal_tests {
 
     #[test]
     fn stall_removal_check_never_creates_the_host() {
-        // Library tests run without a hardware host (see the drawn-manifest
-        // test in pipeline/created.rs); the stall check must keep it so.
-        fail_if_removed_in_stall(20, 1);
-        assert!(!hardware_host_attempted(), "the stall watchdog created the host");
+        // In a process of its own: other tests of this one may open the host.
+        const CHILD: &str = "LARP_TEST_STALL_REMOVAL_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            fail_if_removed_in_stall(20, 1);
+            assert!(!hardware_host_attempted(), "the stall watchdog created the host");
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "host::removal_tests::stall_removal_check_never_creates_the_host"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
     }
 
     #[test]

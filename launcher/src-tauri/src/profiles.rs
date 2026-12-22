@@ -546,7 +546,7 @@ mod tests {
         config.paths.data_dir = base.join("data");
         let path = base.join("Legacy.json");
         fs::write(&path, r#"{"launch":{"perfOverlay":true},"settings":{"panel_key":"f8"}}"#).unwrap();
-        let (config, values) = edit(base, config, Action::Import(path)).unwrap();
+        let (config, values) = edit(base, config, Action::Import(path.clone())).unwrap();
         assert_eq!(values["perf_overlay"], "full");
         assert_eq!(config.launch.legacy_perf_overlay, None);
         export(config.clone(), &path).unwrap();
