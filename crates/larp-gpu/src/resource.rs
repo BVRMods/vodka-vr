@@ -2830,6 +2830,9 @@ fn host_texture(
             let committed = !pooled.get();
             if committed {
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+                if d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
+                    crate::residency::committed_target(&host.device, &t);
+                }
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);

@@ -56,6 +56,54 @@ const T_GATE_US: usize = 1;
 const T_GATE_BUSY: usize = 2;
 const T_PEAK_PENDING: usize = 3;
 
+// Keep the original override for both ways of backing frame targets.
+fn priority_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_RESIDENCY_ALIAS_POOL"))
+}
+
+fn priority(
+    device: &ID3D12Device, allocation: &ID3D12Pageable, class: &'static str,
+    value: D3D12_RESIDENCY_PRIORITY, first: &std::sync::Once,
+) {
+    let enabled = priority_enabled();
+    let result = if enabled {
+        device.cast::<ID3D12Device1>().and_then(|d| {
+            // SAFETY: one whole heap or committed texture, never a placed
+            // resource. The object and matching priority outlive the call.
+            unsafe { d.SetResidencyPriority(1, [Some(allocation.clone())].as_ptr(), &value) }
+        })
+    } else {
+        Ok(())
+    };
+    first.call_once(|| {
+        let requested = if !enabled { "default" } else if value == D3D12_RESIDENCY_PRIORITY_HIGH { "high" } else { "normal" };
+        tracing::info!(class, requested, applied = enabled && result.is_ok(), "target residency priority");
+    });
+    if let Err(error) = result {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| tracing::warn!(class, %error, "target residency priority unavailable"));
+    }
+}
+
+pub(crate) fn active_heap(device: &ID3D12Device, heap: &ID3D12Heap) {
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    priority(device, heap, "AliasPool", D3D12_RESIDENCY_PRIORITY_HIGH, &FIRST);
+}
+
+fn large_budget(budget: Option<u64>) -> bool {
+    budget.is_some_and(|b| b >= crate::cardmem::SHARE_UNDER)
+}
+
+/// Only for committed writable textures. On tight budgets avoid also
+/// prioritizing standalone fallbacks over streamed data and the shared heap.
+pub(crate) fn committed_target(device: &ID3D12Device, texture: &ID3D12Resource) {
+    if large_budget(crate::cardmem::figures().map(|f| f.budget)) {
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        priority(device, texture, "Textures/writable", D3D12_RESIDENCY_PRIORITY_HIGH, &FIRST);
+    }
+}
+
 fn paging() -> std::sync::MutexGuard<'static, Paging> {
     PAGING.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -285,6 +333,16 @@ pub(crate) fn timing_counts() -> [u64; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn committed_priority_requires_a_confirmed_large_budget() {
+        let threshold = crate::cardmem::SHARE_UNDER;
+        for b in [None, Some(0), Some(threshold - 1)] {
+            assert!(!large_budget(b));
+        }
+        assert!(large_budget(Some(threshold)));
+        assert!(large_budget(Some(12 << 30)));
+    }
 
     #[test]
     fn failed_queue_wait_keeps_fallback_and_only_deduplicates_success() {
