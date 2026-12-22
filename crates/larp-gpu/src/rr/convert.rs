@@ -134,8 +134,28 @@ float3 view_ray(uint2 pixel) {
     return normalize(ndc.x / scale_x * right + ndc.y / scale_y * up - back);
 }
 
-float distance_guide(float d) {
-    return isfinite(d) && d > 0.0 ? min(d, 65504.0) : 65504.0;
+// A negative trace missed the scene. Zero is an untraced pixel.
+// Look in ray space, nearest first, so a half-rate block gets one answer.
+float distance_guide(Texture2D<float> rays, uint2 pixel) {
+    uint2 size;
+    rays.GetDimensions(size.x, size.y);
+    if (any(size == 0u)) return 0.0;
+    int2 p = int2(pixel * size / uint2(width, height));
+    float d = rays[p];
+    if ((flags & 32u) == 0u) return d;
+    if (!(isfinite(d) && d != 0.0)) {
+        static const int2 offsets[8] = {
+            int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
+            int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1)
+        };
+        [loop] for (int i = 0; i < 8; ++i) {
+            // Out-of-bounds Texture2D loads return zero.
+            d = rays[p + offsets[i]];
+            if (isfinite(d) && d != 0.0) break;
+        }
+    }
+    if (!isfinite(d) || d == 0.0) return 0.0;
+    return d < 0.0 ? 65504.0 : min(d, 65504.0);
 }
 
 #if BIAS_GLOSS
@@ -160,10 +180,7 @@ bool glossy(uint2 p) {
 
 void scene(uint3 id) {
     if ((flags & 1u) != 0u) {
-        uint2 hit_size;
-        hit_in.GetDimensions(hit_size.x, hit_size.y);
-        float d = hit_in[min(id.xy * hit_size / uint2(width, height), max(hit_size, 1u) - 1u)];
-        hit_out[id.xy] = (flags & 32u) != 0u ? distance_guide(d) : d;
+        hit_out[id.xy] = distance_guide(hit_in, id.xy);
     }
     if ((flags & 2u) != 0u) {
         float bias;
@@ -241,10 +258,7 @@ void water(uint2 pixel) {
     specular_out[pixel] = float4(EnvBRDFApprox2(float3(0.02, 0.02, 0.02), roughness * roughness, n_dot_v), 1.0);
     normals_out[pixel] = float4(n, roughness);
     if ((flags & 1u) != 0u) {
-        uint2 size;
-        water_hit_in.GetDimensions(size.x, size.y);
-        float d = water_hit_in[min(pixel * size / uint2(width, height), max(size, 1u) - 1u)];
-        hit_out[pixel] = (flags & 32u) != 0u ? distance_guide(d) : 0.0;
+        hit_out[pixel] = (flags & 32u) != 0u ? distance_guide(water_hit_in, pixel) : 0.0;
     }
 }
 
@@ -1216,7 +1230,9 @@ mod tests {
         let title_surface = texture(size, super::super::water::SURFACE, (0..ROW).flat_map(texel).collect());
         let title_depth = texture(size, super::super::water::DEPTH, floats(depths));
         let scene_depth = texture(size, super::super::water::DEPTH, floats([0.2; ROW]));
-        let scene_hit = texture([1, 1], HIT_FORMAT, vec![0x00, 0x47]);
+        // Negative miss, untraced hole, finite ray, NaN, empty region and a last ray.
+        let scene_hit = texture(size, DXGI_FORMAT_R32_FLOAT, floats([-1., 0., 7., f32::NAN, 0., 0., f32::INFINITY, 3.]));
+        let expected_hit = [65504., 65504., 7., 7., 0., 0., 3., 3.];
         let surface = create_texture(device, size, super::super::water::SURFACE).unwrap();
         let depth = create_texture(device, size, super::super::water::DEPTH).unwrap();
 
@@ -1246,7 +1262,8 @@ mod tests {
             let water: [bool; ROW] = first_of(&albedo, 8).map(|red| red == 0.0);
             assert_eq!(water, if wet { is_water } else { [false; ROW] }, "{case}");
             if let Some(hit) = hit {
-                assert_eq!(first_of(&hit, 2), water.map(|w| if w { 65504.0 } else { 7.0 }), "{case}");
+                let expected = std::array::from_fn(|i| if water[i] { 0. } else { expected_hit[i] });
+                assert_eq!(first_of(&hit, 2), expected, "{case}");
             }
         }
         list.release();
