@@ -327,6 +327,18 @@ impl Account {
     }
 }
 
+fn free_in_heaps(place: usize) -> u64 {
+    HEAPS[place].load(Ordering::Relaxed).saturating_sub(IN_HEAPS[place].load(Ordering::Relaxed))
+}
+
+/// What the layer took of the PC's memory, and of it the free space of its
+/// heaps: atomics only, where [`now`] can ask the driver for the budget.
+pub(crate) fn pc() -> (u64, u64) {
+    let place = Place::Pc as usize;
+    let free = free_in_heaps(place);
+    (BYTES.iter().map(|pool| pool[place].load(Ordering::Relaxed)).sum::<u64>() + free, free)
+}
+
 /// Reads the account: atomics, and D3D12 Memory Allocator's own counts
 /// (`crate::texheap::bytes`, under the allocator's budget lock, which it
 /// writes only when it asks the system for the budget; no lock of the
@@ -336,8 +348,7 @@ pub(crate) fn now() -> Account {
     for (p, bytes) in pools.iter_mut().zip(&BYTES) {
         *p = [0, 1].map(|i| bytes[i].load(Ordering::Relaxed));
     }
-    let free_of = |i: usize| HEAPS[i].load(Ordering::Relaxed).saturating_sub(IN_HEAPS[i].load(Ordering::Relaxed));
-    let mut free = [free_of(0), free_of(1)];
+    let mut free = [free_in_heaps(0), free_in_heaps(1)];
     let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
     let streamed_free = heaps.saturating_sub(taken);
     pools[Pool::Streamed as usize][Place::Card as usize] += taken;

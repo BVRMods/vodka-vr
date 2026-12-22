@@ -262,7 +262,6 @@ fn session_error(reason: &str, e: io::Error) {
 /// No presenter, fence or driver waits on the exit path. Serialize with
 /// marker creation so no toggle can rearm it after a clean close.
 pub fn clean_exit(code: u32) {
-    crate::ram::end();
     if code == 0 {
         CLOSED.store(true, Relaxed);
         if let Some(run) = RUN.get()
@@ -274,6 +273,8 @@ pub fn clean_exit(code: u32) {
             session.end();
         }
     }
+    // Last, as it only writes to the log.
+    crate::ram::end();
 }
 
 pub fn ask(on: Option<bool>) {

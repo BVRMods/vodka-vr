@@ -12,14 +12,15 @@
 //! | below 2 GiB | no heap is made ahead of need, and pages of the driver's shader cache leave the working set (clean file pages, once a minute) | all |
 //! | still, [`HEAD_START`] later | upload spares but one, read buffers and system heaps nobody used for seconds, kept pages, storage's unpacked reads | all |
 //! | below 1 GiB | the last upload spare | all |
-//! | below 768 MiB | no new card copies of title buffers | 16 GiB or less |
+//! | below `LARP_HOST_RAM_FLOOR_MB` | no new card copies of title buffers; off unless that is set | all |
 //!
 //! A step ends only with 3 GiB free again (the card copies' at their floor).
 //! Commit counts like RAM in every step but the driver cache's and the card
 //! copies': file pages take no commit, so with commit short nothing waits
-//! for them. Only memory nothing uses is given back. Kept pages go 64 MiB a
-//! quarter second whoever gives them back, and heaps are destroyed on the
-//! release thread, or stay while it is busy.
+//! for them. Only memory nothing uses is given back. Kept pages go at most
+//! 64 MiB a quarter second whoever gives them back, and the next only when
+//! those are gone. Heaps are destroyed on the release thread, or stay while it
+//! is busy and are offered again.
 //!
 //! The layer locks no memory (`VirtualLock`, large pages, a raised minimum
 //! working set). Only the heaps in the PC's memory (`crate::hostmem`,
@@ -201,10 +202,17 @@ pub(crate) fn start() {
     line("at the start");
 }
 
-/// At the title's exit: what no line has said yet.
+/// At the title's exit: what no line has said yet. Only the counters: a
+/// driver that hangs must not hold up the exit.
 pub(crate) fn end() {
     if given() {
-        line("at the end");
+        let [pages, reads, heaps] = take_given_mb();
+        tracing::info!(
+            let_go_pages_mb = pages,
+            let_go_reads_mb = reads,
+            let_go_heaps_mb = heaps,
+            "PC memory: let go for want of it since the last line, at the end (estimates)"
+        );
     }
 }
 
@@ -212,12 +220,18 @@ fn given() -> bool {
     GIVEN.iter().any(|n| n.load(Relaxed) != 0)
 }
 
+fn take_given_mb() -> [u64; 3] {
+    GIVEN.each_ref().map(|n| n.swap(0, Relaxed) >> 20)
+}
+
+/// The PC's memory only. This is the present thread, and the card's figures
+/// can ask the driver for its budget.
 fn line(when: &str) {
     let mb = |b: u64| b >> 20;
     let m = memory().unwrap_or_default();
     let (working_set, private) = process();
-    let account = crate::hostmem::now();
-    let [pages, reads, heaps] = GIVEN.each_ref().map(|n| mb(n.swap(0, Relaxed)));
+    let (held, held_free) = crate::hostmem::pc();
+    let [pages, reads, heaps] = take_given_mb();
     tracing::info!(
         pressure = when,
         ram_mb = mb(m.total),
@@ -226,8 +240,8 @@ fn line(when: &str) {
         commit_free_mb = mb(m.commit_free),
         game_ram_mb = mb(working_set),
         game_commit_mb = mb(private),
-        held_buffers_mb = mb(account.total(crate::hostmem::Place::Pc)),
-        of_them_free_mb = mb(account.free[crate::hostmem::Place::Pc as usize]),
+        held_buffers_mb = mb(held),
+        of_them_free_mb = mb(held_free),
         held_pages_mb = ?crate::pager::kept_bytes().map(mb),
         held_reads_mb = ?crate::mips::read_pool_bytes().map(mb),
         driver_cache_mapped_mb = crate::drivercache::last_mapped_mb(),
