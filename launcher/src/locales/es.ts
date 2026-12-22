@@ -644,7 +644,7 @@ export default {
   "Connection failed.": "No se pudo conectar.",
   "Network request failed.": "Falló la solicitud de red.",
   "GPU crash details": "Detalles de fallos de la GPU",
-  "The graphics card stopped responding.": "La tarjeta gráfica dejó de responder.",
+  "The game was still waiting for the graphics card when it timed out.": "El juego aún esperaba a la tarjeta gráfica cuando se agotó el tiempo.",
   "The game crashed inside the NVIDIA driver. Other players reported the same address with driver 621.47. The cause is not known yet.": "El juego falló dentro del controlador de NVIDIA. Otros jugadores han comunicado la misma dirección con el controlador 621.47. Aún no se conoce la causa.",
   "Turn off frame generation.": "Desactiva la generación de fotogramas.",
   "Close overlays such as RTSS, MSI Afterburner and Discord.": "Cierra las superposiciones como RTSS, MSI Afterburner y Discord.",

@@ -236,9 +236,9 @@ pub(super) struct Diagnostics {
     pub(super) archive_failures: [Option<ArchiveFailure>; 2],
     pub(super) stderr_lines: u64,
     pub(super) archive_fault: Option<(Instant, &'static str)>,
-    /// When the log last had a wait for the graphics card that did not end,
-    /// or ended only after most of the title's 30 seconds.
-    card_wait: Option<Instant>,
+    /// The waits for the graphics card, by their numbers, that the log last
+    /// had as unfinished after most of the title's 30 seconds, and when.
+    card_waits: Vec<(u64, Instant)>,
 }
 
 impl Diagnostics {
@@ -442,25 +442,37 @@ impl Diagnostics {
     }
 
     fn observe_card_wait(&mut self, trace: &str) {
-        let Some(said) = trace.strip_prefix("warn larp_gpu::host::cardwait: card wait") else {
+        const KEPT: usize = 16;
+        let Some(said) = trace.strip_prefix("warn larp_gpu::host::cardwait: card wait ") else {
             return;
         };
-        if said.starts_with(": ") && said.contains(" not finished after ") {
-            self.card_wait = Some(Instant::now());
-        } else if let Some(ms) = said
-            .strip_prefix(" ended ")
-            .and_then(|fields| fields.rsplit_once("ms=")?.1.parse::<u64>().ok())
-        {
-            // Slow, but the card went on: a later stop is something else.
-            self.card_wait = (ms >= 20_000).then(Instant::now);
+        let number = |text: &str| text.split(' ').next()?.parse::<u64>().ok();
+        let ended = said
+            .strip_prefix("ended ")
+            .and_then(|fields| number(fields.rsplit_once(" wait=")?.1));
+        let unfinished = said.split_once(": ").and_then(|(wait, text)| {
+            let after = number(text.split_once(" not finished after ")?.1)?;
+            wait.parse::<u64>().ok().filter(|_| after >= 20)
+        });
+        // However long it took, a wait that ended did not stop the game.
+        if let Some(wait) = ended.or(unfinished) {
+            self.card_waits.retain(|&(other, _)| other != wait);
+        }
+        if let Some(wait) = unfinished {
+            if self.card_waits.len() == KEPT {
+                self.card_waits.remove(0);
+            }
+            self.card_waits.push((wait, Instant::now()));
         }
     }
 
-    /// Whether the title's watchdog, which ends a run after 30 seconds
-    /// without a frame, can have ended this one for the graphics card.
+    /// Whether the log last had a long wait for the graphics card still
+    /// unfinished within the 30 seconds without a frame after which the
+    /// title's watchdog ends a run.
     pub(super) fn stuck_on_card(&self) -> bool {
-        self.card_wait
-            .is_some_and(|at| at.elapsed() <= Duration::from_secs(30))
+        self.card_waits
+            .iter()
+            .any(|(_, at)| at.elapsed() <= Duration::from_secs(30))
     }
 
     fn observe_storage(&mut self, trace: &str) {

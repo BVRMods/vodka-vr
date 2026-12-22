@@ -639,7 +639,7 @@ export default {
   "Connection failed.": "Не удалось подключиться.",
   "Network request failed.": "Ошибка сетевого запроса.",
   "GPU crash details": "Подробности сбоев видеокарты",
-  "The graphics card stopped responding.": "Видеокарта перестала отвечать.",
+  "The game was still waiting for the graphics card when it timed out.": "Игра всё ещё ждала видеокарту, когда истекло время ожидания.",
   "The game crashed inside the NVIDIA driver. Other players reported the same address with driver 621.47. The cause is not known yet.": "Сбой игры произошёл в драйвере NVIDIA. Другие игроки сообщали о том же адресе с драйвером 621.47. Причина пока неизвестна.",
   "Turn off frame generation.": "Отключите генерацию кадров.",
   "Close overlays such as RTSS, MSI Afterburner and Discord.": "Закройте оверлеи, такие как RTSS, MSI Afterburner и Discord.",

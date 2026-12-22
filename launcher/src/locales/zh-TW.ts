@@ -645,7 +645,7 @@ export default {
   "Connection failed.": "連線失敗。",
   "Network request failed.": "網路要求失敗。",
   "GPU crash details": "GPU 當機詳情",
-  "The graphics card stopped responding.": "顯示卡停止回應。",
+  "The game was still waiting for the graphics card when it timed out.": "逾時時遊戲仍在等待顯示卡。",
   "The game crashed inside the NVIDIA driver. Other players reported the same address with driver 621.47. The cause is not known yet.": "遊戲在 NVIDIA 驅動程式內部當機。其他玩家在驅動程式 621.47 上回報過相同的位址。原因尚不清楚。",
   "Turn off frame generation.": "關閉影格生成。",
   "Close overlays such as RTSS, MSI Afterburner and Discord.": "關閉 RTSS、MSI Afterburner 和 Discord 等覆疊程式。",

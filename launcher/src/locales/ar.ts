@@ -644,7 +644,7 @@ export default {
   "Connection failed.": "تعذّر الاتصال.",
   "Network request failed.": "فشل طلب الشبكة.",
   "GPU crash details": "تفاصيل تعطل بطاقة الرسومات",
-  "The graphics card stopped responding.": "توقفت بطاقة الرسومات عن الاستجابة.",
+  "The game was still waiting for the graphics card when it timed out.": "كانت اللعبة لا تزال تنتظر بطاقة الرسومات عند انتهاء المهلة.",
   "The game crashed inside the NVIDIA driver. Other players reported the same address with driver 621.47. The cause is not known yet.": "تعطلت اللعبة داخل برنامج تشغيل NVIDIA. أبلغ لاعبون آخرون عن العنوان نفسه مع برنامج التشغيل 621.47. السبب غير معروف بعد.",
   "Turn off frame generation.": "أوقف توليد الإطارات.",
   "Close overlays such as RTSS, MSI Afterburner and Discord.": "أغلق التراكبات مثل RTSS وMSI Afterburner وDiscord.",

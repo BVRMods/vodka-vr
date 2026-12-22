@@ -638,7 +638,7 @@ export default {
   "Connection failed.": "接続に失敗しました。",
   "Network request failed.": "ネットワーク要求に失敗しました。",
   "GPU crash details": "GPU クラッシュの詳細",
-  "The graphics card stopped responding.": "グラフィックカードが応答しなくなりました。",
+  "The game was still waiting for the graphics card when it timed out.": "ゲームはグラフィックカードを待っている間にタイムアウトしました。",
   "The game crashed inside the NVIDIA driver. Other players reported the same address with driver 621.47. The cause is not known yet.": "NVIDIA ドライバー内でゲームがクラッシュしました。ドライバー 621.47 で同じアドレスのクラッシュがほかのプレイヤーからも報告されています。原因はまだわかっていません。",
   "Turn off frame generation.": "フレーム生成をオフにしてください。",
   "Close overlays such as RTSS, MSI Afterburner and Discord.": "RTSS、MSI Afterburner、Discord などのオーバーレイを終了してください。",

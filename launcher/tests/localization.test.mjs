@@ -44,9 +44,10 @@ test('the RTSS crash notice uses the translated Play card text', async () => {
   await setLanguage('en', null)
 })
 
-test('Card wait and NVIDIA driver notices use the translated Play card text', async () => {
+test('Card wait, timeout and NVIDIA driver notices use the translated Play card text', async () => {
   const notices = [
-    ['The graphics card stopped responding.', 'Review the PC checks in System.', 'Try one session with the Series S profile.'],
+    ['The game was still waiting for the graphics card when it timed out.', 'Review the PC checks in System.', 'Try one session with the Series S profile.'],
+    ['The game may have timed out waiting for a frame or shader compilation.', 'Try Play again to reuse completed shaders.', 'Close memory-intensive apps.'],
     [
       'The game crashed inside the NVIDIA driver. Other players reported the same address with driver 621.47. The cause is not known yet.',
       'Turn off frame generation.',

@@ -644,7 +644,7 @@ export default {
   "Connection failed.": "Bağlantı kurulamadı.",
   "Network request failed.": "Ağ isteği başarısız oldu.",
   "GPU crash details": "GPU çökme ayrıntıları",
-  "The graphics card stopped responding.": "Ekran kartı yanıt vermeyi durdurdu.",
+  "The game was still waiting for the graphics card when it timed out.": "Süre dolduğunda oyun hâlâ ekran kartını bekliyordu.",
   "The game crashed inside the NVIDIA driver. Other players reported the same address with driver 621.47. The cause is not known yet.": "Oyun NVIDIA sürücüsünün içinde çöktü. Başka oyuncular 621.47 sürücüsüyle aynı adresi bildirdi. Nedeni henüz bilinmiyor.",
   "Turn off frame generation.": "Kare oluşturmayı kapatın.",
   "Close overlays such as RTSS, MSI Afterburner and Discord.": "RTSS, MSI Afterburner ve Discord gibi kaplamaları kapatın.",

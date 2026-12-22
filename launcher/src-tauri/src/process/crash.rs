@@ -107,7 +107,7 @@ const RULES: &[Rule] = &[
     Rule("load-image", |e| e.image == Some(ImageError::Load), Likely, "Windows could not load the cached game image.", &[LOGS, VERIFY, UPDATE]),
     Rule("panic", |e| e.panic, Likely, "VODKA stopped on an internal error.", &[UPDATE]),
     Rule("archive", |e| e.archive, Likely, "The game repeatedly failed to read an archive.", &[VERIFY, "Check the storage drive for errors."]),
-    Rule("gpu-wait", |e| e.watchdog && e.card_wait, Likely, "The graphics card stopped responding.", &[SYSTEM, PROFILE]),
+    Rule("gpu-wait", |e| e.watchdog && e.card_wait, Likely, "The game was still waiting for the graphics card when it timed out.", &[SYSTEM, PROFILE]),
     Rule("watchdog", |e| e.watchdog, Likely, "The game may have timed out waiting for a frame or shader compilation.", &["Try Play again to reuse completed shaders.", "Close memory-intensive apps."]),
     Rule("rtss-dlss-fg", |e| e.rtss_dlss_fg, Likely, RTSS_CAUSE, RTSS_STEPS),
     Rule("nvidia-driver", |e| e.module == Some("nvwgf2umx.dll") && e.offset.is_some_and(|at| NVIDIA_SITES.contains(&at)), Likely, "The game crashed inside the NVIDIA driver. Other players reported the same address with driver 621.47. The cause is not known yet.", &["Turn off frame generation.", "Close overlays such as RTSS, MSI Afterburner and Discord.", "Try another NVIDIA driver version."]),
@@ -440,18 +440,30 @@ mod tests {
     fn a_watchdog_after_a_long_card_wait_names_the_graphics_card() {
         let av = "larp: unhandled exception 0xc0000005 at larp-image-abc.dll+0x23cf683";
         let bp = "larp: unhandled exception 0x80000003 at larp-image-abc.dll+0x2215c35";
-        let trace = |said: &str| format!("2026-12-20T10:00:00.000000Z  WARN larp_gpu::host::cardwait: card wait{said}");
-        let stuck = trace(": the relay not finished after 20 s; it waits for the graphics queue to reach 7");
-        let slow = trace(r#" ended what="the relay" ms=6100"#);
-        let late = trace(r#" ended what="the relay" ms=27100"#);
+        let trace = |said: &str| format!("2026-12-20T10:00:00.000000Z  WARN larp_gpu::host::cardwait: card wait {said}");
+        let waits = |wait: u32, s: u32| trace(&format!("{wait}: the relay not finished after {s} s; it waits for the graphics queue to reach 7"));
+        let ended = |wait: u32, ms: u32| trace(&format!(r#"ended what="the relay" wait={wait} ms={ms}"#));
+        let (early, stuck, second) = (waits(1, 5), waits(1, 20), waits(2, 20));
+        let (late, unsaid) = (ended(1, 27_100), ended(0, 1_200));
         for (code, fault) in [(ACCESS, av), (0x8000_0003, bp)] {
-            for lines in [vec![&*stuck, fault], vec![&*slow, &*stuck, fault], vec![&*stuck, &*late, fault]] {
+            for lines in [
+                vec![&*early, &*stuck, fault],
+                vec![&*stuck, &*unsaid, fault],
+                vec![&*stuck, &*second, &*late, fault],
+            ] {
                 assert_eq!(card(code, &lines, None).id, "gpu-wait", "{lines:?}");
             }
-            // The card went on, or the words are the title's or another module's.
+            // The card went on, however late, the wait was a short one so
+            // far, or the words are the title's or another module's.
             let quoted = format!("title said: {stuck}");
             let other = stuck.replace("cardwait", "other");
-            for lines in [vec![fault], vec![&*stuck, &*slow, fault], vec![&*quoted, fault], vec![&*other, fault]] {
+            for lines in [
+                vec![fault],
+                vec![&*early, fault],
+                vec![&*stuck, &*late, fault],
+                vec![&*quoted, fault],
+                vec![&*other, fault],
+            ] {
                 assert_eq!(card(code, &lines, None).id, "watchdog", "{lines:?}");
             }
         }
