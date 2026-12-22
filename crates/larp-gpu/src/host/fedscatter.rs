@@ -1,5 +1,5 @@
 //! One dispatch for a prelude's fed snapshots ([`FedSnapshots`]) in place of
-//! a `CopyBufferRegion` a snapshot (`LARP_SNAPSHOT_SCATTER=1`).
+//! a `CopyBufferRegion` a snapshot (`LARP_SNAPSHOT_SCATTER=0` for the copies).
 //!
 //! A frame has thousands of snapshots in some twenty batches, and recording
 //! a copy for each is most of what they cost the submission thread. Here the
@@ -65,7 +65,7 @@ struct Shader {
 
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_SNAPSHOT_SCATTER").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| !std::env::var("LARP_SNAPSHOT_SCATTER").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// The shader, made at the first call. `None` if off or it cannot be made.

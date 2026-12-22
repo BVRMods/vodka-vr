@@ -27019,7 +27019,7 @@ mod fed_prelude_tests {
                 .args(["--exact", "host::fed_prelude_tests::warp_fed_prelude", "--nocapture"])
                 .env(CHILD, "1")
                 .env("LARP_ASYNC_COMPUTE", "1")
-                .env("LARP_SNAPSHOT_SCATTER", "1")
+                .env_remove("LARP_SNAPSHOT_SCATTER")
                 .env_remove("LARP_SNAPSHOT_WIPE")
                 .env_remove("LARP_ONE_QUEUE")
                 .status()
