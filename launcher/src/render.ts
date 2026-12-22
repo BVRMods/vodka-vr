@@ -147,7 +147,7 @@ function selectedRuntimes() {
     upscaler: settingValue('upscaler'), generator: settingValue('frame_generator'),
     generation: settingValue('frame_generation'), rr: settingValue('ray_reconstruction'),
     int8: state.config.launch.dlssInt8 !== 'off', unlocker: state.config.launch.useMfgUnlocker,
-    customUnlocker: !!state.config.launch.mfgUnlocker, neuralRendering: settingValue('neural_rendering') === 'on',
+    customUnlocker: !!state.config.launch.mfgUnlocker,
     frameWarp: settingValue('frame_warp'),
   }, state.boot?.platform?.agility)
 }
@@ -216,8 +216,7 @@ function selectedFrameGenProvider(multiplier = settingValue('frame_generation'),
 
 function selectedLaunchHook(multiplier = settingValue('frame_generation'), generator = settingValue('frame_generator')) {
   const int8 = state.config.launch.dlssInt8
-  return launchHook(isNvidiaGpu() ? state.hardware?.arch : undefined, !!int8 && int8 !== 'off', multiplier, generator,
-    settingValue('neural_rendering') === 'on')
+  return launchHook(isNvidiaGpu() ? state.hardware?.arch : undefined, !!int8 && int8 !== 'off', multiplier, generator)
 }
 
 function unlockerRelevant(): boolean {
@@ -235,7 +234,7 @@ function dlssFgStackState(multiplier = settingValue('frame_generation'), generat
   const unlock = hook === 'unlocker' && launch.useMfgUnlocker
   if (hook === 'int8') required.push('dlss-int8')
   if (unlock && !launch.mfgUnlocker) required.push('mfg')
-  // A hook that only stands by for F10 needs its packages too.
+  // The INT8 proxy may still be active for upscaling.
   const needed = provider !== 'none' || hook === 'int8' || unlock
   return {
     provider, streamlineReady: ok('streamline'), mfgReady: ok('mfg'),

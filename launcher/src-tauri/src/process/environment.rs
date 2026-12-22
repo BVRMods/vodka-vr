@@ -384,9 +384,8 @@ fn build_for_adapter(
     let runtime = dlss_fg_runtime(launch, streamline_dir.is_some(), choice, nvidia_arch);
     let mfg = match resolve_mfg_unlocker(root, &paths.game_dir, launch, runtime) {
         Ok(path) => path,
-        // A stale optional DLL path must not block offline preparation, or
-        // Play when DLSS frame generation is only kept ready for F10.
-        Err(error) if kind == Kind::Play && choice.starts_dlss() => return Err(error),
+        // A stale optional DLL path must not block offline preparation.
+        Err(error) if kind == Kind::Play => return Err(error),
         Err(_) => None,
     };
     if let Some(ref path) = mfg {

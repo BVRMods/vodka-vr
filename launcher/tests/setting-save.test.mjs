@@ -208,16 +208,16 @@ test('manual multipliers and INT8 changes save only the effective unlocker and r
     // With openNR on, the unlocker loads only for a saved DLSS choice.
     assert.equal(app.getFieldDimState('useMfgUnlocker').disabled, true)
     app.values.neural_rendering = 'off'
-    assert.equal(app.getFieldDimState('useMfgUnlocker').disabled, !older)
+    assert.equal(app.getFieldDimState('useMfgUnlocker').disabled, true)
     app.values.neural_rendering = 'on'
     assert.equal(app.neuralRenderingWarning(), '')
     app.saveSegmentedSetting('frame_generator', 'dlss')
     assert.equal(launch.useMfgUnlocker, older)
     app.saveSegmentedSetting('frame_generation', 'default')
-    assert.equal(launch.useMfgUnlocker, older, 'RTX 20/30 stay ready while frame generation is off')
+    assert.equal(launch.useMfgUnlocker, older, 'keep the preference for the next DLSS launch')
     assert.equal(app.getFieldDimState('useMfgUnlocker').disabled, true)
     app.values.neural_rendering = 'off'
-    assert.equal(app.getFieldDimState('useMfgUnlocker').disabled, !older)
+    assert.equal(app.getFieldDimState('useMfgUnlocker').disabled, true)
     app.values.neural_rendering = 'on'
     assert.equal(app.neuralRenderingWarning(), '')
     launch.useMfgUnlocker = false

@@ -755,6 +755,11 @@ test('frame generation disclaimers render in the right inspector instead of inli
   s.selectedFrameGenProvider = () => 'int8'
   s.showRow(makeRow())
   assert.match(info.innerHTML, /INT8 note\./)
+  values.frame_generation = 'off'
+  s.selectedFrameGenProvider = (rate, gen) => rate === '2x' && gen === 'dlss' ? 'unlocker' : 'none'
+  assert.match(s.frameGeneratorNotes('frame_generation').info.join(' '), /game restart/)
+  s.selectedFrameGenProvider = () => 'native'
+  assert.deepEqual([...s.frameGeneratorNotes('frame_generation').info], [])
 })
 
 test('renderInspectorNotes shows frame generation warnings and runtime callouts on the right panel', () => {

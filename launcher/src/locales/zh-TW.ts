@@ -155,7 +155,7 @@ export default {
   "Replaces the game’s denoisers with an AI model, giving cleaner and more stable ray-traced reflections and shadows.": "使用 AI 減少光線追蹤反射和陰影中的雜訊。",
   "Inserts generated frames between rendered ones for smoother motion. It adds some input latency, so turn it on only when the game already runs at 40 FPS or more.": "插入額外影格，讓畫面更流暢。",
   "Which technology generates the frames. DLSS needs an RTX GPU. FSR and XeSS run on most GPUs.": "DLSS 需要 RTX 顯示卡。大多數顯示卡都能使用 FSR。",
-  "Enables DLSS Frame Generation on RTX 20 and 30 series, and 3× and 4× on RTX 40 series. RTX 50 series doesn’t need it. On RTX 20 and 30 series it loads with the game, so you can turn on DLSS Frame Generation in F10 without a restart. If openNR (DLSS 5) is on, it loads only when DLSS Frame Generation is already selected. Otherwise, switching to DLSS Frame Generation needs a restart.": "在 RTX 20/30 上關閉 DLSS INT8 時啟用 DLSS 影格生成，並在 RTX 40 上解鎖 3× 和 4× 多影格生成。RTX 40 的 2× 模式和 RTX 50 的所有模式都不需要此工具。在 RTX 20/30 上，它會隨遊戲一起載入，因此無需重新啟動即可在 F10 中開啟 DLSS 影格生成。如果 openNR（DLSS 5）已開啟，則僅在已選擇 DLSS 影格生成時載入。否則，切換到 DLSS 影格生成需要重新啟動。",
+  "On RTX 20/30, switching to DLSS Frame Generation later requires a game restart to load the unlocker.": "在 RTX 20/30 上，若稍後切換至 DLSS 畫格生成，需重新啟動遊戲才能載入解鎖工具。",
   "Reduces input latency by keeping the CPU from queuing frames ahead of the GPU. Boost also holds GPU clocks high, at the cost of more power.": "降低輸入延遲。增強模式讓 GPU 維持高時脈。",
   "Shifts each frame to your latest mouse movement just before it reaches the screen, so the camera responds faster. The edges of the screen may stretch.": "實驗性 RTX 鏡頭校正可加快瞄準反應。需啟用影像升頻。",
   "Lower this if you run out of VRAM. Each step halves texture resolution.": "VRAM 不足時請調低此值。",
