@@ -532,13 +532,15 @@ pub(crate) fn snapshot() -> String {
     let waiting = crate::poolheap::waiting_counts();
     let inputs = crate::dlssfg::input_counts();
     let fallbacks = crate::poolheap::fallback_counts();
+    let copies = crate::cardmem::copy_admission_mb();
     let [_, paging_refused, _, _] = crate::residency::async_counts();
     let (started, finished) = crate::host::submissions();
     format!(
         "local_mb={:?} effective_budget_mb={:?} target_mb={:?} shared_mb={:?} shared_budget_mb={:?} \
          pools_mb(local/pc)=[{pools}] free_mb(local/pc)={:?} age_s=[0-10,10-60,60+] \
          retired_alias_mb={aliases:?} evicted_copy_mb={evicted:?} layouts/late_objects/reset_keys/loose_keys={waiting:?} \
-         alias_busy/late/unlike/refused/no_heap/more_tiles={fallbacks:?} fg_pairs(idle/in_use)={inputs:?} in_flight={} paging_refused_total={paging_refused}",
+         alias_busy/late/unlike/refused/no_heap/more_tiles={fallbacks:?} copies_used/cap/room_mb={copies:?} \
+         fg_pairs(idle/in_use)={inputs:?} in_flight={} paging_refused_total={paging_refused}",
         card.map(|f| f.used >> 20), card.map(|f| f.budget >> 20), card.map(|f| f.target() >> 20),
         groups.map(|[_, shared]| shared[1] >> 20), groups.map(|[_, shared]| shared[0] >> 20),
         account.free.map(|b| b >> 20), started.saturating_sub(finished),

@@ -881,23 +881,40 @@ impl Look {
     }
 
     fn room(&self, f: Figures) -> u64 {
+        self.room_under(f, Self::copy_cap(f), crate::ownedslab::reserved())
+    }
+
+    fn room_under(&self, f: Figures, cap: u64, reserved: u64) -> u64 {
+        let slabs = reserved.saturating_sub(self.slabs);
+        cap.saturating_sub(f.used).saturating_sub(self.placed).saturating_sub(slabs)
+    }
+
+    fn copy_cap(f: Figures) -> u64 {
         static RESERVE: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
             std::env::var("LARP_COPY_ADMIT_RESERVE_MB").ok()?.trim().parse::<u64>().ok()
                 .map(|mib| mib.saturating_mul(1 << 20))
         });
         // Keep the configured floor through loading and pauses. Only stack
         // reserves for live features, reading published state under LOOK.
-        let cap = if RESERVE.is_some() {
+        if RESERVE.is_some() {
             copy_placement_cap(f.budget, upscaler_on(), 0, *RESERVE)
         } else {
             let rr = crate::dlss::rr_resident();
             let fg = crate::dlssfg::reserved_generated_each().max(crate::xefg::reserved_generated_each());
             let features = feature_reserve_bytes(rr, crate::dlss::nr::reserve_active(), fg, crate::framewarp::reserve_active());
             copy_placement_cap(f.budget, upscaler_on() || crate::xefg::presents(), features, None)
-        };
-        let slabs = crate::ownedslab::reserved().saturating_sub(self.slabs);
-        cap.saturating_sub(f.used).saturating_sub(self.placed).saturating_sub(slabs)
+        }
     }
+}
+
+/// Report the mover's own sample and charges, which can differ from a
+/// fresh DXGI reading. Never refresh the sample or reset placement here.
+pub(crate) fn copy_admission_mb() -> Option<[u64; 3]> {
+    let look = *LOOK.try_lock().ok()?;
+    let f = pressure_figures(look.figures)?;
+    let cap = Look::copy_cap(f);
+    let room = look.room_under(f, cap, crate::ownedslab::reserved());
+    Some([f.used >> 20, cap >> 20, room >> 20])
 }
 
 const NR_ROOM: u64 = 768 << 20;
@@ -1337,6 +1354,20 @@ mod tests {
         let small = 6 * GIB;
         assert_eq!(copy_placement_cap(small, false, 256 << 20, None), small / 10 * 8 - (512 << 20));
         assert_eq!(copy_placement_cap(small, true, stacked, None), small / 2);
+    }
+
+    #[test]
+    fn a_clear_card_can_still_have_no_room_for_copy_promotion() {
+        let budget = 7133 << 20;
+        let f = Figures { budget, system: 8 * GIB, used: 6200 << 20 };
+        let cap = copy_placement_cap(budget, true, 0, None);
+        let look = Look { placed: 8 << 20, slabs: 32 << 20, ..Look::default() };
+        assert!(f.used < f.base_target());
+        assert_eq!(cap >> 20, 4938);
+        assert_eq!(look.room_under(f, cap, 32 << 20), 0);
+        let f = Figures { used: cap - (64 << 20), ..f };
+        assert_eq!(look.room_under(f, cap, 48 << 20), 40 << 20);
+        assert_eq!(look.room_under(f, cap, 16 << 20), 56 << 20);
     }
 
     #[test]
