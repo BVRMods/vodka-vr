@@ -1221,6 +1221,7 @@ mod tests {
         let water_z = 1. + 3. / (1. + 0.875f32.powi(2)).sqrt();
         assert!((masked[7] + 2. / water_z).abs() < 0.001);
         // Sky counts even at the centre. The rough first pixel is excluded.
+        // At x=1 a three-column kernel would count 1/2 finite instead of 2/3.
         for (x, &value) in mv.iter().enumerate().skip(1) {
             let ndc = (x as f32 + 0.5) / 4. - 1.;
             let z = 2. + 3. / (1. + ndc * ndc).sqrt();
@@ -1299,7 +1300,7 @@ mod tests {
             let water: [bool; ROW] = first_of(&albedo, 8).map(|red| red == 0.0);
             assert_eq!(water, if wet { is_water } else { [false; ROW] }, "{case}");
             if let Some(hit) = hit {
-                let expected = std::array::from_fn(|i| if water[i] { 0. } else { expected_hit[i] });
+                let expected: [f32; ROW] = std::array::from_fn(|i| if water[i] { 0. } else { expected_hit[i] });
                 assert_eq!(first_of(&hit, 2), expected, "{case}");
             }
         }
@@ -1314,7 +1315,9 @@ mod tests {
         assert!(before.contains("bits >> 6 == flags >> 6"), "only the water kept for this frame");
         assert!(!before.contains("_out["), "no guide is written before the test");
         assert_eq!(after.matches("_out[pixel] =").count(), 4);
-        assert!(block_after("if ((flags & 16u) != 0u) {").contains("water(id.xy);"));
+        let main = block_after("void main(uint3 id : SV_DispatchThreadID) {");
+        let (_, enabled) = main.split_once("if ((flags & 16u) != 0u) {").unwrap();
+        assert!(enabled.trim_start().starts_with("water(id.xy);"));
     }
 
     #[test]
