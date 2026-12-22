@@ -96,7 +96,6 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
-pub(crate) mod instances;
 mod prebuild;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -177,6 +176,7 @@ struct Ready {
     /// instance misses: written by shaders, read here, plus its cached GPU address.
     counts: ID3D12Resource,
     counts_gpu: u64,
+    #[cfg(feature = "diagnostics")]
     counts_data: usize,
     copies: Copies,
 }
@@ -195,8 +195,7 @@ struct Copies {
     instances: Pass,
 }
 
-// SAFETY: D3D12 objects are free-threaded; `counts_data` is a persistent mapping (one dword of it
-// written, see `instances`).
+// SAFETY: D3D12 objects are free-threaded; `counts_data` is a persistent mapping only read.
 unsafe impl Send for Ready {}
 // SAFETY: as above.
 unsafe impl Sync for Ready {}
@@ -330,6 +329,7 @@ fn make_ready() -> Option<Ready> {
         empty_gpu,
         counts,
         counts_gpu,
+        #[cfg(feature = "diagnostics")]
         counts_data: data as usize,
         copies,
     })
@@ -2468,6 +2468,46 @@ fn live(list: u64) -> Arc<Live> {
     live_with(list, &LIVE, upload_live_tables)
 }
 
+/// Entries of a table that start outside the buffer their record holds: how
+/// many, and the first one's address. The instance pass ([`INSTANCES`]) puts
+/// these addresses in place of the title's, so a wrong one here gives a top level
+/// a bottom level that is not there. It is only said.
+#[derive(Default, Debug, PartialEq)]
+struct Outside {
+    count: usize,
+    first: u64,
+}
+
+impl Outside {
+    fn look(&mut self, at: u64, (from, to): (u64, u64)) {
+        if at < from || at >= to {
+            if self.count == 0 {
+                self.first = at;
+            }
+            self.count += 1;
+        }
+    }
+
+    /// Said for one table in half a minute at most.
+    fn say(&self, entries: u32) {
+        const EVERY_US: u64 = 30_000_000;
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if self.count == 0 {
+            return;
+        }
+        let now = crate::host::now_us().max(1);
+        let due = |said: u64| (said == 0 || now.saturating_sub(said) >= EVERY_US).then_some(now);
+        if SAID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, due).is_ok() {
+            tracing::warn!(
+                "host ray tracing: {} of {entries} bottom levels for top levels start outside the buffer that holds \
+                 them, the first at {:#x}",
+                self.count,
+                self.first
+            );
+        }
+    }
+}
+
 fn live_with(
     list: u64,
     cache: &std::sync::RwLock<LiveCache<Live>>,
@@ -2478,7 +2518,7 @@ fn live_with(
         return live;
     }
     let mut kept = cache.write().unwrap_or_else(|e| e.into_inner());
-    let (at, scoped, table, offsets, buffers, ranges, leases, spans, awaited) = {
+    let (at, scoped, table, offsets, buffers, ranges, leases, spans, awaited, outside) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Acquire);
         if let Some(live) = kept.get(at, list) {
@@ -2490,7 +2530,7 @@ fn live_with(
         let mut offsets: Vec<u32> = Vec::with_capacity(cap);
         // (each buffer's card addresses: where it begins and ends)
         let mut seen_bufs: crate::host::FastMap<usize, (u64, u64)> = crate::host::FastMap::default();
-        let mut outside = (0, 0);
+        let mut outside = Outside::default();
         let mut buffers: Vec<ID3D12Resource> = Vec::with_capacity(32);
         let mut ranges: Vec<Arc<Range>> = Vec::with_capacity(cap);
         // Leases (prebuilt levels) and spans (reserved blocks) are each a
@@ -2522,15 +2562,13 @@ fn live_with(
                 table.push(a);
                 table.push(s.gpu);
                 offsets.push(s.range.as_ref().map_or(NONE, |r| r.at as u32));
-                let (from, to) = *seen_bufs.entry(s.resource.as_raw() as usize).or_insert_with(|| {
+                let held = *seen_bufs.entry(s.resource.as_raw() as usize).or_insert_with(|| {
                     buffers.push(s.resource.clone());
                     // SAFETY: plain queries of a live buffer.
                     let (at, bytes) = unsafe { (s.resource.GetGPUVirtualAddress(), s.resource.GetDesc().Width) };
                     (at, at + bytes)
                 });
-                if s.gpu < from || s.gpu >= to {
-                    outside = (outside.0 + 1, if outside.0 == 0 { s.gpu } else { outside.1 });
-                }
+                outside.look(s.gpu, held);
                 if let Some(r) = &s.range {
                     ranges.push(r.clone());
                 }
@@ -2542,8 +2580,7 @@ fn live_with(
                 }
             }
         }
-        instances::OUTSIDE.add(outside.0, outside.1);
-        (at, scoped, table, offsets, buffers, ranges, leases, spans, awaited)
+        (at, scoped, table, offsets, buffers, ranges, leases, spans, awaited, outside)
     };
     let entries = (table.len() / 2) as u32;
     let gpu = upload(&table, &offsets);
@@ -2564,6 +2601,7 @@ fn live_with(
     let old = kept.put(at, live.list, live.clone());
     drop(kept);
     drop(old);
+    outside.say(entries);
     live
 }
 
@@ -6287,9 +6325,6 @@ fn record_jobs(
     };
     l.hold(Box::new(access));
     l.note_rt_write();
-    if !tables.is_empty() {
-        instances::look(false);
-    }
     let mut instances_prepared = InstanceBatch::default();
     let mut bound_table = None;
     let mut table_cursor = 0;
@@ -7638,8 +7673,6 @@ void main(uint3 id : SV_DispatchThreadID) {
             d3.zw = uint2(0u, 0u);
             uint was;
             misses.InterlockedAdd(0, 1u, was);
-            misses.InterlockedCompareExchange(4, 0u, 1u, was);
-            if (was == 0u) misses.Store2(8, blas);
         }
     }
     outb.Store4(64u * i, d0);
@@ -8825,12 +8858,30 @@ fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY
 }
 
 #[cfg(test)]
+mod outside_tests {
+    use super::Outside;
+
+    #[test]
+    fn an_entry_outside_its_buffer_is_counted_and_the_first_kept() {
+        let mut found = Outside::default();
+        for at in [0x1000, 0x1fff] {
+            found.look(at, (0x1000, 0x2000));
+        }
+        assert_eq!(found, Outside::default());
+        for at in [0x2000, 0xfff, 0] {
+            found.look(at, (0x1000, 0x2000));
+        }
+        assert_eq!(found, Outside { count: 3, first: 0x2000 });
+    }
+}
+
+#[cfg(test)]
 mod meshlet_bounds_tests {
     #[test]
     fn decode_and_positions_shaders_compile() {
-        use super::{D3DCompile, DECODE, ID3DBlob, INSTANCES, PCSTR, POSITIONS, s};
+        use super::{D3DCompile, DECODE, ID3DBlob, PCSTR, POSITIONS, s};
 
-        for (name, src) in [("DECODE", DECODE), ("POSITIONS", POSITIONS), ("INSTANCES", INSTANCES)] {
+        for (name, src) in [("DECODE", DECODE), ("POSITIONS", POSITIONS)] {
             let mut code: Option<ID3DBlob> = None;
             let mut errors: Option<ID3DBlob> = None;
             // SAFETY: static source string and entry/target literals live for the call.
