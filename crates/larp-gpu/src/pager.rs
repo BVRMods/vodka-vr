@@ -2644,7 +2644,8 @@ pub(crate) fn elastic_tick(card: u64, room: u64, target: u64, refused: u64) -> O
     } else {
         ELASTIC_CALM_FRAMES.fetch_add(1, Relaxed) + 1
     };
-    let most = ELASTIC_MOST.load(Relaxed);
+    // No growth while the PC itself is short of memory. Shrinking goes on.
+    let most = if crate::heaps::low_ram() { 0 } else { ELASTIC_MOST.load(Relaxed) };
     let next = |used, budget| elastic_next(budget, base, most, used, refused, calm, card, room, target);
     let (used, budget) = title_use();
     if next(used, budget) == budget {
@@ -2841,6 +2842,7 @@ mod tests {
         let target = 4899 * MB;
         // Refused at the budget, the card with room: one step up a frame.
         assert_eq!(elastic_next(base, base, most, base, 500, 0, 2700 * MB, 0, target), base + ELASTIC_STEP);
+        assert_eq!(elastic_next(base, base, 0, base, 500, 0, 2700 * MB, 0, target), base);
         // Not past the title's own.
         assert_eq!(elastic_next(most, base, most, most, 500, 0, 2700 * MB, 0, target), most);
         // The card at its target: refused as before, no rise.

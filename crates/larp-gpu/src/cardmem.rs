@@ -602,7 +602,8 @@ pub(crate) fn pressure_tick(frame: u64) {
     let pressure = sample.pressure();
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     let shortage = shortage(refused, delta.space, budget, next_budget);
-    let partial = p.level == MOST_PRESSURE && recover_near_mip()
+    // Finer mips also take PC memory while they are read in.
+    let partial = p.level == MOST_PRESSURE && recover_near_mip() && !crate::heaps::low_ram()
         && valid_card.is_some_and(|f| partial_room(f, refused));
     let changed = p.step_with_margin(Sample { refused: shortage, pool_milli, card: pressure }, partial);
     let level = p.level;
