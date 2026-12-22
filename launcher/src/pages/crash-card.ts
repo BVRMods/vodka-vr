@@ -20,7 +20,7 @@ export function renderCrashCard(crash: Crash): string {
     </div>
     <ol>${crash.nextSteps.map(step => `<li><bdi>${tx(step)}</bdi></li>`).join('')}</ol>
     <div class="console-actions">
-      ${crash.id === 'mission-call' ? `<button type="button" class="btn sm" data-tab="Saves">${icons.folder}<span>${tx('Saves')}</span></button>` : ''}
+      ${crash.id === 'mission-call' || crash.id === 'mission-read' ? `<button type="button" class="btn sm" data-tab="Saves">${icons.folder}<span>${tx('Saves')}</span></button>` : ''}
       <button type="button" class="btn sm primary" data-action="copy-diagnostics">${icons.copy}<span>${tx('Copy report')}</span></button>
       <button type="button" class="btn sm" data-action="report-issue">${tx('Report issue')}</button>
       <button type="button" class="btn sm" id="view-crash-log" data-tab="Logs">${icons.console}<span>${tx('View log')}</span></button>
