@@ -573,9 +573,9 @@ mod tests {
             "unix time 18, process 42\n{av}\n  #0  VCRUNTIME140.dll+0x1cc66\n\
              unix time 19, process 42\n{reporter}\n"
         );
-        let record = super::super::latest_crash_record(&log, 42, 17).unwrap();
+        let record = super::super::crash_record(&log, 42, 17).unwrap();
         let code = Some(BREAKPOINT as i32);
-        let from_file = classify(code, &Diagnostics::default(), record, &Default::default(), None, None);
+        let from_file = classify(code, &Diagnostics::default(), &record, &Default::default(), None, None);
         for crash in [card(BREAKPOINT, &[av, reporter], None), from_file] {
             assert_eq!(crash.id, "access");
             assert_eq!(crash.exit_code, Some(BREAKPOINT));
@@ -587,5 +587,9 @@ mod tests {
         let alone = card(BREAKPOINT, &[reporter], None);
         assert_eq!((alone.id, alone.exception_code), ("breakpoint", None));
         assert_eq!(alone.faulting_offset, Some(0x22106e0));
+        // An exit at a breakpoint nothing reported does not borrow the fault.
+        let unreported = card(BREAKPOINT, &[av], None);
+        assert_eq!((unreported.id, unreported.exception_code), ("breakpoint", None));
+        assert_eq!(unreported.faulting_module, None);
     }
 }

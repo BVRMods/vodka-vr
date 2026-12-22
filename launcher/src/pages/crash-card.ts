@@ -8,7 +8,8 @@ import { esc } from '../ui'
 import { views } from '../views'
 
 export function renderCrashCard(crash: Crash): string {
-  const code = crash.exitCode == null ? '' : '0x' + crash.exitCode.toString(16).toUpperCase().padStart(8, '0')
+  const status = crash.exceptionCode ?? crash.exitCode
+  const code = status == null ? '' : '0x' + status.toString(16).toUpperCase().padStart(8, '0')
   const details = [code, crash.faultingModule].filter(Boolean).join(' · ')
   const title = crash.confidence === 'unknown'
     ? tx('Possible cause · {0}', t(crash.likelyCause))

@@ -129,6 +129,9 @@ impl FaultStack {
             let line = line.trim();
             let text = line.strip_prefix("larp: ").unwrap_or(line);
             if text.starts_with("unhandled exception ") {
+                if header.is_some() && crash_reporter_breakpoint(text) {
+                    break;
+                }
                 header = Some(text);
                 stack.frames.clear();
                 stack.collecting = true;
@@ -297,6 +300,10 @@ impl Diagnostics {
             self.archive_failures = Default::default();
             // Its frames must not complete the stack of that exception.
             self.stack.collecting = false;
+            // That it came is what lets its exit code defer to the fault.
+            if !self.fault.iter().any(|line| crash_reporter_breakpoint(line)) {
+                self.fault.push(line.text.trim().trim_start_matches("larp: ").to_owned());
+            }
         } else if import_trap
             || trimmed.starts_with("larp: unhandled exception ")
             || gpu_failure

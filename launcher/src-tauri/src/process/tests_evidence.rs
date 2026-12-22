@@ -1223,7 +1223,10 @@ fn crash_reporter_breakpoint_keeps_the_fault_it_follows() {
         "  #1  larp-image-b99f876b74d4a77f.dll+0x2219650",
     ]);
     let stderr = d.fault.join("\n");
-    assert_eq!(stderr, GAME_AV.trim_start_matches("larp: "));
+    let stripped = |header: &str| header.trim_start_matches("larp: ").to_owned();
+    assert_eq!(stderr, format!("{}\n{}", stripped(GAME_AV), stripped(REPORTER)));
+    // A second one is the same news.
+    assert_eq!(diagnostics(&[GAME_AV, REPORTER, REPORTER]).fault.join("\n"), stderr);
     // A fault printed without frames never borrows the breakpoint's.
     let bare = diagnostics(&[GAME_AV, REPORTER, "  #0  larp-image-b99f876b74d4a77f.dll+0x22106e0"]);
     assert!(bare.stack.frames.is_empty());
@@ -1232,15 +1235,52 @@ fn crash_reporter_breakpoint_keeps_the_fault_it_follows() {
         "unix time 18, process 42\n{GAME_AV}\n  #0  VCRUNTIME140.dll+0x1cc66\n\
          unix time 19, process 42\n{REPORTER}\n  #0  larp-image-b99f876b74d4a77f.dll+0x22106e0\n"
     );
-    let record = latest_crash_record(&log, 42, 17).unwrap();
-    assert!(record.starts_with(GAME_AV), "{record}");
-    for tail in [stderr.as_str(), record] {
+    let again = format!("{log}unix time 20, process 42\n{REPORTER}\n");
+    assert_eq!(latest_crash_record(&again, 42, 17), latest_crash_record(&log, 42, 17));
+    let record = crash_record(&again, 42, 17).unwrap();
+    assert!(record.starts_with(GAME_AV) && record.ends_with(REPORTER), "{record}");
+    let (header, stack) = FaultStack::from_record(&record);
+    assert_eq!(header, Some(stripped(GAME_AV).as_str()));
+    assert_eq!(stack.frames, ["VCRUNTIME140.dll+0x1cc66"]);
+    for tail in [stderr.as_str(), &record] {
         let message = diagnose_run(Kind::Play, BREAK_EXIT, None, tail);
         assert!(
             message.starts_with("Crash (0xC0000005 access violation)"),
             "{message}"
         );
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_fault_and_its_crash_reporter_are_joined_from_stderr_and_the_crash_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("7952987A");
+    fs::create_dir(&data).unwrap();
+    let frames: String = (0..9).map(|i| format!("  #{i}  VCRUNTIME140.dll+0x{i}\n")).collect();
+    let av = format!("{GAME_AV}\n{frames}");
+    let lines: Vec<_> = av.lines().collect();
+    let faults = format!("unix time 18, process 42\n{av}");
+    let both = format!("{faults}unix time 19, process 42\n{REPORTER}\nunix time 20, process 42\n{REPORTER}\n");
+    let card = |log: &str, stderr: &[&str]| {
+        fs::write(data.join("crashes.log"), log).unwrap();
+        let report = rtss_report(BREAK_EXIT.unwrap() as u32, stderr);
+        let (_, _, card) = diagnose_exit(Kind::Play, &report, temp.path(), temp.path(), None);
+        serde_json::to_value(card.unwrap()).unwrap()
+    };
+    // Whole in the file, each half on stderr, or one half in each.
+    let reporter = [REPORTER];
+    for (log, stderr) in [
+        (&both, &lines[..]), (&both, &lines[..1]), (&both, &lines[..3]), (&both, &reporter[..]), (&both, &lines[..0]),
+        (&faults, &reporter[..]),
+    ] {
+        let card = card(log, stderr);
+        assert_eq!(card["id"], "access", "{stderr:?}");
+        assert_eq!((&card["exitCode"], &card["exceptionCode"]), (&0x8000_0003_u32.into(), &0xc000_0005_u32.into()));
+        assert_eq!(card["faultingModule"], "vcruntime140.dll");
+    }
+    // Nothing says the crash reporter came.
+    assert_eq!(card(&faults, &lines)["id"], "breakpoint");
 }
 
 #[test]
@@ -1255,8 +1295,8 @@ fn crash_reporter_breakpoint_alone_is_still_reported() {
     let panic = format!("unix time 18, process 42\nlarp: panic on thread \"main\": x\n{alone}");
     let twice = format!("unix time 18, process 42\n{REPORTER}\n{alone}");
     for log in [&alone, &earlier_launch, &other_child, &panic, &twice] {
-        let record = latest_crash_record(log, 42, 17).unwrap();
-        assert_eq!(record, REPORTER, "{log}");
+        assert_eq!(latest_crash_record(log, 42, 17), Some(REPORTER), "{log}");
+        assert_eq!(crash_record(log, 42, 17).as_deref(), Some(REPORTER), "{log}");
     }
     for tail in [stderr.as_str(), REPORTER] {
         assert!(diagnose_run(Kind::Play, BREAK_EXIT, None, tail).starts_with(generic));
