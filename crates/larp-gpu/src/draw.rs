@@ -10366,7 +10366,7 @@ impl State {
     /// Runs a dispatch on the host. `threads`: x, y and z count threads
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
-    pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+    pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool, rr_frame: u64) {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -10412,7 +10412,7 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        self.observe_rr_dispatch(list, p);
+        self.observe_rr_dispatch(list, p, rr_frame);
         let asked = [x, y, z];
         let groups = if threads { groups_of(p, asked) } else { asked };
         let ([x, y, z], clamped) = clamp_direct_dispatch(groups, p.group_base.is_some());
@@ -11370,14 +11370,14 @@ impl State {
         }
     }
 
-    fn observe_rr_dispatch(&self, list: &HostList, p: &HostPipeline) {
-        if !crate::rr::ready() {
+    fn observe_rr_dispatch(&self, list: &HostList, p: &HostPipeline, rr_frame: u64) {
+        if rr_frame == 0 || !crate::rr::ready() {
             return;
         }
         if p.indirect.rr_view {
             let words = self.probe_view_words(true, 1, 152, 0, 120);
             if !words.is_empty() {
-                crate::rr::note_view(&words);
+                crate::rr::note_view(&words, rr_frame);
             }
         }
         if (p.indirect.rr_view || p.indirect.water_resolve || p.indirect.rr_water_fallback || p.indirect.rr_water)
@@ -11385,14 +11385,14 @@ impl State {
         {
             use crate::rr::hit::{self, Source};
             if p.indirect.rr_water {
-                hit::water_prepass(self.resolve_table_resource(true, 1, 120));
+                hit::water_prepass(rr_frame, self.resolve_table_resource(true, 1, 120));
             } else {
                 let (kind, source) = if p.indirect.rr_view {
                     (Source::Scene, self.resolve_table_resource(true, 1, 16))
                 } else {
                     // Water does not necessarily occupy the opaque resolve's
                     // slot. Only accept a read of the ray prepass output.
-                    let source = hit::water_source().filter(|&resource| {
+                    let source = hit::water_source(rr_frame).filter(|&resource| {
                         p.stages.iter().any(|s| s.translated().used.iter().any(|u| {
                             u.kind == ResourceType::Srv && u.root == RootType::Table && u.slot == 1
                                 && self.resolve_table_resource(true, 1, u.table_offset_dwords) == Some(resource)
@@ -11400,23 +11400,23 @@ impl State {
                     });
                     (if p.indirect.water_resolve { Source::Water } else { Source::WaterFallback }, source)
                 };
-                hit::keep(list, kind, source, &self.probe_view_words(true, 0, 1032, 0, 2));
+                hit::keep(list, rr_frame, kind, source, &self.probe_view_words(true, 0, 1032, 0, 2));
             }
         }
         if p.indirect.rr_hit_distance && !crate::rr::hit::enabled()
             && let Some(resource) = self.resolve_table_resource(true, 1, 56)
         {
-            crate::rr::note_hit_distance(resource);
+            crate::rr::note_hit_distance(resource, rr_frame);
         }
     }
 
     /// Right after an indirect dispatch of `p` (the title makes no other of it): the water its ray
     /// prepass read goes to Ray Reconstruction's guides ([`crate::rr::water`]).
-    fn keep_rr_water(&mut self, list: &HostList, p: &HostPipeline) {
+    fn keep_rr_water(&mut self, list: &HostList, p: &HostPipeline, rr_frame: u64) {
         if p.indirect.rr_water
             && crate::rr::wants_water()
             && let Some(bound) = self.rr_water_bound()
-            && crate::rr::water::keep(list, bound)
+            && crate::rr::water::keep(list, bound, rr_frame)
         {
             self.after_foreign(list);
         }
@@ -15743,6 +15743,7 @@ impl State {
         list: &HostList,
         (kind, stride, max): (u32, u32, u32),
         records: crate::indirect::Records,
+        rr_frame: u64,
     ) -> bool {
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -16072,7 +16073,7 @@ impl State {
             self.counted.last_indirect = Some(current);
         }
         if exec_kind == DISPATCH {
-            self.observe_rr_dispatch(list, p);
+            self.observe_rr_dispatch(list, p, rr_frame);
         }
         // Only buffer-storing or replaced pipelines can modify buffers read by
         // subsequent draws. For graphics/mesh draws `bind` already bumped
@@ -16159,7 +16160,7 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             inc_dispatched();
-            self.keep_rr_water(list, p);
+            self.keep_rr_water(list, p, rr_frame);
         } else {
             inc_drawn();
         }

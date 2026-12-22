@@ -79,6 +79,7 @@ impl Pool {
 
 #[derive(Default)]
 struct Copies {
+    first: u64,
     pools: [Pool; 2],
     ready: [Option<(u64, Source, Arc<Slot>)>; 2],
     water: Option<(u64, Noted)>,
@@ -91,18 +92,28 @@ pub(crate) fn release() {
     drop(old);
 }
 
-pub(crate) fn water_prepass(resource: Option<usize>) {
-    let water = resource.and_then(Noted::of).map(|n| (crate::queue::presented() + 1, n));
+pub(super) fn cut(frame: u64) {
     let mut guard = COPIES.lock().unwrap_or_else(|e| e.into_inner());
     let copies = guard.get_or_insert_with(Copies::default);
-    copies.water = water;
-    copies.ready[1] = None;
+    copies.first = frame;
+    for entry in &mut copies.ready {
+        let _ = entry.take_if(|(at, ..)| *at < frame);
+    }
 }
 
-pub(crate) fn water_source() -> Option<usize> {
+pub(crate) fn water_prepass(frame: u64, resource: Option<usize>) {
+    let water = resource.and_then(Noted::of).map(|n| (frame, n));
+    let mut guard = COPIES.lock().unwrap_or_else(|e| e.into_inner());
+    let copies = guard.get_or_insert_with(Copies::default);
+    if frame >= copies.first && copies.water.as_ref().is_none_or(|(at, _)| *at <= frame) {
+        copies.water = water;
+    }
+}
+
+pub(crate) fn water_source(upscale: u64) -> Option<usize> {
     let guard = COPIES.lock().unwrap_or_else(|e| e.into_inner());
     let (frame, noted) = guard.as_ref()?.water.as_ref()?;
-    (*frame == crate::queue::presented() + 1).then_some(noted.resource)
+    (*frame == upscale).then_some(noted.resource)
 }
 
 /// The format to keep distances of `format` in, red the distance.
@@ -126,15 +137,11 @@ fn fits(size: [u32; 2], render: [u32; 2]) -> bool {
     size == render || size == render.map(|n| n.div_ceil(2)) || size == render.map(|n| n / 2)
 }
 
-pub(crate) fn keep(list: &HostList, kind: Source, resource: Option<usize>, words: &[u32]) {
+pub(crate) fn keep(list: &HostList, frame: u64, kind: Source, resource: Option<usize>, words: &[u32]) {
     let mut guard = COPIES.lock().unwrap_or_else(|e| e.into_inner());
     let copies = guard.get_or_insert_with(Copies::default);
-    let frame = crate::queue::presented() + 1;
     let i = usize::from(kind != Source::Scene);
-    if kind == Source::Scene {
-        copies.ready[0] = None;
-    }
-    if kind == Source::WaterFallback && matches!(&copies.ready[1], Some((f, Source::Water, _)) if *f == frame) {
+    if frame < copies.first || !newer(&copies.ready[i], frame, kind) {
         return;
     }
     if let Some(slot) = record(list, copies, i, frame, resource, words) {
@@ -215,26 +222,49 @@ fn record(list: &HostList, copies: &mut Copies, i: usize, frame: u64, resource: 
     Some(slot)
 }
 
-/// Take each resolve once, even on a failed gather. Both producer and
-/// consumer retain the slot independently of the cache and each other.
-pub(super) fn take(list: &HostList, frame: u64, render: [u32; 2]) -> [Option<ID3D12Resource>; 2] {
-    let mut guard = COPIES.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(copies) = guard.as_mut() else { return [None, None] };
-    std::mem::take(&mut copies.ready).map(|entry| {
-        let (at, _, slot) = entry?;
-        if list.compute || at != frame || !fits(slot.size, render) {
-            MISSED.fetch_add(1, Relaxed);
+fn newer<T>(entry: &Option<(u64, Source, T)>, frame: u64, kind: Source) -> bool {
+    entry.as_ref().is_none_or(|(at, source, _)| {
+        frame > *at || (frame == *at && !(kind == Source::WaterFallback && *source == Source::Water))
+    })
+}
+
+fn recent<T>(entry: &Option<(u64, Source, T)>, frame: u64, limit: u64) -> Option<(u64, &T)> {
+    let (at, _, value) = entry.as_ref()?;
+    (frame.checked_sub(*at)? <= limit).then_some((*at, value))
+}
+
+/// Distances estimate the current ray length, even when translation is
+/// behind. Keep the camera pair tied to the actual NGX evaluations.
+pub(super) fn latest(list: &HostList, frame: u64, render: [u32; 2]) -> [Option<(u64, ID3D12Resource)>; 2] {
+    let guard = COPIES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(copies) = guard.as_ref() else { return [None, None] };
+    copies.ready.each_ref().map(|entry| {
+        let (at, slot) = recent(entry, frame, super::fresh_frames())?;
+        if list.compute || !fits(slot.size, render) {
             return None;
         }
-        let texture = slot.texture.clone();
-        list.hold(Box::new(slot));
-        Some(texture)
+        list.hold(Box::new(Arc::clone(slot)));
+        Some((at, slot.texture.clone()))
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_resolve_survives_a_present_and_is_never_relabelled() {
+        let recorded = 11;
+        let copy = Some((recorded, Source::Scene, 42));
+        assert_eq!(recent(&copy, 10, 4), None); // early gather cannot consume it
+        assert_eq!(recent(&copy, 11, 4), Some((11, &42)));
+        assert_eq!(recent(&copy, 12, 4), Some((11, &42)));
+        assert_eq!(recent(&copy, 15, 4), Some((11, &42)));
+        assert_eq!(recent(&copy, 16, 4), None);
+        assert!(!newer(&copy, 10, Source::Scene));
+        assert!(!newer(&Some((11, Source::Water, ())), 11, Source::WaterFallback));
+        assert!(newer(&Some((11, Source::Water, ())), 12, Source::WaterFallback));
+    }
 
     #[test]
     fn traced_grid_must_be_in_bounds_and_match_this_render() {

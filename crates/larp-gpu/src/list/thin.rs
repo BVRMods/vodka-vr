@@ -4457,7 +4457,15 @@ macro_rules! plain {
         $(extern "system" fn $name(this: This $(, $a: $t)*) {
             let f = front(this);
             $(Word::retain($a, f);)*
-            f.put([Plain::$op as u64, $(Word::word($a)),*]);
+            // Preserve the title's recording epoch across deferred translation.
+            // Plain calls have a length prefix, so other paths keep their old payload.
+            if matches!(plain_op::$op, plain_op::DISPATCH | plain_op::DISPATCH_X | plain_op::EXECUTE_INDIRECT)
+                && crate::rr::ready()
+            {
+                f.put([Plain::$op as u64, $(Word::word($a),)* crate::rr::next_upscale()]);
+            } else {
+                f.put([Plain::$op as u64, $(Word::word($a)),*]);
+            }
         })*
         /// The same numbers as constants: patterns of one jump table, where
         /// a guard for each would be compared in turn.
@@ -5160,7 +5168,7 @@ fn translate_run<'a>(
                 let _zone = larp_tracy::zone_fine!("list: dispatch");
                 counts.dispatches += 1;
                 let (x, y, z) = (word(w, 0) as u32, word(w, 1) as u32, word(w, 2) as u32);
-                super::with_back_state(back, |host, s| s.dispatch(host, x, y, z, false));
+                super::with_back_state(back, |host, s| s.dispatch(host, x, y, z, false, word(w, 3)));
             }
             plain_op::DISPATCH_X => {
                 let _zone = larp_tracy::zone_fine!("list: dispatch");
@@ -5174,7 +5182,7 @@ fn translate_run<'a>(
                 #[cfg(feature = "diagnostics")]
                 super::note_dispatch_x_flags(flags);
                 let threads = flags & super::USE_THREAD_DIMENSIONS != 0;
-                super::with_back_state(back, |host, s| s.dispatch(host, x, y, z, threads));
+                super::with_back_state(back, |host, s| s.dispatch(host, x, y, z, threads, word(w, 4)));
             }
             plain_op::DISPATCH_MESH => {
                 let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
@@ -5209,6 +5217,7 @@ fn translate_run<'a>(
                     word(w, 3),
                     word(w, 4) as This,
                     word(w, 5),
+                    word(w, 6),
                 );
             }
             VERTEX_BUFFERS => {
@@ -9119,6 +9128,21 @@ mod elision_tests {
 #[cfg(test)]
 mod chunk_tests {
     use super::*;
+
+    #[test]
+    fn resolve_translated_after_present_keeps_recording_upscale() {
+        let mut front = Front::default();
+        front.begin(0, std::ptr::null());
+        let clock = std::sync::atomic::AtomicU64::new(7);
+        front.put([plain_op::DISPATCH, 8, 4, 1, clock.load(Relaxed)]);
+        front.put([plain_op::DISPATCH_X, 8, 4, 1, 0, clock.load(Relaxed)]);
+        front.put([plain_op::EXECUTE_INDIRECT, 0, 1, 0, 0, 0, 0, clock.load(Relaxed)]);
+        // The title upscales and presents before this chunk is translated.
+        clock.fetch_add(1, Relaxed);
+        for ((_, words), index) in commands(&front.words).skip(1).zip([3, 4, 6]) {
+            assert_eq!(clock.load(Relaxed) - word(words, index), 1);
+        }
+    }
 
     #[test]
     fn fixed_writer_matches_slice_encoding_for_mixed_commands() {

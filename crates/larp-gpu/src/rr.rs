@@ -433,19 +433,34 @@ impl View {
     }
 }
 
-pub(crate) fn note_view(words: &[u32]) {
+// Stamp on the title thread, before a deferred recorder can fall behind.
+// A present (including a generated one) does not advance this clock.
+static NEXT_UPSCALE: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_upscale() -> u64 {
+    NEXT_UPSCALE.load(Relaxed)
+}
+
+pub(crate) fn begin_upscale() -> u64 {
+    NEXT_UPSCALE.fetch_add(1, Relaxed)
+}
+
+pub(crate) fn note_view(words: &[u32], frame: u64) {
     if let Some(view) = View::of_constants(words) {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::info!(forward = ?view.view_to_world[2], position = ?view.position, "Ray Reconstruction: captured camera view");
         }
-        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some((view, crate::queue::presented() + 1));
+        let mut last = VIEW.lock().unwrap_or_else(|e| e.into_inner());
+        if last.as_ref().is_none_or(|(_, f)| *f <= frame) {
+            *last = Some((view, frame));
+        }
     }
 }
 
-pub(crate) fn note_hit_distance(resource: usize) {
+pub(crate) fn note_hit_distance(resource: usize, frame: u64) {
     if let Some(noted) = Noted::of(resource) {
-        *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((noted, crate::queue::presented() + 1));
+        *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((noted, frame));
     }
 }
 
@@ -483,6 +498,7 @@ pub(crate) fn title_mode() -> bool {
 
 #[derive(Default)]
 pub(crate) struct Camera {
+    pub frame: u64,
     pub title: Option<crate::dlssfg::View>,
     pub projection: Option<[[f32; 4]; 4]>,
 }
@@ -602,7 +618,7 @@ impl Check {
             return;
         }
         *last = Some(now);
-        tracing::info!(frame = self.frame, camera_lag = ?self.age(self.camera),
+        tracing::info!(upscale = self.frame, camera_lag = ?self.age(self.camera),
             hit_bound = hit, hit_age = ?self.age(self.hit),
             water_bound = self.water.is_some(), water_age = ?self.age(self.water),
             water_hit_bound = self.water_hit.is_some(), water_hit_age = ?self.age(self.water_hit),
@@ -710,8 +726,8 @@ pub(crate) fn gather(
     if !ready() {
         return None;
     }
-    let now = crate::queue::presented() + 1;
-    let [mut hit_tex, water_hit] = if hit::enabled() { hit::take(list, now, render) } else { [None, None] };
+    let now = camera.frame;
+    let [scene, water_hit] = if hit::enabled() { hit::latest(list, now, render) } else { [None, None] };
     let taken_water = water::take(render);
     let map = match map() {
         None => return fallback("LARP_RR_GBUFFER=none disables G-buffer detection"),
@@ -733,13 +749,16 @@ pub(crate) fn gather(
     };
     let limit = fresh_frames();
     let fresh = now.saturating_sub(limit)..=now;
-    if !fresh.contains(&bound.frame) {
-        STALE_GAP.set(now.checked_sub(bound.frame));
+    // G-buffer and water surface turns use the present clock.
+    let present = crate::queue::presented() + 1;
+    if !(present.saturating_sub(limit)..=present).contains(&bound.frame) {
+        STALE_GAP.set(present.checked_sub(bound.frame));
         return fallback(&format!("G-buffer {} not bound in the last {limit} frames", gbuffer::pass_key(&map.pass)));
     }
     let mut held = Vec::new();
     let mut check = Check { frame: now, ..Check::default() };
-    check.hit = hit_tex.as_ref().map(|_| now);
+    check.hit = scene.as_ref().map(|s| s.0);
+    let mut hit_tex = scene.map(|s| s.1);
     if !hit::enabled() && !hit_off() {
         let noted = HIT.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((noted, frame)) = noted
@@ -798,11 +817,12 @@ pub(crate) fn gather(
             .specular_motion
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
-        let water_frame = taken_water.as_ref().map(|w| w.frame);
+        let water_frame = taken_water.as_ref().map(|w| w.upscale);
         let water = water_inputs(list, taken_water, bound.frame, render, flags, depth);
         check.water = water.as_ref().and(water_frame);
-        let water_hit = water_hit.as_ref().filter(|_| check.water == Some(now));
-        check.water_hit = water_hit.map(|_| now);
+        let water_hit = water_hit.as_ref().filter(|_| water.is_some());
+        check.water_hit = water_hit.map(|s| s.0);
+        let water_hit = water_hit.map(|s| &s.1);
         let hits = convert::Hits { scene: hit_tex.as_ref(), water: water_hit, real: hit::enabled() };
         let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hits, color, view, water.as_ref()) {
             Ok(m) => m,

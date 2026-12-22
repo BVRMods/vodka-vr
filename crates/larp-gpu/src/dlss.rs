@@ -2278,8 +2278,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let mut ran = false;
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed) + 1;
+    let rr_frame = crate::rr::begin_upscale();
     if reset {
-        crate::rr::gbuffer::camera_cut(crate::queue::presented() + 1);
+        crate::rr::gbuffer::camera_cut(crate::queue::presented() + 1, rr_frame);
     }
     crate::list::with_state(title_list, |list, state| {
         ran = true;
@@ -2366,7 +2367,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         } else {
             None
         };
-        let camera = crate::rr::Camera { title, projection: vtc };
+        let camera = crate::rr::Camera { frame: rr_frame, title, projection: vtc };
         let guides = with_rr_masks(masks.unwrap_or_default(), || {
             crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), depth_res.as_ref(), &camera)
         });
