@@ -39,7 +39,7 @@ fn open_menu() -> State {
         menu: Menu { open: true, ..Menu::default() },
         manager: None,
         live: false,
-        applied: false,
+        applied: None,
     }
 }
 
