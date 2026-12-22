@@ -20,10 +20,17 @@ static FIXTURE: OnceLock<(String, u32, u32, bool)> = OnceLock::new();
 // A program may have multiple forms and retries on different workers.
 pub(super) fn report_placement_skip() {
     static REPORTED: OnceLock<Mutex<std::collections::HashSet<u64>>> = OnceLock::new();
-    if let Some(hash) = emit::take_placement_loop_limit()
+    if let Some((hash, reason)) = emit::take_placement_skip()
         && lock(REPORTED.get_or_init(Default::default)).insert(hash)
     {
-        eprintln!("shader {hash:016x}: skipped value placement (more than 64 loops)");
+        match reason {
+            emit::PlacementSkip::LoopLimit => {
+                eprintln!("shader {hash:016x}: skipped value placement (more than 64 loops)");
+            }
+            emit::PlacementSkip::Pressure { before, after } => {
+                eprintln!("shader {hash:016x}: rolled back value placement (peak live scalars {before} -> {after})");
+            }
+        }
     }
 }
 

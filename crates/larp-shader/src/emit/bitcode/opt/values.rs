@@ -34,6 +34,8 @@ pub(super) const MIN_SHARE: usize = 20;
 /// more of them with their values held over more of the program.
 pub(super) const MIN_MERGED: usize = 3000;
 
+const ACTIVATE_RAYS: u64 = 0x39f0_e9ae_b156_a61c;
+
 impl Module {
     /// Whether instruction `i` gives the same value wherever it runs and
     /// cannot trap there: arithmetic but integer division and remainder (a
@@ -181,7 +183,9 @@ impl Module {
         }
         let saved = (self.insts.clone(), self.blocks.clone());
         let constants = self.consts.len();
-        let peak = self.peak_live_scalars();
+        let hash = crate::emit::by_hash::current_hash();
+        // For ActivateRays, measured Radeon gains outweigh the SSA pressure estimate.
+        let peak = (hash != ACTIVATE_RAYS).then(|| self.peak_live_scalars());
         if !self.place_values(passes, cfg) {
             return false;
         }
@@ -191,9 +195,12 @@ impl Module {
             // Include the final folds in the comparison. A select under
             // the branch testing its condition can now fold away.
             self.merge(passes, cfg);
-            if self.peak_live_scalars() <= peak {
+            let Some(before) = peak else { return true };
+            let after = self.peak_live_scalars();
+            if after <= before {
                 return true;
             }
+            crate::emit::PLACEMENT_SKIP.set(Some((hash, crate::emit::PlacementSkip::Pressure { before, after })));
         }
         (self.insts, self.blocks) = saved;
         for made in self.consts.drain(constants..) {
@@ -240,7 +247,10 @@ impl Module {
                 continue;
             }
             if count == u64::BITS {
-                crate::emit::PLACEMENT_LOOP_LIMIT.set(Some(crate::emit::by_hash::current_hash()));
+                crate::emit::PLACEMENT_SKIP.set(Some((
+                    crate::emit::by_hash::current_hash(),
+                    crate::emit::PlacementSkip::LoopLimit,
+                )));
                 return false;
             }
             let bit = 1u64 << count;
@@ -668,8 +678,9 @@ mod tests {
             k.m.terminate(at, Term::Ret);
             let cfg = config(&k.m);
             assert!(!k.m.place_values(REUSE, cfg));
-            assert_eq!(crate::emit::take_placement_loop_limit(), (count > 64).then_some(123));
-            assert_eq!(crate::emit::take_placement_loop_limit(), None);
+            let skip = (count > 64).then_some((123, crate::emit::PlacementSkip::LoopLimit));
+            assert_eq!(crate::emit::take_placement_skip(), skip);
+            assert_eq!(crate::emit::take_placement_skip(), None);
         }
     }
 
@@ -899,8 +910,22 @@ mod tests {
         assert!(merged >= 40 && merged * 100 >= before * MIN_SHARE);
         assert!(trial.peak_live_scalars() > m.peak_live_scalars());
         let cfg = config(&m);
+        let _hash = crate::emit::by_hash::enter_hash(ACTIVATE_RAYS ^ 1);
         assert!(!m.place_shared_values(MODULE, cfg, 40, MIN_SHARE));
         assert_eq!(m.write(), values_tree(40).m.write());
+        let (hash, crate::emit::PlacementSkip::Pressure { before, after }) =
+            crate::emit::take_placement_skip().unwrap()
+        else {
+            panic!("missing pressure rollback");
+        };
+        assert_eq!(hash, ACTIVATE_RAYS ^ 1);
+        assert!(after > before);
+
+        let _measured = crate::emit::by_hash::enter_hash(ACTIVATE_RAYS);
+        assert!(!m.place_shared_values(MODULE, cfg, MIN_MERGED, MIN_SHARE));
+        assert!(m.place_shared_values(MODULE, cfg, 40, MIN_SHARE));
+        assert_eq!(m.peak_live_scalars(), after);
+        assert_eq!(crate::emit::take_placement_skip(), None);
     }
 
     /// A value does not go up into a loop it was not in. The exit of a
