@@ -8,7 +8,8 @@
 //! The report can stand: in a driver, at a log nobody reads, at a lock of a
 //! thread that stays here. A thread started before the device ([`prepare`])
 //! ends the process if it takes too long, and does nothing else: no log, no
-//! lock, no clean-up. What failed is written to the crash log first
+//! lock, no clean-up. It counts only once it runs: one that was made can still
+//! stand at the loader's lock. What failed is written to the crash log first
 //! ([`claim`]); a disk slower than the limit can lose even that.
 //!
 //! Without that thread nothing would end a report that stands, so then no
@@ -70,8 +71,9 @@ pub(super) fn claim(what: &str) -> Claim {
     static OWNER: Owner = Owner(AtomicU32::new(0));
     let turn = OWNER.turn(super::thread_id());
     // By every thread, so that none stays without a limit set.
-    ARMED.store(true, Ordering::Release);
-    let deadline = DEADLINE.get().and_then(Option::as_ref);
+    ARMED.store(true, Ordering::SeqCst);
+    std::sync::atomic::fence(Ordering::SeqCst);
+    let deadline = DEADLINE.get();
     if let Some(thread) = deadline {
         thread.unpark();
     }
@@ -88,13 +90,15 @@ pub(super) fn claim(what: &str) -> Claim {
 }
 
 static ARMED: AtomicBool = AtomicBool::new(false);
-static DEADLINE: OnceLock<Option<Thread>> = OnceLock::new();
+/// The thread that bounds a report, put here by itself: it runs.
+static DEADLINE: OnceLock<Thread> = OnceLock::new();
 
 /// Starts the thread that bounds a report, once, asleep. Done before the
 /// device is made: a driver that stands may hold what a new thread needs to
 /// begin.
 pub(super) fn prepare() {
-    DEADLINE.get_or_init(|| {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
         let mut limit = REPORT;
         if super::vkd3d_reports_faults().is_some() {
             limit += super::VKD3D_REPORT;
@@ -103,18 +107,23 @@ pub(super) fn prepare() {
         if cfg!(feature = "aftermath") {
             limit += Duration::from_secs(30);
         }
-        std::thread::Builder::new()
+        let made = std::thread::Builder::new()
             .name("larp-gpu-end".into())
             .stack_size(64 << 10)
-            .spawn(move || end_after(&ARMED, limit, || terminate()))
-            .map(|thread| thread.thread().clone())
-            .inspect_err(|e| tracing::warn!(%e, "host device: a failure report has no time limit in this run"))
-            .ok()
+            .spawn(move || end_after(&DEADLINE, &ARMED, limit, || terminate()));
+        if let Err(e) = made {
+            tracing::warn!(%e, "host device: a failure report has no time limit in this run");
+        }
     });
 }
 
-fn end_after(armed: &AtomicBool, limit: Duration, end: impl FnOnce()) {
-    while !armed.load(Ordering::Acquire) {
+/// `running` first, then `armed`: a claim does the reverse, so either it finds
+/// the thread to wake or the thread finds the claim. One made before the
+/// thread ran is bounded from here on.
+fn end_after(running: &OnceLock<Thread>, armed: &AtomicBool, limit: Duration, end: impl FnOnce()) {
+    let _ = running.set(std::thread::current());
+    std::sync::atomic::fence(Ordering::SeqCst);
+    while !armed.load(Ordering::SeqCst) {
         std::thread::park();
     }
     std::thread::sleep(limit);
@@ -166,17 +175,31 @@ mod tests {
     #[test]
     fn the_end_comes_in_time_whatever_the_report_does_and_never_unasked() {
         static ON: AtomicBool = AtomicBool::new(false);
+        static RUNS: OnceLock<Thread> = OnceLock::new();
         let (send, ended) = mpsc::channel();
+        let (begin, begun) = mpsc::channel::<()>();
         let limit = Duration::from_millis(50);
-        let thread = std::thread::spawn(move || end_after(&ON, limit, || send.send(Instant::now()).unwrap()));
+        let thread = std::thread::spawn(move || {
+            // Made, and held before its own code as the loader may hold it.
+            begun.recv().unwrap();
+            end_after(&RUNS, &ON, limit, || send.send(Instant::now()).unwrap())
+        });
+        assert!(RUNS.get().is_none());
+        begin.send(()).unwrap();
         // Woken without a failure: goes on waiting.
         thread.thread().unpark();
         assert!(ended.recv_timeout(Duration::from_millis(150)).is_err());
+        assert_eq!(RUNS.wait().id(), thread.thread().id());
         let armed = Instant::now();
         ON.store(true, Ordering::Release);
         thread.thread().unpark();
         // Nothing here lets it go: it ends by itself.
         assert!(ended.recv_timeout(Duration::from_secs(5)).unwrap() - armed >= limit);
         thread.join().unwrap();
+        // Failed before the thread ran: bounded once it does.
+        let (late, armed) = (OnceLock::new(), AtomicBool::new(true));
+        let mut ended = false;
+        end_after(&late, &armed, Duration::ZERO, || ended = true);
+        assert!(ended && late.get().is_some());
     }
 }

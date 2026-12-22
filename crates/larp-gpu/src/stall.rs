@@ -275,7 +275,6 @@ pub(crate) fn start() {
     }
     ONCE.call_once(|| {
         COARSE.store(now_ms(), Relaxed);
-        writer();
         let _ = std::thread::Builder::new().name("larp-stall".into()).spawn(|| {
             let mut frame = crate::frame::current();
             let mut since = std::time::Instant::now();
@@ -371,21 +370,29 @@ type Write = Box<dyn FnOnce() + Send>;
 /// on a thread of its own. The caller goes on at once: a disk or a reader of
 /// the log that stands must not keep it from seeing that the card has gone on
 /// or that the device is lost. Kept in order. With [`WRITES`] waiting the
-/// writer stands itself, and more are dropped.
+/// writer stands itself, and more are dropped, as is what waits when the
+/// process ends: nothing may depend on a line written here. Never starts the
+/// writer ([`start_writer`]): without it the lines are dropped.
 pub(crate) fn later(write: impl FnOnce() + Send + 'static) {
-    if let Some(writer) = writer() {
+    if let Some(writer) = WRITER.get() {
         hand(writer, Box::new(write));
     }
 }
 
 const WRITES: usize = 64;
+static WRITER: std::sync::OnceLock<std::sync::mpsc::SyncSender<Write>> = std::sync::OnceLock::new();
 
-fn writer() -> Option<&'static std::sync::mpsc::SyncSender<Write>> {
-    static WRITER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<Write>>> = std::sync::OnceLock::new();
-    WRITER.get_or_init(|| start_writer(WRITES)).as_ref()
+/// Starts the thread [`later`] writes on. Done once, before the host device
+/// is made, as a waiting thread must not start or await another.
+pub(crate) fn start_writer() {
+    if WRITER.get().is_none()
+        && let Some(writer) = writer_of(WRITES)
+    {
+        let _ = WRITER.set(writer);
+    }
 }
 
-fn start_writer(most: usize) -> Option<std::sync::mpsc::SyncSender<Write>> {
+fn writer_of(most: usize) -> Option<std::sync::mpsc::SyncSender<Write>> {
     let (send, writes) = std::sync::mpsc::sync_channel::<Write>(most);
     std::thread::Builder::new()
         .name("larp-stall-log".into())
@@ -503,7 +510,7 @@ fn write(head: &str, lines: &[String]) {
 #[test]
 fn a_log_that_stands_never_holds_the_thread_that_watches() {
     use std::sync::mpsc::{channel, sync_channel};
-    let writer = start_writer(2).unwrap();
+    let writer = writer_of(2).unwrap();
     let (began, begun) = channel();
     let (release, held) = channel::<()>();
     let (done, ended) = channel();
