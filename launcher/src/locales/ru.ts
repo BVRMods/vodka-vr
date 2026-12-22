@@ -1,5 +1,11 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "Settings menu key": "Клавиша меню настроек",
+  "First-person key": "Клавиша вида от первого лица",
+  "Open or close settings. Reset to restore F10.": "Открывает или закрывает настройки. Сброс возвращает F10.",
+  "Choose Off to free F7 for another action.": "Выберите «Выкл.», чтобы освободить F7 для другого действия.",
+  "That key is already in use.": "Эта клавиша уже используется.",
+  "Switches between first-person and third-person camera views.": "Переключает камеру между видом от первого и третьего лица.",
   "shader-replace uses 9-bit tiles (build {0}). The selected vodka.exe is {1}. Mixing formats causes horizontal shadow striping and broken lighting. Use both from the same release.": "shader-replace использует 9-битные тайлы (сборка {0}). Выбранный vodka.exe — {1}. Смешение форматов вызывает горизонтальные полосы в тенях и ошибки освещения. Используйте файлы из одного выпуска.",
   "shader-replace uses 9-bit tiles (build {0}). This custom/dev vodka.exe has no matching stamp. Builds based on v0.8.1 or older cause horizontal shadow striping. If lighting looks wrong, restore the official vodka.exe from this release.": "shader-replace использует 9-битные тайлы (сборка {0}). У неофициального vodka.exe нет соответствующей метки сборки. Сборки на основе v0.8.1 и более старых версий вызывают горизонтальные полосы в тенях. При проблемах с освещением восстановите официальный vodka.exe из этого выпуска.",
   "Incompatible lighting-tile shaders: pre-v0.9.0 shaders use an 8-bit tile layout. This v0.9.0+ vodka.exe uses a 9-bit wide-tile layout. Mixing them causes horizontal shadow striping and broken lighting. Restore vodka.exe and shader-replace/ together from the same complete VODKA release.": "8-битные тайлы шейдеров до v0.9.0 несовместимы с 9-битными тайлами этого vodka.exe. Это вызывает горизонтальные полосы в тенях и ошибки освещения. Восстановите vodka.exe и shader-replace/ из одного полного пакета VODKA.",

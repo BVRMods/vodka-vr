@@ -593,6 +593,8 @@ function renderTitleSettingRow(def: Definition): string {
   const id = 'setting-' + def.key
   // An enabled row can carry a hint too, such as a saved preference that is paused.
   const desc = dim.offHint ? dim.offHint
+    : def.key === 'first_person' && settingValue('first_person_key') === 'off'
+      ? 'Switches between first-person and third-person camera views.'
     : def.key === 'upscaler_mode' && isSeriesS() && !nativeAvailable()
       ? 'Series S DLAA requires DLSS and a resolution up to 2560×1440.'
       : friendlyDescriptions[def.key] ?? (def.advanced ? '' : def.description)

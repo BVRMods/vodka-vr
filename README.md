@@ -209,6 +209,8 @@ With **NativeActions** enabled on supported retail build 1.0.2.1, yaw uses dedic
 
 Leaving the optional roll/fire bindings unassigned preserves the shared roll axis and fire fallback. An incomplete or conflicting roll pair falls back to the shared movement axis. Existing files and the default layout are not rewritten. Keyboard driving must be enabled; some aircraft do not have weapons or retractable landing gear.
 
+Under **Display → Overlays**, choose the settings menu key (F1 to F4 or F10), change the performance overlay key, or turn off the first-person shortcut to free F7. The controller View + Menu chord also opens settings. If needed, reset `menu_key` to `default` in `settings.ini` to restore F10.
+
 **Other shortcuts** · `F5` temporarily use on-foot controls · `F6` lock or unlock the cursor · `F7` switch views · `F8` cycle vehicle camera auto-center · `[` / `]` adjust aim sensitivity · `Alt+Enter` toggle borderless fullscreen.
 
 `F8` cycles **Camera auto-center** through **Auto**, **Off** and **Original**, and saves the choice to `bindings.ini`. **Auto** waits 1.5 seconds after you move the mouse. **Original** keeps the game's own timing. The launcher calls these **1.5 s** and **Console**, and `bindings.ini` uses `auto` and `on`. If VODKA cannot save `bindings.ini`, the camera keeps its current mode.

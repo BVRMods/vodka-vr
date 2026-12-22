@@ -61,7 +61,9 @@ impl Steps {
     pub fn option(s: &State, opt: &Opt) -> Self {
         let def = opt.def;
         let mut order = catalog::order(def);
-        order.retain(|&i| !hidden(def, i));
+        order.retain(|&i| !hidden(def, i)
+            && (!shortcut_conflict(def, Some(def.choices[i].value))
+                || effective(s, opt) == Some(def.choices[i].value)));
         let at = effective(s, opt).and_then(|v| order.iter().enumerate()
             .min_by(|&(_, &a), &(_, &b)| {
                 (def.choices[a].value - v).abs().total_cmp(&(def.choices[b].value - v).abs())
@@ -81,8 +83,17 @@ impl Steps {
     }
 }
 
+fn shortcut_conflict(def: &Setting, value: Option<f64>) -> bool {
+    use crate::modules::gameinput::{is_perf_key, menu_key, mnk};
+    let Target::PanelKey(default) = def.target else { return false };
+    let vk = value.unwrap_or_else(|| def.choices[def.choice_index(default).unwrap()].value) as u8;
+    vk != 0 && ((def.key == "menu_key" && is_perf_key(vk))
+        || (def.key == "panel_key" && menu_key() == vk)
+        || (vk != 0x79 && mnk::uses_key(vk)))
+}
+
 fn previews(def: &Setting) -> bool {
-    matches!(def.target, Target::FirstPersonFov | Target::PanelScale | Target::PanelKey | Target::ColorFilter)
+    def.key == "panel_key" || matches!(def.target, Target::FirstPersonFov | Target::PanelScale | Target::ColorFilter)
 }
 
 pub(super) fn edit(s: &mut State, item: Item, action: Action, now: Instant) -> bool {
@@ -180,6 +191,13 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         if previews(opt.def) {
             ours(opt.def, opt.written());
         }
+        return;
+    }
+    if shortcut_conflict(opt.def, to.map(|i| opt.def.choices[i].value)) {
+        if previews(opt.def) {
+            ours(opt.def, opt.written());
+        }
+        s.menu.report(Err("That key is already in use.".into()), "");
         return;
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);

@@ -91,12 +91,13 @@ fn hints(listening: bool) -> Vec<KeyHint> {
         keys: keys.iter().map(|k| (*k).into()).collect(),
         action: action.into(),
     };
+    let menu = crate::modules::gameinput::mnk::vk_name(crate::modules::gameinput::menu_key());
     if listening {
-        return vec![hint(&["Esc"], "Cancel"), hint(&["Delete"], "Clear"), hint(&["F10"], "Hide")];
+        return vec![hint(&["Esc"], "Cancel"), hint(&["Delete"], "Clear"), hint(&[&menu], "Hide")];
     }
     vec![
         hint(&["↑", "↓"], "Move"), hint(&["←", "→"], "Change"),
-        hint(&["Tab"], "Next tab"), hint(&["F10"], "Hide"),
+        hint(&["Tab"], "Next tab"), hint(&[&menu], "Hide"),
     ]
 }
 

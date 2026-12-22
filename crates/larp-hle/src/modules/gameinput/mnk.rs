@@ -39,7 +39,7 @@ pub(crate) static CLOSING_INPUTS: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn closing_key(vk: u8, closing: u32) -> bool {
     match vk {
-        0x79 => closing & crate::settings::TOGGLE != 0,
+        _ if vk == super::menu_key() => closing & crate::settings::TOGGLE != 0,
         0x1b => closing & crate::settings::BACK != 0,
         _ => false,
     }
@@ -598,7 +598,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta { key: "RS", aliases: &[], label: "Look Behind (RS)", about: "Xbox Right Stick click.", default_text: "C, Mouse3" },
     ControlMeta { key: "Focus", aliases: &[], label: "Focus / Special (LS+RS)", about: "1-button LS + RS press simultaneously.", default_text: "CapsLock, Mouse4" },
     ControlMeta { key: "Menu", aliases: &[], label: "Pause / Menu (Start)", about: "Open pause menu.", default_text: "Esc" },
-    ControlMeta { key: "View", aliases: &[], label: "Map / View", about: "Sends the View button to open the map. For Quick Navigation, hold D-Pad Down and press Space to cycle cameras. Press F7 for first-person view.", default_text: "V" },
+    ControlMeta { key: "View", aliases: &[], label: "Map / View", about: "Sends the View button to open the map. For Quick Navigation, hold D-Pad Down and press Space to cycle cameras.", default_text: "V" },
     ControlMeta { key: "DpadUp", aliases: &[], label: "D-Pad Up (Phone)", about: "D-Pad Up / Cellphone.", default_text: "Up" },
     ControlMeta { key: "DpadDown", aliases: &[], label: "D-Pad Down", about: "Hold for Quick Navigation. Press Space while holding to cycle cameras.", default_text: "Down" },
     ControlMeta { key: "DpadLeft", aliases: &[], label: "D-Pad Left", about: "D-Pad Left / Vehicle Menu.", default_text: "Left" },
@@ -629,7 +629,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
 const DEFAULT_AIM_SENSITIVITY: f32 = 0.0015;
 
 const DEFAULT_BINDINGS_INI: &str = "\
-# Save to reload bindings while playing, or use F10 -> Key bindings.
+# Save to reload bindings while playing, or use Settings -> Key bindings.
 # Restart to change Enabled, NativeAim, MenuMouse or prompt icons.
 # Live hotkeys: F5 = on-foot mode, F6 = cursor lock, F8 = auto-center, [/] = AimSensitivity
 Sensitivity = 0.135
@@ -851,7 +851,7 @@ impl FlightControls {
         let occupied = |vk, include_look| {
             // Host shortcuts and the sensitivity brackets run before gameplay sampling
             // or change modes. They cannot supply a reliable flight control.
-            if matches!(vk, 0x74..=0x77 | 0x79 | 0xDB | 0xDD) || super::is_perf_key(vk) {
+            if matches!(vk, 0x74 | 0x75 | 0x77 | 0xDB | 0xDD) || super::shortcut(vk) {
                 return true;
             }
             yaw.into_iter().chain([b.right_stick_mouse])
@@ -2247,6 +2247,19 @@ pub(crate) fn set_auto_pad_layout(on: bool) -> Result<PathBuf, String> {
     mutate_key("AutoPadLayout", &["auto_pad_layout"], if on { "1" } else { "0" })
 }
 
+pub(crate) fn uses_key(vk: u8) -> bool {
+    let Some(Some(live)) = STORE.get() else { return false };
+    let b = live.bindings.lock().unwrap_or_else(|e| e.into_inner());
+    let n = &b.native_actions;
+    b.buttons.iter().any(|&(key, _)| key == vk)
+        || b.axes.iter().any(|keys| keys.contains(&vk))
+        || b.sprint.contains(&vk) || b.focus.contains(&vk)
+        || b.light_triggers.contains(&vk) || b.trigger_trim.iter().flatten().any(|&k| k == vk)
+        || [b.walk, b.horn, b.handbrake, b.aircraft_yaw_left, b.aircraft_yaw_right,
+            b.aircraft_gear, b.aircraft_fire, b.right_stick_mouse, n.headlights, n.quick_throw,
+            n.switch_shoulder, n.dive, n.vehicle_aim].contains(&vk)
+}
+
 pub(crate) fn format_binding(control_key: &str) -> String {
     let Some(b) = load_bindings() else {
         return "(off)".to_owned();
@@ -3605,7 +3618,7 @@ fn settings_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> O
         // Alt and F10 normally enter a modal system menu. The overlay
         // reads keys through GameInput, including with bindings disabled.
         // Keep Alt+Enter, Alt+Tab and Alt+F4 on their normal paths.
-        wm::WM_SYSKEYDOWN | wm::WM_SYSKEYUP if super::is_alt(wparam as u8) || wparam == 0x79 => {
+        wm::WM_SYSKEYDOWN | wm::WM_SYSKEYUP if super::is_alt(wparam as u8) || wparam == 0x79 || wparam == usize::from(super::menu_key()) => {
             if message == wm::WM_SYSKEYUP && !hwnd.is_null() {
                 post_menu_cursor(hwnd);
             }

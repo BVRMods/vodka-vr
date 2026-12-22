@@ -172,7 +172,7 @@ impl Settings {
                 s.target,
                 Target::StickSensitivity(_)
                     | Target::StickCurve(_)
-                    | Target::PanelKey
+                    | Target::PanelKey(_)
                     | Target::PanelScale
                     | Target::PerfAlerts
                     | Target::RainFix

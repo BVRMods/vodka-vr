@@ -12,7 +12,7 @@ import {
 } from '../src/controls.ts'
 import { LAUNCHER_LANGUAGES, setLanguage, t } from '../src/i18n.ts'
 import {
-  actionContexts, bindingChanged, bindingConflicts, bindingDefaults, bindingKeyId, defaultKeys, resetBinding,
+  actionContexts, bindingChanged, bindingConflicts, bindingDefaults, bindingKeyId, defaultKeys, resetBinding, shortcutConflict,
 } from '../src/pages/settings/bindings.ts'
 registerHooks({
   resolve(specifier, context, next) {
@@ -334,7 +334,7 @@ test('#278 Horn, driving, aircraft, crouch and dive respect seat-specific overri
 function captureKey(keys, index, token) {
   let focused
   const state = {
-    bindingKeyId, boot: { singleKeyActions: singles }, bindingsState: { keys: { B: keys } },
+    shortcutConflict, values: {}, bindingKeyId, boot: { singleKeyActions: singles }, bindingsState: { keys: { B: keys } },
     capturingBind: { action: 'B', index },
     drawSettingsTabContent() {}, el: id => ({ focus() { focused = id } }), t: String, persistBindings() {},
   }
@@ -342,6 +342,15 @@ function captureKey(keys, index, token) {
   state.commitCapturedKey(token)
   return { keys: [...state.bindingsState.keys.B], focused }
 }
+
+test('shortcuts share aliases and release F7 when disabled', () => {
+  const values = { menu_key: 'f1', panel_key: 'f2', first_person_key: 'off' }
+  assert.equal(shortcutConflict(values, '0x70'), true)
+  assert.equal(shortcutConflict(values, 'F2', 'menu_key'), true)
+  assert.equal(shortcutConflict(values, 'F1', 'panel_key'), true)
+  assert.equal(shortcutConflict(values, 'F7'), false)
+  assert.equal(shortcutConflict({}, '0x76'), true)
+})
 
 test('adding a key already bound by virtual key code focuses the existing slot', () => {
   for (const [saved, captured] of [['0x70', 'F1'], ['PageUp', '0x21'], ['0x64', 'Num4'], ['0x0E', 'WheelUp'], ['0x10', 'Shift']]) {

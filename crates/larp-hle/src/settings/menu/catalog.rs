@@ -296,13 +296,15 @@ options! {
     }
     CAMERA("Camera") {
         "first_person" => row("First-person view",
-            "Shows your character's view on foot and in vehicles. F7 switches views while you play. \
+            "Shows your character's view on foot and in vehicles. \
              Requires game version 1.0.2.1."),
         "first_person_fov" => row("First-person field of view",
             "How wide the view is, measured horizontally at 16:9. Zoom still works.")
             .slider().when(|v| v("first_person") > 0.0),
     }
     OVERLAYS("Overlays") {
+        "menu_key" => row("Settings menu key", "Open or close settings. Reset to restore F10."),
+        "first_person_key" => row("First-person key", "Choose Off to free F7 for another action."),
         "panel_scale" => row("Performance overlay size",
             "Size of the performance overlay. Large sizes shrink to fit your screen.").slider(),
         "panel_key" => row("Performance overlay key",
@@ -310,7 +312,7 @@ options! {
         "panel_position" => row("Performance overlay position",
             "Choose which corner of the screen shows the performance overlay."),
         "menu_scale" => row("Settings menu size",
-            "Resize the F10 menu and its text. The menu stays centered.").slider(),
+            "Resize the settings menu and its text. The menu stays centered.").slider(),
         "overlay_opacity" => row("Overlay opacity",
             "Lower values show more of the game behind the performance overlay, settings and notices. Text stays solid.").slider(),
         "perf_alerts" => row("Performance alerts",
@@ -490,7 +492,7 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
         ("panel_key", "pagedown") => "Page Down",
         ("panel_key", "scrolllock") => "Scroll Lock",
         ("panel_key", "printscreen") => "Print Screen",
-        ("panel_key", name) => {
+        ("panel_key" | "menu_key" | "first_person_key", name) => {
             let mut label = name.to_owned();
             label[..1].make_ascii_uppercase();
             return label.into();
@@ -560,7 +562,7 @@ pub(super) fn kind(def: &Setting) -> Kind {
 pub(super) fn order(def: &Setting) -> Vec<usize> {
     let mut indices: Vec<_> = (0..def.choices.len()).collect();
     // Identifiers follow launcher order, not numeric magnitude.
-    if matches!(def.key, "neural_rendering_style" | "panel_key") {
+    if matches!(def.key, "neural_rendering_style" | "panel_key" | "menu_key" | "first_person_key") {
         return indices;
     }
     indices.sort_unstable_by(|&a, &b| def.choices[a].value.total_cmp(&def.choices[b].value));
@@ -659,7 +661,7 @@ mod tests {
         assert_eq!(steps("neural_rendering_skin_detail"), ["Auto", "0%", "25%", "50%", "75%", "100%"]);
         assert_eq!(steps("neural_rendering_auto_mask"), ["Off", "On"]);
         assert_eq!(steps("panel_key"), [
-            "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F11", "F12", "Insert",
+            "F1", "F2", "F3", "F4", "F9", "F11", "F12", "Insert",
             "Home", "End", "Page Up", "Page Down", "Pause", "Scroll Lock", "Print Screen", "Off",
         ]);
         assert_eq!(steps("perf_alerts"), ["Off", "Auto", "Always"]);

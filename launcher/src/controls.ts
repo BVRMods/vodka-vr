@@ -499,6 +499,8 @@ export const graphicsTabFields: string[] = [
   'perfOverlay',
   'panel_scale',
   'panel_key',
+  'menu_key',
+  'first_person_key',
   'perf_alerts',
   'hidePipelineBanner',
 ]
@@ -639,6 +641,8 @@ export const friendlyDescriptions: Record<string, string> = {
   draw_scale: 'Lower this to show fewer distant objects and improve FPS.',
   crowd_density: 'Fewer pedestrians can improve FPS in busy areas.',
   traffic_density: 'Fewer vehicles can improve FPS in busy areas.',
+  menu_key: 'Open or close settings. Reset to restore F10.',
+  first_person_key: 'Choose Off to free F7 for another action.',
   panel_key: 'Cycle the performance overlay between Off, Simple and Full. Choose Off to disable the shortcut.',
   panel_scale: 'Resize the performance overlay and its text.',
   left_stick_sensitivity: 'Adjusts left stick speed. Below 100% caps movement speed.',

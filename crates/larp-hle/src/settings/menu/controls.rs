@@ -351,6 +351,9 @@ pub(super) fn reset(id: Id) -> Result<(), String> {
 }
 
 pub(super) fn bind(id: usize, vk: Option<u8>) -> Result<(), String> {
+    if vk.is_some_and(crate::modules::gameinput::shortcut) {
+        return Err("That key is used by a shortcut.".into());
+    }
     save(Id::Bind(id), || {
         let meta = mnk::CONTROLS.get(id).ok_or("unknown key binding")?;
         mnk::set_binding(meta.key, vk)

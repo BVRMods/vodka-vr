@@ -1940,8 +1940,8 @@ pub(crate) fn our_window_in_front() -> bool {
 fn vk_down(vk: u8) -> bool {
     match vk {
         0 => false,
-        _ if crate::modules::gameinput::is_perf_key(vk) => false,
-        0x79 | 0x1b if mnk::closing_key(vk, mnk::CLOSING_INPUTS.load(Ordering::Acquire)) => false,
+        _ if crate::modules::gameinput::shortcut(vk) => false,
+        _ if mnk::closing_key(vk, mnk::CLOSING_INPUTS.load(Ordering::Acquire)) => false,
         _ if mnk::is_mouse_button(vk) => mnk::mouse_button_held(vk, 0),
         // Generic Shift / Ctrl / Alt match either left or right side.
         0x10 => unsafe { GetAsyncKeyState(0xA0) < 0 || GetAsyncKeyState(0xA1) < 0 },

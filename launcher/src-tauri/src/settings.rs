@@ -236,6 +236,13 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
         ensure!(valid_choice(def, value), "Invalid value for {}", def.label);
     }
 
+    if changes.contains_key("menu_key") || changes.contains_key("panel_key") {
+        let mut values = parse(text);
+        values.extend(changes.clone());
+        if let Some(menu) = values.get("menu_key").filter(|v| v.as_str() != DEFAULT) {
+            ensure!(values.get("panel_key") != Some(menu), "That key is already in use.");
+        }
+    }
     let source = text.trim_start_matches('\u{feff}');
     let bom = &text[..text.len() - source.len()];
     let newline = if source.contains("\r\n") || source.is_empty() {
@@ -496,11 +503,28 @@ mod tests {
     }
 
     #[test]
+    fn shortcuts_refuse_both_collision_directions_and_an_empty_menu() {
+        for (key, value, before) in [
+            ("menu_key", "f1", "panel_key = F1"),
+            ("panel_key", "f1", "menu_key = F1"),
+            ("menu_key", "off", ""),
+            ("panel_key", "f7", ""),
+        ] {
+            assert!(rewrite(before, &Values::from([(key.into(), value.into())])).is_err());
+        }
+        let values = Values::from([
+            ("menu_key".into(), "f1".into()), ("panel_key".into(), "f2".into()),
+            ("first_person_key".into(), "off".into()),
+        ]);
+        assert_eq!(parse(&rewrite("", &values).unwrap()), values);
+    }
+
+    #[test]
     fn panel_key_shares_the_runtime_choices_and_reserves_f10() {
         let def = definitions().into_iter().find(|d| d.key == "panel_key").unwrap();
         assert_eq!(def.default_detail, Some("f9"));
         assert!(!def.launch_only && !def.advanced);
-        assert_eq!(def.choices.len(), 20);
+        assert_eq!(def.choices.len(), 16);
         for choice in def.choices {
             let changes = Values::from([("panel_key".into(), choice.into())]);
             let saved = rewrite("", &changes).unwrap();

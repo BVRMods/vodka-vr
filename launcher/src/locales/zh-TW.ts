@@ -1,6 +1,12 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "Settings menu key": "設定選單按鍵",
+  "First-person key": "第一人稱按鍵",
+  "Open or close settings. Reset to restore F10.": "開啟或關閉設定。重設後恢復為 F10。",
+  "Choose Off to free F7 for another action.": "選擇關閉，即可將 F7 用於其他操作。",
+  "That key is already in use.": "此按鍵已被使用。",
+  "Switches between first-person and third-person camera views.": "在第一人稱和第三人稱視角之間切換。",
   "shader-replace uses 9-bit tiles (build {0}). The selected vodka.exe is {1}. Mixing formats causes horizontal shadow striping and broken lighting. Use both from the same release.": "shader-replace 使用 9 位元圖塊（組建 {0}）。所選的 vodka.exe 為 {1}。混用格式會導致陰影出現橫紋和光照異常。請使用同一發行版本中的兩者。",
   "shader-replace uses 9-bit tiles (build {0}). This custom/dev vodka.exe has no matching stamp. Builds based on v0.8.1 or older cause horizontal shadow striping. If lighting looks wrong, restore the official vodka.exe from this release.": "shader-replace 使用 9 位元圖塊（組建 {0}）。此自訂或開發版 vodka.exe 缺少相符的組建標記。以 v0.8.1 或更早版本為基礎的程式會導致陰影出現橫紋。若光照異常，請還原本發行版本的官方 vodka.exe。",
   "Incompatible lighting-tile shaders: pre-v0.9.0 shaders use an 8-bit tile layout. This v0.9.0+ vodka.exe uses a 9-bit wide-tile layout. Mixing them causes horizontal shadow striping and broken lighting. Restore vodka.exe and shader-replace/ together from the same complete VODKA release.": "v0.9.0 之前的著色器使用 8 位元圖塊，與此 vodka.exe 的 9 位元圖塊不相容。混用會導致陰影出現橫紋和光照異常。請從同一個完整的 VODKA 發行套件還原 vodka.exe 和 shader-replace/。",

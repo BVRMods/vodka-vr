@@ -130,7 +130,7 @@ pub enum Target {
     /// Performance overlay size relative to the monitor's text scale.
     PanelScale,
     /// Host virtual key for cycling the performance overlay. Zero disables it.
-    PanelKey,
+    PanelKey(&'static str),
     /// Live override of the launcher rain fix. Default follows LARP_RAIN_FIX.
     RainFix,
     /// When the performance advisor shows alerts or its limiter bar
@@ -189,7 +189,7 @@ impl Target {
             Target::Hdr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
             Target::RainFix => Some("launcher"),
-            Target::PanelKey => Some("f9"),
+            Target::PanelKey(default) => Some(default),
             Target::PerfAlerts => Some("auto"),
             Target::ColorFilter => Some("0%"),
             Target::StickCurve(_) => Some("linear"),
@@ -242,7 +242,7 @@ impl Target {
             | Target::ColorFilter
             | Target::PanelScale
             | Target::RainFix
-            | Target::PanelKey
+            | Target::PanelKey(_)
             | Target::PerfAlerts
             | Target::StickSensitivity(_)
             | Target::StickCurve(_) => false,
@@ -442,7 +442,7 @@ impl Setting {
     /// Shared by settings.ini readers in the launcher and runtime. Aliases
     /// resolve only to declared choices, never an arbitrary virtual key.
     pub fn choice_index(&self, value: &str) -> Option<usize> {
-        let value = if self.target == Target::PanelKey {
+        let value = if matches!(self.target, Target::PanelKey(_)) {
             match value.to_ascii_lowercase().as_str() {
                 "none" | "disabled" => "off",
                 "ins" => "insert",
@@ -519,16 +519,12 @@ const DRAW_SCALE: &[Choice] = &[
     c("125%", 1.25),
     c("150%", 1.50),
 ];
-// Virtual keys in menu order. F10 belongs to the settings menu.
+// F5 through F8 have dedicated actions. F10 is always available for menu recovery.
 const PANEL_KEYS: &[Choice] = &[
     c("f1", 0x70 as f64),
     c("f2", 0x71 as f64),
     c("f3", 0x72 as f64),
     c("f4", 0x73 as f64),
-    c("f5", 0x74 as f64),
-    c("f6", 0x75 as f64),
-    c("f7", 0x76 as f64),
-    c("f8", 0x77 as f64),
     c("f9", 0x78 as f64),
     c("f11", 0x7A as f64),
     c("f12", 0x7B as f64),
@@ -1047,7 +1043,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "first_person",
         page: Page::Picture,
         label: "First-person view",
-        about: "Switches to the character's view on foot and while driving. F7 also toggles it. Game build 1.0.2.1 only.",
+        about: "Switches to the character's view on foot and while driving. Game build 1.0.2.1 only.",
         target: Target::FirstPerson,
         choices: SWITCH,
         when: When::Now,
@@ -1257,6 +1253,26 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "menu_key",
+        page: Page::Picture,
+        label: "Settings menu key",
+        about: "Open or close settings. Reset to restore F10.",
+        target: Target::PanelKey("f10"),
+        choices: &[PANEL_KEYS[0], PANEL_KEYS[1], PANEL_KEYS[2], PANEL_KEYS[3], c("f10", 121.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "first_person_key",
+        page: Page::Picture,
+        label: "First-person key",
+        about: "Choose Off to free F7 for another action.",
+        target: Target::PanelKey("f7"),
+        choices: &[c("f7", 118.0), c("off", 0.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "panel_scale",
         page: Page::Picture,
         label: "Performance overlay size",
@@ -1271,7 +1287,7 @@ pub const SETTINGS: &[Setting] = &[
         page: Page::Picture,
         label: "Performance overlay key",
         about: "Cycle the performance overlay between Off, Simple and Full. Choose Off to disable the shortcut.",
-        target: Target::PanelKey,
+        target: Target::PanelKey("f9"),
         choices: PANEL_KEYS,
         when: When::Now,
         env: Some("LARP_PANEL_KEY"),

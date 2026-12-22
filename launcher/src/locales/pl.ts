@@ -1,4 +1,10 @@
 export default {
+  "Settings menu key": "Klawisz ustawień",
+  "First-person key": "Klawisz widoku FPP",
+  "Open or close settings. Reset to restore F10.": "Otwiera lub zamyka ustawienia. Reset przywraca F10.",
+  "Choose Off to free F7 for another action.": "Wybierz Wył., aby zwolnić F7 dla innej czynności.",
+  "That key is already in use.": "Ten klawisz jest już używany.",
+  "Switches between first-person and third-person camera views.": "Przełącza między widokiem z pierwszej i trzeciej osoby.",
   "shader-replace uses 9-bit tiles (build {0}). The selected vodka.exe is {1}. Mixing formats causes horizontal shadow striping and broken lighting. Use both from the same release.": "shader-replace używa kafelków 9-bitowych (kompilacja {0}). Wybrany plik vodka.exe to {1}. Łączenie formatów powoduje poziome pasy w cieniach i błędy oświetlenia. Użyj obu z tego samego wydania.",
   "shader-replace uses 9-bit tiles (build {0}). This custom/dev vodka.exe has no matching stamp. Builds based on v0.8.1 or older cause horizontal shadow striping. If lighting looks wrong, restore the official vodka.exe from this release.": "shader-replace używa kafelków 9-bitowych (kompilacja {0}). Niestandardowy plik vodka.exe nie ma zgodnego identyfikatora. Kompilacje oparte na v0.8.1 lub starszych wersjach powodują poziome pasy w cieniach. W razie błędów oświetlenia przywróć oficjalny plik vodka.exe z tego wydania.",
   "Incompatible lighting-tile shaders: pre-v0.9.0 shaders use an 8-bit tile layout. This v0.9.0+ vodka.exe uses a 9-bit wide-tile layout. Mixing them causes horizontal shadow striping and broken lighting. Restore vodka.exe and shader-replace/ together from the same complete VODKA release.": "8-bitowe kafelki shaderów sprzed v0.9.0 są niezgodne z 9-bitowymi kafelkami tego pliku vodka.exe. Powoduje to poziome pasy w cieniach i błędy oświetlenia. Przywróć vodka.exe i shader-replace/ z tego samego pełnego pakietu VODKA.",

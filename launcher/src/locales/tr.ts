@@ -1,4 +1,10 @@
 export default {
+  "Settings menu key": "Ayarlar menüsü tuşu",
+  "First-person key": "Birinci şahıs tuşu",
+  "Open or close settings. Reset to restore F10.": "Ayarları açar veya kapatır. Sıfırlama F10 tuşunu geri getirir.",
+  "Choose Off to free F7 for another action.": "F7 tuşunu başka bir eyleme ayırmak için Kapalı seçeneğini seçin.",
+  "That key is already in use.": "Bu tuş zaten kullanılıyor.",
+  "Switches between first-person and third-person camera views.": "Birinci ve üçüncü şahıs kamera görünümleri arasında geçiş yapar.",
   "shader-replace uses 9-bit tiles (build {0}). The selected vodka.exe is {1}. Mixing formats causes horizontal shadow striping and broken lighting. Use both from the same release.": "shader-replace 9 bitlik karolar kullanıyor (derleme {0}). Seçilen vodka.exe sürümü {1}. Farklı biçimleri karıştırmak gölgelerde yatay çizgilere ve aydınlatma hatalarına yol açar. İkisini de aynı sürümden kullanın.",
   "shader-replace uses 9-bit tiles (build {0}). This custom/dev vodka.exe has no matching stamp. Builds based on v0.8.1 or older cause horizontal shadow striping. If lighting looks wrong, restore the official vodka.exe from this release.": "shader-replace 9 bitlik karolar kullanıyor (derleme {0}). Bu özel vodka.exe için eşleşen bir derleme kimliği yok. v0.8.1 veya öncesini temel alan derlemeler gölgelerde yatay çizgilere yol açar. Aydınlatma bozuksa bu sürümün resmî vodka.exe dosyasını geri yükleyin.",
   "Incompatible lighting-tile shaders: pre-v0.9.0 shaders use an 8-bit tile layout. This v0.9.0+ vodka.exe uses a 9-bit wide-tile layout. Mixing them causes horizontal shadow striping and broken lighting. Restore vodka.exe and shader-replace/ together from the same complete VODKA release.": "v0.9.0 öncesi gölgelendiricilerin 8 bitlik karoları bu vodka.exe dosyasının 9 bitlik karolarıyla uyumsuz. Bu durum gölgelerde yatay çizgilere ve aydınlatma hatalarına yol açar. vodka.exe ve shader-replace/ öğelerini aynı tam VODKA paketinden geri yükleyin.",

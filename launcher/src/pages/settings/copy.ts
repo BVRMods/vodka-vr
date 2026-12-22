@@ -178,6 +178,8 @@ export const settingCopy: Record<string, SettingCopy> = {
   hdr_brightness: { label: 'Picture brightness', description: 'Overall picture brightness in HDR.' },
   perfOverlay: { label: 'Performance overlay' },
   panel_scale: { label: 'Performance overlay size' },
+  menu_key: { label: 'Settings menu key' },
+  first_person_key: { label: 'First-person key' },
   panel_key: { label: 'Performance overlay key' },
   perf_alerts: { label: 'Performance alerts' },
   hidePipelineBanner: {

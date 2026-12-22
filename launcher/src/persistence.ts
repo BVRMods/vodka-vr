@@ -1,6 +1,7 @@
 import { segmentedTitleControls, titleSwitchOff } from './controls'
 import { flashSaved, setNotice, updateSyncPill } from './feedback'
 import { t } from './i18n'
+import { bindingKeyId, shortcutConflict } from './pages/settings/bindings'
 import { settingCopy } from './pages/settings/copy'
 import { el, formatChoiceLabel, frameGenerationOptions, isLaunchModified, settingValue } from './render'
 import { vendor } from './runtimePlan'
@@ -154,6 +155,15 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
 
 function saveTitleSetting(key: string, nextValue: string, label?: string, debounceMs = 0): void {
   if (state.config?.linux && Object.hasOwn(state.config.linux.pins, key)) return
+  if (['panel_key', 'menu_key', 'first_person_key'].includes(key)) {
+    const token = nextValue === 'default' ? state.definitions.get(key)?.defaultDetail : nextValue
+    if (token && token !== 'off' && (shortcutConflict(state.values, token, key) ||
+      (token !== 'f10' && Object.values(state.bindingsState?.keys ?? {}).flat().some(k => bindingKeyId(k) === bindingKeyId(token))))) {
+      setNotice(t('That key is already in use.'), true)
+      views.drawSettingsTabContent()
+      return
+    }
+  }
   state.settingsRequest++ // Invalidate older reads and writes even while this edit is debounced.
   if (nextValue === 'default') delete state.values[key]
   else state.values[key] = nextValue

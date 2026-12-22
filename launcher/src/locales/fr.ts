@@ -1,6 +1,12 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Settings menu key": "Touche des paramètres",
+  "First-person key": "Touche de vue subjective",
+  "Open or close settings. Reset to restore F10.": "Ouvre ou ferme les paramètres. Réinitialisez pour rétablir F10.",
+  "Choose Off to free F7 for another action.": "Choisissez Désactivé pour libérer F7 pour une autre action.",
+  "That key is already in use.": "Cette touche est déjà utilisée.",
+  "Switches between first-person and third-person camera views.": "Bascule entre la vue à la première et à la troisième personne.",
   "shader-replace uses 9-bit tiles (build {0}). The selected vodka.exe is {1}. Mixing formats causes horizontal shadow striping and broken lighting. Use both from the same release.": "shader-replace utilise des tuiles sur 9 bits (build {0}). Le fichier vodka.exe sélectionné est {1}. Mélanger les formats crée des bandes horizontales dans les ombres et fausse l’éclairage. Utilisez les deux fichiers de la même version.",
   "shader-replace uses 9-bit tiles (build {0}). This custom/dev vodka.exe has no matching stamp. Builds based on v0.8.1 or older cause horizontal shadow striping. If lighting looks wrong, restore the official vodka.exe from this release.": "shader-replace utilise des tuiles sur 9 bits (build {0}). Ce fichier vodka.exe personnalisé n’a pas d’identifiant correspondant. Les versions basées sur v0.8.1 ou antérieures créent des bandes horizontales dans les ombres. En cas de défaut d’éclairage, restaurez le fichier vodka.exe officiel de cette version.",
   "Incompatible lighting-tile shaders: pre-v0.9.0 shaders use an 8-bit tile layout. This v0.9.0+ vodka.exe uses a 9-bit wide-tile layout. Mixing them causes horizontal shadow striping and broken lighting. Restore vodka.exe and shader-replace/ together from the same complete VODKA release.": "Les tuiles sur 8 bits des shaders antérieurs à v0.9.0 sont incompatibles avec les tuiles sur 9 bits de ce fichier vodka.exe. Cela crée des bandes horizontales dans les ombres et fausse l’éclairage. Restaurez vodka.exe et shader-replace/ depuis la même archive VODKA complète.",

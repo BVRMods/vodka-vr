@@ -1,5 +1,5 @@
 import { renderSubviewLink } from './settings/links'
-import { bindingConflicts, bindingKeyId } from './settings/bindings'
+import { bindingConflicts, bindingKeyId, shortcutConflict } from './settings/bindings'
 import { backendText } from '../backend-text'
 import {
   autoCenterOptions,
@@ -277,6 +277,11 @@ function commitCapturedKey(token: string): void {
   state.capturingBind = null
   const current = [...(state.bindingsState.keys[action] ?? [])]
   if (index === null && current.length && state.boot.singleKeyActions.includes(action)) {
+    views.drawSettingsTabContent()
+    return
+  }
+  if (shortcutConflict(state.values, token)) {
+    setNotice(t('That key is already in use.'), true)
     views.drawSettingsTabContent()
     return
   }

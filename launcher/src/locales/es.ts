@@ -1,4 +1,10 @@
 export default {
+  "Settings menu key": "Tecla de ajustes",
+  "First-person key": "Tecla de primera persona",
+  "Open or close settings. Reset to restore F10.": "Abre o cierra los ajustes. Restablece para volver a F10.",
+  "Choose Off to free F7 for another action.": "Elige Desactivado para liberar F7 para otra acción.",
+  "That key is already in use.": "Esta tecla ya está en uso.",
+  "Switches between first-person and third-person camera views.": "Alterna entre las cámaras en primera y tercera persona.",
   "shader-replace uses 9-bit tiles (build {0}). The selected vodka.exe is {1}. Mixing formats causes horizontal shadow striping and broken lighting. Use both from the same release.": "shader-replace usa mosaicos de 9 bits (compilación {0}). El vodka.exe seleccionado es {1}. Mezclar formatos causa franjas horizontales en las sombras y errores de iluminación. Usa ambos de la misma versión.",
   "shader-replace uses 9-bit tiles (build {0}). This custom/dev vodka.exe has no matching stamp. Builds based on v0.8.1 or older cause horizontal shadow striping. If lighting looks wrong, restore the official vodka.exe from this release.": "shader-replace usa mosaicos de 9 bits (compilación {0}). Este vodka.exe personalizado no tiene un identificador coincidente. Las compilaciones basadas en v0.8.1 o anteriores causan franjas horizontales en las sombras. Si falla la iluminación, restaura el vodka.exe oficial de esta versión.",
   "Incompatible lighting-tile shaders: pre-v0.9.0 shaders use an 8-bit tile layout. This v0.9.0+ vodka.exe uses a 9-bit wide-tile layout. Mixing them causes horizontal shadow striping and broken lighting. Restore vodka.exe and shader-replace/ together from the same complete VODKA release.": "Los mosaicos de 8 bits de los shaders anteriores a v0.9.0 son incompatibles con los de 9 bits de este vodka.exe. Esto causa franjas horizontales en las sombras y errores de iluminación. Restaura vodka.exe y shader-replace/ desde el mismo paquete completo de VODKA.",
