@@ -55,6 +55,12 @@ fn previous(history: Option<(u64, View)>, dispatch: u64, reset: bool) -> Option<
 #[derive(Clone, Copy, Default)]
 pub(super) struct Probe {
     pub frame: u64,
+    pub has_mask: bool,
+    pub samples: usize,
+    pub reflection_pct: f32,
+    pub reflection_weight_pct: f32,
+    pub glossy_dry: usize,
+    pub dry_fallback_pct: Option<f32>,
     pub wet: usize,
     pub masked: usize,
     pub max: f32,
@@ -68,22 +74,36 @@ pub(super) fn probe() -> Option<Probe> {
 
 struct Samples {
     frame: u64,
-    values: Vec<f32>,
+    has_mask: bool,
+    values: Vec<[f32; 2]>,
 }
 
 impl Samples {
     fn summary(&self) -> Option<Probe> {
-        // -2 is the initial value if a list was abandoned, -1 is dry.
-        if self.values.first() == Some(&-2.) {
+        // A negative weight means the readback never landed.
+        if self.values.first()?[1] < 0.0 {
             return None;
         }
-        let mut result = Probe { frame: self.frame, ..Probe::default() };
-        for &value in &self.values {
-            if value >= 0.0 {
+        let mut result = Probe {
+            frame: self.frame, has_mask: self.has_mask, samples: self.values.len(), ..Probe::default()
+        };
+        let (mut used, mut weight_sum, mut rejected) = (0usize, 0.0, 0usize);
+        for &[layer, weight] in &self.values {
+            used += usize::from(weight > 0.0);
+            weight_sum += weight;
+            if layer >= 0.0 {
                 result.wet += 1;
-                result.masked += usize::from(value > 0.1);
-                result.max = result.max.max(value);
+                result.masked += usize::from(layer > 0.1);
+                result.max = result.max.max(layer);
+            } else if layer == -1.0 {
+                result.glossy_dry += 1;
+                rejected += usize::from(weight == 0.0);
             }
+        }
+        result.reflection_pct = 100.0 * used as f32 / result.samples as f32;
+        result.reflection_weight_pct = 100.0 * weight_sum / result.samples as f32;
+        if result.glossy_dry != 0 {
+            result.dry_fallback_pct = Some(100.0 * rejected as f32 / result.glossy_dry as f32);
         }
         Some(result)
     }
@@ -100,7 +120,7 @@ impl Drop for Samples {
     }
 }
 
-fn read_probe(list: &HostList, device: &ID3D12Device, texture: &ID3D12Resource, frame: u64) {
+fn read_probe(list: &HostList, device: &ID3D12Device, texture: &ID3D12Resource, frame: u64, has_mask: bool) {
     let rest = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
     let transition = |from, to| {
         // SAFETY: the probe is private to this list and at shader rest after the pass.
@@ -112,12 +132,13 @@ fn read_probe(list: &HostList, device: &ID3D12Device, texture: &ID3D12Resource, 
     if let Some((buffer, footprint)) = copy {
         let w = footprint.Footprint.Width as usize;
         let h = footprint.Footprint.Height as usize;
-        let mut samples = Box::new(Samples { frame, values: vec![-2.; w * h] });
+        let mut samples = Box::new(Samples { frame, has_mask, values: vec![[0., -1.]; w * h] });
         // The list owns the vector through readback. Its allocation never
         // moves or resizes. Drop publishes only after retirement, without a wait.
         let dst = samples.values.as_mut_ptr().cast();
         list.hold(samples);
-        list.defer_read_back(buffer, dst, [4 * w, h, 4 * w]);
+        let row = w * std::mem::size_of::<[f32; 2]>();
+        list.defer_read_back(buffer, dst, [row, h, row]);
     }
 }
 
@@ -182,22 +203,20 @@ impl History {
         if let Some((glass, _)) = input.glass {
             list.keep(glass);
         }
-        let sample = if super::checking() && water.is_some() && input.glass.is_some()
-            && self.last_probe.is_none_or(|t| t.elapsed().as_secs() >= 1)
-        {
+        let sample = if super::checking() && self.last_probe.is_none_or(|t| t.elapsed().as_secs() >= 1) {
             self.last_probe = Some(Instant::now());
             let size = input.render.map(|n| n.div_ceil(16));
-            convert::create_texture(&host.device, size, DXGI_FORMAT_R32_FLOAT).ok()
+            convert::create_texture(&host.device, size, DXGI_FORMAT_R32G32_FLOAT).ok()
         } else {
             None
         };
         if super::checking() {
-            table.uav(1, sample.as_ref(), DXGI_FORMAT_R32_FLOAT);
+            table.uav(1, sample.as_ref(), DXGI_FORMAT_R32G32_FLOAT);
         }
         if let Some(texture) = sample {
             words[2] |= 16;
             convert::run(list, (&made.root, pso), &table, &words, &[&output, &texture]);
-            read_probe(list, &host.device, &texture, guides.check.frame);
+            read_probe(list, &host.device, &texture, guides.check.frame, input.glass.is_some());
         } else {
             convert::run(list, (&made.root, pso), &table, &words, &[&output]);
         }
@@ -260,11 +279,27 @@ mod tests {
 
     #[test]
     fn mask_probe_counts_only_confirmed_water() {
-        let mut samples = Samples { frame: 0, values: vec![-2.; 5] };
+        let mut samples = Samples { frame: 0, has_mask: true, values: vec![[0., -1.]; 5] };
         assert!(samples.summary().is_none());
-        samples.values = vec![-1., 0., 0.1, 0.11, 0.8];
+        samples.values = vec![[-2., 0.], [0., 0.], [0.1, 1.], [0.11, 0.], [0.8, 1.]];
         let probe = samples.summary().unwrap();
         assert_eq!((probe.wet, probe.masked, probe.max), (4, 2, 0.8));
-        samples.values[0] = -2.;
+        assert_eq!(probe.dry_fallback_pct, None);
+        samples.values.clear();
+    }
+
+    #[test]
+    fn motion_probe_distinguishes_blends_and_full_fallback_without_water_or_mask() {
+        let mut samples = Samples {
+            frame: 0, has_mask: false, values: vec![[-1., 0.], [-1., 0.5], [-2., 0.], [-2., 0.]],
+        };
+        let probe = samples.summary().unwrap();
+        assert_eq!((probe.samples, probe.glossy_dry, probe.wet), (4, 2, 0));
+        assert_eq!((probe.reflection_pct, probe.reflection_weight_pct), (25., 12.5));
+        assert_eq!(probe.dry_fallback_pct, Some(50.));
+        samples.values[1][1] = 0.;
+        let probe = samples.summary().unwrap();
+        assert_eq!((probe.reflection_pct, probe.dry_fallback_pct), (0., Some(100.)));
+        samples.values.clear();
     }
 }

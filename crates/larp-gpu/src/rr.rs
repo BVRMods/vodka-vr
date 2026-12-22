@@ -633,7 +633,8 @@ impl Check {
             return;
         }
         *last = Some(now);
-        let probe = motion::probe();
+        let probe = motion::probe().filter(|p| motion && p.frame <= self.frame);
+        let mask = probe.filter(|p| p.has_mask);
         tracing::info!(upscale = self.frame, camera_lag = ?self.age(self.camera),
             hit_bound = hit && self.hit.is_some(), hit_age = ?self.age(self.hit),
             water_bound = self.water.is_some(), water_age = ?self.age(self.water),
@@ -642,8 +643,11 @@ impl Check {
             no_traced_size = hit::NO_SIZE.load(Relaxed), busy = hit::BUSY.load(Relaxed),
             pressure = crate::cardmem::pressure_level(),
             specular_motion = motion, mask_bound = self.glass, mask_upscale = ?probe.map(|p| p.frame),
-            water_samples = ?probe.map(|p| p.wet), water_mask_over_01 = ?probe.map(|p| p.masked),
-            water_mask_max = ?probe.map(|p| p.max), "RR check");
+            motion_samples = ?probe.map(|p| p.samples), reflection_pct = ?probe.map(|p| p.reflection_pct),
+            reflection_weight_pct = ?probe.map(|p| p.reflection_weight_pct),
+            glossy_dry = ?probe.map(|p| p.glossy_dry), dry_fallback_pct = ?probe.and_then(|p| p.dry_fallback_pct),
+            water_samples = ?probe.map(|p| p.wet), water_mask_over_01 = ?mask.map(|p| p.masked),
+            water_mask_max = ?mask.map(|p| p.max), "RR check");
     }
 }
 
