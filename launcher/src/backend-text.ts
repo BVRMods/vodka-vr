@@ -32,6 +32,7 @@ const formattedMessages: readonly [RegExp, string][] = [
   [/^Found (\d+) unrecognized extra file\(s\) in shader-replace\. Clean them so only VODKA's shipped shaders remain\.$/, "Found {0} unrecognized extra file(s) in shader-replace. Clean them so only VODKA's shipped shaders remain."],
   [/^Clean \((\d+) VODKA shader files, no foreign shader packs\)\.$/, "Clean ({0} VODKA shader files, no foreign shader packs)."],
   [/^Removed (\d+) foreign file\(s\) from shader-replace\. Run Prepare Shaders once if needed\.$/, "Removed {0} foreign file(s) from shader-replace. Run Prepare Shaders once if needed."],
+  [/^About ([\d.]+) GB, estimated from the files the driver opened for VODKA\. A very large cache makes starting the game slower\. To clear the cache of all games, set Shader Cache Size to Off in the NVIDIA app under Graphics, restart Windows and follow NVIDIA's guide "Deleting NVIDIA Shader Cache files"\.$/, "About {0} GB, estimated from the files the driver opened for VODKA. A very large cache makes starting the game slower. To clear the cache of all games, set Shader Cache Size to Off in the NVIDIA app under Graphics, restart Windows and follow NVIDIA's guide \"Deleting NVIDIA Shader Cache files\"."],
   // A file name only. `Downloading x: cause` is an updater error chain, not a progress line.
   [/^Downloading ([^:]+)$/, "Downloading {0}"],
   [/^SHA-256 mismatch: (.+) does not match a file for (.+)$/, "SHA-256 mismatch: {0} does not match a file for {1}"],

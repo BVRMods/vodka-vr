@@ -95,6 +95,28 @@ test('Benchmark failures keep the exit status and log name in every language', a
   await setLanguage('en', null)
 })
 
+test('the driver cache row is translated in every locale', async () => {
+  const lines = [
+    "NVIDIA shader cache for VODKA",
+    'About 17.3 GB, estimated from the files the driver opened for VODKA. A very large cache makes starting the game slower. To clear the cache of all games, set Shader Cache Size to Off in the NVIDIA app under Graphics, restart Windows and follow NVIDIA\'s guide "Deleting NVIDIA Shader Cache files".',
+    'No estimate yet.',
+    'No matching files observed.',
+  ]
+  const rust = read('../src-tauri/src/platform/windows/driver_cache.rs')
+  for (const line of lines) {
+    for (const part of line.split(/17\.3|"/)) assert.ok(rust.includes(part), part)
+  }
+  for (const lang of languages) {
+    await setLanguage(lang, null)
+    for (const line of lines) {
+      const text = backendText(line)
+      assert.notEqual(text, line, lang)
+      if (line.includes('17.3')) assert.ok(text.includes('17.3'), lang + ' ' + text)
+    }
+  }
+  await setLanguage('en', null)
+})
+
 test('lighting tile warnings preserve the release IDs and the repair in every locale', async () => {
   const pack = 'shader-replace matches launcher build 123456789abc-20261220123456 (9-bit wide-tile format). The selected vodka.exe '
   const old = pack + 'is VODKA v0.8.1 (build da4549a76632-20261219050901). Mixing tile formats across releases causes horizontal shadow striping and broken lighting. Select vodka.exe and shader-replace from the same release.'

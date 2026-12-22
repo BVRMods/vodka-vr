@@ -4046,6 +4046,7 @@ fn host_for(usage: HostUse) -> Result<&'static Host, &'static str> {
         let host = create(usage, select_device)?;
         if usage == HostUse::Gameplay {
             sample_shadow_ram(false);
+            crate::ram::start();
         }
         Ok(host)
     })
