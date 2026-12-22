@@ -1816,7 +1816,7 @@ export default {
   "Tree tessellation": "Тесселяция деревьев",
   "Trigger Strength": "Сопротивление курков",
   "Steadier sound": "Стабильный звук",
-  "Uses a 150 ms buffer and Windows audio scheduling to reduce crackling. Sound may be slightly delayed.": "Буфер 150 мс и планирование звуковых задач Windows уменьшают треск. Звук может немного запаздывать.",
+  "Decodes sound up to 150 ms ahead and uses Windows audio scheduling to reduce crackling. Custom settings take priority.": "Декодирует звук на 150 мс вперёд и использует планирование звуковых задач Windows для уменьшения треска. Пользовательские настройки имеют приоритет.",
   "Try this if the weather stops changing. Turn it off for the hurricane mission or the mission may stop progressing.": "Если погода перестала меняться, попробуйте включить эту опцию. На время миссии с ураганом отключите её, иначе миссия может застопориться.",
   "Turn back on if you see blocky edges.": "Включите снова, если на контурах появятся «лесенки».",
   "Turn off": "Отключить",

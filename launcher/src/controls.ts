@@ -227,7 +227,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'steadierSound',
     label: 'Steadier sound',
-    description: 'Uses a 150 ms buffer and Windows audio scheduling to reduce crackling. Sound may be slightly delayed.',
+    description: 'Decodes sound up to 150 ms ahead and uses Windows audio scheduling to reduce crackling. Custom settings take priority.',
     control: 'toggle',
   },
   {

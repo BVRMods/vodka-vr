@@ -1801,7 +1801,7 @@ export default {
   "Tree tessellation": "樹木曲面細分",
   "Trigger Strength": "扳機強度",
   "Steadier sound": "穩定音訊",
-  "Uses a 150 ms buffer and Windows audio scheduling to reduce crackling. Sound may be slightly delayed.": "使用 150 毫秒緩衝和 Windows 音訊排程來減少爆音。聲音可能會稍有延遲。",
+  "Decodes sound up to 150 ms ahead and uses Windows audio scheduling to reduce crackling. Custom settings take priority.": "提前解碼最多 150 毫秒的聲音，並使用 Windows 音訊排程來減少爆音。自訂設定優先。",
   "Try this if the weather stops changing. Turn it off for the hurricane mission or the mission may stop progressing.": "天氣不再變化時可嘗試開啟。颶風任務期間請關閉，否則任務可能無法繼續。",
   "Turn back on if you see blocky edges.": "如果畫面邊緣出現色塊，請重新開啟此選項。",
   "Turn off": "關閉",

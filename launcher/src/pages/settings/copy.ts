@@ -255,7 +255,7 @@ export const settingCopy: Record<string, SettingCopy> = {
   first_person_fov: { label: 'First-person field of view' },
   steadierSound: {
     label: 'Steadier sound',
-    description: 'Uses a 150 ms buffer and Windows audio scheduling to reduce crackling. Sound may be slightly delayed.',
+    description: 'Decodes sound up to 150 ms ahead and uses Windows audio scheduling to reduce crackling. Custom settings take priority.',
   },
   weatherFix: {
     label: 'Dynamic weather fix',

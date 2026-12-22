@@ -1784,7 +1784,7 @@ export default {
   "Tree tessellation": "나무 테셀레이션",
   "Trigger Strength": "트리거 강도",
   "Steadier sound": "소리 안정화",
-  "Uses a 150 ms buffer and Windows audio scheduling to reduce crackling. Sound may be slightly delayed.": "150ms 버퍼와 Windows 오디오 스케줄링으로 잡음을 줄입니다. 소리가 약간 늦게 들릴 수 있습니다.",
+  "Decodes sound up to 150 ms ahead and uses Windows audio scheduling to reduce crackling. Custom settings take priority.": "소리를 최대 150ms 미리 디코딩하고 Windows 오디오 스케줄링을 사용해 잡음을 줄입니다. 사용자 설정이 우선합니다.",
   "Try this if the weather stops changing. Turn it off for the hurricane mission or the mission may stop progressing.": "날씨가 바뀌지 않으면 켜 보세요. 허리케인 임무에서는 진행이 막힐 수 있으니 끄세요.",
   "Turn back on if you see blocky edges.": "화면 가장자리가 네모나게 깨져 보이면 다시 켜세요.",
   "Turn off": "끄기",

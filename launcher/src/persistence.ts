@@ -42,6 +42,7 @@ function saveConfig(flashLabel?: string, edit?: ConfigEdit, retryEdit?: () => Pr
     'gameLanguage',
     'disableNativeMods',
     'autoMinimize',
+    'steadierSound',
     'autoRuntimes',
     'gpuCrashDiagnostics',
   ])

@@ -1599,7 +1599,7 @@ export default {
   "Tree tessellation": "Ağaç mozaikleme",
   "Trigger Strength": "Tetik gücü",
   "Steadier sound": "Daha kararlı ses",
-  "Uses a 150 ms buffer and Windows audio scheduling to reduce crackling. Sound may be slightly delayed.": "Çıtırtıyı azaltmak için 150 ms arabellek ve Windows ses zamanlamasını kullanır. Ses biraz gecikebilir.",
+  "Decodes sound up to 150 ms ahead and uses Windows audio scheduling to reduce crackling. Custom settings take priority.": "Çıtırtıyı azaltmak için sesi 150 ms’ye kadar önceden çözer ve Windows ses zamanlamasını kullanır. Özel ayarlar önceliklidir.",
   "Try this if the weather stops changing. Turn it off for the hurricane mission or the mission may stop progressing.": "Hava durumu değişmiyorsa deneyin. Kasırga görevinde kapatın, aksi takdirde görev ilerlemeyebilir.",
   "Turn back on if you see blocky edges.": "Kenarlar pikselli görünüyorsa tekrar açın.",
   "Turn off": "Kapat",

@@ -1539,7 +1539,7 @@ export default {
   "Tree tessellation": "樹木のテッセレーション",
   "Trigger Strength": "トリガーの強さ",
   "Steadier sound": "音声の安定化",
-  "Uses a 150 ms buffer and Windows audio scheduling to reduce crackling. Sound may be slightly delayed.": "150 ms のバッファと Windows のオーディオスケジューリングでノイズを抑えます。音が少し遅れることがあります。",
+  "Decodes sound up to 150 ms ahead and uses Windows audio scheduling to reduce crackling. Custom settings take priority.": "音声を最大 150 ms 先までデコードし、Windows のオーディオスケジューリングでノイズを抑えます。カスタム設定が優先されます。",
   "Try this if the weather stops changing. Turn it off for the hurricane mission or the mission may stop progressing.": "天候が変わらなくなった場合に試してください。ハリケーンのミッションではオフにしてください。進行できなくなることがあります。",
   "Turn back on if you see blocky edges.": "輪郭がブロック状に見える場合はオンに戻してください。",
   "Turn off": "オフにする",

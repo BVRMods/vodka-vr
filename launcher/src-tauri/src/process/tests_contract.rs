@@ -128,6 +128,45 @@ fn default_play_command() {
 }
 
 #[test]
+fn steadier_sound_preserves_environment_overrides() {
+    isolated(
+        |child, _| {
+            child.env("larp_audio_buffer_ms", "200").env("LARP_AUDIO_MMCSS", "0");
+        },
+        |root| {
+            let mut config = fixture(root);
+            config.launch.steadier_sound = true;
+            let child = action(&config, root, Kind::Play, false);
+            for key in ["LARP_AUDIO_BUFFER_MS", "LARP_AUDIO_MMCSS"] {
+                assert!(!child.get_envs().any(|(name, _)| name.eq_ignore_ascii_case(key)));
+            }
+        },
+    );
+}
+
+#[test]
+fn steadier_sound_supplies_defaults_only_on_play() {
+    isolated(
+        |_, _| {},
+        |root| {
+            let mut config = fixture(root);
+            config.launch.steadier_sound = true;
+            config.launch.prepare_mode = "balanced".into();
+            for kind in [Kind::Play, Kind::Shaders] {
+                let child = action(&config, root, kind, false);
+                for (key, value) in [("LARP_AUDIO_BUFFER_MS", "150"), ("LARP_AUDIO_MMCSS", "1")] {
+                    let assigned = child.get_envs().find(|(name, _)| *name == key);
+                    assert_eq!(
+                        assigned.map(|(_, v)| v),
+                        (kind == Kind::Play).then_some(Some(std::ffi::OsStr::new(value)))
+                    );
+                }
+            }
+        },
+    );
+}
+
+#[test]
 fn configured_play_and_balanced_have_distinct_environment_contracts() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -155,7 +194,6 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
         allow_tearing: false,
         vsync: true,
         async_compute: false,
-        steadier_sound: true,
         weather_fix: true,
         rain_fix: false,
         gpu_crash_diagnostics: true,
@@ -229,8 +267,6 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
 
     expected.extend([
         ("LARP_ASYNC_COMPUTE", "0"),
-        ("LARP_AUDIO_BUFFER_MS", "150"),
-        ("LARP_AUDIO_MMCSS", "1"),
         ("LARP_DLSS_PRESET", "K"),
         ("LARP_DSTORAGE_CACHE_GB", "0"),
         ("LARP_DS_HAPTICS", "0"),

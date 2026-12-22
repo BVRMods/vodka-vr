@@ -1599,7 +1599,7 @@ export default {
   "Tree tessellation": "الترصيع الهندسي للأشجار",
   "Trigger Strength": "شدة مقاومة الزنادين",
   "Steadier sound": "صوت أكثر استقرارًا",
-  "Uses a 150 ms buffer and Windows audio scheduling to reduce crackling. Sound may be slightly delayed.": "يستخدم مخزنًا مؤقتًا مدته 150 مللي ثانية وجدولة الصوت في Windows لتقليل الطقطقة. قد يتأخر الصوت قليلًا.",
+  "Decodes sound up to 150 ms ahead and uses Windows audio scheduling to reduce crackling. Custom settings take priority.": "يفك ترميز الصوت مسبقًا بما يصل إلى 150 مللي ثانية ويستخدم جدولة الصوت في Windows لتقليل الطقطقة. للإعدادات المخصصة الأولوية.",
   "Try this if the weather stops changing. Turn it off for the hurricane mission or the mission may stop progressing.": "جرّب هذا الخيار إذا توقّف الطقس عن التغيّر. أوقفه في مهمة الإعصار وإلا فقد يتعذّر إكمالها.",
   "Turn back on if you see blocky edges.": "أعد تفعيله إذا ظهرت الحواف متكسّرة.",
   "Turn off": "إيقاف",

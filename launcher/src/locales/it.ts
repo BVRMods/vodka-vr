@@ -1599,7 +1599,7 @@ export default {
   "Tree tessellation": "Tassellazione degli alberi",
   "Trigger Strength": "Resistenza dei grilletti",
   "Steadier sound": "Audio più stabile",
-  "Uses a 150 ms buffer and Windows audio scheduling to reduce crackling. Sound may be slightly delayed.": "Usa un buffer di 150 ms e la pianificazione audio di Windows per ridurre i crepitii. Il suono potrebbe arrivare con un lieve ritardo.",
+  "Decodes sound up to 150 ms ahead and uses Windows audio scheduling to reduce crackling. Custom settings take priority.": "Decodifica l’audio con un anticipo massimo di 150 ms e usa la pianificazione audio di Windows per ridurre i crepitii. Le impostazioni personalizzate hanno la precedenza.",
   "Try this if the weather stops changing. Turn it off for the hurricane mission or the mission may stop progressing.": "Prova questa opzione se il meteo smette di cambiare. Disattivala durante la missione dell’uragano o potresti non riuscire a proseguire.",
   "Turn back on if you see blocky edges.": "Riattiva questa opzione se i bordi appaiono squadrettati.",
   "Turn off": "Disattiva",
