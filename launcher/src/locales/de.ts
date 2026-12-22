@@ -1596,6 +1596,8 @@ export default {
   "Tree quality": "Baumqualität",
   "Tree tessellation": "Baumtessellation",
   "Trigger Strength": "Triggerstärke",
+  "Steadier sound": "Stabilerer Ton",
+  "Uses a 150 ms buffer and Windows audio scheduling to reduce crackling. Sound may be slightly delayed.": "Verwendet einen Puffer von 150 ms und die Windows-Audioplanung gegen Knackser. Der Ton kann leicht verzögert sein.",
   "Try this if the weather stops changing.": "Probiere diese Option aus, wenn sich das Wetter nicht mehr ändert.",
   "Turn back on if you see blocky edges.": "Schalte die Option wieder ein, wenn Kanten pixelig aussehen.",
   "Turn off": "Ausschalten",

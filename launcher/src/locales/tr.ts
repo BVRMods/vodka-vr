@@ -1596,6 +1596,8 @@ export default {
   "Tree quality": "Ağaç kalitesi",
   "Tree tessellation": "Ağaç mozaikleme",
   "Trigger Strength": "Tetik gücü",
+  "Steadier sound": "Daha kararlı ses",
+  "Uses a 150 ms buffer and Windows audio scheduling to reduce crackling. Sound may be slightly delayed.": "Çıtırtıyı azaltmak için 150 ms arabellek ve Windows ses zamanlamasını kullanır. Ses biraz gecikebilir.",
   "Try this if the weather stops changing.": "Hava durumu artık değişmiyorsa bunu deneyin.",
   "Turn back on if you see blocky edges.": "Kenarlar pikselli görünüyorsa tekrar açın.",
   "Turn off": "Kapat",

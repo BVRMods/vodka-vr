@@ -1813,6 +1813,8 @@ export default {
   "Tree quality": "Качество деревьев",
   "Tree tessellation": "Тесселяция деревьев",
   "Trigger Strength": "Сопротивление курков",
+  "Steadier sound": "Стабильный звук",
+  "Uses a 150 ms buffer and Windows audio scheduling to reduce crackling. Sound may be slightly delayed.": "Буфер 150 мс и планирование звуковых задач Windows уменьшают треск. Звук может немного запаздывать.",
   "Try this if the weather stops changing.": "Попробуйте включить, если погода перестала меняться.",
   "Turn back on if you see blocky edges.": "Включите снова, если на контурах появятся «лесенки».",
   "Turn off": "Отключить",

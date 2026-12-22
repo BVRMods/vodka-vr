@@ -1798,6 +1798,8 @@ export default {
   "Tree quality": "樹木品質",
   "Tree tessellation": "樹木曲面細分",
   "Trigger Strength": "扳機強度",
+  "Steadier sound": "穩定音訊",
+  "Uses a 150 ms buffer and Windows audio scheduling to reduce crackling. Sound may be slightly delayed.": "使用 150 毫秒緩衝和 Windows 音訊排程來減少爆音。聲音可能會稍有延遲。",
   "Try this if the weather stops changing.": "如果天氣一直沒變，請試著開啟此選項。",
   "Turn back on if you see blocky edges.": "如果畫面邊緣出現色塊，請重新開啟此選項。",
   "Turn off": "關閉",

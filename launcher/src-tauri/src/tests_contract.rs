@@ -88,7 +88,7 @@ fn empty_config_has_the_windows_wire_defaults() {
             "perfOverlay": false, "hidePipelineBanner": false, "autoMinimize": true, "autoRuntimes": true,
             "gameLanguage": "auto", "ultrawide": false, "noLetterbox": false, "disableNativeMods": false,
             "allowTearing": true, "vsync": false, "asyncCompute": true,
-            "weatherFix": false, "rainFix": true, "gpuCrashDiagnostics": false,
+            "steadierSound": false, "weatherFix": false, "rainFix": true, "gpuCrashDiagnostics": false,
             "dsInput": "auto", "dsTriggers": true, "dsTriggerStrength": "strong",
             "dsLightbar": "dynamic", "dsHaptics": true, "dstorageCacheGb": null,
             "useMfgUnlocker": true, "mfgUnlocker": ""

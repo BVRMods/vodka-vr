@@ -1536,6 +1536,8 @@ export default {
   "Tree quality": "樹木の品質",
   "Tree tessellation": "樹木のテッセレーション",
   "Trigger Strength": "トリガーの強さ",
+  "Steadier sound": "音声の安定化",
+  "Uses a 150 ms buffer and Windows audio scheduling to reduce crackling. Sound may be slightly delayed.": "150 ms のバッファと Windows のオーディオスケジューリングでノイズを抑えます。音が少し遅れることがあります。",
   "Try this if the weather stops changing.": "天候が変わらなくなった場合に試してください。",
   "Turn back on if you see blocky edges.": "輪郭がブロック状に見える場合はオンに戻してください。",
   "Turn off": "オフにする",

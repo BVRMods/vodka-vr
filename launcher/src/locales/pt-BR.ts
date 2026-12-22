@@ -1596,6 +1596,8 @@ export default {
   "Tree quality": "Qualidade das árvores",
   "Tree tessellation": "Tesselação das árvores",
   "Trigger Strength": "Força dos gatilhos",
+  "Steadier sound": "Som mais estável",
+  "Uses a 150 ms buffer and Windows audio scheduling to reduce crackling. Sound may be slightly delayed.": "Usa um buffer de 150 ms e o agendamento de áudio do Windows para reduzir estalos. O som pode ter um pequeno atraso.",
   "Try this if the weather stops changing.": "Experimente esta opção se o clima parar de mudar.",
   "Turn back on if you see blocky edges.": "Ative novamente se aparecerem bordas serrilhadas.",
   "Turn off": "Desativar",

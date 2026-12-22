@@ -1596,6 +1596,8 @@ export default {
   "Tree quality": "جودة الأشجار",
   "Tree tessellation": "الترصيع الهندسي للأشجار",
   "Trigger Strength": "شدة مقاومة الزنادين",
+  "Steadier sound": "صوت أكثر استقرارًا",
+  "Uses a 150 ms buffer and Windows audio scheduling to reduce crackling. Sound may be slightly delayed.": "يستخدم مخزنًا مؤقتًا مدته 150 مللي ثانية وجدولة الصوت في Windows لتقليل الطقطقة. قد يتأخر الصوت قليلًا.",
   "Try this if the weather stops changing.": "جرّب هذا الخيار إذا توقّف الطقس عن التغيّر.",
   "Turn back on if you see blocky edges.": "أعد تفعيله إذا ظهرت الحواف متكسّرة.",
   "Turn off": "إيقاف",

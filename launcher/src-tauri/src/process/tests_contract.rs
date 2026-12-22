@@ -155,6 +155,7 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
         allow_tearing: false,
         vsync: true,
         async_compute: false,
+        steadier_sound: true,
         weather_fix: true,
         rain_fix: false,
         gpu_crash_diagnostics: true,
@@ -228,6 +229,8 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
 
     expected.extend([
         ("LARP_ASYNC_COMPUTE", "0"),
+        ("LARP_AUDIO_BUFFER_MS", "150"),
+        ("LARP_AUDIO_MMCSS", "1"),
         ("LARP_DLSS_PRESET", "K"),
         ("LARP_DSTORAGE_CACHE_GB", "0"),
         ("LARP_DS_HAPTICS", "0"),

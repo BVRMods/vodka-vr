@@ -253,6 +253,10 @@ export const settingCopy: Record<string, SettingCopy> = {
     description: 'Plays on foot and in vehicles from first person. F7 switches views in game.',
   },
   first_person_fov: { label: 'First-person field of view' },
+  steadierSound: {
+    label: 'Steadier sound',
+    description: 'Uses a 150 ms buffer and Windows audio scheduling to reduce crackling. Sound may be slightly delayed.',
+  },
   weatherFix: {
     label: 'Dynamic weather fix',
     description: 'Turn on if the weather stops changing.',

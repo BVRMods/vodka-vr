@@ -509,6 +509,9 @@ fn build_for_adapter(
     if !launch.async_compute {
         child.env("LARP_ASYNC_COMPUTE", "0");
     }
+    if kind == Kind::Play && launch.steadier_sound {
+        child.env("LARP_AUDIO_BUFFER_MS", "150").env("LARP_AUDIO_MMCSS", "1");
+    }
     if launch.weather_fix {
         child.env("LARP_WEATHER_FIX", "1");
     }

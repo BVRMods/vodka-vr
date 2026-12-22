@@ -1781,6 +1781,8 @@ export default {
   "Tree quality": "나무 품질",
   "Tree tessellation": "나무 테셀레이션",
   "Trigger Strength": "트리거 강도",
+  "Steadier sound": "소리 안정화",
+  "Uses a 150 ms buffer and Windows audio scheduling to reduce crackling. Sound may be slightly delayed.": "150ms 버퍼와 Windows 오디오 스케줄링으로 잡음을 줄입니다. 소리가 약간 늦게 들릴 수 있습니다.",
   "Try this if the weather stops changing.": "날씨가 바뀌지 않으면 이 옵션을 켜 보세요.",
   "Turn back on if you see blocky edges.": "화면 가장자리가 네모나게 깨져 보이면 다시 켜세요.",
   "Turn off": "끄기",

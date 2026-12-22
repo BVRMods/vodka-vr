@@ -1596,6 +1596,8 @@ export default {
   "Tree quality": "Jakość drzew",
   "Tree tessellation": "Teselacja drzew",
   "Trigger Strength": "Siła oporu spustów",
+  "Steadier sound": "Stabilniejszy dźwięk",
+  "Uses a 150 ms buffer and Windows audio scheduling to reduce crackling. Sound may be slightly delayed.": "Bufor 150 ms i harmonogram zadań audio systemu Windows zmniejszają trzaski. Dźwięk może być lekko opóźniony.",
   "Try this if the weather stops changing.": "Wypróbuj tę opcję, jeśli pogoda przestanie się zmieniać.",
   "Turn back on if you see blocky edges.": "Włącz ponownie, jeśli krawędzie są poszarpane.",
   "Turn off": "Wyłącz",
