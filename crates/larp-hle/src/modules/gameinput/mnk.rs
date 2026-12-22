@@ -1858,12 +1858,12 @@ impl BindingWatch {
 }
 
 #[cfg(test)]
-const BRACKET_TEST_CHILD: &str = "LARP_TEST_BRACKET_STEPS";
+const HOTKEY_TEST_CHILD: &str = "LARP_TEST_BINDING_HOTKEYS";
 
 fn watch_bindings() {
-    // Keep the isolated bracket test's external edit pending until the keypress.
+    // Keep external edits pending until the isolated hotkey tests press a key.
     #[cfg(test)]
-    if std::env::var_os(BRACKET_TEST_CHILD).is_some() {
+    if std::env::var_os(HOTKEY_TEST_CHILD).is_some() {
         return;
     }
     let worker = std::thread::Builder::new().name("bindings-watch".into()).spawn(move || {
@@ -1895,7 +1895,7 @@ fn watch_bindings() {
     }
 }
 
-// Merge F10 edits with the latest external save, even before it has been
+// Merge edits with the latest external save, even before it has been
 // debounced. Never publish a new snapshot if saving failed.
 fn save_edit(edit: impl FnOnce(&str) -> Result<String, String>) -> Result<PathBuf, String> {
     let live = store().ok_or("bindings.ini not active")?;
@@ -2182,7 +2182,21 @@ pub(crate) fn vehicle_auto_center_mode() -> AutoCenterMode {
 }
 
 pub(crate) fn set_vehicle_auto_center_mode(mode: AutoCenterMode) -> Result<PathBuf, String> {
-    mutate_key("VehicleAutoCenter", &["vehicle_auto_center"], mode.as_str())
+    edit_vehicle_auto_center(|_| mode)
+}
+
+fn edit_vehicle_auto_center(
+    update: impl FnOnce(AutoCenterMode) -> AutoCenterMode,
+) -> Result<PathBuf, String> {
+    save_edit(|text| {
+        let current = parse_bindings(text, true)?.vehicle.auto_center;
+        Ok(upsert_ini_key(
+            text,
+            "VehicleAutoCenter",
+            &["vehicle_auto_center"],
+            update(current).as_str(),
+        ))
+    })
 }
 
 pub(crate) fn native_actions_enabled() -> bool {
@@ -3751,8 +3765,16 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
                         tracing::info!(unlocked, "mouse and keyboard: cursor lock toggled (F6)");
                     }
                     0x77 /* VK_F8 */ if crate::vehicle::auto_center_hook_active() => {
-                        let next = crate::vehicle::cycle_auto_center();
-                        let _ = set_vehicle_auto_center_mode(next);
+                        match edit_vehicle_auto_center(AutoCenterMode::cycled) {
+                            Ok(_) => tracing::info!(
+                                mode = vehicle_auto_center_mode().as_str(),
+                                "vehicle controls: camera auto-center cycled (F8)"
+                            ),
+                            Err(error) => tracing::warn!(
+                                %error,
+                                "mouse and keyboard: could not save VehicleAutoCenter"
+                            ),
+                        }
                     }
                     0xDB | 0xDD if crate::mouselook::captured() => {
                         let factor = if wparam == 0xDB { 1.0 / 1.15 } else { 1.15 };
@@ -3781,7 +3803,7 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // GetAsyncKeyState is physical, window messages are logical: with the
@@ -4162,12 +4184,7 @@ mod tests {
 
     #[test]
     fn bracket_steps_round_trip_at_low_sensitivity() {
-        // The live store and sensitivity are process-wide. Use a fresh store
-        // and a private bindings.ini for the actual hotkey/save/reload path.
-        if std::env::var_os(BRACKET_TEST_CHILD).is_some() {
-            let ini = PathBuf::from(std::env::var_os("LARP_MNK_BINDINGS").unwrap());
-            assert!(ini.starts_with(std::env::temp_dir()));
-            assert_eq!(bindings_path(), Some(ini.clone()));
+        with_hotkey_bindings(|ini| {
             let check = |expected: f32| {
                 assert_eq!(aim_sensitivity(), expected);
                 assert_eq!(crate::mouselook::sensitivity(), expected);
@@ -4209,16 +4226,35 @@ mod tests {
                 assert_eq!(aim_sensitivity(), 0.0014);
                 assert_eq!(crate::mouselook::sensitivity(), 0.0014);
             }
+        });
+    }
+
+    // The live store and camera settings are process-wide.
+    pub(crate) fn with_hotkey_bindings(check: impl FnOnce(PathBuf)) {
+        if let Some(dir) = std::env::var_os(HOTKEY_TEST_CHILD) {
+            let dir = PathBuf::from(dir);
+            assert_eq!(dir.parent(), Some(std::env::temp_dir().as_path()));
+            let ini = dir.join("bindings.ini");
+            assert_eq!(
+                std::env::var_os("LARP_MNK_BINDINGS").as_deref(),
+                Some(ini.as_os_str())
+            );
+            assert_eq!(bindings_path().as_ref(), Some(&ini));
+            check(ini);
             return;
         }
 
-        let dir = std::env::temp_dir().join(format!("vodka-brackets-{}", std::process::id()));
+        let current = std::thread::current();
+        let test = current.name().unwrap();
+        let name = test.rsplit("::").next().unwrap();
+        let dir = std::env::temp_dir().join(format!("vodka-hotkeys-{}-{name}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .args(["--exact", test, "--nocapture"])
             .env("LARP_MNK", "1")
             .env("LARP_MNK_BINDINGS", dir.join("bindings.ini"))
-            .env(BRACKET_TEST_CHILD, "1")
+            .env("LARP_DATA_DIR", &dir)
+            .env(HOTKEY_TEST_CHILD, &dir)
             .output()
             .unwrap();
         std::fs::remove_file(dir.join("bindings.ini")).unwrap();
