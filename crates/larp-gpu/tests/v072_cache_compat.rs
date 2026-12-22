@@ -99,7 +99,7 @@ fn translation_inputs() {
     pin(
         "translator",
         larp_shader::sources().iter().copied().chain([SHADER]),
-        "c3d4ce81492f68a126da85d21690e294300c216744d2b5aa4053f4552698b31b",
+        "1b4669ca3b17c4a5f6c8e834db6a5b0c7634152b56d0994d15b712f410cdf1f4",
     );
     // Per-program rules are deliberately excluded from sources().
     let src = repo().join("crates/larp-shader/src/emit");

@@ -164,8 +164,8 @@ impl Module {
         if passes & REUSE == 0 || self.blocks.len() < 2 {
             return false;
         }
-        // A profile may keep equal values apart to relieve registers; here
-        // they are made one, and the result is what is judged.
+        // Only automatic profiles reach placement. Judge the result of
+        // unrestricted sharing against the original pressure estimate.
         let cfg = OptConfig {
             cse: CseScope::AllCrossBlock,
             ..cfg
@@ -181,22 +181,25 @@ impl Module {
         }
         let saved = (self.insts.clone(), self.blocks.clone());
         let constants = self.consts.len();
+        let peak = self.peak_live_scalars();
         if !self.place_values(passes, cfg) {
             return false;
         }
         self.merge(passes & (REUSE | FIXED), cfg);
         let merged = before.saturating_sub(self.live_count());
-        if merged < least_merged || merged * 100 < before * least_share {
-            (self.insts, self.blocks) = saved;
-            for made in self.consts.drain(constants..) {
-                self.const_ids.remove(&made);
+        if merged >= least_merged && merged * 100 >= before * least_share {
+            // Include the final folds in the comparison. A select under
+            // the branch testing its condition can now fold away.
+            self.merge(passes, cfg);
+            if self.peak_live_scalars() <= peak {
+                return true;
             }
-            return false;
         }
-        // Kept: the whole merge walk once more. A select that now stands under
-        // the branch that tests its condition folds there.
-        self.merge(passes, cfg);
-        true
+        (self.insts, self.blocks) = saved;
+        for made in self.consts.drain(constants..) {
+            self.const_ids.remove(&made);
+        }
+        false
     }
 
     /// Places every [`Self::placeable`] instruction once, between its
@@ -647,39 +650,53 @@ mod tests {
                 );
             }
         }
-        // And through the whole pass, the merge walk after it included.
-        let plain = values_tree(6).m;
-        let mut kept = values_tree(6).m;
-        let cfg = config(&kept);
-        assert!(
-            kept.place_shared_values(MODULE, cfg, 0, MIN_SHARE),
-            "the placement is kept"
-        );
-        for input in (0..64).chain([u32::MAX, u32::MAX - 1, 0x8000_0000, 12345]) {
-            assert_eq!(
-                values_run(&kept, input),
-                values_run(&plain, input),
-                "input {input}"
-            );
+    }
+
+    fn shared_sum() -> Module {
+        let mut k = kit();
+        let ty = k.m.int(32);
+        let ptr = k.m.global("varying", ty, 3);
+        let x = k.m.load(k.b, ptr);
+        let zero = k.m.i32(0);
+        let one = k.m.i32(1);
+        let cond = k.m.cmp(k.b, pred::NE, x, zero);
+        let [left, right] = [(); 2].map(|()| k.m.new_block());
+        k.m.terminate(k.b, Term::CondBr(cond, left, right));
+        for b in [left, right] {
+            let sum = k.m.bin(b, Bin::Add, x, one);
+            k.m.store(b, ptr, sum);
+            k.m.terminate(b, Term::Ret);
+        }
+        k.m
+    }
+
+    #[test]
+    fn placement_accepts_equal_pressure_only_with_enough_sharing() {
+        // One of six instructions saved, with x replaced by x + 1 at the branch.
+        for (least, share, keep) in [(1, 16, true), (2, 0, false), (1, 17, false)] {
+            let mut m = shared_sum();
+            let cfg = config(&m);
+            let peak = m.peak_live_scalars();
+            assert_eq!(m.place_shared_values(MODULE, cfg, least, share), keep);
+            assert_eq!(m.peak_live_scalars(), peak);
+            for x in [0, 1, u32::MAX] {
+                assert_eq!(values_run(&m, x), values_run(&shared_sum(), x));
+            }
+            assert_eq!(m.write() != shared_sum().write(), keep);
         }
     }
 
-    /// Kept only where enough is shared, in number and in share: else the
-    /// module is written byte for byte as it was.
     #[test]
-    fn values_are_placed_only_where_enough_is_shared() {
-        let place = |wide: u32, least: usize| {
-            let mut m = values_tree(wide).m;
-            let before = values_tree(wide).m.write();
-            let cfg = config(&m);
-            let kept = m.place_shared_values(MODULE, cfg, least, MIN_SHARE);
-            assert_eq!(kept, m.write() != before, "wide {wide}, least {least}");
-            kept
-        };
-        // 13 of 52 instructions shared, then 1 of 16.
-        assert!(place(6, 13));
-        assert!(!place(6, 14));
-        assert!(!place(0, 0));
+    fn lifting_many_sums_across_a_loop_rolls_back_even_with_enough_sharing() {
+        let mut m = values_tree(40).m;
+        let mut trial = values_placed(values_tree(40).m);
+        let before = m.live_count();
+        let merged = before - trial.live_count();
+        assert!(merged >= 40 && merged * 100 >= before * MIN_SHARE);
+        assert!(trial.peak_live_scalars() > m.peak_live_scalars());
+        let cfg = config(&m);
+        assert!(!m.place_shared_values(MODULE, cfg, 40, MIN_SHARE));
+        assert_eq!(m.write(), values_tree(40).m.write());
     }
 
     /// A value does not go up into a loop it was not in. The exit of a

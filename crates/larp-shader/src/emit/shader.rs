@@ -1021,6 +1021,7 @@ impl Shader {
             && super::lower::place_values()
             // Otherwise sibling masks can move to the same block and merge there.
             && !super::by_hash::local_lane_masks()
+            && super::by_hash::current_opt_profile() == super::by_hash::OptProfile::Auto
     }
 
     /// The finished container.
@@ -1769,6 +1770,14 @@ mod tests {
                     assert!(!compute.should_place_shared());
                 }
                 crate::emit::set_host_rdna2(false);
+                for (hash, eligible) in [
+                    (0x922e1d0ee1e19a85, false), // NoHoist
+                    (0x5a51983c7d66607b, false), // WideLoads
+                    (0x39f0e9aeb156a61c, true),
+                ] {
+                    let _hash = crate::emit::by_hash::enter_hash(hash);
+                    assert_eq!(compute.should_place_shared(), amd && mode == "default" && eligible);
+                }
             }
             return;
         }
@@ -1779,6 +1788,7 @@ mod tests {
                 "emit::shader::tests::shared_values_only_for_radeon_compute",
             ])
             .env(CHILD, mode)
+            .env_remove("LARP_SHADER_PROFILES")
             .env_remove("LARP_PLACE_VALUES");
             if mode == "disabled" {
                 cmd.env("LARP_PLACE_VALUES", "0");
