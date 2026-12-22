@@ -1970,8 +1970,9 @@ impl HostHeap {
     /// independent lifetimes. The caller has drained the host queues.
     pub(super) fn unmake_reset_views(
         &self, start: u64, step: u64, keys: &std::collections::HashSet<u64>, retry: &mut std::collections::HashSet<u64>,
-    ) -> u32 {
+    ) -> (u32, u32) {
         let mut cleared = 0;
+        let mut deferred = 0;
         for (i, ready) in self.made_ready.iter().enumerate() {
             let key = ready.load(std::sync::atomic::Ordering::Acquire);
             if key == 0 || !keys.contains(&key) {
@@ -1990,6 +1991,7 @@ impl HostHeap {
                 ResetSlot::Retry => {
                     drop(made);
                     retry.insert(key);
+                    deferred += 1;
                 }
                 ResetSlot::Clear => {
                     self.clear_stale(&mut made, index);
@@ -1997,7 +1999,7 @@ impl HostHeap {
                 }
             }
         }
-        cleared
+        (cleared, deferred)
     }
 
     /// Invalidate the draw fast path before replacing the descriptor.

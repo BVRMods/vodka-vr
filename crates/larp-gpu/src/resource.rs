@@ -743,7 +743,7 @@ mod twin_tests {
     }
 
     #[test]
-    #[ignore = "requires an isolated D3D12 device and LARP_RESET_TARGET_VIEWS=1"]
+    #[ignore = "requires an isolated D3D12 device"]
     fn a_slot_lets_a_released_target_go_once_cleared() {
         crate::host::host().expect("D3D12 device");
         let others = |texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource| crate::host::references(texture) - 1;

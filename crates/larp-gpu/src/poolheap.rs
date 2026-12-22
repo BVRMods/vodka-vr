@@ -179,10 +179,10 @@ fn let_go() -> bool {
     *ON.get_or_init(|| crate::enabled_by_default("LARP_ALIAS_LET_GO"))
 }
 
-// The additional queue drains can stall a frame. Measure live resets before enabling.
+// Standalone targets can outlive a reset through slots the title never rewrites.
 fn reset_targets() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_RESET_TARGET_VIEWS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_RESET_TARGET_VIEWS"))
 }
 
 impl State {
@@ -338,19 +338,44 @@ pub(crate) fn waiting_counts() -> Option<[usize; 4]> {
 /// Fast negative check at each submission. Only written under STATE.
 static RESET_AFTER: AtomicU64 = AtomicU64::new(0);
 
+// The submission thread calls reset_due immediately before settling the
+// queues and reset_views on return. Do not hold a timer lock across the wait.
+thread_local! {
+    static DRAIN_START: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    static DRAIN_TIME: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
+}
+
 pub(crate) fn reset_due() -> bool {
     let after = RESET_AFTER.load(Acquire);
-    after != 0 && crate::frame::current() >= after
+    if after == 0 || crate::frame::current() < after {
+        return false;
+    }
+    DRAIN_START.set(Some(std::time::Instant::now()));
+    true
+}
+
+pub(crate) fn log_reset(slots: u32, retry_slots: u32) {
+    if let Some(elapsed) = DRAIN_TIME.take() {
+        tracing::info!(
+            slots, retry_slots, drain_ms = elapsed.as_secs_f64() * 1000.0,
+            "view slots: cleared of the targets the title let go"
+        );
+    }
 }
 
 /// Under the submission lock after settling. Another reset may have
 /// extended the wait since reset_due, so recheck while taking the keys.
 pub(crate) fn reset_views() -> Option<HashSet<u64>> {
+    DRAIN_TIME.set(DRAIN_START.take().map(|start| start.elapsed()));
     let mut g = state();
     let reset = &mut g.as_mut()?.reset;
-    let keys = reset.take(crate::frame::current(), crate::host::submissions())?;
+    let keys = reset.take(crate::frame::current(), crate::host::submissions());
     RESET_AFTER.store(reset.after, Release);
-    Some(keys)
+    drop(g);
+    if keys.is_none() {
+        log_reset(0, 0);
+    }
+    keys
 }
 
 /// The keys waiting for a clearing, taken without its waits.
@@ -1851,6 +1876,13 @@ mod reset_tests {
             object, placement: 1, layout: Some(id), end: PAGE,
             desc: buffer_desc(PAGE as u64), casts: Box::default(),
         }
+    }
+
+    #[test]
+    fn reset_timer_is_consumed_once_on_the_submission_thread() {
+        DRAIN_TIME.set(Some(std::time::Duration::from_millis(3)));
+        log_reset(0, 2);
+        assert!(DRAIN_TIME.take().is_none());
     }
 
     #[test]

@@ -256,8 +256,14 @@ pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>) -> u32 {
         .collect();
     let step = u64::from(increment(VIEWS_KIND).expect("view descriptor size"));
     let mut retry = std::collections::HashSet::new();
-    let cleared = heaps.into_iter().map(|(start, heap)| heap.unmake_reset_views(start, step, keys, &mut retry)).sum();
+    let (mut cleared, mut deferred) = (0, 0);
+    for (start, heap) in heaps {
+        let (done, left) = heap.unmake_reset_views(start, step, keys, &mut retry);
+        cleared += done;
+        deferred += left;
+    }
     crate::poolheap::retry_views(retry);
+    crate::poolheap::log_reset(cleared, deferred);
     cleared
 }
 
