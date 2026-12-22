@@ -334,6 +334,11 @@ pub(super) fn legacy_pass() -> blake3::Hash {
             "                if self.stage != \"pixel\" || self.translated().is_none() {\n                    return None;\n                }\n",
             "                if self.stage != \"pixel\" || self.translated()?.replaced {\n                    if self.stage == \"pixel\" {\n                        tracing::warn!(\n                            hash = %self.hash,\n                            \"quad mask variant: none for a replaced pixel program, its draws with a quad sample \\\n                             mask are drawn whole\"\n                        );\n                    }\n                    return None;\n                }\n",
         )
+        // The view heap's limits before a replacement is looked up (`Shader::translated_slow`).
+        .replace(
+            "                // Its replacement's bindings depend on the view heap's limits: they are settled first, and a\n                // second thread waits here while the first one probes.\n                crate::descriptor::host::probe_view_limit();\n",
+            "",
+        )
         .replace(
             "\n            .or_else(|| inline_v2::specialize(container, hash, host))",
             "",

@@ -18,8 +18,14 @@
 //   interface on NVIDIA has;
 // - UMul's high half (the ground texture feedback's division) is made of 16-bit parts (umul_wide).
 //
-// With texture_sharpness soft or off the sampler's bias is smaller than the title's and these normals are read up
-// to that much softer than asked for.
+// The sizes and the bias of sampler 75 on this program's draws, at 2560x1440 (one still view of the deck, each
+// change of mode in the same run): Quality 1712 wide -1.58, Performance 1280 -2, native 2560 -1, the title's own
+// upscaler 1706 -1.5 (0.09 of a level less than the formula). They changed together. Sizes that cannot be are
+// taken as no bias.
+//
+// The host uses this file only where it is right (ROADS, crates/larp-gpu/src/shader_replace.rs): the view heap of
+// 1,000,000 slots, whose fixed slots are constants here, and texture_sharpness sharp with no level bias by hand.
+// Otherwise the translation draws the road. The interface matches the translation's, the code is not identical.
 //
 // Interface: b0 (16 dwords read), t252, t253, s0, both heaps directly indexed; writes the ground texture feedback
 // as the translation does.
@@ -205,7 +211,8 @@ float unbiased_gradients(uint tables)
     uint at = heap ? (e << 4u) : _39.Load<uint>(min(e, 2097151u) * 4u);
     float render = asfloat(raw_at(slot).Load<uint>(((at + 1996u) >> 2u) * 4u));
     float output = asfloat(raw_at(slot).Load<uint>(((at + 2012u) >> 2u) * 4u));
-    return (render > 0.0f && output > 0.0f) ? clamp(2.0f * output / render, 1.0f, 4.0f) : 1.0f;
+    bool sizes = render >= 1.0f && render <= 16384.0f && output >= 1.0f && output <= 16384.0f;
+    return sizes ? clamp(2.0f * output / render, 1.0f, 4.0f) : 1.0f;
 }
 
 void frag_main()
@@ -327,7 +334,7 @@ void frag_main()
     precise float _585 = clamp(_559, 0.0f, 1.0f) - _582;
     float _588 = mad(_585, COLOR_1.w, _582);
     bool _596 = (0.00999999977648258209228515625f < mad(clamp(_584, 0.0f, 1.0f), _568, mad(clamp(_588, 0.0f, 1.0f), _567, mad(clamp(_580, 0.0f, 1.0f), _566, clamp(_579, 0.0f, 1.0f) * _565)))) || _569;
-    float _600 = 1.0f / gl_FragCoord.w;
+    float _600 = gl_FragCoord.w;
     float _4655;
     float _4656;
     float _4657;
@@ -4972,7 +4979,6 @@ void frag_main()
 SPIRV_Cross_Output main(SPIRV_Cross_Input stage_input)
 {
     gl_FragCoord = stage_input.gl_FragCoord;
-    gl_FragCoord.w = 1.0 / gl_FragCoord.w;
     COLOR = stage_input.COLOR;
     COLOR_1 = stage_input.COLOR_1;
     COLOR_2 = stage_input.COLOR_2;
