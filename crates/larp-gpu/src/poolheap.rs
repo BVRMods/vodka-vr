@@ -156,7 +156,7 @@ impl Drop for Layout {
                 crate::residency::heap_priority(&host.device, heap, false);
             }
         }
-        crate::hostmem::alias_layout_gone(&self.heaps);
+        crate::hostmem::alias_layout_gone(self.id, &self.heaps);
     }
 }
 
@@ -514,15 +514,49 @@ pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
 }
 
+const HEAP_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
+pub(crate) fn hold_alias(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
+    if !hold(resource, heap) {
+        return false;
+    }
+    crate::hostmem::note_alias(resource, heap);
+    true
+}
+
+/// Diagnostic only. Validate a candidate under a live resource reference:
+/// its address may have been reused since the layout was placed.
+pub(crate) fn held_heap(resource: &ID3D12Resource) -> Option<usize> {
+    let mut heap: Option<windows::core::IUnknown> = None;
+    let mut bytes = std::mem::size_of_val(&heap) as u32;
+    // SAFETY: HEAP_KEY only stores an ID3D12Heap interface. GetPrivateData
+    // adds a reference on success, released by the local Option.
+    unsafe { resource.GetPrivateData(&HEAP_KEY, &mut bytes, Some((&raw mut heap).cast())) }.ok()?;
+    heap.map(|h| h.as_raw() as usize)
+}
+
+pub(crate) fn fallback_counts() -> [u64; 6] {
+    [BUSY, LATE, UNLIKE, REFUSED, NO_HEAP, MORE_TILES].map(|i| COUNT[i].load(Relaxed))
+}
+
+pub(crate) fn late_objects(layout: u64) -> Option<usize> {
+    let g = STATE.try_lock().ok()?;
+    Some(g.as_ref()?.late.values().filter(|&&id| id == layout).count())
+}
+
+pub(crate) fn revisit_expired(keys: HashSet<u64>) {
+    if reset_targets() && let_go() && !keys.is_empty() {
+        retry_views(keys);
+    }
+}
+
 /// `resource`, placed in `heap`, holds it until the host destroys it.
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
 pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
-    // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
-    match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
+    match unsafe { resource.SetPrivateDataInterface(&HEAP_KEY, heap) } {
         Ok(()) => true,
         Err(e) => {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -700,7 +734,7 @@ pub(crate) fn map(resource: &ID3D12Resource, heap: &ID3D12Heap, tiles: &[u32]) -
     // SAFETY: a plain query on a live reserved resource; only the count is
     // asked for.
     unsafe { host.device.GetResourceTiling(resource, Some(&mut count), None, None, None, 0, std::ptr::null_mut()) };
-    if count == 0 || count as usize > tiles.len() || !hold(resource, heap) {
+    if count == 0 || count as usize > tiles.len() || !hold_alias(resource, heap) {
         COUNT[MORE_TILES].fetch_add(1, Relaxed);
         return false;
     }

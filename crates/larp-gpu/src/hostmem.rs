@@ -229,16 +229,29 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 /// Non-owning identities only. A retired layout can disappear minutes
 /// before the final placed resource releases its heap. Never call into the
 /// driver or acquire another lock while holding this table.
+#[derive(Default)]
 struct AliasHeap {
     heap: usize,
     tag: usize,
     bytes: u64,
     retired: Option<Instant>,
+    layout: u64,
+    candidates: std::collections::HashSet<usize>,
+    inspected: bool,
 }
 
 static ALIASES: Mutex<Vec<AliasHeap>> = Mutex::new(Vec::new());
 
-pub(crate) fn alias_layout_gone(heaps: &[ID3D12Heap]) {
+pub(crate) fn note_alias(resource: &ID3D12Resource, heap: &ID3D12Heap) {
+    let mut aliases = ALIASES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(a) = aliases.iter_mut().find(|a| a.heap == heap.as_raw() as usize)
+        && !a.inspected && a.candidates.len() < 4096
+    {
+        a.candidates.insert(resource.as_raw() as usize);
+    }
+}
+
+pub(crate) fn alias_layout_gone(layout: u64, heaps: &[ID3D12Heap]) {
     if heaps.is_empty() {
         return;
     }
@@ -246,8 +259,61 @@ pub(crate) fn alias_layout_gone(heaps: &[ID3D12Heap]) {
     let mut aliases = ALIASES.lock().unwrap_or_else(|e| e.into_inner());
     for a in aliases.iter_mut() {
         if heaps.iter().any(|h| h.as_raw() as usize == a.heap) {
+            a.layout = layout;
             a.retired = Some(now);
         }
+    }
+}
+
+impl AliasHeap {
+    fn inspect_once(&mut self, now: Instant) -> bool {
+        let Some(at) = self.retired else { return false };
+        if self.inspected || now.saturating_duration_since(at).as_secs() < 10 {
+            return false;
+        }
+        self.inspected = true;
+        true
+    }
+}
+
+// Walk slots off the submission thread, once per heap that actually
+// outlives its layout. Never hold the tag table during a slot or COM query.
+fn inspect_retired() {
+    let Ok(mut aliases) = ALIASES.try_lock() else { return };
+    let now = Instant::now();
+    let mut pending = Vec::new();
+    for a in aliases.iter_mut() {
+        if a.inspect_once(now) {
+            pending.push((a.layout, a.heap, a.bytes, std::mem::take(&mut a.candidates)));
+        }
+    }
+    drop(aliases);
+    if pending.is_empty() {
+        return;
+    }
+    let result = std::thread::Builder::new().name("alias-holders".into()).spawn(move || {
+        for (layout, heap, bytes, candidates) in pending {
+            let holders = crate::descriptor::alias_holders(heap, &candidates);
+            let staged = crate::descriptor::stage::alias_waiters(heap, &candidates);
+            // Reject results for an old pointer reused by another layout.
+            let live = ALIASES.lock().unwrap_or_else(|e| e.into_inner()).iter()
+                .any(|a| a.layout == layout && a.heap == heap);
+            if live {
+                tracing::info!(
+                    layout, heap_mb = bytes >> 20, candidates = candidates.len(),
+                    late_objects = ?crate::poolheap::late_objects(layout),
+                    fallbacks = ?crate::poolheap::fallback_counts(),
+                    slot_order = "expired,live,address,dynamic,unpublished",
+                    slots = ?holders.counts, first_heap_slot = ?holders.examples, busy = holders.busy,
+                    staged_waiting_oldest_age_lists_scanned_hits = ?staged,
+                    "alias heap still held ten seconds after layout retirement"
+                );
+                crate::poolheap::revisit_expired(holders.expired);
+            }
+        }
+    });
+    if let Err(error) = result {
+        tracing::warn!(%error, "alias heap holder inspection unavailable");
     }
 }
 
@@ -274,7 +340,7 @@ fn retired_alias_mb(now: Instant, aliases: &[AliasHeap]) -> [u64; 3] {
 fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
     let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
     if pool == Pool::AliasPool {
-        let entry = AliasHeap { heap: object.as_raw() as usize, tag: tag as usize, bytes, retired: None };
+        let entry = AliasHeap { heap: object.as_raw() as usize, tag: tag as usize, bytes, ..Default::default() };
         ALIASES.lock().unwrap_or_else(|e| e.into_inner()).push(entry);
     }
     // SAFETY: a COM object of ours, its first field its method table; the
@@ -465,13 +531,14 @@ pub(crate) fn snapshot() -> String {
     let evicted = crate::resource::evicted_mb(instant);
     let waiting = crate::poolheap::waiting_counts();
     let inputs = crate::dlssfg::input_counts();
+    let fallbacks = crate::poolheap::fallback_counts();
     let [_, paging_refused, _, _] = crate::residency::async_counts();
     let (started, finished) = crate::host::submissions();
     format!(
         "local_mb={:?} effective_budget_mb={:?} target_mb={:?} shared_mb={:?} shared_budget_mb={:?} \
          pools_mb(local/pc)=[{pools}] free_mb(local/pc)={:?} age_s=[0-10,10-60,60+] \
          retired_alias_mb={aliases:?} evicted_copy_mb={evicted:?} layouts/late_objects/reset_keys/loose_keys={waiting:?} \
-         fg_pairs(idle/in_use)={inputs:?} in_flight={} paging_refused_total={paging_refused}",
+         alias_busy/late/unlike/refused/no_heap/more_tiles={fallbacks:?} fg_pairs(idle/in_use)={inputs:?} in_flight={} paging_refused_total={paging_refused}",
         card.map(|f| f.used >> 20), card.map(|f| f.budget >> 20), card.map(|f| f.target() >> 20),
         groups.map(|[_, shared]| shared[1] >> 20), groups.map(|[_, shared]| shared[0] >> 20),
         account.free.map(|b| b >> 20), started.saturating_sub(finished),
@@ -481,6 +548,7 @@ pub(crate) fn snapshot() -> String {
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
+    inspect_retired();
     if snapshot_due(&LAST_SNAPSHOT, crate::host::now_ms())
         && let Some((budget_total, space_total, used, budget)) = crate::pager::pressure_sample()
     {
@@ -597,6 +665,17 @@ mod snapshot_tests {
     use super::*;
 
     #[test]
+    fn inspect_only_once_after_ten_seconds_of_retirement() {
+        let mut a = AliasHeap::default();
+        let now = Instant::now();
+        assert!(!a.inspect_once(now));
+        a.retired = Some(now);
+        assert!(!a.inspect_once(now + Duration::from_millis(9999)));
+        assert!(a.inspect_once(now + Duration::from_secs(10)));
+        assert!(!a.inspect_once(now + Duration::from_secs(20)));
+    }
+
+    #[test]
     fn a_pressure_change_postpones_the_next_periodic_snapshot() {
         let last = AtomicU64::new(0);
         assert!(!snapshot_due(&last, SNAPSHOT_MS - 1));
@@ -611,11 +690,11 @@ mod snapshot_tests {
     fn only_retired_live_heaps_count_and_small_holds_round_together() {
         let start = Instant::now();
         let now = start + Duration::from_secs(60);
-        let mut heaps = vec![AliasHeap { heap: 1, tag: 1, bytes: 8 << 20, retired: None }];
+        let mut heaps = vec![AliasHeap { heap: 1, tag: 1, bytes: 8 << 20, ..Default::default() }];
         for (tag, age) in [0, 9, 10, 59, 60].into_iter().enumerate() {
             heaps.push(AliasHeap {
                 heap: tag + 2, tag: tag + 2, bytes: if age == 60 { 2 << 20 } else { 1 << 19 },
-                retired: Some(now - Duration::from_secs(age)),
+                retired: Some(now - Duration::from_secs(age)), ..Default::default()
             });
         }
         assert_eq!(retired_alias_mb(now, &heaps), [1, 1, 2]);
