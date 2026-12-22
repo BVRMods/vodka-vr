@@ -105,11 +105,15 @@ impl Pool {
     }
 }
 
+// A worker can finish translating the next resolve before this upscale
+// gathers its inputs. Both entries refer to the same bounded slot pool.
+type Recent<T> = [Option<(u64, Source, T)>; 2];
+
 #[derive(Default)]
 struct Copies {
     first: u64,
     pools: [Pool; 2],
-    ready: [Option<(u64, Source, Arc<Slot>)>; 2],
+    ready: [Recent<Arc<Slot>>; 2],
     water: Option<(u64, Noted)>,
 }
 
@@ -124,7 +128,7 @@ pub(super) fn cut(frame: u64) {
     let mut guard = COPIES.lock().unwrap_or_else(|e| e.into_inner());
     let copies = guard.get_or_insert_with(Copies::default);
     copies.first = frame;
-    for entry in &mut copies.ready {
+    for entry in copies.ready.iter_mut().flatten() {
         let _ = entry.take_if(|(at, ..)| *at < frame);
     }
 }
@@ -169,18 +173,21 @@ pub(crate) fn keep(list: &HostList, frame: u64, kind: Source, resource: Option<u
     let mut guard = COPIES.lock().unwrap_or_else(|e| e.into_inner());
     let copies = guard.get_or_insert_with(Copies::default);
     let i = usize::from(kind != Source::Scene);
-    if frame < copies.first || !newer(&copies.ready[i], frame, kind) {
+    if frame < copies.first {
         return;
     }
-    if let Some(slot) = record(list, copies, i, frame, resource, words) {
+    let Some(index) = replacement(&copies.ready[i], frame, kind) else { return };
+    if let Some(slot) = record(list, copies, i, index, frame, resource, words) {
         list.hold(Box::new(slot.clone()));
-        copies.ready[i] = Some((frame, kind, slot));
+        copies.ready[i][index] = Some((frame, kind, slot));
     } else {
         REFUSED.fetch_add(1, Relaxed);
     }
 }
 
-fn record(list: &HostList, copies: &mut Copies, i: usize, frame: u64, resource: Option<usize>, words: &[u32]) -> Option<Arc<Slot>> {
+fn record(
+    list: &HostList, copies: &mut Copies, i: usize, index: usize, frame: u64, resource: Option<usize>, words: &[u32],
+) -> Option<Arc<Slot>> {
     use crate::barriers::{ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE, around, holds, record_textures};
     if list.compute || !crate::queues::told_by_list() {
         return None;
@@ -219,9 +226,9 @@ fn record(list: &HostList, copies: &mut Copies, i: usize, frame: u64, resource: 
     }
     // All fallible source checks are complete. If only the pool and
     // ready entry own the matching slot, it can become this frame's
-    // copy directly, even with a one-slot pool under pressure.
+    // copy directly without touching the other retained frame.
     let key = Key::new(size, format);
-    let slot = if let Some((_, _, cached)) = copies.ready[i].take_if(|(_, _, s)| {
+    let slot = if let Some((_, _, cached)) = copies.ready[i][index].take_if(|(_, _, s)| {
         s.key == key && Arc::strong_count(s) == 2
     }) {
         std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
@@ -262,15 +269,21 @@ fn record(list: &HostList, copies: &mut Copies, i: usize, frame: u64, resource: 
     Some(slot)
 }
 
-fn newer<T>(entry: &Option<(u64, Source, T)>, frame: u64, kind: Source) -> bool {
-    entry.as_ref().is_none_or(|(at, source, _)| {
-        frame > *at || (frame == *at && !(kind == Source::WaterFallback && *source == Source::Water))
-    })
+fn replacement<T>(entries: &Recent<T>, frame: u64, kind: Source) -> Option<usize> {
+    // Same-frame alternatives share an entry, with primary water preferred.
+    let stamp = |entry: &Option<(u64, Source, T)>| entry.as_ref().map(|e| e.0);
+    if let Some(i) = entries.iter().position(|e| stamp(e) == Some(frame)) {
+        return (!(kind == Source::WaterFallback && entries[i].as_ref()?.1 == Source::Water)).then_some(i);
+    }
+    let oldest = usize::from(stamp(&entries[1]) < stamp(&entries[0]));
+    (stamp(&entries[oldest]) < Some(frame)).then_some(oldest)
 }
 
-fn recent<T>(entry: &Option<(u64, Source, T)>, frame: u64, limit: u64) -> Option<(u64, &T)> {
-    let (at, _, value) = entry.as_ref()?;
-    (frame.checked_sub(*at)? <= limit).then_some((*at, value))
+fn recent<T>(entries: &Recent<T>, frame: u64, limit: u64) -> Option<(u64, &T)> {
+    entries.iter().flatten()
+        .filter(|(at, ..)| frame.checked_sub(*at).is_some_and(|age| age <= limit))
+        .max_by_key(|e| e.0)
+        .map(|(at, _, value)| (*at, value))
 }
 
 /// Distances estimate the current ray length, even when translation is
@@ -295,15 +308,31 @@ mod tests {
     #[test]
     fn late_resolve_survives_a_present_and_is_never_relabelled() {
         let recorded = 11;
-        let copy = Some((recorded, Source::Scene, 42));
+        let copy = [Some((recorded, Source::Scene, 42)), None];
         assert_eq!(recent(&copy, 10, 4), None); // early gather cannot consume it
         assert_eq!(recent(&copy, 11, 4), Some((11, &42)));
         assert_eq!(recent(&copy, 12, 4), Some((11, &42)));
         assert_eq!(recent(&copy, 15, 4), Some((11, &42)));
         assert_eq!(recent(&copy, 16, 4), None);
-        assert!(!newer(&copy, 10, Source::Scene));
-        assert!(!newer(&Some((11, Source::Water, ())), 11, Source::WaterFallback));
-        assert!(newer(&Some((11, Source::Water, ())), 12, Source::WaterFallback));
+    }
+
+    #[test]
+    fn next_resolve_cannot_hide_the_current_upscale_in_either_translation_order() {
+        for order in [[11, 12], [12, 11]] {
+            let mut pair = [None, None];
+            for at in order {
+                let i = replacement(&pair, at, Source::Water).unwrap();
+                pair[i] = Some((at, Source::Water, at));
+            }
+            assert_eq!(recent(&pair, 11, 4), Some((11, &11)));
+            assert_eq!(recent(&pair, 12, 4), Some((12, &12)));
+            assert_eq!(replacement(&pair, 10, Source::Water), None);
+            assert_eq!(replacement(&pair, 12, Source::WaterFallback), None);
+            let i = replacement(&pair, 13, Source::WaterFallback).unwrap();
+            pair[i] = Some((13, Source::WaterFallback, 13));
+            assert_eq!(replacement(&pair, 13, Source::Water), Some(i));
+            assert_eq!(recent(&pair, 12, 4), Some((12, &12)));
+        }
     }
 
     #[test]
