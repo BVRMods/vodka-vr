@@ -575,3 +575,34 @@ test('Neural Rendering live tuning controls expose passes, style, strength, deta
     assert.equal(dim(rtx, { upscaler: 'off', neural_rendering: 'on' })(child), true, child)
   }
 })
+
+test('Allow tearing shows the VSync precedence instead of rewriting either choice (#4933)', () => {
+  const app = launcher(nvidia, {})
+  const launch = { vsync: false, allowTearing: true }
+  Object.assign(app, {
+    hardwarePending: false, config: { launch }, tx: String, launchFields: [],
+    saveConfig: async () => {}, refreshSettingsViewPreservingFocus() {},
+  })
+  assert.equal(app.getFieldDimState('allowTearing').disabled, false)
+  // The runtime paces with VSync whenever LARP_VSYNC is set, so the tearing
+  // row is dimmed with an explanation while VSync is on. The saved value is
+  // never rewritten: settings and profiles saved with both on keep it,
+  // and trying VSync once no longer clears the tearing choice (#4933).
+  app.setLaunchOptionValue('vsync', true)
+  assert.equal(launch.allowTearing, true, 'turning VSync on keeps the saved tearing choice')
+  const dim = app.getFieldDimState('allowTearing')
+  assert.equal(dim.disabled, true)
+  assert.match(dim.offHint, /VSync/)
+  app.setLaunchOptionValue('vsync', false)
+  assert.equal(launch.allowTearing, true)
+  assert.equal(app.getFieldDimState('allowTearing').disabled, false, 'the row returns with its value after VSync is off')
+  // A config loaded with both on never goes through the click handler and
+  // still shows the dimmed row.
+  Object.assign(launch, { vsync: true, allowTearing: true })
+  assert.equal(app.getFieldDimState('allowTearing').disabled, true)
+  // Tearing already off stays off through a VSync round-trip.
+  Object.assign(launch, { vsync: false, allowTearing: false })
+  app.setLaunchOptionValue('vsync', true)
+  app.setLaunchOptionValue('vsync', false)
+  assert.equal(launch.allowTearing, false)
+})

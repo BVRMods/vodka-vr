@@ -696,6 +696,7 @@ export default {
   "All settings": "전체 설정",
   "Allow Tearing (VRR / Low Latency)": "티어링 허용 (VRR / 저지연)",
   "Allow tearing": "화면 찢어짐 허용",
+  "No effect while VSync is on. Turn off VSync to use it.": "VSync가 켜져 있는 동안에는 효과가 없습니다. 사용하려면 VSync를 끄세요.",
   "Amber": "호박색",
   "Appearance": "꾸미기",
   "Appearance & Language": "화면 및 언어",

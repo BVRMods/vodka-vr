@@ -695,6 +695,7 @@ export default {
   "All settings": "Tous les paramètres",
   "Allow Tearing (VRR / Low Latency)": "Autoriser le déchirement de l’image (VRR / faible latence)",
   "Allow tearing": "Autoriser les déchirures d’image",
+  "No effect while VSync is on. Turn off VSync to use it.": "Sans effet tant que VSync est activé. Désactivez VSync pour l’utiliser.",
   "Amber": "Ambre",
   "Appearance": "Apparence",
   "Appearance & Language": "Apparence et langue",

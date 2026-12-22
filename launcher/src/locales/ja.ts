@@ -676,6 +676,7 @@ export default {
   "All 14 CSS Tokens": "全 14 種の CSS トークン",
   "All settings": "すべての設定",
   "Allow tearing": "ティアリングを許可",
+  "No effect while VSync is on. Turn off VSync to use it.": "VSync がオンの間は無効です。使用するには VSync をオフにしてください。",
   "Amber": "アンバー",
   "Appearance": "外観",
   "Appearance & Language": "外観と言語",

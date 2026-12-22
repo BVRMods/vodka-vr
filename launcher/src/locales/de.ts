@@ -696,6 +696,7 @@ export default {
   "All recommended runtimes are verified.": "Alle empfohlenen Runtimes wurden geprüft.",
   "All settings": "Alle Einstellungen",
   "Allow tearing": "Tearing zulassen",
+  "No effect while VSync is on. Turn off VSync to use it.": "Hat keine Wirkung, solange VSync aktiv ist. VSync ausschalten, um es zu nutzen.",
   "Amber": "Bernstein",
   "Appearance": "Darstellung",
   "Appearance & Language": "Darstellung & Sprache",

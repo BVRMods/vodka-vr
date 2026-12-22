@@ -696,6 +696,7 @@ export default {
   "All recommended runtimes are verified.": "Önerilen tüm bileşenler doğrulandı.",
   "All settings": "Tüm ayarlar",
   "Allow tearing": "Ekran yırtılmasına izin ver",
+  "No effect while VSync is on. Turn off VSync to use it.": "VSync açıkken etkisizdir. Kullanmak için VSync'i kapatın.",
   "Amber": "Kehribar",
   "Appearance": "Görünüm",
   "Appearance & Language": "Görünüm ve dil",

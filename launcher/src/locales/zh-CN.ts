@@ -695,6 +695,7 @@ export default {
   "All recommended runtimes are verified.": "所有推荐运行库均已校验。",
   "All settings": "全部设置",
   "Allow tearing": "允许画面撕裂",
+  "No effect while VSync is on. Turn off VSync to use it.": "VSync 开启时无效。关闭 VSync 后即可使用。",
   "Amber": "琥珀色",
   "Appearance": "外观",
   "Appearance & Language": "外观与语言",

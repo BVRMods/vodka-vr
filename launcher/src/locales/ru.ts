@@ -690,6 +690,7 @@ export default {
   "All settings": "Все настройки",
   "Allow Tearing (VRR / Low Latency)": "Разрешить разрывы изображения (VRR / низкая задержка)",
   "Allow tearing": "Разрешить разрывы изображения",
+  "No effect while VSync is on. Turn off VSync to use it.": "Не действует, пока VSync включён. Отключите VSync, чтобы использовать.",
   "Amber": "Янтарь",
   "An installation is already in progress": "Установка уже выполняется",
   "An operation is already running": "Другая операция уже выполняется",

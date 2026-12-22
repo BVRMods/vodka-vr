@@ -701,6 +701,7 @@ export default {
   "All settings": "全部設定",
   "Allow Tearing (VRR / Low Latency)": "允許畫面撕裂（VRR / 低延遲）",
   "Allow tearing": "允許畫面撕裂",
+  "No effect while VSync is on. Turn off VSync to use it.": "VSync 開啟時無效。關閉 VSync 即可使用。",
   "Amber": "琥珀色",
   "Appearance": "外觀",
   "Appearance & Language": "外觀與語言",

@@ -304,6 +304,12 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (state.config.launch.dsInput === 'sdl' && ['dsTriggers', 'dsTriggerStrength', 'dsLightbar'].includes(key)) {
     return { disabled: true, offHint: t('SDL mode disables adaptive triggers and light bar. USB haptics still work.') }
   }
+  // The runtime paces with VSync whenever LARP_VSYNC is set, so the tearing
+  // flag never applies while it is on (#4933). Show that precedence instead
+  // of rewriting either saved choice.
+  if (key === 'allowTearing' && state.config.launch.vsync) {
+    return { disabled: true, offHint: t('No effect while VSync is on. Turn off VSync to use it.') }
+  }
   if (key === 'first_person_fov' && settingValue('first_person') !== 'on') {
     return { disabled: true, offHint: t('Turn on {0} first.', t('First-person view')) }
   }

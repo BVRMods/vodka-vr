@@ -696,6 +696,7 @@ export default {
   "All recommended runtimes are verified.": "تم التحقق من جميع مكونات التشغيل الموصى بها.",
   "All settings": "كل الإعدادات",
   "Allow tearing": "السماح بتمزق الصورة",
+  "No effect while VSync is on. Turn off VSync to use it.": "لا يؤثر بينما تكون المزامنة الرأسية مفعّلة. أوقف المزامنة الرأسية لاستخدامه.",
   "Amber": "كهرماني",
   "Appearance": "المظهر",
   "Appearance & Language": "المظهر واللغة",

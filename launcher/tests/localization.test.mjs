@@ -1397,3 +1397,27 @@ test('profile labels, dialogs and errors use all 13 catalogs and keep stable opt
   }
   await setLanguage('en', null)
 })
+
+test('the rendered Allow tearing row is disabled and explained in every language while VSync is on', async () => {
+  const names = ['getFieldDimState', 'renderLaunchFieldRow']
+  const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  const launch = { vsync: true, allowTearing: true }
+  const field = launchFields.find(f => f.key === 'allowTearing')
+  const state = {
+    config: { launch }, launchFields, icons: {}, isLaunchModified: () => false,
+    renderSwitch, t, esc, tx: (...args) => esc(t(...args)), settingValue: () => undefined, isNvidiaGpu: () => false, hdrSliderFields,
+  }
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
+  const hint = 'No effect while VSync is on. Turn off VSync to use it.'
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    if (code !== 'en') assert.notEqual(t(hint), hint, code)
+    launch.vsync = true
+    const on = state.renderLaunchFieldRow(field)
+    assert.ok(on.includes('is-dimmed') && /<input[^>]*\sdisabled/.test(on) && on.includes(esc(t(hint))), code)
+    launch.vsync = false
+    const off = state.renderLaunchFieldRow(field)
+    assert.ok(!off.includes('is-dimmed') && !/<input[^>]*\sdisabled/.test(off) && !off.includes(esc(t(hint))), code)
+  }
+  await setLanguage('en', null)
+})

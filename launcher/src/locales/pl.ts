@@ -696,6 +696,7 @@ export default {
   "All recommended runtimes are verified.": "Zweryfikowano wszystkie zalecane komponenty.",
   "All settings": "Wszystkie ustawienia",
   "Allow tearing": "Zezwalaj na rozrywanie obrazu",
+  "No effect while VSync is on. Turn off VSync to use it.": "Bez wpływu, gdy VSync jest włączony. Wyłącz VSync, aby go używać.",
   "Amber": "Bursztynowy",
   "Appearance": "Wygląd",
   "Appearance & Language": "Wygląd i język",
