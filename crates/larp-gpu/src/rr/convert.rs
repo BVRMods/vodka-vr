@@ -361,7 +361,8 @@ impl Made {
         let pso = pipeline(&source, windows::core::s!("main"))?;
         let keep = pipeline(&source, windows::core::s!("keep_water"));
         let motion = if super::motion::enabled() {
-            pipeline(super::motion::SOURCE, windows::core::s!("main"))
+            let shader = format!("#define RR_CHECK {}\n{}", u32::from(super::checking()), super::motion::SOURCE);
+            pipeline(&shader, windows::core::s!("main"))
         } else {
             Err("disabled".into())
         };
@@ -1180,7 +1181,20 @@ mod tests {
         let axes = std::array::from_fn(|i| std::array::from_fn(|j| if i == j { 1. } else { 0. }));
         let mut history = motion::History::default();
         let mut frames = Vec::new();
-        for dispatch in 1..=3 {
+        let mask = fill(DXGI_FORMAT_R32_FLOAT, [0., 0., 0., 0.05, 0.2, 0., 0., 1.0f32].into_iter().flat_map(f32::to_le_bytes).collect());
+        for dispatch in 1..=4 {
+            if dispatch == 4 {
+                // Water at the last pixel overrides both a large surface
+                // discrepancy and an opaque value in the glass mask.
+                let mut texels = vec![0; 4 * ROW];
+                texels[28..].copy_from_slice(&[90, 91, 92, 20]);
+                guides.water = Some(Water {
+                    surface: fill(super::super::water::SURFACE, texels),
+                    depth: fill(DXGI_FORMAT_R32_FLOAT, 1f32.to_le_bytes().repeat(ROW)),
+                    turn: 0, scene_depth: (depth.clone(), DXGI_FORMAT_R32_FLOAT),
+                });
+                guides.check.water_hit = Some(4);
+            }
             guides.view = Some(View {
                 view_to_world: axes, world_to_view: axes, position: [dispatch as f32, 0., 0.], scale: [1., 1.],
             });
@@ -1189,7 +1203,8 @@ mod tests {
             proj[3][2] = 1.;
             let inputs = motion::Inputs {
                 dispatch, reset: dispatch == 3, render: size, scale: [-2., 1.],
-                projection: Some(proj), depth: &depth, vectors: &surface, glass: None,
+                projection: Some(proj), depth: &depth, vectors: &surface,
+                glass: (dispatch == 4).then_some((&mask, DXGI_FORMAT_R32_FLOAT)),
             };
             let out = history.record(&list, &guides, inputs).unwrap();
             frames.push(copied(&list, device, &out));
@@ -1200,6 +1215,11 @@ mod tests {
         }
         let mv = first_of(&frames[1], 4);
         assert_eq!(mv[0], -1.);
+        let masked = first_of(&frames[3], 4);
+        assert_eq!(masked[3], mv[3]);
+        assert_eq!(masked[4], -1.);
+        let water_z = 1. + 3. / (1. + 0.875f32.powi(2)).sqrt();
+        assert!((masked[7] + 2. / water_z).abs() < 0.001);
         // Sky counts even at the centre. The rough first pixel is excluded.
         for (x, &value) in mv.iter().enumerate().skip(1) {
             let ndc = (x as f32 + 0.5) / 4. - 1.;

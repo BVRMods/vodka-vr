@@ -21,6 +21,9 @@ Texture2D<float4> water_surface : register(t4);
 Texture2D<float> water_depth : register(t5);
 Texture2D<float> glass : register(t6);
 RWTexture2D<float2> result : register(u0);
+#if RR_CHECK
+RWTexture2D<float> mask_probe : register(u1);
+#endif
 
 float surface_z(uint2 p, out bool wet) {
     float d = scene_depth[p];
@@ -77,11 +80,12 @@ bool project_motion(float3 ray, float k, float2 ndc, out float2 pixels) {
 }
 
 float2 reflected(uint2 p, float2 surface) {
-    if ((sources & 8u) == 0u || glass[p] > 0.0) return surface;
+    if ((sources & 8u) == 0u) return surface;
     float4 nr = normal_roughness[p];
     if (!all(isfinite(nr)) || nr.a >= 0.65 || dot(nr.xyz, nr.xyz) < 0.5) return surface;
     bool wet;
     float z = surface_z(p, wet);
+    if (!wet && glass[p] > 0.1) return surface;
     if (!(z > 0.0) || !isfinite(z) || (sources & (wet ? 2u : 1u)) == 0u) return surface;
     float d = ray_distance[p];
     if (!(d > 0.0) || !isfinite(d)) return surface;
@@ -108,6 +112,13 @@ float2 reflected(uint2 p, float2 surface) {
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= extent)) return;
+#if RR_CHECK
+    if ((sources & 16u) != 0u && all((id.xy & 15u) == 0u)) {
+        bool wet;
+        surface_z(id.xy, wet);
+        mask_probe[id.xy / 16u] = wet ? saturate(glass[id.xy]) : -1.0;
+    }
+#endif
     float2 surface = surface_motion[id.xy];
     result[id.xy] = all(isfinite(surface)) && all(abs(surface) <= 65504.0) ? reflected(id.xy, surface) : float2(0, 0);
 }

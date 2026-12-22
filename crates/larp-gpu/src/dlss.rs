@@ -2397,6 +2397,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                             rr_mask_format(&unsafe { g.GetDesc() }, render).map(|format| (g, format))
                         }),
                     };
+                    guides.check.glass = inputs.glass.is_some();
                     guides.specular_mv = feature.motion.lock().unwrap_or_else(|e| e.into_inner()).record(list, &guides, inputs);
                 }
                 drop(restore_glass.take());

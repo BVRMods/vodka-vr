@@ -1,5 +1,6 @@
 //! Camera motion of the virtual image seen in a local planar mirror.
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use crate::host::HostList;
@@ -18,6 +19,7 @@ pub(crate) fn enabled() -> bool {
 pub(crate) struct History {
     previous: Option<(u64, View)>,
     pool: hit::Pool,
+    last_probe: Option<Instant>,
 }
 
 pub(crate) struct Inputs<'a> {
@@ -48,6 +50,75 @@ fn relative(current: View, previous: View) -> [[f32; 4]; 3] {
 fn previous(history: Option<(u64, View)>, dispatch: u64, reset: bool) -> Option<View> {
     let (last, view) = history?;
     (!reset && last.checked_add(1) == Some(dispatch)).then_some(view)
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Probe {
+    pub frame: u64,
+    pub wet: usize,
+    pub masked: usize,
+    pub max: f32,
+}
+
+static LATEST: Mutex<Option<Probe>> = Mutex::new(None);
+
+pub(super) fn probe() -> Option<Probe> {
+    *LATEST.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct Samples {
+    frame: u64,
+    values: Vec<f32>,
+}
+
+impl Samples {
+    fn summary(&self) -> Option<Probe> {
+        // -2 is the initial value if a list was abandoned, -1 is dry.
+        if self.values.first() == Some(&-2.) {
+            return None;
+        }
+        let mut result = Probe { frame: self.frame, ..Probe::default() };
+        for &value in &self.values {
+            if value >= 0.0 {
+                result.wet += 1;
+                result.masked += usize::from(value > 0.1);
+                result.max = result.max.max(value);
+            }
+        }
+        Some(result)
+    }
+}
+
+impl Drop for Samples {
+    fn drop(&mut self) {
+        if let Some(sample) = self.summary() {
+            let mut latest = LATEST.lock().unwrap_or_else(|e| e.into_inner());
+            if latest.is_none_or(|old| old.frame < sample.frame) {
+                *latest = Some(sample);
+            }
+        }
+    }
+}
+
+fn read_probe(list: &HostList, device: &ID3D12Device, texture: &ID3D12Resource, frame: u64) {
+    let rest = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+    let transition = |from, to| {
+        // SAFETY: the probe is private to this list and at shader rest after the pass.
+        unsafe { list.list.ResourceBarrier(&[crate::host::transition(texture, from, to)]) };
+    };
+    transition(rest, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    let copy = crate::capture::read_back(device, &list.list, texture);
+    transition(D3D12_RESOURCE_STATE_COPY_SOURCE, rest);
+    if let Some((buffer, footprint)) = copy {
+        let w = footprint.Footprint.Width as usize;
+        let h = footprint.Footprint.Height as usize;
+        let mut samples = Box::new(Samples { frame, values: vec![-2.; w * h] });
+        // The list owns the vector through readback. Its allocation never
+        // moves or resizes. Drop publishes only after retirement, without a wait.
+        let dst = samples.values.as_mut_ptr().cast();
+        list.hold(samples);
+        list.defer_read_back(buffer, dst, [4 * w, h, 4 * w]);
+    }
 }
 
 impl History {
@@ -111,7 +182,25 @@ impl History {
         if let Some((glass, _)) = input.glass {
             list.keep(glass);
         }
-        convert::run(list, (&made.root, pso), &table, &words, &[&output]);
+        let sample = if super::checking() && water.is_some() && input.glass.is_some()
+            && self.last_probe.is_none_or(|t| t.elapsed().as_secs() >= 1)
+        {
+            self.last_probe = Some(Instant::now());
+            let size = input.render.map(|n| n.div_ceil(16));
+            convert::create_texture(&host.device, size, DXGI_FORMAT_R32_FLOAT).ok()
+        } else {
+            None
+        };
+        if super::checking() {
+            table.uav(1, sample.as_ref(), DXGI_FORMAT_R32_FLOAT);
+        }
+        if let Some(texture) = sample {
+            words[2] |= 16;
+            convert::run(list, (&made.root, pso), &table, &words, &[&output, &texture]);
+            read_probe(list, &host.device, &texture, guides.check.frame);
+        } else {
+            convert::run(list, (&made.root, pso), &table, &words, &[&output]);
+        }
         Some(output)
     }
 }
@@ -163,6 +252,19 @@ mod tests {
 
     #[test]
     fn motion_shader_compiles() {
-        crate::host::compile(SOURCE, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+        for check in [0, 1] {
+            let shader = format!("#define RR_CHECK {check}\n{SOURCE}");
+            crate::host::compile(&shader, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+        }
+    }
+
+    #[test]
+    fn mask_probe_counts_only_confirmed_water() {
+        let mut samples = Samples { frame: 0, values: vec![-2.; 5] };
+        assert!(samples.summary().is_none());
+        samples.values = vec![-1., 0., 0.1, 0.11, 0.8];
+        let probe = samples.summary().unwrap();
+        assert_eq!((probe.wet, probe.masked, probe.max), (4, 2, 0.8));
+        samples.values[0] = -2.;
     }
 }

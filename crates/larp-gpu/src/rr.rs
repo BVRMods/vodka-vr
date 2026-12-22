@@ -599,6 +599,12 @@ pub(crate) struct Check {
     hit: Option<u64>,
     water: Option<u64>,
     water_hit: Option<u64>,
+    pub glass: bool,
+}
+
+fn checking() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag("LARP_RR_CHECK") == Some(true))
 }
 
 impl Check {
@@ -607,8 +613,7 @@ impl Check {
     }
 
     pub(crate) fn submitted(&self, hit: bool, motion: bool) {
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        if !*ENABLED.get_or_init(|| env_flag("LARP_RR_CHECK") == Some(true)) {
+        if !checking() {
             return;
         }
         static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
@@ -618,12 +623,15 @@ impl Check {
             return;
         }
         *last = Some(now);
+        let probe = motion::probe();
         tracing::info!(upscale = self.frame, camera_lag = ?self.age(self.camera),
             hit_bound = hit, hit_age = ?self.age(self.hit),
             water_bound = self.water.is_some(), water_age = ?self.age(self.water),
             water_hit_bound = self.water_hit.is_some(), water_hit_age = ?self.age(self.water_hit),
             missed = hit::MISSED.load(Relaxed), no_traced_size = hit::NO_SIZE.load(Relaxed), busy = hit::BUSY.load(Relaxed),
-            specular_motion = motion, "RR check");
+            specular_motion = motion, mask_bound = self.glass, mask_upscale = ?probe.map(|p| p.frame),
+            water_samples = ?probe.map(|p| p.wet), water_mask_over_01 = ?probe.map(|p| p.masked),
+            water_mask_max = ?probe.map(|p| p.max), "RR check");
     }
 }
 
