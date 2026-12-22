@@ -12,14 +12,20 @@
 //! stand at the loader's lock. What failed is written to the crash log first
 //! ([`claim`]); a disk slower than the limit can lose even that.
 //!
-//! Without that thread nothing would end a report that stands, so then no
-//! thread stays here: each reports for itself and the first one done ends
-//! the run.
+//! The device waits a short time ([`START`]) for that thread to run. Should it
+//! still not, the log says so and the device is made all the same: until the
+//! thread runs, if it ever does, nothing ends a report that stands, as in
+//! 0.9.0. That is accepted. No thread stays here then: each reports for itself
+//! and the first one done ends the run.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::Thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// What the thread that bounds a report may take to run, before the device is
+/// made without it. It takes a moment unless something holds new threads.
+const START: Duration = Duration::from_secs(2);
 
 /// What a report may take: the driver's data, the log and the crash log.
 const REPORT: Duration = Duration::from_secs(10);
@@ -93,9 +99,9 @@ static ARMED: AtomicBool = AtomicBool::new(false);
 /// The thread that bounds a report, put here by itself: it runs.
 static DEADLINE: OnceLock<Thread> = OnceLock::new();
 
-/// Starts the thread that bounds a report, once, asleep. Done before the
-/// device is made: a driver that stands may hold what a new thread needs to
-/// begin.
+/// Starts the thread that bounds a report, once, asleep, and waits until it
+/// runs, [`START`] at most. Done before the device is made: a driver that
+/// stands may hold what a new thread needs to begin.
 pub(super) fn prepare() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -111,10 +117,22 @@ pub(super) fn prepare() {
             .name("larp-gpu-end".into())
             .stack_size(64 << 10)
             .spawn(move || end_after(&DEADLINE, &ARMED, limit, || terminate()));
-        if let Err(e) = made {
-            tracing::warn!(%e, "host device: a failure report has no time limit in this run");
+        let error = made.err();
+        if error.is_some() || !runs_within(&DEADLINE, START) {
+            tracing::warn!(?error, "host device: the thread that ends a stuck failure report does not run yet");
         }
     });
+}
+
+fn runs_within(running: &OnceLock<Thread>, most: Duration) -> bool {
+    let start = Instant::now();
+    while running.get().is_none() {
+        if start.elapsed() >= most {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
 }
 
 /// `running` first, then `armed`: a claim does the reverse, so either it finds
@@ -143,7 +161,6 @@ fn terminate() -> ! {
 mod tests {
     use super::*;
     use std::sync::mpsc;
-    use std::time::Instant;
 
     #[test]
     fn one_thread_reports_and_it_never_waits_for_itself() {
@@ -184,12 +201,13 @@ mod tests {
             begun.recv().unwrap();
             end_after(&RUNS, &ON, limit, || send.send(Instant::now()).unwrap())
         });
-        assert!(RUNS.get().is_none());
+        assert!(!runs_within(&RUNS, Duration::from_millis(20)));
         begin.send(()).unwrap();
         // Woken without a failure: goes on waiting.
         thread.thread().unpark();
         assert!(ended.recv_timeout(Duration::from_millis(150)).is_err());
-        assert_eq!(RUNS.wait().id(), thread.thread().id());
+        assert!(runs_within(&RUNS, Duration::from_secs(5)));
+        assert_eq!(RUNS.get().unwrap().id(), thread.thread().id());
         let armed = Instant::now();
         ON.store(true, Ordering::Release);
         thread.thread().unpark();
