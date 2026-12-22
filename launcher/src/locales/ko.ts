@@ -644,7 +644,7 @@ export default {
   "Connection failed.": "연결할 수 없습니다.",
   "Network request failed.": "네트워크 요청에 실패했습니다.",
   "GPU crash details": "GPU 오류 세부 정보",
-  "The game was still waiting for the graphics card when it timed out.": "게임이 그래픽 카드를 기다리던 중에 시간이 초과되었습니다.",
+  "At one point the game waited 20 seconds or longer for the graphics card.": "게임이 그래픽 카드를 20초 이상 기다린 적이 있습니다.",
   "The game crashed inside the NVIDIA driver. Other players reported the same address with driver 621.47. The cause is not known yet.": "NVIDIA 드라이버 내부에서 게임이 충돌했습니다. 다른 플레이어들도 드라이버 621.47에서 같은 주소를 보고했습니다. 원인은 아직 밝혀지지 않았습니다.",
   "Turn off frame generation.": "프레임 생성을 끄세요.",
   "Close overlays such as RTSS, MSI Afterburner and Discord.": "RTSS, MSI Afterburner, Discord 같은 오버레이를 종료하세요.",

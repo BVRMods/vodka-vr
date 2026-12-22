@@ -107,8 +107,11 @@ mod tests {
         let next = || switch(&launch, base, Kind::Play, None);
         let ended = |crash| after_run(base, &launch, None, crash);
         assert_eq!(next(), None);
-        // The title's watchdog alone is no evidence of a graphics failure.
-        assert!(!ended(None) && !ended(Some("access")) && !ended(Some("watchdog")));
+        // The title's watchdog alone is no evidence of a graphics failure, nor
+        // is a long wait that may have ended.
+        for crash in [None, Some("access"), Some("watchdog"), Some("gpu-waited")] {
+            assert!(!ended(crash), "{crash:?}");
+        }
         assert_eq!(next(), None);
         for id in ["gpu", "gpu-wait"] {
             assert!(ended(Some(id)), "{id}");

@@ -102,6 +102,13 @@ pub(super) fn crash_evidence(report: &RunReport, root: &Path, data_dir: &Path) -
         if same || header.is_some_and(crash_reporter_breakpoint) {
             joined(&mut tail, &record);
         }
+        // Stderr can lose this line as well.
+        if same
+            && card_wait_at_fault(&tail).is_none()
+            && let Some(s) = card_wait_at_fault(&record)
+        {
+            tail.push_str(&format!("\ncard wait under way: {s} s"));
+        }
         let longer = same && file_stack.frames.starts_with(&stack.frames);
         (tail, if longer { file_stack } else { stack.clone() })
     }
@@ -157,7 +164,7 @@ pub(super) fn diagnose_exit(
     // Use the same rule for the Play card and the launcher log, before
     // falling back to generic access violation or paging file advice.
     let message = match &crash {
-        Some(card) if matches!(card.id, "rtss-dlss-fg" | "gpu-wait" | "watchdog" | "nvidia-driver") => {
+        Some(card) if matches!(card.id, "rtss-dlss-fg" | "gpu-wait" | "gpu-waited" | "watchdog" | "nvidia-driver") => {
             card.message()
         }
         _ => diagnose_run(kind, code, diagnostics.panic.as_deref(), &tail),

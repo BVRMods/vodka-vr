@@ -31,6 +31,15 @@ pub(super) enum SdkFailure {
     Xdxr,
 }
 
+/// The seconds a wait for the graphics card had stood when the fault came, by
+/// the loader's report of that fault.
+pub(super) fn card_wait_at_fault(report: &str) -> Option<u64> {
+    report.lines().find_map(|line| {
+        let s = line.trim().strip_prefix("card wait under way: ")?;
+        s.strip_suffix(" s")?.parse().ok()
+    })
+}
+
 pub(super) fn archive_breakpoint(header: &str) -> bool {
     header
         .strip_prefix("larp: unhandled exception 0x80000003 at larp-image-")
@@ -358,6 +367,8 @@ impl Diagnostics {
                 self.sdk = Some(SdkFailure::Xdxr);
             }
             self.fault.push(line.text.trim().to_owned());
+        } else if self.stack.collecting && card_wait_at_fault(&line.text).is_some() {
+            self.fault.push(line.text.trim().to_owned());
         }
 
         if self.stack.collecting {
@@ -403,8 +414,8 @@ impl Diagnostics {
             .map_or(trimmed, |(_, rest)| rest.trim_start());
         if self.fault.is_empty() {
             self.observe_storage(trace);
-            self.observe_card_wait(trace);
         }
+        self.observe_card_wait(trace);
         // Older runtimes wrap a failed offline host in this generic error.
         // Only the immediately preceding host diagnostic identifies the SDK.
         if kind == Kind::Shaders
@@ -443,11 +454,6 @@ impl Diagnostics {
 
     fn observe_card_wait(&mut self, trace: &str) {
         const KEPT: usize = 16;
-        // The end of a wait may be among what the runtime's log lost.
-        if trace.starts_with("[logging: dropped ") {
-            self.card_waits.clear();
-            return;
-        }
         let Some(said) = trace.strip_prefix("warn larp_gpu::host::cardwait: card wait ") else {
             return;
         };
@@ -459,7 +465,9 @@ impl Diagnostics {
             let after = number(text.split_once(" not finished after ")?.1)?;
             wait.parse::<u64>().ok().filter(|_| after >= 20)
         });
-        // However long it took, a wait that ended did not stop the game.
+        // However long it took, a wait that ended did not stop the game. Its
+        // end may be written behind the fault, a wait seen first there came late.
+        let unfinished = unfinished.filter(|_| self.fault.is_empty());
         if let Some(wait) = ended.or(unfinished) {
             self.card_waits.retain(|&(other, _)| other != wait);
         }
@@ -471,10 +479,11 @@ impl Diagnostics {
         }
     }
 
-    /// Whether the log last had a long wait for the graphics card still
-    /// unfinished within the 30 seconds without a frame after which the
-    /// title's watchdog ends a run.
-    pub(super) fn stuck_on_card(&self) -> bool {
+    /// Whether the log had a long wait for the graphics card, and not its end,
+    /// within the 30 seconds without a frame after which the title's watchdog
+    /// ends a run. The log can lose the end: only [`card_wait_at_fault`] tells
+    /// that the wait was still under way.
+    pub(super) fn waited_on_card(&self) -> bool {
         self.card_waits
             .iter()
             .any(|(_, at)| at.elapsed() <= Duration::from_secs(30))

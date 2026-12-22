@@ -60,7 +60,10 @@ struct Evidence<'a> {
     archive: bool,
     watchdog: bool,
     rtss_dlss_fg: bool,
+    /// A long wait for the graphics card was under way at the fault.
     card_wait: bool,
+    /// The log had one, but not its end.
+    card_waited: bool,
     offset: Option<u64>,
 }
 
@@ -79,6 +82,7 @@ const VERIFY: &str =
 const UPDATE: &str = "Check for a VODKA update and try again.";
 const REPORT: &str = "If it happens again, copy diagnostics and include them in a bug report.";
 const DETAILS: &str = "The next runs record light crash details for a report. You can turn this off in Settings → Advanced.";
+const CARD_WAIT: &str = "At one point the game waited 20 seconds or longer for the graphics card.";
 const PROFILE: &str = "Try one session with the Series S profile.";
 const FRAME_GEN: &str = "Try disabling frame generation and Settings → Graphics → Frame generation → Unlock frame generation.";
 const SYSTEM: &str = "Review the PC checks in System.";
@@ -107,7 +111,8 @@ const RULES: &[Rule] = &[
     Rule("load-image", |e| e.image == Some(ImageError::Load), Likely, "Windows could not load the cached game image.", &[LOGS, VERIFY, UPDATE]),
     Rule("panic", |e| e.panic, Likely, "VODKA stopped on an internal error.", &[UPDATE]),
     Rule("archive", |e| e.archive, Likely, "The game repeatedly failed to read an archive.", &[VERIFY, "Check the storage drive for errors."]),
-    Rule("gpu-wait", |e| e.watchdog && e.card_wait, Likely, "The game was still waiting for the graphics card when it timed out.", &[SYSTEM, PROFILE]),
+    Rule("gpu-wait", |e| e.watchdog && e.card_wait, Likely, CARD_WAIT, &[SYSTEM, PROFILE]),
+    Rule("gpu-waited", |e| e.watchdog && e.card_waited, Likely, CARD_WAIT, &[SYSTEM, PROFILE]),
     Rule("watchdog", |e| e.watchdog, Likely, "The game may have timed out waiting for a frame or shader compilation.", &["Try Play again to reuse completed shaders.", "Close memory-intensive apps."]),
     Rule("rtss-dlss-fg", |e| e.rtss_dlss_fg, Likely, RTSS_CAUSE, RTSS_STEPS),
     Rule("nvidia-driver", |e| e.module == Some("nvwgf2umx.dll") && e.offset.is_some_and(|at| NVIDIA_SITES.contains(&at)), Likely, "The game crashed inside the NVIDIA driver. Other players reported the same address with driver 621.47. The cause is not known yet.", &["Turn off frame generation.", "Close overlays such as RTSS, MSI Afterburner and Discord.", "Try another NVIDIA driver version."]),
@@ -154,7 +159,8 @@ pub(super) fn classify(
         rtss_dlss_fg: fault == ACCESS
             && matches!(super::last_unhandled(&lower), Some((ACCESS, _)))
             && stack.rtss_dlss_fg(),
-        card_wait: diagnostics.stuck_on_card(),
+        card_wait: super::card_wait_at_fault(tail).is_some_and(|s| s >= 20),
+        card_waited: diagnostics.waited_on_card(),
         module,
         offset: site.map(|(_, offset)| offset),
         header: lower_header.strip_prefix("larp: ").unwrap_or(&lower_header),
@@ -451,18 +457,29 @@ mod tests {
                 vec![&*stuck, &*unsaid, fault],
                 vec![&*stuck, &*second, &*late, fault],
             ] {
+                assert_eq!(card(code, &lines, None).id, "gpu-waited", "{lines:?}");
+            }
+            // Only the fault's own report tells that a wait was under way.
+            for lines in [
+                vec![fault, "  card wait under way: 27 s", "  rax 0x0", "  #0 a.dll+0x1"],
+                vec![&*stuck, "[logging: dropped 3 events while output was slow]", fault, "  card wait under way: 20 s"],
+            ] {
                 assert_eq!(card(code, &lines, None).id, "gpu-wait", "{lines:?}");
             }
             // The card went on, however late, the wait was a short one so
             // far, or the words are the title's or another module's.
             let quoted = format!("title said: {stuck}");
             let other = stuck.replace("cardwait", "other");
-            let dropped = "[logging: dropped 3 events while output was slow]";
             for lines in [
                 vec![fault],
                 vec![&*early, fault],
                 vec![&*stuck, &*late, fault],
-                vec![&*stuck, dropped, fault],
+                // Its end was written only behind the fault.
+                vec![&*stuck, fault, "  rax 0x0", &*late],
+                vec![fault, &*stuck],
+                vec![fault, "  card wait under way: 12 s"],
+                vec![fault, "title said: card wait under way: 27 s"],
+                vec!["  card wait under way: 27 s", fault],
                 vec![&*quoted, fault],
                 vec![&*other, fault],
             ] {

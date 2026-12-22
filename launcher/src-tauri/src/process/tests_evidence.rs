@@ -1285,6 +1285,13 @@ fn a_fault_and_its_crash_reporter_are_joined_from_stderr_and_the_crash_file() {
     assert_eq!(card(&faults, &lines)["id"], "breakpoint");
     let other = both.replace("VCRUNTIME140.dll+0x1cc66", "other.dll+0x1");
     assert_eq!(card(&other, &lines)["id"], "breakpoint");
+    // The card wait that stood at the fault, where stderr lost its line.
+    let game = "larp: unhandled exception 0xc0000005 at larp-image-abc.dll+0x23cf683";
+    let waited = format!("unix time 18, process 42\n{game}\n  card wait under way: 27 s\n");
+    assert_eq!(card(&waited, &[game, REPORTER])["id"], "gpu-wait");
+    assert_eq!(card(&waited, &reporter)["id"], "gpu-wait");
+    let another = waited.replace("0x23cf683", "0x2215c35");
+    assert_eq!(card(&another, &[game, REPORTER])["id"], "watchdog");
     // The frames of stderr stay where the file has fewer.
     fs::write(data.join("crashes.log"), &fewer).unwrap();
     let (_, stack) = crash_evidence(&rtss_report(BREAK_EXIT.unwrap() as u32, &lines), temp.path(), temp.path());

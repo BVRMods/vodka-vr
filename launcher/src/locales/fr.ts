@@ -641,7 +641,7 @@ export default {
   "Connection failed.": "Échec de la connexion.",
   "Network request failed.": "Échec de la requête réseau.",
   "GPU crash details": "Détails des plantages du GPU",
-  "The game was still waiting for the graphics card when it timed out.": "Le jeu attendait encore la carte graphique quand le délai a expiré.",
+  "At one point the game waited 20 seconds or longer for the graphics card.": "À un moment, le jeu a attendu la carte graphique pendant 20 secondes ou plus.",
   "The game crashed inside the NVIDIA driver. Other players reported the same address with driver 621.47. The cause is not known yet.": "Le jeu a planté dans le pilote NVIDIA. D’autres joueurs ont signalé la même adresse avec le pilote 621.47. La cause n’est pas encore connue.",
   "Turn off frame generation.": "Désactivez la génération d’images.",
   "Close overlays such as RTSS, MSI Afterburner and Discord.": "Fermez les overlays comme RTSS, MSI Afterburner et Discord.",
