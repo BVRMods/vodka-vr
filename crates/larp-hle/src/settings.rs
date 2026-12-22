@@ -1253,11 +1253,14 @@ struct RunOutput {
     /// Whether that is the listed size put in place of one the title does
     /// not list ([`settle_output`]): kept so at every apply.
     fell_back: bool,
+    /// Fixed for the lifetime of the back buffers, just like the output.
+    ui_plane: Option<(u32, u32)>,
 }
 
 static RUN_OUTPUT: std::sync::Mutex<RunOutput> = std::sync::Mutex::new(RunOutput {
     size: (0, 0),
     fell_back: false,
+    ui_plane: None,
 });
 
 /// The run's output size in `block` (its width and height at `at`): read at
@@ -1305,14 +1308,16 @@ unsafe fn settle_output(
 
 /// Called once with the run's output size at the first settings apply,
 /// before the title makes its back buffers ([`on_output`]).
-static ON_OUTPUT: std::sync::OnceLock<Box<dyn Fn(u32, u32) + Send + Sync>> = std::sync::OnceLock::new();
+type OutputCallback = dyn Fn(u32, u32) -> Option<(u32, u32)> + Send + Sync;
+static ON_OUTPUT: std::sync::OnceLock<Box<OutputCallback>> = std::sync::OnceLock::new();
 
 /// `f` is called once with the run's output size, at the title's first
 /// settings apply: the size whichever way it was chosen (the environment,
 /// or the title's own saved one), for what must be sized from it
 /// before the title makes its back buffers (`apps/larp` hooks'
-/// `backbuffer_budget`).
-pub fn on_output(f: impl Fn(u32, u32) + Send + Sync + 'static) {
+/// `backbuffer_budget`). It may return the UI extent approved by the
+/// budget and the installed map hooks.
+pub fn on_output(f: impl Fn(u32, u32) -> Option<(u32, u32)> + Send + Sync + 'static) {
     let _ = ON_OUTPUT.set(Box::new(f));
 }
 
@@ -1345,11 +1350,17 @@ fn listed_within(w: u32, h: u32) -> (u32, u32) {
         .unwrap_or((1280, 720))
 }
 
+/// The stock 4K output draws the HUD directly. A hosted ultrawide
+/// target can replace even that initial output with a separate plane.
+fn ui_plane_for(output: (u32, u32), approved: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    approved.or_else(|| (output != (3840, 2160)).then_some((3840, 2160)))
+}
+
 /// Retail b99f876b: the UI plane (the video settings' `uiOverlay` +0x638 and
 /// `uiResolution` +0x63C, +0x640). With it on, the title makes a second set
 /// of back buffers at that size, draws its interface into it and hands both
 /// planes over (`larp_gpu` planes stretches each over the window). With an
-/// output other than 4K it is on at 4K, as the back-buffer budget sized for
+/// output other than 4K it normally runs at 4K, as the back-buffer budget sized for
 /// that output expects (`apps/larp` hooks' `backbuffer_budget`), also for a
 /// size the title does not list (16:10): `larp-ultrawide` reads this layer's
 /// detour of the settings apply as a fork that forces 3840x2160 here, and
@@ -1371,7 +1382,7 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
     // SAFETY: inside the block (the table), by the caller.
     unsafe {
         settle_output(block, (width_at, height_at), first, &mut guard, any_size);
-        let run = &guard.size;
+        let run = guard.size;
         if first {
             println!(
                 "ui layout      output {}x{}; the title's UI plane as it came: on {}, {}x{}",
@@ -1381,18 +1392,20 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
                 read(block, 0x63C, Kind::U32),
                 read(block, 0x640, Kind::U32)
             );
-            if let Some(f) = ON_OUTPUT.get() {
-                f(run.0, run.1);
+            guard.ui_plane = ON_OUTPUT.get().and_then(|f| f(run.0, run.1));
+            if let Some((w, h)) = guard.ui_plane {
+                println!("ui layout      dedicated map plane requested {w}x{h}");
             }
         }
-        match *run {
-            (0, _) | (_, 0) => {}
-            (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
-            _ => {
-                write(block, 0x638, Kind::Bool, 1.0);
-                write(block, 0x63C, Kind::U32, 3840.0);
-                write(block, 0x640, Kind::U32, 2160.0);
-            }
+        if run.0 == 0 || run.1 == 0 {
+            return;
+        }
+        if let Some((w, h)) = ui_plane_for(run, guard.ui_plane) {
+            write(block, 0x638, Kind::Bool, 1.0);
+            write(block, 0x63C, Kind::U32, f64::from(w));
+            write(block, 0x640, Kind::U32, f64::from(h));
+        } else {
+            write(block, 0x638, Kind::Bool, 0.0);
         }
     }
 }
@@ -2322,6 +2335,16 @@ mod tests {
     }
 
     #[test]
+    fn ui_plane_follows_the_approved_budget_or_the_stock_layout() {
+        let scaled = Some((5160, 2160));
+        assert_eq!(ui_plane_for((3840, 2160), scaled), scaled);
+        assert_eq!(ui_plane_for((3440, 1440), scaled), scaled);
+        assert_eq!(ui_plane_for((3840, 2160), None), None);
+        assert_eq!(ui_plane_for((3440, 1440), None), Some((3840, 2160)));
+        assert_eq!(ui_plane_for((1920, 1080), None), Some((3840, 2160)));
+    }
+
+    #[test]
     fn the_output_settles_once_and_a_fallback_holds_at_later_applies() {
         let (width_at, height_at) = SETTINGS
             .iter()
@@ -2351,6 +2374,7 @@ mod tests {
         let mut run = RunOutput {
             size: (0, 0),
             fell_back: false,
+            ui_plane: None,
         };
         put(b, (2560, 1600));
         unsafe { settle_output(b, (width_at, height_at), true, &mut run, || false) };
@@ -2370,6 +2394,7 @@ mod tests {
         let mut run = RunOutput {
             size: (0, 0),
             fell_back: false,
+            ui_plane: None,
         };
         put(b, (2560, 1600));
         unsafe { settle_output(b, (width_at, height_at), true, &mut run, || true) };
@@ -2382,6 +2407,7 @@ mod tests {
         let mut run = RunOutput {
             size: (0, 0),
             fell_back: false,
+            ui_plane: None,
         };
         put(b, (1920, 1080));
         unsafe {
