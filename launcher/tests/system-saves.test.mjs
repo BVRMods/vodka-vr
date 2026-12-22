@@ -65,6 +65,8 @@ test('reviewed PC Setup changes get their own Review and Restore buttons and nev
   // Even if an older backend still offers a direct fix, the reviewed checks stay out of "Apply all".
   assert.equal(s.isBulkSetupFix({ id: 'pagefile', fix: 'Fix' }), false)
   assert.equal(s.isBulkSetupFix({ id: 'dxr', fix: 'Fix' }), false)
+  // Clearing files takes a click on its own row.
+  assert.equal(s.isBulkSetupFix({ id: 'drivercache', fix: 'Fix' }), false)
   s.setupBusy = 'dxr'
   assert.match(s.renderSetup(), /id="setup-review-dxr"[^>]*disabled[^]*Checking/)
 })
@@ -155,12 +157,14 @@ test('PC fixes wait for automatic install cleanup only when taking the installat
   s.runtimeAuto = { async stop() { await Promise.resolve(); calls.push('stopped ' + s.setupBusy) }, settled() {} }
   s.invoke = async (cmd, args) => { calls.push(cmd + ' ' + args.id); return {} }
   s.refreshPcChecks = s.setNotice = s.updateChrome = s.el = () => {}
-  s.setupChecks = ['gpupref', 'nvprofile', 'shaders', 'hags'].map(id => ({ id, fix: 'Fix' }))
+  s.setupChecks = ['gpupref', 'nvprofile', 'shaders', 'drivercache', 'hags'].map(id => ({ id, fix: 'Fix' }))
   await s.runSetupAction('setup-apply-all')
   assert.deepEqual(calls.splice(0), ['stopped gpupref', 'pc_fix gpupref', 'stopped nvprofile', 'pc_fix nvprofile',
     'pc_fix hags'])
   await s.runSetupAction('setup-fix', { dataset: { fix: 'shaders' } })
   assert.deepEqual(calls.splice(0), ['stopped shaders', 'pc_fix shaders'])
+  await s.runSetupAction('setup-fix', { dataset: { fix: 'drivercache' } })
+  assert.deepEqual(calls.splice(0), ['stopped drivercache', 'pc_fix drivercache'])
   s.setupOutcomeText = () => ({ text: 'Done', error: false })
   s.confirmSetupPreview = () => false
   await s.reviewSetupChange('dxr', false)

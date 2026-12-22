@@ -649,6 +649,7 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
         } else {
             checks.extend(check_nvprofile(&facts, exe, root));
         }
+        checks.extend(super::driver_cache::check(&facts, &config.paths.cache_dir));
         checks.extend(check_gpu_preference(&facts, exe));
     }
     checks.extend(check_hags(&facts));
@@ -665,6 +666,7 @@ pub(crate) enum SetupFix<'a> {
     NvProfile(&'a Path),
     GpuPref(&'a Path),
     Shaders,
+    DriverCache,
 }
 
 // An explicit fix can arrive independently of the last automatic check.
@@ -676,6 +678,7 @@ pub(crate) fn setup_fix<'a>(id: &str, exe: &'a Path) -> Result<SetupFix<'a>> {
         "nvprofile" => Ok(SetupFix::NvProfile(setup_runner(exe)?)),
         "gpupref" => Ok(SetupFix::GpuPref(setup_runner(exe)?)),
         "shaders" => Ok(SetupFix::Shaders),
+        "drivercache" => Ok(SetupFix::DriverCache),
         other => bail!("Nothing to apply for {other}"),
     }
 }
@@ -710,6 +713,7 @@ pub(crate) fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             Ok("vodka.exe now runs on the High performance GPU.".into())
         }
         SetupFix::Shaders => crate::pcsetup::shaders::clean_shaders(config, root),
+        SetupFix::DriverCache => super::driver_cache::clear(config),
     }
 }
 

@@ -2279,6 +2279,9 @@ pub fn with_render_phase_preloads<R>(create_and_wait: impl FnOnce() -> R) -> R {
         let result = create_and_wait();
         static WARM: std::sync::Once = std::sync::Once::new();
         WARM.call_once(|| {
+            if let Some(dir) = super::blobs::dir() {
+                drivercache::list_files_in(dir);
+            }
             startup_hold(
                 drivercache::adaptive(),
                 || drivercache::warm_at_startup(|| crate::indirect::own_pipeline().is_some()),

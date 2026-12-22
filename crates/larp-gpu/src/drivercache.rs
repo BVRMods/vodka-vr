@@ -350,6 +350,48 @@ fn cache_inventory(dir: &std::path::Path) -> Option<Vec<(String, u64)>> {
     Some(files)
 }
 
+/// The driver's cache files this program had mapped, for the launcher, which
+/// shows their size and can clear them. The driver names files by a hash it
+/// does not document, and two programs' names were seen one apart, so names
+/// alone do not tell whose a file is. No two programs had one file mapped.
+const OWN_FILES: &str = "driver-cache-files.txt";
+static LIST: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+/// Keeps [`OWN_FILES`] in `dir`, the pipeline cache's folder, from now on.
+pub(crate) fn list_files_in(dir: &std::path::Path) {
+    let _ = LIST.set(dir.join(OWN_FILES));
+}
+
+/// Adds the files of `views` in `dir` to the list at `list`: a creation time
+/// and a name each line. Entries whose file is gone, or was made anew since
+/// (which another program may have done), are dropped.
+fn remember_files(dir: &std::path::Path, list: &std::path::Path, views: &[CacheView]) -> std::io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    let made = |name: &str| {
+        let plain = name.to_ascii_lowercase().strip_suffix(".nvph")
+            .is_some_and(|stem| !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_alphanumeric()));
+        let file = plain.then(|| std::fs::symlink_metadata(dir.join(name)).ok()).flatten()?;
+        file.is_file().then(|| file.creation_time())
+    };
+    let old = std::fs::read_to_string(list).unwrap_or_default();
+    let kept = old.lines().filter_map(|line| {
+        let (time, name) = line.split_once(' ')?;
+        (made(name)?.to_string() == time).then(|| (name.to_owned(), time.to_owned()))
+    });
+    let mapped = views.iter().filter_map(|view| {
+        let name = view.path.rsplit('\\').next()?.to_ascii_lowercase();
+        Some((name.clone(), made(&name)?.to_string()))
+    });
+    let files: std::collections::BTreeMap<_, _> = kept.chain(mapped).collect();
+    let new: String = files.iter().map(|(name, time)| format!("{time} {name}\n")).collect();
+    if new == old {
+        return Ok(());
+    }
+    let part = list.with_extension("tmp");
+    std::fs::write(&part, new)?;
+    std::fs::rename(&part, list)
+}
+
 // The driver keeps files of its own for each program and maps one more for a
 // shader it does not know, not the folder (#4984: two files of 16 GiB and
 // three of 1 GiB, of which one of 16 GiB was mapped). Which one is not
@@ -914,6 +956,13 @@ fn run(schedule: Schedule, mut adaptive: bool) {
         crate::ram::gave(crate::ram::Source::DriverCache, in_ram.saturating_sub(crate::ram::process().0));
         // A fresh cache may first reach full size after the startup probe.
         state.publish_warm();
+        // Views mapped at startup were trimmed there and are not fresh here.
+        if (look.is_some() || !fresh.is_empty())
+            && let (Some(dir), Some(list)) = (cache_dir(), LIST.get())
+            && let Err(error) = remember_files(&dir, list, &views)
+        {
+            tracing::debug!(%error, "driver shader cache: the list of its files was not written");
+        }
         let trimmed = trim && (!fresh.is_empty() || retrim && earlier != 0);
         if trial && early {
             tracing::info!(
@@ -1471,6 +1520,32 @@ mod tests {
         state.done.clear();
         state.allow_inline = false;
         assert!(!state.publish_warm());
+    }
+
+    #[test]
+    fn the_list_of_own_files_keeps_only_files_this_program_had_mapped() {
+        let base = std::env::temp_dir().join(format!("larp-dxcache-list-{}", std::process::id()));
+        let list = base.join(OWN_FILES);
+        std::fs::create_dir_all(&base).unwrap();
+        for name in ["0a1b.nvph", "0a1c.nvph", "0a1d.nvph", "other.bin"] {
+            std::fs::write(base.join(name), name).unwrap();
+        }
+        let view = |name: &str| CacheView { path: format!(r"\Device\HarddiskVolume3\DXCache\{name}"), ..cache_view(PAGE) };
+        let names = || -> Vec<String> {
+            let text = std::fs::read_to_string(&list).unwrap();
+            text.lines().map(|line| line.split_once(' ').unwrap().1.to_owned()).collect()
+        };
+        remember_files(&base, &list, &[view("0A1B.nvph"), view("other.bin"), view("gone.nvph")]).unwrap();
+        assert_eq!(names(), ["0a1b.nvph"]);
+        // A later run maps another file; the neighbour's is never listed.
+        remember_files(&base, &list, &[view("0a1d.nvph"), view("0a1d.nvph")]).unwrap();
+        assert_eq!(names(), ["0a1b.nvph", "0a1d.nvph"]);
+        // A name taken by a file made since is not ours any more.
+        let text = std::fs::read_to_string(&list).unwrap();
+        std::fs::write(&list, format!("1 0a1b.nvph\n9 ..\\0a1c.nvph\n{}", text.lines().last().unwrap())).unwrap();
+        remember_files(&base, &list, &[]).unwrap();
+        assert_eq!(names(), ["0a1d.nvph"]);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
