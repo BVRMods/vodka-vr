@@ -8,7 +8,7 @@
 //! Others of the kind: a field read (title+0x3de6d94), a field write (title+0x3de5f4f) and a method call
 //! on an object that is not there (title+0x3de5cea).
 //!
-//! The report names the script, the place in it, the calls that led there, the script's code around it and the
+//! The report names the script, the place in it, the calls that led there, the script's code before it and the
 //! storage reads that were queued at that moment. The queue is the whole title's: it shows whether storage was
 //! behind, not that this script waited for one of those reads. Nothing here changes what the title does.
 
@@ -20,17 +20,21 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 pub(crate) const TITLE_HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 /// The interpreter's opcode handlers.
-pub(crate) const INTERPRETER: std::ops::Range<usize> = 0x3de2000..0x3de9bab;
+const INTERPRETER: std::ops::Range<usize> = 0x3de2000..0x3de9bab;
 /// The load of most reports, and its bytes: `mov edx,[rdx]`, `jmp`.
 pub(crate) const LOAD_RVA: usize = 0x3de5030;
-pub(crate) const LOAD_CODE: [u8; 7] = [0x8b, 0x12, 0xe9, 0xab, 0x2d, 0, 0];
+const LOAD_CODE: [u8; 7] = [0x8b, 0x12, 0xe9, 0xab, 0x2d, 0, 0];
 /// Addresses under this are never mapped.
-pub(crate) const NULL_PAGES: usize = 0x1_0000;
+const NULL_PAGES: usize = 0x1_0000;
 /// The method call: it loads the object with `rbx` = method type, `rbp` = slot, `r14` = argument count.
 const CALL_RVA: usize = 0x3de5cea;
-/// How much of the script's code the report shows before and after the place.
-const CODE_BEFORE: usize = 0x20;
-const CODE_BYTES: usize = 0xa0;
+/// The loads and stores through an object at whose fault `rsi` is the place in the script: just behind the
+/// operation, or behind its operands for the method call. Elsewhere `rsi` can be something else.
+const AT_PLACE: [usize; 5] = [LOAD_RVA, 0x3de460a, 0x3de5f4f, 0x3de6d94, CALL_RVA];
+/// How much of the script's code the report shows: up to the place and two bytes on. A program does not say
+/// how long its code is, but it runs from its start to the place, and no script ends with a load or a store.
+const CODE_BEFORE: usize = 0x9e;
+const CODE_BYTES: usize = CODE_BEFORE + 2;
 
 /// The mapped image, or 0 if it is not the known one.
 static REPORTED_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -99,7 +103,7 @@ pub(crate) struct EmptyRead {
     pub(crate) callers: [Option<(u32, usize)>; 6],
     /// The method type, slot and argument count, for a call on an object that is not there.
     pub(crate) method: Option<(u64, u64, u64)>,
-    /// The script's code from [`CODE_BEFORE`] bytes before the place.
+    /// The script's code from [`CODE_BEFORE`] bytes before the place, if all of it is the program's.
     pub(crate) code: Option<[u8; CODE_BYTES]>,
     /// Storage reads queued in the whole title, and the oldest one's wait in milliseconds. `None` if unknown.
     pub(crate) backlog: Option<(u64, u64)>,
@@ -110,12 +114,17 @@ pub(crate) fn empty_read(fault: &EXCEPTION_RECORD, ctx: &CONTEXT) -> Option<Empt
     if base == 0 || !null_access(base, fault, ctx) {
         return None;
     }
+    let rva = ctx.Rip as usize - base;
+    let script = script(ctx);
     Some(EmptyRead {
-        script: script(ctx),
+        script,
         stack: [slot(ctx, 1), slot(ctx, 2), slot(ctx, 3), slot(ctx, 4)],
         callers: callers(ctx),
-        method: (ctx.Rip as usize == base + CALL_RVA).then_some((ctx.Rbx, ctx.Rbp, ctx.R14)),
-        code: (ctx.Rsi as usize).checked_sub(CODE_BEFORE).and_then(read),
+        method: (rva == CALL_RVA && ctx.R15 == 0 && fault.ExceptionInformation[..2] == [0, 0])
+            .then_some((ctx.Rbx, ctx.Rbp, ctx.R14)),
+        code: script
+            .filter(|&(_, at)| at >= CODE_BEFORE && AT_PLACE.contains(&rva))
+            .and_then(|_| read(ctx.Rsi as usize - CODE_BEFORE)),
         backlog: BACKLOG.get().and_then(|backlog| backlog()),
     })
 }
@@ -185,14 +194,26 @@ mod tests {
         assert_eq!(said.backlog, Some((16, 900)));
         assert_eq!(said.callers, [Some((0x6c65_3e50, 0x40)), None, None, None, None, None]);
         assert_eq!(said.method, None);
-        assert_eq!(said.code.unwrap()[..2], [1, 2]);
-        // A method call on an object that is not there names the method. A write is explained too.
-        ctx.Rip = (base + CALL_RVA) as u64;
-        fault.ExceptionAddress = ctx.Rip as *mut _;
-        (ctx.Rbx, ctx.Rbp, ctx.R14) = (0x7eec, 8, 5);
-        fault.ExceptionInformation[0] = 1;
-        assert_eq!(empty_read(&fault, &ctx).unwrap().method, Some((0x7eec, 8, 5)));
-        fault.ExceptionInformation[0] = 0;
+        // Too near the start of the code: bytes before it would not be the script's.
+        assert_eq!(said.code, None);
+        ctx.Rsi = code.as_ptr() as u64 + CODE_BEFORE as u64;
+        assert_eq!(empty_read(&fault, &ctx).unwrap().code.unwrap()[..], code[..CODE_BYTES]);
+        // A store: explained, with its code. An instruction where `rsi` may be something else: without.
+        let mut at = |rva: usize, kind: usize, address: usize, object: u64| {
+            ctx.Rip = (base + rva) as u64;
+            (ctx.Rbx, ctx.Rbp, ctx.R14, ctx.R15) = (0x7eec, 8, 5, object);
+            fault.ExceptionAddress = ctx.Rip as *mut _;
+            (fault.ExceptionInformation[0], fault.ExceptionInformation[1]) = (kind, address);
+            let said = empty_read(&fault, &ctx).unwrap();
+            (said.code.is_some(), said.method)
+        };
+        assert_eq!(at(0x3de5f4f, 1, 0x10, 0), (true, None));
+        assert_eq!(at(0x3de8155, 0, 0xe8, 0), (false, None));
+        // A method call names the method only if its object is not there.
+        assert_eq!(at(CALL_RVA, 0, 0, 0), (true, Some((0x7eec, 8, 5))));
+        assert_eq!(at(CALL_RVA, 0, 8, 8), (true, None));
+        assert_eq!(at(LOAD_RVA, 0, 0x2c, 0), (true, None));
+        ctx.Rsi = code.as_ptr() as u64 + 0x21;
         // A frame that cannot be read still gives the rest.
         ctx.Rsp = 0;
         ctx.R13 = 0;

@@ -1,481 +1,567 @@
-//! Recovery from null objects in the title's script interpreter and entity search (Series 1.0.2.1).
+//! Recovery from two null objects of the title: one in a script, one in the entity search (Series 1.0.2.1).
+//! On by default, as the alternative is a certain crash. `LARP_SCRIPT_GUARD=0` turns both off.
 //!
-//! Three separate answers, each only after the title's code and the thread's own state are checked:
+//! 1. Handle release (title+0x3de5030). A clean-up function of script 0x6c653e50 does, for each of two
+//!    handles, `d = this.data; if (!Equals(d.handle, 0)) { d.handle = 0; release(ref d.handle) }`. When it runs
+//!    without its data, `d` is null and the first read ends the title. The script goes on where its own
+//!    "handle is 0" branch goes. Why the data is missing is not known, and what the script needs later may be
+//!    missing too: whether the mission can be finished is not confirmed.
+//! 2. Entity search (title+0x4aad563). The model lookup gave nothing and the search reads through it. It
+//!    leaves by its own "no match" exit, as its other filters do.
 //!
-//! 1. Handle release (title+0x3de5030, on by default). A clean-up function of script 0x6c653e50 does, once
-//!    per handle, `d = this.data; if (d.handle != 0) { h = d.handle; d.handle = 0; release(h) }`. When it runs
-//!    without its data, `d` is null and the first read ends the title. The whole block is matched and the
-//!    script goes on where its own "handle is 0" branch goes. No call and no store of the script is lost:
-//!    without data there is no handle to release. Why the data is missing is not known.
-//! 2. Entity search (title+0x4aad563, on by default). The model lookup gave nothing and the search reads
-//!    through it. It answers "no match" by its own exit, as its other filters do.
-//! 3. Any other null read or write of the interpreter (off by default, `LARP_SCRIPT_GUARD=1`). The call the
-//!    title made into the script ends as if its function had returned 0. The rest of that call is lost, so a
-//!    mission can stay incomplete, and a save made afterwards keeps that. For tests on a copy of a save.
+//! Each fault is checked against the title's live code, the registers its instructions leave and the script
+//! thread. Anything else, and a place that repeats without the title getting on, goes to the crash report.
+//! The handler only counts: [`script_guard_notice`] has a normal thread say it.
 //!
-//! `LARP_SCRIPT_GUARD=0` turns all three off.
-//!
-//! The idea of ending the call and the interpreter's frame layout come from clancy-larp by ka1qux (commits
-//! c1b11e4a1 and 14749f486, crates/clancy-loader/src/script_vm.rs and hooks.rs), the entity search answer from
-//! the LinkoArts fork of larp. Both are GPL-3.0-or-later. This version leaves by the interpreter's own return,
-//! and uses the TLS slot the title really has here. Its byte checks skip the TLS loads the loader rewrites.
+//! The entity search answer is from the LinkoArts fork of larp, the interpreter's frame layout from
+//! clancy-larp by ka1qux (commits c1b11e4a1 and 14749f486, crates/clancy-loader/src/script_vm.rs and
+//! hooks.rs). Both are GPL-3.0-or-later.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::fmt;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
 use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_RECORD, WriteProcessMemory};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-use crate::script_report::{
-    INTERPRETER, LOAD_CODE, LOAD_RVA, NULL_PAGES, TITLE_HASH, read, script, word,
-};
+use crate::script_report::{LOAD_RVA, TITLE_HASH, read, script, word};
 
+/// The interpreter's 32-bit load: `mov rcx,[r13]`, `mov rdx,[rcx-8]`, `mov edx,[rdx]` (the fault), `jmp`.
+const LOAD_START: usize = LOAD_RVA - 8;
+const LOAD: [u8; 15] = [0x49, 0x8b, 0x4d, 0x00, 0x48, 0x8b, 0x51, 0xf8, 0x8b, 0x12, 0xe9, 0xab, 0x2d, 0x00, 0x00];
 /// The interpreter's branch: goes on with the instruction at `rsi + rcx`.
 const BRANCH_RVA: usize = 0x3de7e32;
-const BRANCH_CODE: &[u8] = &[
+const BRANCH: [u8; 22] = [
     0x4c, 0x8d, 0x7c, 0x0e, 0x02, 0x48, 0x8d, 0x04, 0x0e, 0xc4, 0xc1, 0x7b, 0x10, 0x07, 0x48, 0x89, 0xc6, 0xe9,
     0x03, 0xa8, 0xff, 0xff,
 ];
+/// The interpreter's table of handlers, in `r12`.
+const TABLE_RVA: usize = 0x6553900;
 
 const RELEASE_PROGRAM: u32 = 0x6c65_3e50;
-/// The encoded script block that releases one handle. [`LOCAL_AT`] and [`FIELD_AT`] differ per handle.
-const RELEASE_BLOCK: [u8; 50] = [
-    0x03, 0x8b, 0xd5, 0xa0, 0x87, 0x7b, 0x7d, 0x93, 0xb1, 0x6d, 0x7d, 0x81, 0xf7, 0xd2, 0xdd, 0x0b, 0x81, 0xf7,
-    0xd2, 0xe2, 0x48, 0x7c, 0x94, 0xd7, 0x32, 0x58, 0xdc, 0x32, 0x7b, 0x7d, 0x93, 0xb1, 0xdd, 0x0b, 0x9e, 0x12,
-    0xdc, 0x32, 0x7b, 0x7d, 0x93, 0xb1, 0x1f, 0xcd, 0xa5, 0xd9, 0x5b, 0x22, 0xa4, 0xd0,
-];
-const LOCAL_AT: [usize; 3] = [5, 28, 38];
-const FIELD_AT: [usize; 3] = [8, 31, 41];
-/// Where `rsi` is in the block at the faulting load.
+/// The encoded script block that releases a handle, once per handle, as three players' reports have it. They
+/// differ in the local that holds `d` and the handle's field.
+const RELEASE_BLOCKS: [[u8; 50]; 2] = [release_block(0x7b, 0xb1), release_block(0xe6, 0x4d)];
+/// The address the load reads in each: the field's offset in a null object.
+const HANDLE_AT: [usize; 2] = [0x2c, 0x30];
+/// Where `rsi` is in the block at the load.
 const LOAD_AT: usize = 11;
 
-const ENTITY_RVA: usize = 0x4aad563;
-/// `mov rcx,[r14+8]` and the call after it.
-const ENTITY_CODE: &[u8] = &[0x49, 0x8b, 0x4e, 0x08, 0xe8, 0x14, 0x8d, 0x30, 0x00];
-const NO_MATCH_RVA: usize = 0x4aad5e9;
-/// `xor ebp,ebp; mov eax,ebp; add rsp,0x78`: the search's exit with "no match".
-const NO_MATCH_CODE: &[u8] = &[0x31, 0xed, 0x89, 0xe8, 0x48, 0x83, 0xc4, 0x78];
+const fn release_block(local: u8, field: u8) -> [u8; 50] {
+    [
+        0x03, 0x8b, 0xd5, 0xa0, 0x87, local, 0x7d, 0x93, field, 0x6d, 0x7d, 0x81, 0xf7, 0xd2, 0xdd, 0x0b, 0x81,
+        0xf7, 0xd2, 0xe2, 0x48, 0x7c, 0x94, 0xd7, 0x32, 0x58, 0xdc, 0x32, local, 0x7d, 0x93, field, 0xdd, 0x0b,
+        0x9e, 0x12, 0xdc, 0x32, local, 0x7d, 0x93, field, 0x1f, 0xcd, 0xa5, 0xd9, 0x5b, 0x22, 0xa4, 0xd0,
+    ]
+}
 
-/// The interpreter's return of one value, with `rbp` = the script thread.
-const RETURN_RVA: usize = 0x3de6d1e;
-/// What ending a call relies on. No TLS load (`mov r64, gs:[0x58]`) is in it: the loader rewrites those.
-const CALL_CODE: &[(usize, &[u8])] = &[
-    // The interpreter's frame, and the state it asks for.
-    (0x3de255c, &[0x48, 0x81, 0xec, 0xd8, 0x04, 0, 0]),
-    (0x3de256c, &[0x80, 0x79, 0x10, 0x01]),
-    // Both callers.
-    (0x3de2054, &[0x4d, 0x89, 0xa6, 0x78, 0x14, 0, 0]),
-    (0x5188f, &[0x88, 0x5e, 0x10]),
-    // The return: result, stack, locals and frame, then the state "returned".
-    (
-        RETURN_RVA,
-        &[
-            0x48, 0x8b, 0x45, 0x48, 0x48, 0x8b, 0x8d, 0x90, 0, 0, 0, 0x48, 0x8b, 0x40, 0x10, 0x48, 0x8b, 0x49, 0xf8,
-            0x48, 0x89, 0x08,
-        ],
-    ),
-    (0x3de7d62, &[0xc6, 0x45, 0x10, 0x02, 0xc5, 0xf8, 0x77]),
-    // The call list's depth, where a return and a call use it.
-    (0x3de7c67, &[0x48, 0x8b, 0x00, 0x48, 0x63, 0x80, 0x30, 0x0f, 0, 0]),
-    (0x3de24b1, &[0x8d, 0x48, 0x01, 0x48, 0x8b, 0x12, 0x89, 0x8a, 0x30, 0x0f, 0, 0]),
+/// The entity search's loop: `mov rcx,[r14+8]` (the fault) and the call after it.
+const SEARCH_RVA: usize = 0x4aad563;
+const SEARCH: [u8; 9] = [0x49, 0x8b, 0x4e, 0x08, 0xe8, 0x14, 0x8d, 0x30, 0x00];
+/// Its exit with "no match", up to and with the `ret`.
+const NO_MATCH_RVA: usize = 0x4aad5e9;
+const NO_MATCH: [u8; 21] = [
+    0x31, 0xed, 0x89, 0xe8, 0x48, 0x83, 0xc4, 0x78, 0x5b, 0x5d, 0x5f, 0x5e, 0x41, 0x5c, 0x41, 0x5d, 0x41, 0x5e,
+    0x41, 0x5f, 0xc3,
 ];
-/// The size of a script frame, and the title's call list (its depth limit).
-const FRAME: usize = 0x38;
-const MOST_CALLS: usize = 0x80;
 
 /// The mapped image, or 0 if it is not the known one or the guard is off.
 static GUARDED_BASE: AtomicUsize = AtomicUsize::new(0);
-static END_CALLS: AtomicBool = AtomicBool::new(false);
-static RECOVERED: AtomicUsize = AtomicUsize::new(0);
 
-/// Arms the recovery for the known image. `end_calls` adds the third answer above. Call before running title
-/// code, with the original title hash and mapped base.
-pub fn enable_script_guard(hash: &str, base: usize, end_calls: bool) -> bool {
-    let on = hash == TITLE_HASH
-        && base != 0
-        && has(base, LOAD_RVA, &LOAD_CODE)
-        && has(base, BRANCH_RVA, BRANCH_CODE)
-        && has(base, ENTITY_RVA, ENTITY_CODE)
-        && has(base, NO_MATCH_RVA, NO_MATCH_CODE)
-        && CALL_CODE.iter().all(|&(rva, code)| has(base, rva, code));
-    END_CALLS.store(on && end_calls, Ordering::Relaxed);
+/// What was answered so far: the first handle, the second, entity searches. Then the repeats given up on.
+static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const SEARCHES: usize = 2;
+const GIVEN_UP: usize = 3;
+
+/// Arms the recovery for the known image. Call before running title code, with the original title hash and
+/// mapped base.
+pub fn enable_script_guard(hash: &str, base: usize) -> bool {
+    let on = hash == TITLE_HASH && base != 0 && load_code(base) && search_code(base);
     GUARDED_BASE.store(if on { base } else { 0 }, Ordering::Relaxed);
     on
 }
 
-/// Whether the image has `code` at `rva`.
-fn has(base: usize, rva: usize, code: &[u8]) -> bool {
-    let Some(at) = base.checked_add(rva) else { return false };
-    code.iter().enumerate().all(|(i, &byte)| at.checked_add(i).and_then(read) == Some([byte]))
+fn load_code(base: usize) -> bool {
+    has(base, LOAD_START, LOAD) && has(base, BRANCH_RVA, BRANCH)
 }
 
-fn write<const N: usize>(address: usize, bytes: [u8; N]) -> bool {
-    let mut copied = 0;
-    // SAFETY: the OS checks the destination range; the source is a live N-byte array.
-    let ok = unsafe {
-        WriteProcessMemory(GetCurrentProcess(), address as *const _, bytes.as_ptr().cast(), N, &mut copied)
+fn search_code(base: usize) -> bool {
+    has(base, SEARCH_RVA, SEARCH) && has(base, NO_MATCH_RVA, NO_MATCH)
+}
+
+/// Whether the image has `code` at `rva` now.
+fn has<const N: usize>(base: usize, rva: usize, code: [u8; N]) -> bool {
+    base.checked_add(rva).and_then(read) == Some(code)
+}
+
+/// What the guard has done so far.
+pub(crate) struct Counts([u64; 4]);
+
+/// The counts for a crash report, if the guard is on. No lock and no allocation.
+pub(crate) fn counts() -> Option<Counts> {
+    (GUARDED_BASE.load(Ordering::Relaxed) != 0).then(now)
+}
+
+fn now() -> Counts {
+    Counts(std::array::from_fn(|i| COUNTS[i].load(Ordering::Relaxed)))
+}
+
+impl fmt::Display for Counts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [first, second, searches, given_up] = self.0;
+        write!(
+            f,
+            "script guard: handles of a missing object skipped {first} and {second} times, entity searches without \
+             a model answered {searches} times, repeats given up {given_up}"
+        )
+    }
+}
+
+/// What a normal thread should log, if there is something new: each of the first eight of a kind, then each
+/// doubling. For one thread that asks now and then.
+pub fn script_guard_notice() -> Option<String> {
+    static SAID: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    let counts = now();
+    let new = |(said, &n): (&AtomicU64, &u64)| {
+        let said = said.load(Ordering::Relaxed);
+        n > said && (said < 8 || n >= 2 * said)
     };
-    ok != 0 && copied == N
+    if !SAID.iter().zip(&counts.0).any(new) {
+        return None;
+    }
+    for (said, &n) in SAID.iter().zip(&counts.0) {
+        said.store(n, Ordering::Relaxed);
+    }
+    Some(counts.to_string())
 }
 
-/// Whether the word at `address` can be written: puts back what is there. Only for this thread's own data.
-fn writable(address: usize) -> bool {
-    read::<8>(address).is_some_and(|now| write(address, now))
-}
-
-/// For the exception handler: `true` if `ctx` now goes on past the fault.
+/// For the exception handler: `true` if `ctx` now goes on past the fault. `false` leaves everything as it was.
 pub(crate) fn recover(fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
     let base = GUARDED_BASE.load(Ordering::Relaxed);
-    if base == 0 || !null_access(fault, ctx) {
+    if base == 0 {
         return false;
     }
-    let rva = (ctx.Rip as usize).wrapping_sub(base);
-    let (id, at) = if INTERPRETER.contains(&rva) { script(ctx).unwrap_or_default() } else { (0, 0) };
-    let what = if skip_release(base, fault, ctx) {
-        "a script released handles of an object that is not there: skipped, as for no handles"
-    } else if no_match(base, fault, ctx) {
-        "an entity search met a model that is not there: answered with no match"
-    } else if END_CALLS.load(Ordering::Relaxed)
-        && tls_block().is_some_and(|tls| end_call(base, ctx, tls).is_some())
-    {
-        "a script used an object that is not there: its call ended with 0, the mission may stay incomplete"
-    } else {
-        return false;
-    };
-    // The first eight, then the 16th, 32nd...
-    let times = RECOVERED.fetch_add(1, Ordering::Relaxed) + 1;
-    if times <= 8 || times.is_power_of_two() {
-        tracing::warn!(
-            title = format_args!("+{rva:#x}"),
-            address = format_args!("{:#x}", fault.ExceptionInformation[1]),
-            script = format_args!("{id:#010x}"),
-            at = format_args!("{at:#x}"),
-            times,
-            "script guard: {what}"
-        );
-    }
-    true
+    let Some(kind) = recover_for(base, fault, ctx, Instant::now) else { return false };
+    COUNTS[kind].fetch_add(1, Ordering::Relaxed);
+    kind != GIVEN_UP
 }
 
-/// A read or write of an address no object can have, by the instruction `ctx` is at.
-fn null_access(fault: &EXCEPTION_RECORD, ctx: &CONTEXT) -> bool {
-    fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
-        && fault.ExceptionFlags == 0
-        && fault.NumberParameters == 2
-        && fault.ExceptionInformation[0] <= 1
-        && fault.ExceptionInformation[1] < NULL_PAGES
-        && fault.ExceptionAddress as usize == ctx.Rip as usize
-}
-
-/// The first answer: the script takes its own branch past the release of one handle.
-fn skip_release(base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
-    let address = fault.ExceptionInformation[1];
-    if ctx.Rip as usize != base + LOAD_RVA
+/// Which of [`COUNTS`] the fault counts as. `ctx` is changed only for an answer.
+fn recover_for(
+    base: usize,
+    fault: &EXCEPTION_RECORD,
+    ctx: &mut CONTEXT,
+    now: impl FnOnce() -> Instant,
+) -> Option<usize> {
+    if fault.ExceptionCode != EXCEPTION_ACCESS_VIOLATION
+        || fault.ExceptionFlags != 0
+        || fault.NumberParameters != 2
         || fault.ExceptionInformation[0] != 0
-        || !script(ctx).is_some_and(|(id, _)| id == RELEASE_PROGRAM)
-        || !(ctx.Rsi as usize)
-            .checked_sub(LOAD_AT)
-            .and_then(read::<50>)
-            .is_some_and(|block| releases(&block, address))
+        || fault.ExceptionAddress as usize != ctx.Rip as usize
     {
-        return false;
-    }
-    // The load's address is the only value the block has on the script's stack.
-    let Some(top) = word(ctx.R13 as usize).and_then(|top| top.checked_sub(8)) else { return false };
-    if word(top) != Some(address) || !write(ctx.R13 as usize, top.to_le_bytes()) {
-        return false;
-    }
-    ctx.Rcx = (RELEASE_BLOCK.len() - LOAD_AT) as u64;
-    ctx.Rip = (base + BRANCH_RVA) as u64;
-    true
-}
-
-/// Whether `block` releases the handle whose address is `address` in a null object.
-fn releases(block: &[u8; 50], address: usize) -> bool {
-    let (local, field) = (block[LOCAL_AT[0]], block[FIELD_AT[0]]);
-    let mut want = RELEASE_BLOCK;
-    for at in LOCAL_AT {
-        want[at] = local;
-    }
-    for at in FIELD_AT {
-        want[at] = field;
-    }
-    // An instruction's first operand byte, decoded. A field starts after the object's 8-byte header.
-    let offset = (field ^ 0x85).wrapping_mul(0x6d);
-    *block == want && usize::from(offset) + 8 == address
-}
-
-/// The second answer: nothing is held at the fault, so the search can leave by its own exit.
-fn no_match(base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
-    if ctx.Rip as usize != base + ENTITY_RVA || ctx.R14 != 0 || fault.ExceptionInformation[..2] != [0, 8] {
-        return false;
-    }
-    ctx.Rip = (base + NO_MATCH_RVA) as u64;
-    true
-}
-
-/// The title's TLS block of this thread.
-fn tls_block() -> Option<usize> {
-    let index = crate::tls::title_tls_index()? as usize;
-    let array: usize;
-    // SAFETY: the thread's TLS array pointer, a plain load.
-    unsafe {
-        std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags))
-    };
-    word(array.checked_add(index * 8)?).filter(|&block| block != 0)
-}
-
-/// The third answer: drops the script's inner calls, then has the interpreter return 0 from the function the
-/// title called. Returns how many calls ended, or `None` with nothing changed if any part is not as expected.
-fn end_call(base: usize, ctx: &mut CONTEXT, tls: usize) -> Option<usize> {
-    if !INTERPRETER.contains(&(ctx.Rip as usize).wrapping_sub(base)) {
         return None;
     }
-    let rsp = ctx.Rsp as usize;
-    let slot = |offset: usize| word(rsp.checked_add(offset)?);
-    let thread = slot(0x58)?;
+    let address = fault.ExceptionInformation[1];
+    let rva = (ctx.Rip as usize).wrapping_sub(base);
+    if rva == LOAD_RVA {
+        let (handle, top) = release(base, address, ctx)?;
+        if !gets_on(ctx.Rsi as usize, now()) {
+            return Some(GIVEN_UP);
+        }
+        // The one change to the title's memory: an aligned word, so all of it or nothing.
+        if !write(ctx.R13 as usize, top) {
+            return None;
+        }
+        ctx.Rcx = (RELEASE_BLOCKS[handle].len() - LOAD_AT) as u64;
+        ctx.Rip = (base + BRANCH_RVA) as u64;
+        Some(handle)
+    } else if rva == SEARCH_RVA {
+        let entity = search(base, address, ctx)?;
+        if !gets_on(entity, now()) {
+            return Some(GIVEN_UP);
+        }
+        ctx.Rip = (base + NO_MATCH_RVA) as u64;
+        Some(SEARCHES)
+    } else {
+        None
+    }
+}
+
+/// Which handle the script was about to release, and the script's stack top without the load's address, which
+/// is the one value the block has there.
+fn release(base: usize, address: usize, ctx: &CONTEXT) -> Option<(usize, usize)> {
+    let handle = HANDLE_AT.iter().position(|&at| at == address)?;
+    let thread = word((ctx.Rsp as usize).checked_add(0x58)?)?;
     let stack = thread.checked_add(0x90)?;
-    if slot(0x70)? != stack
-        || read::<1>(thread + 0x10)? != [1] // running
-        || slot(0x518)? != base + 0x3de2054
-        || slot(0x588)? != base + 0x5188f
-    {
-        return None;
+    let top = word(stack)?;
+    let slot = top.checked_sub(8)?;
+    let rsi = ctx.Rsi as usize;
+    let block = rsi.checked_sub(LOAD_AT)?;
+    let next = block.checked_add(RELEASE_BLOCKS[handle].len())?;
+    let sound = load_code(base)
+        // The script thread, running, as the interpreter's frame and registers have it.
+        && word((ctx.Rsp as usize).checked_add(0x70)?)? == stack
+        && ctx.R13 as usize == stack
+        && ctx.Rbp as usize == thread
+        && ctx.R12 as usize == base + TABLE_RVA
+        && read::<1>(thread.checked_add(0x10)?)? == [1]
+        // What the load's two instructions before the fault left.
+        && ctx.Rcx as usize == top
+        && ctx.Rdx as usize == address
+        && word(slot)? == address
+        && stack.is_multiple_of(8)
+        && top.is_multiple_of(8)
+        // The script, the block and the instruction after it with its operands.
+        && script(ctx)?.0 == RELEASE_PROGRAM
+        && read(block)? == RELEASE_BLOCKS[handle]
+        && read::<10>(next).is_some();
+    sound.then_some((handle, slot))
+}
+
+/// The entity whose search met no model. The loop's first read is the one that fails, so its registers are as
+/// they are set before the loop, and nothing is held there.
+fn search(base: usize, address: usize, ctx: &CONTEXT) -> Option<usize> {
+    let sound = address == 8
+        && (ctx.R14, ctx.R15, ctx.Rbx, ctx.Rbp) == (0, 0x40, 0, 0)
+        && search_code(base);
+    sound.then(|| word((ctx.Rsp as usize).checked_add(0x60)?))?
+}
+
+fn write(address: usize, value: usize) -> bool {
+    let mut copied = 0;
+    // SAFETY: the OS checks the destination range; the source is a live word.
+    let ok = unsafe {
+        WriteProcessMemory(
+            GetCurrentProcess(),
+            address as *const _,
+            (&raw const value).cast(),
+            size_of::<usize>(),
+            &mut copied,
+        )
+    };
+    ok != 0 && copied == size_of::<usize>()
+}
+
+/// More answers than this on one thread for one place within [`TIGHT`] is a loop that does not get on. A
+/// retry in each frame stays far below.
+const MOST: u32 = 64;
+const TIGHT: Duration = Duration::from_millis(100);
+
+/// A place of a thread (the script's instruction or the entity), since when, and how often.
+#[derive(Clone, Copy)]
+struct Repeat(usize, Option<Instant>, u32);
+
+thread_local! {
+    static REPEATS: Cell<[Repeat; 8]> = const { Cell::new([Repeat(0, None, 0); 8]) };
+}
+
+/// Counts an answer for `place` on this thread. `false` if it repeats without the title getting on.
+fn gets_on(place: usize, now: Instant) -> bool {
+    REPEATS
+        .try_with(|repeats| {
+            let mut all = repeats.get();
+            let on = counted(&mut all, place, now);
+            repeats.set(all);
+            on
+        })
+        .unwrap_or(false)
+}
+
+fn counted(repeats: &mut [Repeat; 8], place: usize, now: Instant) -> bool {
+    let recent = |r: &Repeat| r.1.is_some_and(|since| now.saturating_duration_since(since) < TIGHT);
+    if let Some(repeat) = repeats.iter_mut().find(|r| r.0 == place && recent(r)) {
+        repeat.2 += 1;
+        return repeat.2 <= MOST;
     }
-    // The current frame and the one the title's call made. Its arguments start where the caller takes results.
-    let (frame, first) = (word(thread + 0x48)?, word(thread + 0x50)?);
-    let above = frame.checked_sub(first)?;
-    let inner = above / FRAME;
-    let result = word(first.checked_add(0x10)?)?;
-    if above % FRAME != 0 || inner >= MOST_CALLS || result != slot(0x510)? || result > word(stack)? {
-        return None;
+    // The oldest makes room; an unused one is older than any.
+    if let Some(oldest) = repeats.iter_mut().min_by_key(|r| r.1) {
+        *oldest = Repeat(place, Some(now), 1);
     }
-    // The title's list of script calls: one entry per frame. A list that has overflowed is left alone.
-    let depth_at = tls.checked_add(0xf30)?;
-    let depth = u32::from_le_bytes(read(depth_at)?) as usize;
-    if depth <= inner || depth > MOST_CALLS || read::<4>(tls + 0xf34)? != [0; 4] {
-        return None;
-    }
-    let entry = |n: usize| tls + 0xb28 + n * 8;
-    let dropped = depth - inner + 1..=depth;
-    if ![result, stack, thread + 0x48, depth_at].into_iter().all(writable)
-        || !dropped.clone().all(|n| writable(entry(n)))
-    {
-        return None;
-    }
-    // Every write below was just made with the old value.
-    for n in dropped {
-        write(entry(n), [0u8; 8]);
-    }
-    write(depth_at, ((depth - inner) as u32).to_le_bytes());
-    write(result, [0u8; 8]);
-    write(stack, (result + 8).to_le_bytes());
-    write(thread + 0x48, first.to_le_bytes());
-    ctx.Rbp = thread as u64;
-    ctx.Rip = (base + RETURN_RVA) as u64;
-    Some(inner + 1)
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The block for the second handle, as three players' reports have it.
-    const SECOND: [u8; 50] = [
-        0x03, 0x8b, 0xd5, 0xa0, 0x87, 0xe6, 0x7d, 0x93, 0x4d, 0x6d, 0x7d, 0x81, 0xf7, 0xd2, 0xdd, 0x0b, 0x81, 0xf7,
-        0xd2, 0xe2, 0x48, 0x7c, 0x94, 0xd7, 0x32, 0x58, 0xdc, 0x32, 0xe6, 0x7d, 0x93, 0x4d, 0xdd, 0x0b, 0x9e, 0x12,
-        0xdc, 0x32, 0xe6, 0x7d, 0x93, 0x4d, 0x1f, 0xcd, 0xa5, 0xd9, 0x5b, 0x22, 0xa4, 0xd0,
-    ];
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        VirtualProtect,
+    };
 
     fn image() -> Vec<u8> {
         let mut image = vec![0u8; NO_MATCH_RVA + 64];
-        let parts = [
-            (LOAD_RVA, &LOAD_CODE[..]),
-            (BRANCH_RVA, BRANCH_CODE),
-            (ENTITY_RVA, ENTITY_CODE),
-            (NO_MATCH_RVA, NO_MATCH_CODE),
-        ];
-        for (rva, code) in parts.into_iter().chain(CALL_CODE.iter().copied()) {
-            image[rva..rva + code.len()].copy_from_slice(code);
-        }
+        image[LOAD_START..][..LOAD.len()].copy_from_slice(&LOAD);
+        image[BRANCH_RVA..][..BRANCH.len()].copy_from_slice(&BRANCH);
+        image[SEARCH_RVA..][..SEARCH.len()].copy_from_slice(&SEARCH);
+        image[NO_MATCH_RVA..][..NO_MATCH.len()].copy_from_slice(&NO_MATCH);
         image
     }
 
-    fn fault(rip: usize, kind: usize, address: usize) -> (EXCEPTION_RECORD, CONTEXT) {
+    fn fault(rip: usize, address: usize) -> (EXCEPTION_RECORD, CONTEXT) {
         // SAFETY: the Windows structs contain integral fields, pointers and byte arrays.
         let (mut fault, mut ctx): (EXCEPTION_RECORD, CONTEXT) = unsafe { std::mem::zeroed() };
         fault.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
         fault.ExceptionAddress = rip as *mut _;
         fault.NumberParameters = 2;
-        fault.ExceptionInformation[0] = kind;
         fault.ExceptionInformation[1] = address;
         ctx.Rip = rip as u64;
         (fault, ctx)
     }
 
+    /// An entity search at its first read, with the registers the code before the loop sets.
+    fn searching(base: usize, frame: &[usize; 16]) -> (EXCEPTION_RECORD, CONTEXT) {
+        let (record, mut ctx) = fault(base + SEARCH_RVA, 8);
+        ctx.R15 = 0x40;
+        ctx.Rsp = frame.as_ptr() as u64;
+        (record, ctx)
+    }
+
+    /// A script thread at the load, with the registers and slots of a player's minidump. The thread is on a
+    /// page of its own, so a test can take the write away.
+    struct Script {
+        base: usize,
+        page: *mut usize,
+        code: Vec<u8>,
+        program: Vec<usize>,
+        frame: Vec<usize>,
+        values: Vec<usize>,
+    }
+
+    impl Script {
+        fn new(base: usize) -> Self {
+            // SAFETY: a new page, freed in `drop`.
+            let page = unsafe {
+                VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+            }
+            .cast::<usize>();
+            assert!(!page.is_null());
+            let mut it = Self {
+                base,
+                page,
+                code: [&RELEASE_BLOCKS.concat()[..], &[0x03, 0x8b, 0, 0, 0, 0, 0, 0, 0, 0]].concat(),
+                program: vec![0; 30],
+                frame: vec![0; 16],
+                values: vec![7; 4],
+            };
+            it.program[0x10 / 8] = RELEASE_PROGRAM as usize;
+            it.program[0xe8 / 8] = it.code.as_ptr() as usize;
+            it.frame[0x50 / 8] = it.program.as_ptr() as usize;
+            it.frame[0x58 / 8] = page as usize;
+            it.frame[0x70 / 8] = page as usize + 0x90;
+            it.set(0x10, 1);
+            it.set(0x90, it.values.as_ptr() as usize + 3 * 8);
+            it
+        }
+
+        fn set(&mut self, at: usize, value: usize) {
+            // SAFETY: inside the page, which is writable here.
+            unsafe { self.page.add(at / 8).write_volatile(value) };
+        }
+
+        fn top(&self) -> usize {
+            // SAFETY: inside the page, which stays readable.
+            unsafe { self.page.add(0x90 / 8).read_volatile() }
+        }
+
+        /// The fault at the load of `handle`, with the address on the script's stack.
+        fn at(&mut self, handle: usize) -> (EXCEPTION_RECORD, CONTEXT) {
+            let address = HANDLE_AT[handle];
+            self.values[2] = address;
+            let (record, mut ctx) = fault(self.base + LOAD_RVA, address);
+            ctx.Rsp = self.frame.as_ptr() as u64;
+            ctx.Rbp = self.page as u64;
+            ctx.R13 = self.page as u64 + 0x90;
+            ctx.R12 = (self.base + TABLE_RVA) as u64;
+            ctx.Rcx = self.values.as_ptr() as u64 + 3 * 8;
+            ctx.Rdx = address as u64;
+            ctx.Rsi = (self.code.as_ptr() as usize + handle * 50 + LOAD_AT) as u64;
+            (record, ctx)
+        }
+
+        fn protect(&self, how: u32) {
+            let mut before = 0;
+            // SAFETY: the page is this struct's own.
+            assert_ne!(unsafe { VirtualProtect(self.page.cast(), 0x1000, how, &mut before) }, 0);
+        }
+
+        /// The fault is refused, and nothing has changed.
+        fn refuses(&self, record: &EXCEPTION_RECORD, mut ctx: CONTEXT, what: &str) {
+            let (rip, rcx, top) = (ctx.Rip, ctx.Rcx, self.top());
+            assert_eq!(recover_for(self.base, record, &mut ctx, Instant::now), None, "{what}");
+            assert_eq!((ctx.Rip, ctx.Rcx, self.top()), (rip, rcx, top), "{what}");
+        }
+    }
+
+    impl Drop for Script {
+        fn drop(&mut self) {
+            // SAFETY: allocated in `new`, not used after.
+            unsafe { VirtualFree(self.page.cast(), 0, MEM_RELEASE) };
+        }
+    }
+
     #[test]
-    fn arms_only_for_the_known_code() {
+    fn both_handles_take_the_scripts_own_branch() {
+        let image = image();
+        let base = image.as_ptr() as usize;
+        for handle in 0..2 {
+            let mut script = Script::new(base);
+            let (record, mut ctx) = script.at(handle);
+            let (rsi, top) = (ctx.Rsi, script.top());
+            assert_eq!(recover_for(base, &record, &mut ctx, Instant::now), Some(handle));
+            assert_eq!(ctx.Rip as usize, base + BRANCH_RVA);
+            // The branch adds rcx to rsi: the end of this block, with the address off the stack.
+            assert_eq!((ctx.Rsi + ctx.Rcx) as usize, script.code.as_ptr() as usize + (handle + 1) * 50);
+            assert_eq!(ctx.Rsi, rsi);
+            assert_eq!(script.top(), top - 8);
+        }
+    }
+
+    #[test]
+    fn a_load_that_does_not_check_is_left_alone() {
         let mut image = image();
         let base = image.as_ptr() as usize;
-        assert!(!enable_script_guard("other image", base, true));
-        assert!(!enable_script_guard(TITLE_HASH, 0, true));
-        image[RETURN_RVA] ^= 1;
-        assert!(!enable_script_guard(TITLE_HASH, base, true));
-        image[RETURN_RVA] ^= 1;
-        assert!(enable_script_guard(TITLE_HASH, base, false));
-
-        // Armed: an entity search without a model goes to its exit, anything else is left alone.
-        let (record, mut ctx) = fault(base + ENTITY_RVA, 0, 8);
-        ctx.R14 = 1;
-        assert!(!recover(&record, &mut ctx));
-        ctx.R14 = 0;
-        assert!(recover(&record, &mut ctx));
-        assert_eq!(ctx.Rip as usize, base + NO_MATCH_RVA);
-        let (record, mut ctx) = fault(base + ENTITY_RVA, 0, 0x10);
-        assert!(!recover(&record, &mut ctx));
-        let (record, mut ctx) = fault(base + ENTITY_RVA, 0, NULL_PAGES);
-        assert!(!recover(&record, &mut ctx));
-        assert!(!enable_script_guard("other image", base, true));
-        let (record, mut ctx) = fault(base + ENTITY_RVA, 0, 8);
-        assert!(!recover(&record, &mut ctx));
-    }
-
-    #[test]
-    fn a_release_without_data_takes_the_scripts_own_branch() {
-        let base = 0x1_4000_0000;
-        let mut code = [RELEASE_BLOCK, SECOND].concat();
-        let start = code.as_ptr() as usize;
-        let mut program = [0usize; 30];
-        program[0x10 / 8] = RELEASE_PROGRAM as usize;
-        program[0xe8 / 8] = start;
-        let mut frame = [0usize; 12];
-        frame[0x50 / 8] = program.as_ptr() as usize;
-        let mut values = [7usize, 0x2c];
-        let mut top = values.as_mut_ptr_range().end as usize;
-        let full = top;
-        let top_at = &raw mut top;
-        let run = |block: usize, address: usize| {
-            let (record, mut ctx) = fault(base + LOAD_RVA, 0, address);
-            ctx.Rsp = frame.as_ptr() as u64;
-            ctx.R13 = top_at as u64;
-            ctx.Rsi = (start + block * RELEASE_BLOCK.len() + LOAD_AT) as u64;
-            // SAFETY: `top` and `values` outlive the closure; the recovery reads and writes them by address.
-            unsafe {
-                top_at.write_volatile(full);
-                ((full - 8) as *mut usize).write_volatile(address);
-            }
-            let done = skip_release(base, &record, &mut ctx);
-            // SAFETY: as above.
-            (done, ctx.Rip as usize - base, ctx.Rsi + ctx.Rcx, unsafe { top_at.read_volatile() })
-        };
-        let next = |block: usize| (start + (block + 1) * RELEASE_BLOCK.len()) as u64;
-        assert_eq!(run(0, 0x2c), (true, BRANCH_RVA, next(0), full - 8));
-        assert_eq!(run(1, 0x30), (true, BRANCH_RVA, next(1), full - 8));
-        // Another field than the block's, and an object that is there.
-        assert!(!run(0, 0x30).0);
-        assert_eq!(run(1, 0x2c).3, full);
-        // Any other byte of the block, and another script.
-        for at in 0..RELEASE_BLOCK.len() {
-            code[at] ^= 1;
-            let block: [u8; 50] = code[..50].try_into().unwrap();
-            assert!(!releases(&block, 0x2c), "{at}");
-            code[at] ^= 1;
-        }
-        program[0x10 / 8] ^= 1;
-        let (record, mut ctx) = fault(base + LOAD_RVA, 0, 0x2c);
-        ctx.Rsp = frame.as_ptr() as u64;
-        ctx.R13 = top_at as u64;
-        ctx.Rsi = (start + LOAD_AT) as u64;
-        assert!(!skip_release(base, &record, &mut ctx));
-    }
-
-    /// A script thread three calls deep, laid out as the interpreter has it.
-    struct Deep {
-        base: usize,
-        rsp: Vec<usize>,
-        thread: Vec<usize>,
-        frames: Vec<usize>,
-        values: Vec<usize>,
-        tls: Vec<u32>,
-    }
-
-    impl Deep {
-        fn new() -> Self {
-            let base = 0x1_4000_0000;
-            let mut deep = Self {
-                base,
-                rsp: vec![0; 0x590 / 8],
-                thread: vec![0; 0x98 / 8],
-                frames: vec![0; 4 * FRAME / 8],
-                values: vec![9; 16],
-                tls: vec![0; 0xf40 / 4],
-            };
-            let (thread, frames) = (deep.thread.as_ptr() as usize, deep.frames.as_ptr() as usize);
-            let values = deep.values.as_ptr() as usize;
-            deep.rsp[0x58 / 8] = thread;
-            deep.rsp[0x70 / 8] = thread + 0x90;
-            deep.rsp[0x510 / 8] = values + 2 * 8;
-            deep.rsp[0x518 / 8] = base + 0x3de2054;
-            deep.rsp[0x588 / 8] = base + 0x5188f;
-            deep.thread[0x10 / 8] = 1;
-            deep.thread[0x48 / 8] = frames + 3 * FRAME;
-            deep.thread[0x50 / 8] = frames + FRAME;
-            deep.thread[0x90 / 8] = values + 12 * 8;
-            deep.frames[(FRAME + 0x10) / 8] = values + 2 * 8;
-            for n in 1..=5 {
-                deep.tls[(0xb28 + n * 8) / 4] = n as u32;
-            }
-            deep.tls[0xf30 / 4] = 5;
-            deep
-        }
-
-        fn end(&mut self) -> (Option<usize>, CONTEXT) {
-            let (_, mut ctx) = fault(self.base + 0x3de5f4f, 1, 0x10);
-            ctx.Rsp = self.rsp.as_ptr() as u64;
-            let tls = self.tls.as_mut_ptr() as usize;
-            (end_call(self.base, &mut ctx, tls), ctx)
-        }
-    }
-
-    #[test]
-    fn a_call_ends_through_the_interpreters_own_return() {
-        let mut deep = Deep::new();
-        let (ended, ctx) = deep.end();
-        assert_eq!(ended, Some(3));
-        assert_eq!(ctx.Rip as usize, deep.base + RETURN_RVA);
-        assert_eq!(ctx.Rbp as usize, deep.thread.as_ptr() as usize);
-        let values = deep.values.as_ptr() as usize;
-        // The title's frame is current again, with 0 as the one value on the stack; the return takes that off.
-        assert_eq!(deep.thread[0x48 / 8], deep.thread[0x50 / 8]);
-        assert_eq!(deep.thread[0x90 / 8], values + 3 * 8);
-        assert_eq!(deep.thread[0x10 / 8], 1);
-        assert_eq!(deep.values[..4], [9, 9, 0, 9]);
-        let calls: Vec<u32> = (1..=5).map(|n| deep.tls[(0xb28 + n * 8) / 4]).collect();
-        assert_eq!(calls, [1, 2, 3, 0, 0]);
-        assert_eq!(deep.tls[0xf30 / 4], 3);
-    }
-
-    #[test]
-    fn a_call_that_does_not_check_is_left_alone() {
-        let spoil: [fn(&mut Deep); 10] = [
-            |d| d.rsp[0x58 / 8] = 0,
-            |d| d.rsp[0x70 / 8] += 8,
-            |d| d.rsp[0x510 / 8] += 8,
-            |d| d.rsp[0x518 / 8] += 1,
-            |d| d.rsp[0x588 / 8] += 1,
-            |d| d.thread[0x10 / 8] = 2,
-            |d| d.thread[0x48 / 8] += 8,
-            |d| d.thread[0x90 / 8] = d.values.as_ptr() as usize,
-            |d| d.tls[0xf30 / 4] = 2,
-            |d| d.tls[0xf34 / 4] = 1,
+        let registers: [(&str, fn(&mut CONTEXT)); 8] = [
+            ("rcx", |c| c.Rcx += 8),
+            ("rdx", |c| c.Rdx = 0),
+            ("rbp", |c| c.Rbp += 8),
+            ("rsi", |c| c.Rsi += 1),
+            ("rsp", |c| c.Rsp += 8),
+            ("r12", |c| c.R12 += 8),
+            ("r13", |c| c.R13 += 8),
+            ("no frame", |c| c.Rsp = 0),
         ];
-        for (n, spoil) in spoil.into_iter().enumerate() {
-            let mut deep = Deep::new();
-            spoil(&mut deep);
-            let before = (deep.thread.clone(), deep.values.clone(), deep.tls.clone());
-            let (ended, ctx) = deep.end();
-            assert_eq!(ended, None, "{n}");
-            assert_eq!(ctx.Rip as usize, deep.base + 0x3de5f4f);
-            assert_eq!((deep.thread, deep.values, deep.tls), before, "{n}");
+        let mut script = Script::new(base);
+        for (what, spoil) in registers {
+            let (record, mut ctx) = script.at(0);
+            spoil(&mut ctx);
+            script.refuses(&record, ctx, what);
         }
+        let (mut record, ctx) = script.at(0);
+        record.ExceptionInformation[1] = 0x30;
+        script.refuses(&record, ctx, "the other handle's field");
+        record.ExceptionInformation[1] = 0x2c;
+        record.ExceptionInformation[0] = 1;
+        script.refuses(&record, ctx, "a write");
+
+        let (record, ctx) = script.at(0);
+        for at in 0..50 {
+            script.code[at] ^= 1;
+            script.refuses(&record, ctx, "another script block");
+            script.code[at] ^= 1;
+        }
+        // A local and a field of the two blocks, but not a pair that was seen.
+        let mixed = release_block(0x7b, 0x4d);
+        script.code[..50].copy_from_slice(&mixed);
+        script.refuses(&record, ctx, "a mixed block");
+        script.code[..50].copy_from_slice(&RELEASE_BLOCKS[0]);
+        script.program[0x10 / 8] ^= 1;
+        script.refuses(&record, ctx, "another script");
+        script.program[0x10 / 8] ^= 1;
+        script.set(0x10, 2);
+        script.refuses(&record, ctx, "a thread that has returned");
+        script.set(0x10, 1);
+        script.values[2] = 0x30;
+        script.refuses(&record, ctx, "another value on the stack");
+        script.values[2] = 0x2c;
+
+        // The title's code, changed after the guard was armed.
+        for at in [LOAD_START, LOAD_RVA, BRANCH_RVA, BRANCH_RVA + BRANCH.len() - 1] {
+            image[at] ^= 1;
+            script.refuses(&record, ctx, "changed code");
+            image[at] ^= 1;
+        }
+        // The write fails.
+        script.protect(PAGE_READONLY);
+        script.refuses(&record, ctx, "a stack top that cannot be written");
+        script.protect(PAGE_READWRITE);
+        // Nothing above was left spoiled.
+        let mut ctx = ctx;
+        assert_eq!(recover_for(base, &record, &mut ctx, Instant::now), Some(0));
+    }
+
+    #[test]
+    fn a_tight_loop_is_given_up_and_a_retry_each_frame_is_not() {
+        let image = image();
+        let base = image.as_ptr() as usize;
+        let mut script = Script::new(base);
+        let full = script.top();
+        let start = Instant::now();
+        let mut run = |handle: usize, at: Duration| {
+            script.set(0x90, full);
+            let (record, mut ctx) = script.at(handle);
+            recover_for(base, &record, &mut ctx, || start + at) == Some(handle)
+        };
+        // Both handles in each frame of 4 ms, for four seconds.
+        for frame in 0..1000 {
+            let at = Duration::from_millis(frame * 4);
+            assert!(run(0, at) && run(1, at), "{frame}");
+        }
+        let later = Duration::from_secs(10);
+        assert!((0..MOST).all(|_| run(0, later)));
+        assert!(!run(0, later));
+        // The other place still has its own count, and so has this one once time has passed.
+        assert!(run(1, later));
+        assert!(run(0, later + TIGHT));
+    }
+
+    #[test]
+    fn a_search_without_a_model_leaves_by_the_no_match_exit() {
+        let mut image = image();
+        let base = image.as_ptr() as usize;
+        let mut frame = [0usize; 16];
+        frame[0x60 / 8] = 0x1234;
+        let run = |spoil: fn(&mut EXCEPTION_RECORD, &mut CONTEXT)| {
+            let (mut record, mut ctx) = searching(base, &frame);
+            spoil(&mut record, &mut ctx);
+            let before = ctx.Rip;
+            let answered = recover_for(base, &record, &mut ctx, Instant::now);
+            assert_eq!(ctx.Rip != before, answered.is_some());
+            answered.map(|kind| (kind, ctx.Rip as usize - base))
+        };
+        assert_eq!(run(|_, _| ()), Some((SEARCHES, NO_MATCH_RVA)));
+        assert_eq!(run(|_, c| c.R14 = 0x10), None);
+        assert_eq!(run(|_, c| c.R15 = 0), None);
+        assert_eq!(run(|_, c| c.Rbx = 1), None);
+        assert_eq!(run(|_, c| c.Rsp = 0), None);
+        assert_eq!(run(|r, _| r.ExceptionInformation[1] = 0x10), None);
+        assert_eq!(run(|r, _| r.ExceptionInformation[0] = 1), None);
+        // Every byte of the exit up to the `ret` counts, also after arming.
+        for at in [SEARCH_RVA, NO_MATCH_RVA, NO_MATCH_RVA + NO_MATCH.len() - 1] {
+            image[at] ^= 1;
+            assert_eq!(run(|_, _| ()), None, "{at:#x}");
+            image[at] ^= 1;
+        }
+    }
+
+    #[test]
+    fn arms_only_for_the_known_code_and_counts_for_a_normal_thread() {
+        let mut image = image();
+        let base = image.as_ptr() as usize;
+        let frame = [0usize; 16];
+        let (record, ctx) = searching(base, &frame);
+        assert!(!enable_script_guard("other image", base));
+        assert!(!enable_script_guard(TITLE_HASH, 0));
+        image[BRANCH_RVA] ^= 1;
+        assert!(!enable_script_guard(TITLE_HASH, base));
+        image[BRANCH_RVA] ^= 1;
+        assert!(!recover(&record, &mut { ctx }));
+        assert!(counts().is_none());
+
+        assert!(enable_script_guard(TITLE_HASH, base));
+        assert!(recover(&record, &mut { ctx }));
+        assert_eq!(counts().unwrap().0[SEARCHES], 1);
+        let said = script_guard_notice().unwrap();
+        assert!(said.contains("answered 1 times"), "{said}");
+        // Nothing new, and nothing done once it is off.
+        COUNTS[SEARCHES].store(8, Ordering::Relaxed);
+        assert!(script_guard_notice().is_some());
+        COUNTS[SEARCHES].store(15, Ordering::Relaxed);
+        assert!(script_guard_notice().is_none());
+        COUNTS[SEARCHES].store(16, Ordering::Relaxed);
+        assert!(script_guard_notice().is_some());
+        assert!(!enable_script_guard("other image", base));
+        assert!(!recover(&record, &mut { ctx }));
     }
 }

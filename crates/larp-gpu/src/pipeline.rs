@@ -2888,6 +2888,12 @@ pub fn stacks_at_stall(dump: fn()) {
     crate::stall::stacks_with(dump);
 }
 
+/// Has the stall observer ask `take` for something to log at each look, ten times a second (`crate::stall`):
+/// for code that runs where it may not log itself.
+pub fn notices_from(take: fn() -> Option<String>) {
+    crate::stall::notices_from(take);
+}
+
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {

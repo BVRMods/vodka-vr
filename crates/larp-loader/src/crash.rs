@@ -1096,6 +1096,9 @@ fn report_details(
     walk_frames(*context, low, high, |i, pc| {
         line(fixed!(850, "  #{i:<2} {}", location(pc as usize)).as_str());
     });
+    if let Some(counts) = crate::script_guard::counts() {
+        line(fixed!(256, "  {counts}").as_str());
+    }
     if let Some(read) = crate::script_report::empty_read(record, context) {
         let mut text: Text<256> = "  script".into();
         let _ = match read.script {
@@ -1120,7 +1123,7 @@ fn report_details(
             line(text.as_str().trim_end_matches(','));
         }
         if let Some(code) = read.code {
-            let mut text: Text<400> = "  script code from 0x20 before: ".into();
+            let mut text: Text<400> = "  script code up to there: ".into();
             for byte in code {
                 let _ = write!(text, "{byte:02x}");
             }
