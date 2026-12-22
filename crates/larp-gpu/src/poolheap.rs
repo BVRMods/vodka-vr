@@ -60,7 +60,9 @@
 //! last resource in it.
 //!
 //! Sharing is for a card that has no room for a host copy each
-//! (`crate::cardmem::share_pool`); with room, nothing here is used.
+//! (`crate::cardmem::share_pool`); with room, nothing here is used but the
+//! clearing of the view slots that still hold a target the title let go
+//! ([`gone`]).
 //! Even when sharing, the previous scene colour sampled by water gets
 //! disjoint memory by default where the budget permits ([`AliasPolicy`]).
 //!
@@ -82,11 +84,11 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
-    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESOURCE_DESC,
+    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
     D3D12_TILE_MAPPING_FLAG_NONE, D3D12_TILE_REGION_SIZE, D3D12_TILED_RESOURCE_COORDINATE,
-    D3D12_TILED_RESOURCES_TIER_2, D3D12_TILED_RESOURCES_TIER_3, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
+    D3D12_TILED_RESOURCES_TIER_2, D3D12_TILED_RESOURCES_TIER_3, ID3D12Heap, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -145,6 +147,19 @@ struct Layout {
     released: HashSet<u64>,
 }
 
+impl Drop for Layout {
+    fn drop(&mut self) {
+        // Retired layouts drop outside STATE, with a live heap reference.
+        // Lists can still name them even after the last title object goes.
+        if !self.heaps.is_empty() && let Some(host) = crate::host::host() {
+            for heap in &self.heaps {
+                crate::residency::heap_priority(&host.device, heap, false);
+            }
+        }
+        crate::hostmem::alias_layout_gone(self.id, &self.heaps);
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// By address.
@@ -169,6 +184,12 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 fn let_go() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::enabled_by_default("LARP_ALIAS_LET_GO"))
+}
+
+// Standalone targets can outlive a reset through slots the title never rewrites.
+fn reset_targets() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_RESET_TARGET_VIEWS"))
 }
 
 impl State {
@@ -232,59 +253,178 @@ impl State {
     }
 }
 
-/// Keys from retired layouts only. As in slotfree, allow three submit
+/// The bytes of targets outside a layout let go before their slots are
+/// cleared. A clearing drains both queues and walks every slot, so a small
+/// target let go in play must not cause one; a frame reset lets go of far more.
+const LOOSE_LEAST: u64 = 128 << 20;
+
+/// Keys from retired layouts, and of targets outside a layout once they are
+/// worth a clearing. Allow three submit
 /// frames for lists recorded before a reset to reach the queues. The host
 /// must still drain those queues before changing any shader-visible slot.
 #[derive(Default)]
 struct ResetViews {
     after: u64,
     keys: HashSet<u64>,
+    // Throttle the drain itself, including retries preempted by a reset
+    // and attempts that find new work during the queue wait.
+    last_drain: Option<u64>,
+    interval: u64,
+    // After eight fruitless drains, retain the keys with after == 0.
+    // Only a real batch with new keys can wake a parked retry.
+    without_clear: u8,
+    /// Of targets outside a layout, not yet [`LOOSE_LEAST`] together.
+    loose: HashSet<u64>,
+    loose_bytes: u64,
 }
 
 impl ResetViews {
-    fn enqueue(&mut self, keys: impl IntoIterator<Item = u64>, frame: u64) {
-        let mut keys = keys.into_iter();
-        if let Some(first) = keys.next() {
-            self.keys.insert(first);
-            self.keys.extend(keys);
-            // Even a duplicate arrival needs its full recording grace period.
-            self.after = self.after.max(frame.saturating_add(3));
+    /// A target of `bytes` outside a layout is gone. Its slots wait until
+    /// what they may hold together is worth a clearing, or go with one that
+    /// is coming in the same frame. Later arrivals must not indefinitely
+    /// postpone a drain already scheduled for a retired layout.
+    fn enqueue_loose(&mut self, keys: impl IntoIterator<Item = u64>, bytes: u64, frame: u64) {
+        self.loose.extend(keys);
+        self.loose_bytes = self.loose_bytes.saturating_add(bytes);
+        let join = self.after == frame.saturating_add(3);
+        if join || (self.loose_bytes >= LOOSE_LEAST && self.after == 0) {
+            let keys = std::mem::take(&mut self.loose);
+            self.enqueue(keys, frame);
         }
     }
 
+    fn enqueue(&mut self, keys: impl IntoIterator<Item = u64>, frame: u64) {
+        let mut keys = keys.into_iter();
+        if let Some(first) = keys.next() {
+            let before = self.keys.len();
+            self.keys.insert(first);
+            self.keys.extend(keys);
+            self.keys.extend(self.loose.drain());
+            if self.keys.len() > before {
+                self.without_clear = 0;
+            }
+            self.loose_bytes = 0;
+            self.schedule(frame);
+        }
+    }
+
+    fn schedule(&mut self, frame: u64) {
+        if self.without_clear >= 8 {
+            self.after = 0;
+            return;
+        }
+        let earliest = self.last_drain.map_or(0, |last| last.saturating_add(self.interval));
+        self.after = self.after.max(frame.saturating_add(3)).max(earliest);
+    }
+
+    fn retry(&mut self, keys: HashSet<u64>, frame: u64, cleared: u32) {
+        if cleared != 0 {
+            self.without_clear = 0;
+        }
+        let retry = !keys.is_empty();
+        self.keys.extend(keys);
+        if retry || (self.after == 0 && !self.keys.is_empty()) {
+            self.schedule(frame);
+        }
+    }
+
+    fn drained(&mut self, frame: u64, submissions: (u64, u64)) -> Option<HashSet<u64>> {
+        const MAX_WAIT: u64 = 96;
+        self.interval = match self.last_drain {
+            Some(last) if frame.saturating_sub(last) <= 2 * MAX_WAIT => (self.interval * 2).min(MAX_WAIT),
+            _ => 3,
+        };
+        self.last_drain = Some(frame);
+        // Count even a drain that lost the race with another submission.
+        // A successful walk or a new batch arriving during it resets this.
+        self.without_clear = self.without_clear.saturating_add(1);
+        let batch = self.take(frame, submissions);
+        if !self.keys.is_empty() {
+            self.schedule(frame);
+        }
+        batch
+    }
+
     fn take(&mut self, frame: u64, (started, finished): (u64, u64)) -> Option<HashSet<u64>> {
-        if self.keys.is_empty() || frame < self.after || started != finished {
+        if self.after == 0 || self.keys.is_empty() || frame < self.after || started != finished {
             return None;
         }
-        Some(std::mem::take(self).keys)
+        self.after = 0;
+        let batch = std::mem::take(&mut self.keys);
+        if self.loose_bytes >= LOOSE_LEAST {
+            let keys = std::mem::take(&mut self.loose);
+            self.enqueue(keys, frame);
+        }
+        Some(batch)
     }
+}
+
+/// A layout can still have live title objects after its reservation
+/// changes. These counts describe outstanding work, not bytes freed.
+pub(crate) fn waiting_counts() -> Option<[usize; 4]> {
+    let g = STATE.try_lock().ok()?;
+    Some(g.as_ref().map_or([0; 4], |s| [
+        s.layouts.len(), s.late.len(), s.reset.keys.len(), s.reset.loose.len(),
+    ]))
 }
 
 /// Fast negative check at each submission. Only written under STATE.
 static RESET_AFTER: AtomicU64 = AtomicU64::new(0);
 
+// The submission thread calls reset_due immediately before settling the
+// queues and reset_views on return. Do not hold a timer lock across the wait.
+thread_local! {
+    static DRAIN_START: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    static DRAIN_TIME: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
+}
+
 pub(crate) fn reset_due() -> bool {
     let after = RESET_AFTER.load(Acquire);
-    after != 0 && crate::frame::current() >= after
+    if after == 0 || crate::frame::current() < after {
+        return false;
+    }
+    DRAIN_START.set(Some(std::time::Instant::now()));
+    true
+}
+
+pub(crate) fn log_reset(slots: u32, retry_slots: u32, walk: std::time::Duration) {
+    if let Some(elapsed) = DRAIN_TIME.take() {
+        tracing::info!(
+            slots, retry_slots, drain_ms = elapsed.as_secs_f64() * 1000.0, walk_ms = walk.as_secs_f64() * 1000.0,
+            "view slots: cleared of the targets the title let go"
+        );
+    }
 }
 
 /// Under the submission lock after settling. Another reset may have
 /// extended the wait since reset_due, so recheck while taking the keys.
 pub(crate) fn reset_views() -> Option<HashSet<u64>> {
+    DRAIN_TIME.set(DRAIN_START.take().map(|start| start.elapsed()));
     let mut g = state();
-    let keys = g.as_mut()?.reset.take(crate::frame::current(), crate::host::submissions())?;
-    RESET_AFTER.store(0, Release);
-    Some(keys)
+    let reset = &mut g.as_mut()?.reset;
+    let keys = reset.drained(crate::frame::current(), crate::host::submissions());
+    RESET_AFTER.store(reset.after, Release);
+    drop(g);
+    if keys.is_none() {
+        log_reset(0, 0, std::time::Duration::ZERO);
+    }
+    keys
+}
+
+/// The keys waiting for a clearing, taken without its waits.
+#[cfg(test)]
+pub(crate) fn waiting_views() -> HashSet<u64> {
+    state().as_mut().map(|s| std::mem::take(&mut s.reset.keys)).unwrap_or_default()
 }
 
 /// Called only after releasing every heap's slot locks.
-pub(crate) fn retry_views(keys: HashSet<u64>) {
-    if keys.is_empty() {
+pub(crate) fn retry_views(keys: HashSet<u64>, cleared: u32) {
+    if keys.is_empty() && cleared == 0 {
         return;
     }
     let mut g = state();
     let s = g.get_or_insert_with(State::default);
-    s.reset.enqueue(keys, crate::frame::current());
+    s.reset.retry(keys, crate::frame::current(), cleared);
     RESET_AFTER.store(s.reset.after, Release);
 }
 
@@ -341,15 +481,31 @@ pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESO
 }
 
 /// Resource::drop calls us before descriptor::forget invalidates the views.
-pub(crate) fn gone(object: usize, address: usize) {
-    let id = state().as_mut().and_then(|s| s.remove_member(object, address));
-    let Some(id) = id.filter(|_| let_go()) else { return };
+/// `address`: of an object at one. `target`: the bytes of its host copy, if it
+/// is a texture shaders or draws write.
+///
+/// A slot keeps the host copy it shows until the title writes another view
+/// there. After a frame reset it writes some slots of its old targets no more,
+/// and those would keep them on the card. (Slots of views of an address,
+/// `View::Placed`, have no object to end with and are not cleared here.)
+pub(crate) fn gone(object: usize, address: Option<usize>, target: Option<u64>) {
+    let id = address.and_then(|at| state().as_mut().and_then(|s| s.remove_member(object, at)));
+    if (id.is_none() && (target.is_none() || !reset_targets())) || !let_go() {
+        return;
+    }
     // Never take the view table lock under STATE.
     let keys = crate::descriptor::pool_view_keys(object);
-    if !keys.is_empty() && let Some(s) = state().as_mut() {
-        s.release_views(id, keys, crate::frame::current());
-        RESET_AFTER.store(s.reset.after, Release);
+    if keys.is_empty() {
+        return;
     }
+    let mut g = state();
+    let frame = crate::frame::current();
+    let s = g.get_or_insert_with(State::default);
+    match id {
+        Some(id) => s.release_views(id, keys, frame),
+        None => s.reset.enqueue_loose(keys, target.unwrap_or(0), frame),
+    }
+    RESET_AFTER.store(s.reset.after, Release);
 }
 
 /// Where the host copy of the texture at `address`, of host description
@@ -378,15 +534,49 @@ pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
 }
 
+const HEAP_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
+pub(crate) fn hold_alias(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
+    if !hold(resource, heap) {
+        return false;
+    }
+    crate::hostmem::note_alias(resource, heap);
+    true
+}
+
+/// Diagnostic only. Validate a candidate under a live resource reference:
+/// its address may have been reused since the layout was placed.
+pub(crate) fn held_heap(resource: &ID3D12Resource) -> Option<usize> {
+    let mut heap: Option<windows::core::IUnknown> = None;
+    let mut bytes = std::mem::size_of_val(&heap) as u32;
+    // SAFETY: HEAP_KEY only stores an ID3D12Heap interface. GetPrivateData
+    // adds a reference on success, released by the local Option.
+    unsafe { resource.GetPrivateData(&HEAP_KEY, &mut bytes, Some((&raw mut heap).cast())) }.ok()?;
+    heap.map(|h| h.as_raw() as usize)
+}
+
+pub(crate) fn fallback_counts() -> [u64; 6] {
+    [BUSY, LATE, UNLIKE, REFUSED, NO_HEAP, MORE_TILES].map(|i| COUNT[i].load(Relaxed))
+}
+
+pub(crate) fn late_objects(layout: u64) -> Option<usize> {
+    let g = STATE.try_lock().ok()?;
+    Some(g.as_ref()?.late.values().filter(|&&id| id == layout).count())
+}
+
+pub(crate) fn revisit_expired(keys: HashSet<u64>) {
+    if reset_targets() && let_go() && !keys.is_empty() {
+        retry_views(keys, 0);
+    }
+}
+
 /// `resource`, placed in `heap`, holds it until the host destroys it.
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
 pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
-    // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
-    match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
+    match unsafe { resource.SetPrivateDataInterface(&HEAP_KEY, heap) } {
         Ok(()) => true,
         Err(e) => {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -564,7 +754,7 @@ pub(crate) fn map(resource: &ID3D12Resource, heap: &ID3D12Heap, tiles: &[u32]) -
     // SAFETY: a plain query on a live reserved resource; only the count is
     // asked for.
     unsafe { host.device.GetResourceTiling(resource, Some(&mut count), None, None, None, 0, std::ptr::null_mut()) };
-    if count == 0 || count as usize > tiles.len() || !hold(resource, heap) {
+    if count == 0 || count as usize > tiles.len() || !hold_alias(resource, heap) {
         COUNT[MORE_TILES].fetch_add(1, Relaxed);
         return false;
     }
@@ -1100,15 +1290,7 @@ fn try_layout(
         // 25.9 -> 7.7 fps without it, 26.5 -> 18-20 fps with it). Keep it at HIGH, as
         // LarpCity does since v1.3.1-rc.2 (`LARP_RESIDENCY_ALIAS_POOL`, default on, `0`
         // turns it off).
-        if alias_pool_high()
-            && let Ok(dev1) = host.device.cast::<ID3D12Device1>()
-            && let Ok(pageable) = heap.cast::<ID3D12Pageable>()
-        {
-            let objects = [Some(pageable)];
-            let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
-            // SAFETY: single valid heap pageable and matching priority pointer.
-            let _ = unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
-        }
+        crate::residency::heap_priority(&host.device, &heap, true);
         held += desc.SizeInBytes;
         heaps.push(heap);
     }
@@ -1504,18 +1686,6 @@ fn alias_tiled(allowed: bool, one_heap: bool, tier: i32) -> bool {
     allowed && one_heap && tier >= D3D12_TILED_RESOURCES_TIER_2.0
 }
 
-/// Whether the alias pool's heaps are kept at `D3D12_RESIDENCY_PRIORITY_HIGH`
-/// (`LARP_RESIDENCY_ALIAS_POOL`: unset or anything but `0` is on), on every card.
-fn alias_pool_high() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_RESIDENCY_ALIAS_POOL")
-            .is_none_or(|v| v.to_str().map(str::trim) != Some("0"));
-        tracing::info!(on, "alias pool: heaps at HIGH residency priority (LARP_RESIDENCY_ALIAS_POOL)");
-        on
-    })
-}
-
 /// Whether alias-pool host overlaps are bounded to each pair's common console bytes
 /// (`LARP_ALIAS_OVERLAP_LIMIT`: unset or anything but `0` is on; issue #215 / larpcity #1816).
 fn alias_overlap_limit() -> bool {
@@ -1772,6 +1942,13 @@ mod reset_tests {
     }
 
     #[test]
+    fn reset_timer_is_consumed_once_on_the_submission_thread() {
+        DRAIN_TIME.set(Some(std::time::Duration::from_millis(3)));
+        log_reset(0, 2, std::time::Duration::from_millis(1));
+        assert!(DRAIN_TIME.take().is_none());
+    }
+
+    #[test]
     fn reset_views_require_both_recording_grace_and_completed_submissions() {
         let mut reset = ResetViews::default();
         reset.enqueue([42], 10);
@@ -1793,6 +1970,127 @@ mod reset_tests {
         reset.enqueue([11], u64::MAX - 1);
         assert!(reset.take(u64::MAX - 1, (61, 61)).is_none());
         assert_eq!(reset.take(u64::MAX, (61, 61)), Some(HashSet::from([11])));
+    }
+
+    #[test]
+    fn continuous_releases_cannot_postpone_a_ready_layout_or_shorten_grace() {
+        let mut reset = ResetViews::default();
+        reset.enqueue([1], 10);
+        for frame in 11..=13 {
+            reset.enqueue_loose([frame], LOOSE_LEAST, frame);
+        }
+        assert_eq!(reset.take(13, (4, 4)), Some(HashSet::from([1])));
+        reset.retry(HashSet::from([1]), 13, 0);
+        assert!(reset.take(15, (4, 4)).is_none());
+        assert!(reset.take(16, (5, 4)).is_none());
+        assert_eq!(reset.take(16, (5, 5)), Some(HashSet::from([1, 11, 12, 13])));
+    }
+
+    #[test]
+    fn slots_left_for_another_try_wait_longer_each_time() {
+        let mut reset = ResetViews::default();
+        reset.enqueue([1], 0);
+        let mut frame = 3;
+        for wait in [3, 6, 12, 24, 48, 96, 96, 96] {
+            let keys = reset.drained(frame, (5, 5)).unwrap();
+            reset.retry(keys, frame, 0);
+            reset.enqueue([2], frame);
+            assert!(reset.take(frame + wait - 1, (5, 5)).is_none());
+            frame += wait;
+        }
+        assert_eq!(reset.drained(frame, (5, 5)), Some(HashSet::from([1, 2])));
+        reset.enqueue([3], frame + 200);
+        assert_eq!(reset.drained(frame + 203, (6, 6)), Some(HashSet::from([3])));
+        assert_eq!(reset.interval, 3);
+    }
+
+    #[test]
+    fn fruitless_drains_park_keys_until_the_next_real_batch() {
+        for loose in [false, true] {
+            let mut reset = ResetViews::default();
+            reset.enqueue([1], 0);
+            for attempt in 1..=8 {
+                let frame = reset.after;
+                let keys = reset.drained(frame, (5, 5)).unwrap();
+                reset.retry(keys, frame, 0);
+                assert_eq!(reset.after == 0, attempt == 8);
+            }
+            let later = reset.last_drain.unwrap() + 200;
+            // A delayed inspection and a duplicate release cannot rearm it.
+            reset.retry(HashSet::from([1]), later, 0);
+            reset.enqueue([1], later);
+            assert_eq!(reset.after, 0);
+            assert!(reset.take(later, (5, 5)).is_none());
+            assert_eq!(reset.keys, HashSet::from([1]));
+            if loose {
+                reset.enqueue_loose([2], LOOSE_LEAST, later);
+            } else {
+                reset.enqueue([2], later);
+            }
+            assert_eq!(reset.after, later + 3);
+            assert_eq!(reset.drained(later + 3, (6, 6)), Some(HashSet::from([1, 2])));
+        }
+    }
+
+    #[test]
+    fn a_clear_restarts_the_attempt_count_and_a_late_frame_keeps_backoff() {
+        let mut reset = ResetViews::default();
+        reset.enqueue([1, 2], 0);
+        for _ in 0..7 {
+            let frame = reset.after;
+            let keys = reset.drained(frame, (5, 5)).unwrap();
+            reset.retry(keys, frame, 0);
+        }
+        let late = reset.after + 1;
+        assert_eq!(reset.drained(late, (5, 5)), Some(HashSet::from([1, 2])));
+        reset.retry(HashSet::from([2]), late, 1);
+        assert_eq!(reset.after, late + 96);
+        assert_eq!(reset.without_clear, 0);
+        assert!(reset.drained(late + 96, (6, 5)).is_none());
+        assert_eq!(reset.after, late + 192);
+        assert_eq!(reset.without_clear, 1);
+    }
+
+    #[test]
+    fn drains_back_off_even_when_new_batches_or_incomplete_fences_race_the_walk() {
+        let mut reset = ResetViews::default();
+        reset.enqueue([1], 0);
+        assert!(reset.drained(3, (6, 5)).is_none());
+        assert_eq!(reset.after, 6);
+        reset.enqueue([2], 6);
+        assert!(reset.drained(6, (6, 6)).is_none());
+        assert_eq!(reset.after, 12);
+        assert_eq!(reset.drained(12, (6, 6)), Some(HashSet::from([1, 2])));
+        reset.enqueue_loose([3], LOOSE_LEAST, 13);
+        assert_eq!(reset.after, 24);
+        assert!(reset.drained(24, (6, 6)).is_some());
+        reset.enqueue_loose([4], LOOSE_LEAST, 24);
+        assert_eq!(reset.after, 48);
+    }
+
+    #[test]
+    fn targets_outside_a_layout_wait_until_they_are_worth_a_clearing() {
+        let mut reset = ResetViews::default();
+        reset.enqueue_loose([1, 2], LOOSE_LEAST - 1, 10);
+        assert_eq!(reset.after, 0);
+        assert!(reset.take(20, (50, 50)).is_none());
+        reset.enqueue_loose([3], 1, 30);
+        // The rest of the same reset goes along, after its own grace.
+        reset.enqueue_loose([4], 1, 30);
+        assert!(reset.take(32, (70, 70)).is_none());
+        assert_eq!(reset.take(33, (70, 70)), Some(HashSet::from([1, 2, 3, 4])));
+        assert_eq!((reset.after, reset.loose_bytes), (0, 0));
+        // A layout's clearing takes them too.
+        reset.enqueue_loose([5], 1, 40);
+        reset.enqueue([7], 41);
+        let keys = reset.take(44, (80, 80)).unwrap();
+        assert_eq!(keys, HashSet::from([5, 7]));
+        assert_eq!(reset.loose_bytes, 0);
+        // One let go while slots wait for another try does not hurry it.
+        reset.retry(keys, 44, 0);
+        reset.enqueue_loose([6], 1, 45);
+        assert_eq!(reset.take(47, (90, 90)), Some(HashSet::from([5, 7])));
+        assert_eq!(reset.loose, HashSet::from([6]));
     }
 
     #[test]

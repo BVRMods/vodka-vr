@@ -247,7 +247,68 @@ struct HeapSnapshot {
 /// holding a registry lock while waiting for individual slots.
 static VIEW_HEAPS: Mutex<Vec<(u64, Weak<host::HostHeap>)>> = Mutex::new(Vec::new());
 
+#[derive(Default)]
+pub(crate) struct AliasHolders {
+    // Expired object, live object, address, dynamic, unpublished.
+    pub(crate) counts: [usize; 5],
+    pub(crate) examples: [Option<(usize, u32)>; 5],
+    pub(crate) busy: usize,
+    pub(crate) expired: std::collections::HashSet<u64>,
+}
+
+impl AliasHolders {
+    fn note(&mut self, heap: usize, slot: u32, key: Option<u64>, expired: impl FnOnce(u32, u32) -> bool) {
+        let class = match key {
+            None => 3,
+            Some(key) => {
+                let generation = (key >> 32) as u32;
+                if generation == 0 {
+                    4
+                } else if generation >> KIND_SHIFT != 0 {
+                    2
+                } else if expired(key as u32, generation) {
+                    self.expired.insert(key);
+                    0
+                } else {
+                    1
+                }
+            }
+        };
+        self.counts[class] += 1;
+        self.examples[class].get_or_insert((heap, slot));
+    }
+}
+
+pub(crate) fn alias_holders(heap: usize, candidates: &std::collections::HashSet<usize>) -> AliasHolders {
+    let views: Vec<_> = VIEW_HEAPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|(_, h)| h.upgrade())
+        .collect();
+    let mut report = AliasHolders::default();
+    for (ordinal, views) in views.iter().enumerate() {
+        views.alias_holders(ordinal, heap, candidates, &mut report);
+    }
+    report
+}
+
+#[test]
+fn alias_report_rechecks_only_published_object_generations() {
+    let mut report = AliasHolders::default();
+    let old = 1u64 << 32 | 11;
+    report.note(2, 7, Some(old), |i, generation| (i, generation) == (11, 1));
+    report.note(2, 8, Some(2u64 << 32 | 11), |_, _| false);
+    report.note(2, 9, Some(u64::from(PLACED) << (KIND_SHIFT + 32)), |_, _| unreachable!());
+    report.note(2, 10, None, |_, _| unreachable!());
+    report.note(2, 11, Some(u32::MAX as u64), |_, _| unreachable!());
+    assert_eq!(report.counts, [1; 5]);
+    assert_eq!(report.examples[0], Some((2, 7)));
+    assert_eq!(report.expired, std::collections::HashSet::from([old]));
+}
+
 pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>) -> u32 {
+    let start_walk = std::time::Instant::now();
     let heaps: Vec<_> = VIEW_HEAPS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -256,8 +317,15 @@ pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>) -> u32 {
         .collect();
     let step = u64::from(increment(VIEWS_KIND).expect("view descriptor size"));
     let mut retry = std::collections::HashSet::new();
-    let cleared = heaps.into_iter().map(|(start, heap)| heap.unmake_reset_views(start, step, keys, &mut retry)).sum();
-    crate::poolheap::retry_views(retry);
+    let (mut cleared, mut deferred) = (0, 0);
+    for (start, heap) in heaps {
+        let (done, left) = heap.unmake_reset_views(start, step, keys, &mut retry);
+        cleared += done;
+        deferred += left;
+    }
+    let walk = start_walk.elapsed();
+    crate::poolheap::retry_views(retry, cleared);
+    crate::poolheap::log_reset(cleared, deferred, walk);
     cleared
 }
 

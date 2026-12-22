@@ -580,6 +580,8 @@ struct InputCopies {
     depth: ID3D12Resource,
     vectors: ID3D12Resource,
     made_for: [D3D12_RESOURCE_DESC; 2],
+    /// When a frame last took the pair (`crate::host::note_used`).
+    used: AtomicU64,
 }
 
 /// A frame's inputs, from its dispatch to its present.
@@ -606,7 +608,23 @@ struct Inputs {
 /// A slot with no references outside the pool is safe to write again.
 /// Sized with headroom for record-ahead lists, submitted inputs, and pacer/SL holds.
 const COPY_SLOTS: usize = 12;
+/// A pair no frame took for this long and this many frames is let go.
+const COPY_IDLE_MS: u64 = 10_000;
+const COPY_IDLE_FRAMES: u64 = 300;
+
+// A burst after trimming can need new targets on the recording thread.
+fn trim_old_inputs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_FG_TRIM_INPUTS").is_some_and(|v| v == "1"))
+}
+
 static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
+
+pub(crate) fn input_counts() -> Option<[usize; 2]> {
+    let pool = COPIES.try_lock().ok()?;
+    let idle = pool.iter().filter(|pair| Arc::strong_count(pair) == 1).count();
+    Some([idle, pool.len() - idle])
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum CopySlot {
@@ -626,6 +644,28 @@ fn copy_slot<T>(pool: &[Arc<T>], fits: impl Fn(&T) -> bool) -> Option<CopySlot> 
         }
     }
     idle.map(CopySlot::Replace).or_else(|| (pool.len() < COPY_SLOTS).then_some(CopySlot::New))
+}
+
+/// Takes the idle pairs that are `old` out of the pool: those a burst added
+/// and those of a render size no longer used.
+fn take_old<T>(pool: &mut Vec<Arc<T>>, old: impl Fn(&T) -> bool) -> smallvec::SmallVec<[Arc<T>; COPY_SLOTS]> {
+    pool.extract_if(.., |copies| Arc::strong_count(copies) == 1 && old(copies)).collect()
+}
+
+// At a real scale change, return unused targets before allocating the new
+// size. A busy recorder or an outstanding present can defer this to the
+// ordinary age sweep. Never discard a pending list or change its epoch.
+pub(crate) fn scale_changed() {
+    if trim_old_inputs() {
+        retire_idle_pairs(&COPIES, crate::host::retire);
+    }
+}
+
+fn retire_idle_pairs<T>(pool: &Mutex<Vec<Arc<T>>>, retire: impl FnMut(Arc<T>)) {
+    let Ok(mut locked) = pool.try_lock() else { return };
+    let old = take_old(&mut locked, |_| true);
+    drop(locked);
+    old.into_iter().for_each(retire);
 }
 
 /// Inputs by title list until submission, or `None` if the upscale or
@@ -744,7 +784,20 @@ fn input_copies(epoch: u64, depth: &ID3D12Resource, vectors: &ID3D12Resource) ->
     // Arm before allocation, including reuse and failed or stale recordings.
     TRIM.store(true, Release);
     let replace = match copy_slot(&pool, |copies| copies.made_for == made_for)? {
-        CopySlot::Reuse(index) => return Some(pool[index].clone()),
+        CopySlot::Reuse(index) => {
+            let copies = pool[index].clone();
+            if !trim_old_inputs() {
+                return Some(copies);
+            }
+            crate::host::note_used(&copies.used);
+            let old = take_old(&mut pool, |c| {
+                crate::host::long_ago(c.used.load(Relaxed), COPY_IDLE_MS, COPY_IDLE_FRAMES)
+            });
+            drop(pool);
+            // XeSS and Frame Warp hold the textures, not the pair: wait for the card.
+            old.into_iter().for_each(crate::host::retire);
+            return Some(copies);
+        }
         CopySlot::Replace(index) => Some(index),
         CopySlot::New => None,
     };
@@ -752,7 +805,11 @@ fn input_copies(epoch: u64, depth: &ID3D12Resource, vectors: &ID3D12Resource) ->
         depth: texture(&made_for[0], INPUT_REST)?,
         vectors: texture(&made_for[1], INPUT_REST)?,
         made_for,
+        used: AtomicU64::new(0),
     });
+    if trim_old_inputs() {
+        crate::host::note_used(&made.used);
+    }
     COPIES_MADE.fetch_add(1, Relaxed);
     tracing::debug!(
         depth = format_args!("{}x{} format {}", depth_key.0, depth_key.1, depth_key.2),
@@ -760,7 +817,11 @@ fn input_copies(epoch: u64, depth: &ID3D12Resource, vectors: &ID3D12Resource) ->
         "frame generation: copies of the frame's depth and motion vectors made"
     );
     if let Some(index) = replace {
-        pool[index] = made.clone();
+        let old = std::mem::replace(&mut pool[index], made.clone());
+        drop(pool);
+        if trim_old_inputs() {
+            crate::host::retire(old);
+        }
     } else {
         pool.push(made.clone());
     }
@@ -3126,7 +3187,10 @@ mod tests {
         assert!(!retain_when_off(None));
     }
 
-    use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
+    use super::{
+        Arc, AtomicBool, AtomicU64, COPY_SLOTS, CopySlot, Relaxed, continuous_interval, copy_slot, dlss_status, recent_presents,
+        take_old,
+    };
 
     #[test]
     fn resize_requires_both_owners_before_any_commit() {
@@ -3707,6 +3771,51 @@ mod tests {
         in_flight.pop();
         assert_eq!(copy_slot(&pool, |&key| key == last), Some(CopySlot::Reuse(last)));
         assert_eq!(copy_slot(&pool, |&key| key == 0), Some(CopySlot::Replace(last)));
+    }
+
+    #[test]
+    fn scale_reset_skips_busy_recorders_and_retires_only_pool_owned_pairs_off_lock() {
+        let held = Arc::new(1);
+        let pool = std::sync::Mutex::new(vec![held.clone(), Arc::new(2)]);
+        let busy = pool.lock().unwrap();
+        super::retire_idle_pairs(&pool, |_| panic!("busy pool"));
+        drop(busy);
+        let mut retired = Vec::new();
+        super::retire_idle_pairs(&pool, |pair| {
+            assert_eq!(pool.try_lock().unwrap().len(), 1);
+            retired.push(*pair);
+        });
+        assert_eq!(retired, [2]);
+        drop(held);
+        super::retire_idle_pairs(&pool, |pair| retired.push(*pair));
+        assert_eq!(retired, [2, 1]);
+    }
+
+    #[test]
+    fn input_copy_pool_lets_unused_pairs_go() {
+        // (render size, frame last used)
+        type Pair = (u32, AtomicU64);
+        let pair = |size, used| Arc::new((size, AtomicU64::new(used)));
+        let old = |now: u64| move |p: &Pair| now - p.1.load(Relaxed) >= 300;
+        // A burst filled the pool at one size, then the size changed.
+        let mut pool: Vec<Arc<Pair>> = (0..9).map(|_| pair(1440, 0)).collect();
+        pool.extend((0..3).map(|_| pair(1080, 0)));
+        let held = pool[0].clone();
+        for frame in 1..=300 {
+            // Two frames in flight, each with a pair of its own.
+            let in_flight: Vec<_> = (0..2).map(|_| {
+                let Some(CopySlot::Reuse(at)) = copy_slot(&pool, |p| p.0 == 1080) else { panic!("no idle pair") };
+                pool[at].1.store(frame, Relaxed);
+                pool[at].clone()
+            }).collect();
+            let gone = take_old(&mut pool, old(frame));
+            assert_eq!(gone.len(), if frame == 300 { 9 } else { 0 });
+            drop(in_flight);
+        }
+        // The held pair stays whatever its age, and goes once it is free.
+        assert_eq!(pool.iter().map(|p| p.0).collect::<Vec<_>>(), [1440, 1080, 1080]);
+        drop(held);
+        assert_eq!(take_old(&mut pool, old(301)).len(), 1);
     }
 
     #[test]
