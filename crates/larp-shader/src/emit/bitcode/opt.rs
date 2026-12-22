@@ -204,6 +204,7 @@ impl WaveUniform {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CseScope {
     AllCrossBlock,
+    LocalLaneMasks,
     NoFixedCrossBlock,
     LocalPressureOps,
     AllBlockLocal,
@@ -7403,6 +7404,7 @@ impl Module {
                     };
                     let keep_local = match cfg.cse {
                         CseScope::AllCrossBlock => false,
+                        CseScope::LocalLaneMasks => self.is_lane_mask(i),
                         CseScope::NoFixedCrossBlock => {
                             class == Effect::Reads || self.is_host_table_or_extract(i)
                         }

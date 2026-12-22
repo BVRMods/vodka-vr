@@ -168,10 +168,11 @@ impl Module {
         if passes & REUSE == 0 || self.blocks.len() < 2 {
             return false;
         }
-        // Only automatic profiles reach placement. Judge the result of
-        // unrestricted sharing against the original pressure estimate.
+        // On RDNA 2 keep lane masks in their blocks throughout placement,
+        // including the reuse walks that can substitute a dominating mask.
+        let local_masks = crate::emit::host_is_rdna2();
         let cfg = OptConfig {
-            cse: CseScope::AllCrossBlock,
+            cse: if local_masks { CseScope::LocalLaneMasks } else { CseScope::AllCrossBlock },
             ..cfg
         };
         // Even if every instruction were live, a smaller program cannot
@@ -279,7 +280,8 @@ impl Module {
         let mut placeable = vec![false; self.insts.len()];
         for &b in &tree.order {
             for &i in &self.blocks[b].body {
-                placeable[i as usize] = self.placeable(&effects, i);
+                placeable[i as usize] = self.placeable(&effects, i)
+                    && !(cfg.cse == CseScope::LocalLaneMasks && self.is_lane_mask(i));
             }
         }
         let block_of = |m: &Self| {
@@ -953,6 +955,42 @@ mod tests {
             assert!(m.place_shared_values(MODULE, cfg, 1, 0));
         });
         assert_eq!(checks, [Ok(())]);
+    }
+
+    #[test]
+    fn local_mask_placement_prevents_both_motion_and_reuse_across_blocks() {
+        for scope in [CseScope::LocalLaneMasks, CseScope::AllCrossBlock] {
+            let Kit { mut m, b, .. } = kit();
+            let ty = m.int(32);
+            let ptr = m.global("input", ty, 3);
+            let x = m.load(b, ptr);
+            let (zero, one) = (m.i32(0), m.i32(1));
+            let p = m.cmp(b, pred::EQ, x, zero);
+            let q = m.cmp(b, pred::IUGT, x, one);
+            let branch = m.bin(b, Bin::Or, p, q);
+            let arms = [m.new_block(), m.new_block()];
+            m.terminate(b, Term::CondBr(branch, arms[0], arms[1]));
+            let masks = arms.map(|arm| {
+                let duplicate = m.bin(arm, Bin::Or, p, q);
+                let sibling = m.bin(arm, Bin::And, p, q);
+                let sum = m.bin(arm, Bin::Add, x, one);
+                let a = m.select(arm, duplicate, sum, x);
+                let z = m.select(arm, sibling, a, zero);
+                m.store(arm, ptr, z);
+                m.terminate(arm, Term::Ret);
+                [duplicate, sibling]
+            });
+            let cfg = OptConfig { cse: scope, ..config(&m) };
+            assert!(m.place_values(REUSE, cfg));
+            m.merge(REUSE, cfg);
+            let effects = m.effects();
+            m.drop_dead_insts(&effects);
+            for (arm, pair) in arms.into_iter().zip(masks) {
+                for mask in pair {
+                    assert_eq!(values_block_of(&m, mask) == arm, scope == CseScope::LocalLaneMasks);
+                }
+            }
+        }
     }
 
     fn shared_sum() -> Module {

@@ -1458,6 +1458,10 @@ mod tests {
             ),
             ("shader/emit/bitcode/opt.rs", "crate::emit::host_is_amd(),"),
             (
+                "shader/emit/bitcode/opt/values.rs",
+                "let local_masks = crate::emit::host_is_rdna2();",
+            ),
+            (
                 "shader/emit/by_hash.rs",
                 "local_lane_masks_for(current_hash(), super::host_is_amd(), super::host_is_rdna2())",
             ),
