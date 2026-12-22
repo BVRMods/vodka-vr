@@ -983,7 +983,60 @@ pub(crate) fn start() {
     }
 }
 
+// Only decide once the world has been visible for a while. No frames
+// during loading count towards the decision. Resume ordinary alerts
+// after the short notice even when performance advice is disabled.
+#[derive(Default)]
+enum LightingCheck {
+    #[default]
+    Pending,
+    Showing(Instant),
+    Done,
+}
+
+impl LightingCheck {
+    fn step(&mut self, now: Instant, settled: bool, problem: impl FnOnce() -> Option<&'static str>) -> bool {
+        match self {
+            Self::Pending if settled => {
+                *self = Self::Done;
+                if let Some(headline) = problem() {
+                    let detail = "Rooms may look blue or white. You can keep playing.";
+                    tracing::warn!("{headline}. {detail}");
+                    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    let warning = Notice::Warning {
+                        headline: headline.into(),
+                        detail: detail.into(),
+                        keys: Vec::new(),
+                    };
+                    super::show_notice(warning.clone());
+                    state.drawn = Some(warning);
+                    *self = Self::Showing(now);
+                    return true;
+                }
+            }
+            Self::Showing(start) if now.duration_since(*start) < Duration::from_secs(10) => return true,
+            Self::Showing(_) => *self = Self::Done,
+            _ => {}
+        }
+        false
+    }
+}
+
+#[test]
+fn lighting_check_waits_for_play_and_never_repeats() {
+    let now = Instant::now();
+    let mut check = LightingCheck::default();
+    assert!(!check.step(now, false, || panic!("menu")));
+    assert!(!check.step(now, true, || None));
+    assert!(!check.step(now, true, || panic!("already checked")));
+    let mut check = LightingCheck::Showing(now);
+    assert!(check.step(now, true, || panic!("already showing")));
+    assert!(!check.step(now + Duration::from_secs(10), true, || panic!("expired")));
+    assert!(!check.step(now, true, || panic!("already warned")));
+}
+
 fn run() {
+    let mut lighting = LightingCheck::default();
     let mut last = (Instant::now(), FRAMES.load(Ordering::Relaxed));
     let stamped = std::sync::OnceLock::new();
     loop {
@@ -993,7 +1046,7 @@ fn run() {
         let presented = frames.saturating_sub(last.1);
         let seconds = now.duration_since(last.0).as_secs_f32();
         last = (now, frames);
-        let result = std::panic::catch_unwind(|| {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if presented == 0 {
                 // Nothing presented: nothing to draw on, nothing queried.
                 let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1007,9 +1060,12 @@ fn run() {
                 {
                     stamped.get_or_init(|| config.log(usage, arch));
                 }
-                tick(now, (seconds > 0.0).then(|| presented as f32 / seconds));
+                let settled = !crate::pipeline::startup_active() && ready_to_stamp(crate::world_drawn_for());
+                if !lighting.step(now, settled, crate::rt::lighting_problem) {
+                    tick(now, (seconds > 0.0).then(|| presented as f32 / seconds));
+                }
             }
-        });
+        }));
         if result.is_err() {
             tracing::warn!("performance advisor: a sample panicked");
         }

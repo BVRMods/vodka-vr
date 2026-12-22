@@ -99,7 +99,7 @@
 mod prebuild;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -202,6 +202,20 @@ unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
+// Slab usage can be zero for successful in-place builds. Remember actual
+// title builds instead, excluding our own empty top level and idle menus.
+static RECORDED_BUILD: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn lighting_problem() -> Option<&'static str> {
+    if off() {
+        Some("Ray tracing is turned off")
+    } else if !RECORDED_BUILD.load(Ordering::Relaxed) {
+        Some("Ray tracing has not started")
+    } else {
+        None
+    }
+}
+
 /// `LARP_RT=off` keeps the DXR bindings valid with an empty TLAS.
 fn off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
@@ -209,7 +223,7 @@ fn off() -> bool {
         let value = std::env::var("LARP_RT").unwrap_or_default();
         match value.trim().to_ascii_lowercase().as_str() {
             "off" => {
-                tracing::info!("host ray tracing: LARP_RT=off, rays trace against an empty TLAS");
+                tracing::warn!("LARP_RT=off: ray tracing is off. Rooms may look blue or white.");
                 true
             }
             "" | "hardware" => false,
@@ -6409,6 +6423,7 @@ fn record_jobs(
             }
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
+        RECORDED_BUILD.store(true, Ordering::Relaxed);
         // Also order the shared position/instance pool, counters, title scratch
         // and later title writes to inputs read here, including on rehydrate.
         let mut after = rt_barriers(scoped, destinations.chain(inputs)
