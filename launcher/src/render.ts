@@ -194,7 +194,7 @@ function isTitleModified(key: string): boolean {
   if (state.config?.linux?.pins && Object.hasOwn(state.config.linux.pins, key)) return false
   const saved = settingValue(key, 'saved')
   // These switches save an explicit Off at their default position.
-  if (saved === 'off' && ['first_person', 'ray_reconstruction', 'neural_rendering', 'frame_warp'].includes(key)) return false
+  if (saved === 'off' && ['first_person', 'ray_reconstruction', 'raw_reflections', 'neural_rendering', 'frame_warp'].includes(key)) return false
   const same = segmentedTitleControls[key]?.find(option => option.value === 'default')?.matches
   return saved !== 'default' && !same?.includes(saved)
 }
@@ -351,7 +351,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     }
     if (isNrChild && !enabled) return { disabled: true, offHint: t('Turn on {0} first.', t('Neural Rendering')) }
   }
-  if (!isNvidiaGpu() && ['dlssPreset', 'dlssInt8', 'ray_reconstruction', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
+  if (!isNvidiaGpu() && ['dlssPreset', 'dlssInt8', 'ray_reconstruction', 'raw_reflections', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
     return { disabled: true, offHint: t('DLSS needs an RTX card. FSR works on most GPUs.') }
   }
   if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
@@ -359,10 +359,13 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   }
   // INT8 can supply DLSS frame generation independently of the upscaler.
   if (key === 'dlssInt8' && frameGenProvider(state.hardware?.arch, true, fg, gen) === 'int8') return { disabled: false }
-  if (key === 'dlssPreset' || key === 'ray_reconstruction' || key === 'dlssInt8') {
+  if (['dlssPreset', 'ray_reconstruction', 'raw_reflections', 'dlssInt8'].includes(key)) {
     if (up === 'off' || up === 'fsr' || up === 'xess') {
       return { disabled: true, offHint: t('Only when Upscaler is set to DLSS or Auto.') }
     }
+  }
+  if (key === 'raw_reflections' && settingValue('ray_reconstruction') !== 'on') {
+    return { disabled: true, offHint: t('Turn on {0} first.', t('Ray Reconstruction')) }
   }
   if (key === 'upscaler_sharpener') {
     if (up === 'off' || up === 'xess') {

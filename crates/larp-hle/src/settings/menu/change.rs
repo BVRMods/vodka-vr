@@ -115,7 +115,7 @@ pub(super) fn edit(s: &mut State, item: Item, action: Action, now: Instant) -> b
         Item::Option(key) => {
             let Some(opt) = option(s, key) else { return false };
             let kind = catalog::kind(opt.def);
-            if opt.env.is_some() || kind == catalog::Kind::Fixed {
+            if opt.env.is_some() || opt.held().is_some() || kind == catalog::Kind::Fixed {
                 return false;
             }
             (Steps::option(s, opt), kind == catalog::Kind::Switch)
@@ -188,7 +188,7 @@ pub(super) fn first_person(s: &mut State) {
 /// once, and given to the title at once or at the next start.
 pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let opt = &mut s.opts[o];
-    if opt.env.is_some() || to.is_some_and(|i| hidden(opt.def, i)) {
+    if opt.env.is_some() || opt.held().is_some() || to.is_some_and(|i| hidden(opt.def, i)) {
         return;
     }
     s.menu.status = None;
@@ -222,6 +222,9 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         return;
     }
     opt.wanted = to;
+    if def.target == Target::RawReflections {
+        crate::settings::note_raw(opt);
+    }
     larp_gpu::settings_applied();
     let report = framegen::report(s, def.key);
     let later = waits_for_start(s, &s.opts[o], to);

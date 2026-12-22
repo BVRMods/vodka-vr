@@ -325,6 +325,7 @@ name = "larp-hle"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "iced-x86",
  "larp-core",
  "larp-deflate",
  "larp-formats",

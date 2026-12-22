@@ -249,6 +249,9 @@ mod sources_completeness_tests {
             if rel.starts_with("emit/by_hash/")
                 || rel == "emit/sites/table.rs"
                 || rel.ends_with("_tests.rs")
+                // rr-raw:begin
+                || rel.ends_with("/rr_raw.rs")
+                // rr-raw:end
                 || rel.ends_with("/tests.rs")
             {
                 continue;

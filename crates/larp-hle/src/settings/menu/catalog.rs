@@ -193,6 +193,9 @@ options! {
             .when(|v| v("upscaler") > 0.0 && v("upscaler_sharpening") > 0.0),
         "ray_reconstruction" => row("Ray Reconstruction",
             "Uses DLSS to clean up noise in ray-traced reflections and shadows. Uses more VRAM."),
+        "raw_reflections" => row("Raw reflections",
+            "Sharper, fuller reflections, especially on water. Costs some FPS. If they fail, most of that stays until a restart. Needs DLSS with Ray Reconstruction, and both stay on while raw reflections run.")
+            .when(|v| v("upscaler") == 1.0 && v("ray_reconstruction") > 0.0),
     }
     SMOOTHNESS("Smoothness and response") {
         "frame_generation" => row("Frame generation",
@@ -701,6 +704,17 @@ mod tests {
                     value
                 });
                 assert_eq!(shown, (value > 0.0) == shown_when_on, "{key} with {parent} = {value}");
+            }
+        }
+        // Only DLSS has Ray Reconstruction, so other cards never see it.
+        for upscaler in [0.0, 1.0, 2.0, 3.0] {
+            for reconstruction in [0.0, 1.0] {
+                let shown = relevant("raw_reflections", &|key| match key {
+                    "upscaler" => upscaler,
+                    "ray_reconstruction" => reconstruction,
+                    _ => panic!("unexpected dependency {key}"),
+                });
+                assert_eq!(shown, upscaler == 1.0 && reconstruction == 1.0);
             }
         }
         for upscaler in [0.0, 1.0, 2.0, 3.0] {

@@ -132,12 +132,12 @@ const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // to the display.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
 pub(crate) const LAYOUT_COMMON: u32 = 0;
-const LAYOUT_GENERIC_READ: u32 = 1;
+pub(crate) const LAYOUT_GENERIC_READ: u32 = 1;
 const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
-const LAYOUT_SHADER_RESOURCE: u32 = 6;
+pub(crate) const LAYOUT_SHADER_RESOURCE: u32 = 6;
 pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
 pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
 const LAYOUT_RESOLVE_SOURCE: u32 = 9;
@@ -220,12 +220,18 @@ const _: () = assert!(size_of::<Texture>() == size_of::<TextureRecord>());
 /// D3D12 Enhanced Barriers requires for buffer barriers).
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Buffer {
-    sync: [u32; 2],
-    access: [u32; 2],
-    resource: *mut core::ffi::c_void,
-    offset: u64,
-    size: u64,
+pub(crate) struct Buffer {
+    pub(crate) sync: [u32; 2],
+    pub(crate) access: [u32; 2],
+    pub(crate) resource: *mut core::ffi::c_void,
+    pub(crate) offset: u64,
+    pub(crate) size: u64,
+}
+
+impl Buffer {
+    pub(crate) fn whole(sync: [u32; 2], access: [u32; 2], resource: &ID3D12Resource) -> Buffer {
+        Buffer { sync, access, resource: resource.as_raw(), offset: 0, size: u64::MAX }
+    }
 }
 
 /// A texture barrier on a host texture (`D3D12_TEXTURE_BARRIER`'s layout):
@@ -1505,7 +1511,25 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
     record_buffers(list, &[barrier]);
 }
 
-fn record_buffers(list: &HostList, barriers: &[Buffer]) {
+/// Puts the title's waiting barriers on the list ahead of a pass of the layer's own.
+pub(crate) fn flush(list: &HostList) {
+    list.flush_pending_barriers();
+}
+
+#[cfg(test)]
+impl Texture {
+    pub(crate) fn resource(&self) -> *mut core::ffi::c_void {
+        self.resource
+    }
+}
+
+pub(crate) fn record_textures7(list7: &ID3D12GraphicsCommandList7, barriers: &[Texture]) {
+    if !barriers.is_empty() {
+        record(list7, &[], barriers);
+    }
+}
+
+pub(crate) fn record_buffers(list: &HostList, barriers: &[Buffer]) {
     record_buffers_on(&list.list7, barriers);
 }
 
@@ -2941,6 +2965,22 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_title_texture_a_program_reads_may_be_copied_from() {
+        // Every layout the title's own barriers can name (`larp_shader` has no other).
+        for title in [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 19, 31, LAYOUT_UNDEFINED] {
+            for access in [ACCESS_COMMON, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS] {
+                let (layout, ..) = side(title, access, SYNC_ALL, false);
+                let common = layout == LAYOUT_COMMON;
+                if common || holds(layout, ACCESS_SHADER_RESOURCE) {
+                    assert!(common || holds(layout, ACCESS_COPY_SOURCE), "{title}");
+                    assert!(!holds(layout, ACCESS_UNORDERED_ACCESS), "{title}");
+                }
+                assert_eq!(holds(layout, ACCESS_UNORDERED_ACCESS), title == LAYOUT_UNORDERED_ACCESS, "{title}");
+            }
+        }
+    }
 
     #[test]
     fn a_barrier_goes_before_the_dispatch_past_each_full_run() {

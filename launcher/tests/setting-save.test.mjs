@@ -212,6 +212,27 @@ test('Auto preserves the multiplier on NVIDIA and unknown GPUs, and valid choice
   }
 })
 
+test('Raw reflections can be changed only on NVIDIA with DLSS and Ray Reconstruction on', () => {
+  const dim = (gpu, values) =>
+    Object.assign(launcher(gpu, values), {
+      config: { launch: {} }, t: (text, ...args) => text.replace(/\{(\d)\}/g, (_, i) => args[i]),
+    }).getFieldDimState('raw_reflections')
+  for (const upscaler of ['default', 'dlss']) {
+    assert.ok(!dim(nvidia, { upscaler, ray_reconstruction: 'on' })?.disabled, upscaler)
+  }
+  for (const upscaler of ['fsr', 'xess', 'off']) {
+    assert.equal(dim(nvidia, { upscaler, ray_reconstruction: 'on' }).offHint, 'Only when Upscaler is set to DLSS or Auto.')
+  }
+  for (const rr of ['default', 'off']) {
+    const off = dim(nvidia, { upscaler: 'dlss', ray_reconstruction: rr, raw_reflections: 'on' })
+    assert.equal(off.disabled, true)
+    assert.match(off.offHint, /Turn on .*Ray Reconstruction.* first/)
+  }
+  for (const gpu of [amd, intel]) {
+    assert.equal(dim(gpu, { upscaler: 'dlss', ray_reconstruction: 'on' }).disabled, true)
+  }
+})
+
 test('manual multipliers and INT8 changes save only the effective unlocker and refresh its warning', () => {
   for (const arch of ['ada', 'blackwell', 'ampere', 'turing']) {
     const app = launcher({ ...nvidia, arch }, { neural_rendering: 'on' })

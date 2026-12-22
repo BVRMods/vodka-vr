@@ -9541,6 +9541,22 @@ impl CardCompares {
 }
 
 #[cfg(test)]
+mod test_wait_tests {
+    use super::finished_for_test;
+
+    #[test]
+    fn a_test_waits_for_its_own_fence() {
+        assert!(!finished_for_test(6, 7) && finished_for_test(7, 7) && finished_for_test(u64::MAX - 1, 7));
+    }
+
+    #[test]
+    #[should_panic(expected = "the device was removed")]
+    fn a_removed_device_never_counts_as_done() {
+        finished_for_test(u64::MAX, 7);
+    }
+}
+
+#[cfg(test)]
 mod card_compare_tests;
 
 /// What made a copy or fill step (`Step::Copy`, `Step::Fill`), for the
@@ -9618,6 +9634,39 @@ enum Step {
     /// behind the flights ([`plan_card_order`]).
     Exact(std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask),
 }
+
+/// A successful signal behind a set of host lists on their actual execution queue.
+#[derive(Clone, Copy)]
+pub(crate) struct QueueFence {
+    pub(crate) queue: usize,
+    pub(crate) value: u64,
+}
+
+impl QueueFence {
+    pub(crate) fn reached(self, completed: impl FnOnce(usize) -> u64) -> bool {
+        let done = completed(self.queue);
+        // D3D12 reports UINT64_MAX on device removal.
+        done != u64::MAX && done >= self.value
+    }
+
+    pub(crate) fn is_complete(self) -> bool {
+        self.reached(capture_completed)
+    }
+}
+
+/// Whether the card is done with a test's lists. It panics where the device is gone: nothing they
+/// were to write is there, and nothing they use may be let go as if they had run.
+#[cfg(test)]
+fn finished_for_test(completed: u64, fence: u64) -> bool {
+    assert_ne!(completed, u64::MAX, "the device was removed under a test's lists");
+    completed >= fence
+}
+
+pub(crate) fn capture_completed(queue: usize) -> u64 {
+    host().map_or(0, |h| h.completed_fence(queue))
+}
+
+type AfterSignal = Box<dyn FnOnce(QueueFence) + Send>;
 
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
@@ -9698,6 +9747,8 @@ struct Deferred {
     /// for (`crate::list`'s cut at such a write): its submission signals
     /// the host queue's fence right behind it ([`Host::submit`]).
     ends_at_write: bool,
+    /// Work owed once the submission's fence value is known ([`HostList::after_signal`]).
+    after_signal: Vec<AfterSignal>,
 }
 
 /// Batched handle for deferring multiple buffer refreshes / owned holds under one
@@ -9844,7 +9895,9 @@ impl Deferred {
             #[cfg(feature = "diagnostics")]
             fed_reads,
             ends_at_write,
+            after_signal,
         } = self;
+        after_signal.clear();
         copies.reuse();
         gpu_writes.reuse();
         uploads.reuse();
@@ -16878,6 +16931,21 @@ impl Host {
         crate::cardzones::behind(crate::queues::COMPUTE, crate::cardzones::WAIT_FETCH);
     }
 
+    /// Submits `runs` to the graphics queue and waits until the card is done with them.
+    #[cfg(test)]
+    pub(crate) fn wait_for_test(&self, runs: &[&HostList]) {
+        let (submitted, sent) = self.submit(runs, true, false, crate::queues::GRAPHICS, [0; 2], false, None).expect("test submission");
+        drop(submitted);
+        let started = std::time::Instant::now();
+        while !finished_for_test(self.completed_fence(sent.queue), sent.fence) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "the card did not finish a test's lists");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // Else what other tests of the process retire would wait for it for good.
+        FINISHED.fetch_max(sent.number, Ordering::AcqRel);
+        bury(sent.number);
+    }
+
     /// The device removal sentinel (u64::MAX) is not a completed flight.
     pub(crate) fn completed_fence(&self, queue: usize) -> u64 {
         // SAFETY: the host owns both queue fences for its lifetime.
@@ -17799,6 +17867,14 @@ impl Host {
                 |details| finish_failure(claim.take().expect("claimed with the status"), Some(self), details),
             );
             self.card_sent_at(queue, fence);
+            if cfg!(test) || crate::rrraw::ever_armed() {
+                for list in runs {
+                    let work = std::mem::take(&mut list.deferred().after_signal);
+                    for done in work {
+                        done(QueueFence { queue, value: fence });
+                    }
+                }
+            }
             let (mark, marks) = submission_marks(&marks, fence, split_prelude);
             if let Some(ref mut prelude) = prelude_sends {
                 prelude.finish(mark);
@@ -19227,6 +19303,48 @@ impl HostList {
             });
             crate::barriers::resolve_subresource_layout(shape, initial, relevant, subresource)
         })
+    }
+
+    /// The layout a pass of the layer's finds subresource 0 of `copy` in, right behind a program of
+    /// the title's on this list that has it bound as `bound`. None where nothing on this list tells.
+    ///
+    /// The lists of a frame are translated in any order and on several threads, so what other
+    /// lists said last tells nothing about the point of the frame this one runs at. This list's own
+    /// last barrier does. Where it has none, the binding does: D3D12 lets a program read a texture
+    /// only in a layout that holds shader reads, and write it only in one that holds writes. Of the
+    /// layouts the title's barriers can leave a texture in, those are the common and the generic
+    /// read layouts, which all hold copies from it too, and the one for unordered access
+    /// (`crate::barriers` tests `a_title_texture_a_program_reads_may_be_copied_from`).
+    pub(crate) fn layout_behind(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        bound: crate::rrraw::Binding,
+    ) -> Option<u32> {
+        let own = self.has_dirty(DIRTY_ENTRIES).then(|| {
+            self.record.session().entries(|entries| {
+                entries.iter().rev()
+                    .find(|(held, sub, _)| {
+                        std::sync::Arc::ptr_eq(held, copy)
+                            && crate::barriers::subresource_in_range(copy.shape(), *sub, 0)
+                    })
+                    .map(|&(_, _, layout)| layout)
+            })
+        });
+        own.flatten().or(match bound {
+            crate::rrraw::Binding::Read => Some(crate::barriers::LAYOUT_GENERIC_READ),
+            crate::rrraw::Binding::Write => Some(crate::barriers::LAYOUT_UNORDERED_ACCESS),
+            crate::rrraw::Binding::None => None,
+        })
+    }
+
+    /// Work done once the list was submitted and the fence value behind it is known.
+    pub(crate) fn after_signal(&self, work: impl FnOnce(QueueFence) + Send + 'static) {
+        self.deferred().after_signal.push(Box::new(work));
+    }
+
+    #[inline]
+    pub(crate) fn mark_work(&self) {
+        self.note_gpu_work();
     }
 
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
@@ -23047,6 +23165,7 @@ impl Host {
                 list.ResourceBarrier(&[transition(&back, state, D3D12_RESOURCE_STATE_PRESENT)]);
             }
             crate::cardzones::layer_close(list);
+            crate::rrraw::present(&copy);
             copy.close();
             let flown = match slot {
                 Some(i) => {

@@ -31,6 +31,12 @@
 //! Containers that differ only around the code share either of the first two keys, so such a
 //! rule holds for each of them; a rule of the third kind is for the one container.
 
+// rr-raw:begin
+#[path = "by_hash/rr_raw.rs"]
+pub(super) mod raw_sites;
+pub use raw_sites::{RR_RAW, RrRaw, rr_raw};
+pub(super) use raw_sites::with_rr_raw;
+// rr-raw:end
 use crate::dxbc::{Container, FourCC};
 use crate::ir::Reg;
 
@@ -1112,6 +1118,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.u64(prof.tag());
         any = true;
     }
+    // rr-raw:begin
+    any |= raw_sites::feed_rr_raw(h, &mut f);
+    // rr-raw:end
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 

@@ -173,6 +173,8 @@ export default {
   "Keeps roads, floors and walls sharp when seen at a low angle. Off uses the game’s own, lower levels. After a change, the next start prepares some shaders again.": "Сохраняет чёткость дорог, полов и стен под острым углом обзора. «Выкл» использует более низкие уровни самой игры. После изменения часть шейдеров подготавливается заново при следующем запуске.",
   "Full-detail reflections": "Отражения в полной детализации",
   "Reflections in water and glass look sharper. Costs some FPS.": "Отражения в воде и стекле чётче. Немного снижает FPS.",
+  "Raw reflections": "Необработанные отражения",
+  "Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on while raw reflections run. If a fault ends them early, most of the FPS cost stays until you restart the game. Restart required.": "Отражения чётче и полнее, особенно на воде. Немного снижает FPS. Нужен DLSS с Ray Reconstruction, и оба остаются включёнными, пока работают необработанные отражения. Если сбой отключит их раньше, большая часть потери FPS останется до перезапуска игры. Требуется перезапуск.",
   "How far away the game draws detailed objects. Lowering it raises the frame rate, most in the city.": "Дальность прорисовки детализированных объектов. Снижение повышает FPS, особенно в городе.",
   "Fewer pedestrians reduce CPU load in busy areas.": "Чем меньше пешеходов, тем ниже нагрузка на процессор в людных местах.",
   "Fewer vehicles reduce CPU load in busy areas.": "Чем меньше машин, тем ниже нагрузка на процессор на оживлённых улицах.",

@@ -1659,6 +1659,7 @@ pub(crate) mod inline_cs {
     }
 }
 
+pub(crate) mod rr_raw;
 pub(crate) mod inline_v2;
 
 /// A translated shader and the console resources its code reads.

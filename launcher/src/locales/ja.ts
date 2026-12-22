@@ -174,6 +174,8 @@ export default {
   "Keeps roads, floors and walls sharp when seen at a low angle. Off uses the game’s own, lower levels. After a change, the next start prepares some shaders again.": "斜めから見た道路、床、壁を鮮明に保ちます。「オフ」ではゲーム側の低い設定を使います。変更後の次回起動時に、一部のシェーダーが再度準備されます。",
   "Full-detail reflections": "フルディテールの反射",
   "Reflections in water and glass look sharper. Costs some FPS.": "水面やガラスの反射がよりシャープになります。FPS が少し下がります。",
+  "Raw reflections": "未加工の反射",
+  "Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on while raw reflections run. If a fault ends them early, most of the FPS cost stays until you restart the game. Restart required.": "特に水面の反射がよりシャープで豊かになります。FPS が少し下がります。DLSS と「レイ再構成」が必要で、どちらも未加工の反射の動作中はオンのままです。不具合で途中で止まった場合、FPS の低下の大部分はゲームを再起動するまで残ります。再起動が必要です。",
   "How far away the game draws detailed objects. Lowering it raises the frame rate, most in the city.": "下げると遠くの物体の表示が減り、FPS が向上します。",
   "Fewer pedestrians reduce CPU load in busy areas.": "歩行者を減らすと、混雑した場所で FPS が向上することがあります。",
   "Fewer vehicles reduce CPU load in busy areas.": "車両を減らすと、混雑した場所で FPS が向上することがあります。",

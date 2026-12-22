@@ -2350,6 +2350,16 @@ impl HostTexture {
         self.shape
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
+        HostTexture::new(texture, layout, false, None)
+    }
+
+    /// A copy of the layer's own that always rests in `layout`.
+    pub(crate) fn resting(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
+        HostTexture::new(texture, layout, false, None)
+    }
+
     /// The formats outside its family it was made castable to
     /// ([`HostTexture::casts`]).
     pub(crate) fn casts(&self) -> &[u32] {
