@@ -603,7 +603,7 @@ fn read_settings(path: &Path) -> std::io::Result<Option<String>> {
 
 /// Flush a private sibling file, then check that the source has not changed
 /// while writing. Never truncate a different writer's pending .ini.new file.
-fn save(path: &Path, previous: Option<&str>, text: &str) -> std::io::Result<()> {
+pub(crate) fn save(path: &Path, previous: Option<&str>, text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);

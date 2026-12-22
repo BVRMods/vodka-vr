@@ -1696,6 +1696,21 @@ pub(super) fn refresh_flight_keys() {
     CONFIG_REV.fetch_add(1, Release);
 }
 
+fn create_default_bindings(path: &Path) -> bool {
+    match path.parent().map(std::fs::create_dir_all).transpose()
+        .and_then(|_| crate::settings::save(path, None, DEFAULT_BINDINGS_INI))
+    {
+        Ok(()) => {
+            tracing::info!(file = %path.display(), "mouse and keyboard: created default bindings.ini");
+            true
+        }
+        Err(e) => {
+            tracing::warn!(file = %path.display(), "mouse and keyboard: could not create bindings.ini: {e}");
+            false
+        }
+    }
+}
+
 fn store() -> Option<&'static LiveStore> {
     STORE
         .get_or_init(|| {
@@ -1707,7 +1722,27 @@ fn store() -> Option<&'static LiveStore> {
                 tracing::info!("mouse and keyboard: off (LARP_MNK=0)");
                 return None;
             }
-            let (mut path, exists) = configured_path();
+            let (mut path, mut exists) = configured_path();
+            if !exists
+                && !create_default_bindings(&path)
+                && let Some(base) = fallback_base()
+            {
+                // An explicit override bypasses the normal search. Only seed a missing
+                // fallback. An existing profile must go through the usual read and parse.
+                let fallback = base.join("larp").join("bindings.ini");
+                match std::fs::metadata(&fallback) {
+                    Ok(meta) if meta.is_dir() => {} // Neither path is usable. Keep defaults in memory.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if create_default_bindings(&fallback) {
+                            path = fallback;
+                        }
+                    }
+                    _ => {
+                        path = fallback;
+                        exists = true;
+                    }
+                }
+            }
             let raw_text = if exists {
                 match std::fs::read_to_string(&path) {
                     Ok(s) => s,
@@ -1717,23 +1752,6 @@ fn store() -> Option<&'static LiveStore> {
                     }
                 }
             } else {
-                // Auto-create default bindings.ini so MnK works out of the box even
-                // without a pre-copied bindings.ini.
-                if let Err(e) = save_atomic(&path, DEFAULT_BINDINGS_INI) {
-                    if let Some(base) = fallback_base() {
-                        let fallback = base.join("larp").join("bindings.ini");
-                        if save_atomic(&fallback, DEFAULT_BINDINGS_INI).is_ok() {
-                            path = fallback;
-                            tracing::info!(file = %path.display(), "mouse and keyboard: created default bindings.ini");
-                        } else {
-                            tracing::warn!(file = %path.display(), "mouse and keyboard: could not create bindings.ini ({e}); using built-in defaults in memory");
-                        }
-                    } else {
-                        tracing::warn!(file = %path.display(), "mouse and keyboard: could not create bindings.ini ({e}); using built-in defaults in memory");
-                    }
-                } else {
-                    tracing::info!(file = %path.display(), "mouse and keyboard: created default bindings.ini");
-                }
                 DEFAULT_BINDINGS_INI.to_owned()
             };
             match parse_at_startup(&raw_text) {
@@ -3930,6 +3948,51 @@ mod tests {
         let recovered = parse_bindings("Unknown = X\nMoveUp = Z\nAimSensitivity = 0.0012\n", true).unwrap();
         assert_eq!(recovered.axes[5], vec![b'Z']);
         assert_eq!(recovered.aim.sensitivity, Some(0.0012));
+    }
+
+    #[test]
+    fn startup_keeps_existing_fallback_bindings() {
+        const CHILD: &str = "VODKA_TEST_FALLBACK_BINDINGS";
+        if let Some(base) = std::env::var_os(CHILD) {
+            let base = PathBuf::from(base);
+            assert_eq!(base.parent(), Some(std::env::temp_dir().as_path()));
+            let path = base.join("larp").join("bindings.ini");
+            assert_eq!(bindings_path(), Some(path));
+            assert_eq!(format_binding("MoveUp"), "Z");
+            assert_eq!(load_bindings().unwrap().axes[5], vec![b'Z']);
+            return;
+        }
+
+        let root = std::env::temp_dir().join(format!("vodka-fallback-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let fallback = root.join("larp").join("bindings.ini");
+        std::fs::create_dir(root.join("larp")).unwrap();
+        let original = "# custom profile\r\nMoveUp = Z\r\n";
+        std::fs::write(&fallback, original).unwrap();
+        // A regular file in place of the parent makes the override unwritable.
+        std::fs::write(root.join("blocked"), "").unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "modules::gameinput::mnk::tests::startup_keeps_existing_fallback_bindings",
+            ])
+            .env(CHILD, &root)
+            .env("LARP_MNK", "1")
+            .env(
+                "LARP_MNK_BINDINGS",
+                root.join("blocked").join("bindings.ini"),
+            )
+            .env("LARP_DATA_DIR", &root)
+            .output()
+            .unwrap();
+        let saved = std::fs::read_to_string(&fallback).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(saved == original, "startup replaced the fallback profile");
+        let output = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && output.contains("1 passed"),
+            "{output}"
+        );
     }
 
     // Run in a child so the process-wide store and watcher use a private file.
