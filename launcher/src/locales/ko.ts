@@ -1,6 +1,13 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Simple": "간단히",
+  "Settings menu key": "설정 메뉴 키",
+  "First-person key": "1인칭 시점 키",
+  "Open or close settings. Reset to restore F10.": "설정을 열거나 닫습니다. 초기화하면 F10으로 돌아갑니다.",
+  "Choose Off to free F7 for another action.": "끄기를 선택하면 F7을 다른 동작에 사용할 수 있습니다.",
+  "That key is already in use.": "이미 사용 중인 키입니다.",
+  "Switches between first-person and third-person camera views.": "1인칭과 3인칭 카메라 시점을 전환합니다.",
   "shader-replace uses 9-bit tiles (build {0}). The selected vodka.exe is {1}. Mixing formats causes horizontal shadow striping and broken lighting. Use both from the same release.": "shader-replace는 9비트 타일을 사용합니다(빌드 {0}). 선택한 vodka.exe는 {1}입니다. 형식을 혼용하면 그림자에 가로줄이 생기고 조명이 깨집니다. 같은 릴리스의 두 항목을 사용하세요.",
   "shader-replace uses 9-bit tiles (build {0}). This custom/dev vodka.exe has no matching stamp. Builds based on v0.8.1 or older cause horizontal shadow striping. If lighting looks wrong, restore the official vodka.exe from this release.": "shader-replace는 9비트 타일을 사용합니다(빌드 {0}). 이 사용자 지정 또는 개발용 vodka.exe에는 일치하는 빌드 ID가 없습니다. v0.8.1 이하를 기반으로 한 빌드는 그림자에 가로줄이 생깁니다. 조명이 이상하면 이 릴리스의 공식 vodka.exe를 복원하세요.",
   "Incompatible lighting-tile shaders: pre-v0.9.0 shaders use an 8-bit tile layout. This v0.9.0+ vodka.exe uses a 9-bit wide-tile layout. Mixing them causes horizontal shadow striping and broken lighting. Restore vodka.exe and shader-replace/ together from the same complete VODKA release.": "v0.9.0 이전 셰이더의 8비트 타일은 이 vodka.exe의 9비트 타일과 호환되지 않습니다. 혼용하면 그림자에 가로줄이 생기고 조명이 깨집니다. 동일한 VODKA 전체 패키지에서 vodka.exe와 shader-replace/를 함께 복원하세요.",
@@ -719,6 +726,7 @@ export default {
   "All settings": "전체 설정",
   "Allow Tearing (VRR / Low Latency)": "티어링 허용 (VRR / 저지연)",
   "Allow tearing": "화면 찢어짐 허용",
+  "No effect while VSync is on. Turn off VSync to use it.": "VSync가 켜져 있는 동안에는 효과가 없습니다. 사용하려면 VSync를 끄세요.",
   "Amber": "호박색",
   "Appearance": "꾸미기",
   "Appearance & Language": "화면 및 언어",
@@ -1541,6 +1549,7 @@ export default {
   "Frame Warp reach": "프레임 워프 최대 회전각",
   "Experimental. Adjusts the camera just before display without moving the HUD. Requires an NVIDIA RTX GPU, nvngx_latewarp.dll (install via Get Runtimes under System) and an active upscaler. Works without Frame Generation or with DLSS Frame Generation. FSR and XeSS Frame Generation are unsupported. Off by default.": "실험적 기능입니다. HUD는 고정한 채 화면에 표시하기 직전에 카메라 시점을 보정합니다. NVIDIA RTX GPU와 nvngx_latewarp.dll(시스템 → 런타임 받기에서 설치)이 필요하며 업스케일링이 켜져 있어야 합니다. 프레임 생성을 끄거나 DLSS 프레임 생성을 사용하세요. FSR 및 XeSS 프레임 생성은 지원하지 않습니다. 기본값은 꺼짐입니다.",
   "Frame Warp with Frame Generation requires DLSS Frame Generation.": "프레임 워프와 프레임 생성을 함께 사용하려면 DLSS 프레임 생성을 선택하세요.",
+  "Frame Warp is paused with TAAU. Choose DLSS, FSR or XeSS.": "TAAU 사용 중에는 프레임 워프가 일시 중지됩니다. DLSS, FSR 또는 XeSS를 선택하세요.",
   "Limits how far Frame Warp can rotate each frame. The default of 1.9° matches the NGX single-pass gather kernel. Higher values may cause artifacts at the edges of the screen.": "각 프레임의 최대 회전 각도를 설정합니다. 기본값인 1.9°는 NGX의 단일 패스 개더 커널에 맞춘 값입니다. 이보다 높이면 화면 가장자리에 왜곡이 생길 수 있습니다.",
   "Refresh": "새로고침",
   "Reload": "새로고침",

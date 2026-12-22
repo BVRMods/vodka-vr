@@ -154,7 +154,8 @@ fn portable_launch(json: &str) -> Result<LaunchOptions> {
     ] {
         fields.remove(local_key);
     }
-    let schema = serde_json::to_value(LaunchOptions::default())?;
+    let mut schema = serde_json::to_value(LaunchOptions::default())?;
+    schema["perfOverlay"] = Value::Bool(false);
     let mut launch = serde_json::Map::new();
     for (key, &raw) in &fields {
         let path = format!("launch.{key}");
@@ -302,6 +303,12 @@ fn available_name<'a>(config: &Config, name: &'a str) -> Result<&'a str> {
     Ok(name)
 }
 
+fn snapshot(launch: LaunchOptions, settings: Values) -> SettingsProfile {
+    let mut profile = SettingsProfile { launch, settings };
+    profile.store_overlay();
+    profile
+}
+
 pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(Config, Values)> {
     let path = if config.paths.data_dir.as_os_str().is_empty() {
         None
@@ -325,10 +332,7 @@ pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(C
     // `incoming` is None on Create, where the new profile copies them.
     let switch = |config: &mut Config, name, incoming: Option<&SettingsProfile>| {
         let outgoing = std::mem::replace(&mut config.active_profile, name);
-        let profile = SettingsProfile {
-            launch: config.launch.portable(),
-            settings: values.clone(),
-        };
+        let profile = snapshot(config.launch.portable(), values.clone());
         let kept = if outgoing != "Default" {
             outgoing
         } else if let Some(incoming) = incoming
@@ -377,10 +381,7 @@ pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(C
                     .find(|candidate| available_name(&config, candidate).is_ok())
                     .expect("a free profile name")
             };
-            let incoming = SettingsProfile {
-                launch: imported.launch,
-                settings: imported.settings,
-            };
+            let incoming = snapshot(imported.launch, imported.settings);
             switch(&mut config, name, Some(&incoming));
             Some(incoming)
         }
@@ -424,7 +425,10 @@ pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(C
             Some(SettingsProfile::default())
         }
     };
-    if let Some(selected) = selected {
+    if let Some(mut selected) = selected {
+        if selected.launch.legacy_perf_overlay.take() == Some(true) {
+            selected.settings.entry("perf_overlay".into()).or_insert_with(|| "full".into());
+        }
         // Even a stale local snapshot cannot change or clear machine-local
         // paths, DLC ownership, language, mod, window or crash-diag choices.
         config.launch = selected.launch.with_local_from(&config.launch);
@@ -473,10 +477,11 @@ pub(crate) fn export(config: Config, path: &Path) -> Result<()> {
     } else {
         settings::load(&crate::config::data_dir(&config.paths.data_dir)?)?
     };
+    let profile = snapshot(config.launch.portable(), settings);
     let mut json = serde_json::to_vec_pretty(&ProfileFile {
         name: config.active_profile,
-        launch: config.launch.portable(),
-        settings,
+        launch: profile.launch,
+        settings: profile.settings,
     })?;
     json.push(b'\n');
     settings::atomic_write(path, &json)
@@ -530,6 +535,52 @@ mod tests {
         let reloaded = Config::load(base).unwrap();
         assert_eq!(reloaded.paths.cache_dir, chosen);
         assert!(!reloaded.linux.automatic.contains_key("cacheDir"));
+    }
+
+    #[test]
+    fn full_overlay_round_trips_in_the_old_profile_format() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let mut config = Config::default();
+        config.paths.data_dir = base.join("data");
+        let path = base.join("Legacy.json");
+        fs::write(&path, r#"{"launch":{"perfOverlay":true},"settings":{"panel_key":"f8"}}"#).unwrap();
+        let (config, values) = edit(base, config, Action::Import(path)).unwrap();
+        assert_eq!(values["perf_overlay"], "full");
+        assert_eq!(config.launch.legacy_perf_overlay, None);
+        export(config.clone(), &path).unwrap();
+        let exported: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(exported["launch"]["perfOverlay"], true);
+        assert_eq!(exported["settings"], serde_json::json!({"panel_key":"f8"}));
+
+        edit(base, config, Action::Select("Default".into())).unwrap();
+        let config = Config::load(base).unwrap();
+        let profile = &config.profiles["Legacy"];
+        assert_eq!(profile.launch.legacy_perf_overlay, Some(true));
+        assert!(!profile.settings.contains_key("perf_overlay"));
+        let (config, values) = edit(base, config, Action::Select("Legacy".into())).unwrap();
+        assert_eq!(values["perf_overlay"], "full");
+        assert_eq!(config.launch.legacy_perf_overlay, None);
+    }
+
+    #[test]
+    fn legacy_overlay_keys_survive_import_and_profile_switches() {
+        for key in ["f5", "f6", "f7", "f8"] {
+            let root = tempfile::tempdir().unwrap();
+            let base = root.path();
+            let mut config = Config::default();
+            config.paths.data_dir = base.join("data");
+            let path = base.join("Legacy.json");
+            fs::write(&path, serde_json::json!({
+                "launch": {}, "settings": {"panel_key": key}
+            }).to_string()).unwrap();
+            let (config, values) = edit(base, config, Action::Import(path)).unwrap();
+            assert_eq!(values["panel_key"], key);
+            let (config, _) = edit(base, config, Action::Select("Default".into())).unwrap();
+            assert_eq!(config.profiles["Legacy"].settings["panel_key"], key);
+            let (_, values) = edit(base, config, Action::Select("Legacy".into())).unwrap();
+            assert_eq!(values["panel_key"], key);
+        }
     }
 
     #[test]

@@ -2726,16 +2726,52 @@ mod shader_heap_tests {
     #[test]
     #[ignore = "requires D3D12; one shader-visible sampler heap, no title"]
     fn failed_heap_creation_retries_and_publishes_once() {
-        let mut slots = [[0u64; 2]; 2];
+        #[repr(C, align(16))]
+        struct Slots([[u32; 4]; 2]);
+        // D3D12_SAMPLER_DESC words: filter, address U/V/W, bias, anisotropy,
+        // comparison (never), border, min and max LOD.
+        let sampler = |filter: u32, address: u32| {
+            let mut desc = [0u32; 13];
+            desc[0] = filter;
+            desc[1..4].fill(address);
+            desc[5] = 1;
+            desc[6] = 1;
+            desc[12] = f32::MAX.to_bits();
+            desc
+        };
+        // Point and clamp, then linear and wrap in the same slot.
+        let (a, b) = (sampler(0, 3), sampler(0x15, 1));
+        let mut slots = Slots([[0; 4]; 2]);
         let mut heap = test_view_heap();
         heap.desc.kind = SAMPLERS;
-        heap.desc.count = slots.len() as u32;
-        heap.start = slots.as_mut_ptr() as u64;
-        with_host_range(&heap, 0, 1, |_| unreachable!());
-        assert!(heap.host_with(Instant::now, |_, _| None).is_none());
+        heap.desc.count = slots.0.len() as u32;
+        let handle = slots.0.as_mut_ptr() as u64;
+        heap.start = handle;
+        // Write through the device method, which finds the heap by address.
+        let at = std::ptr::from_ref(&*heap) as usize;
+        SHADER_HEAPS.change(|ranges| ranges.push((handle, heap.end(), at)));
+        let t0 = Instant::now();
+        create_sampler(std::ptr::null(), &a, handle);
+        assert!(heap.host_with(|| t0, |_, _| None).is_none());
         with_host_range(&heap, 1, 1, |_| unreachable!());
-        let made = heap.host().expect("D3D12 sampler heap");
+        assert!(heap.host_with(|| t0, |_, _| None).is_none());
+        // Backing off: the title replaces slot 0's sampler. The slot keeps
+        // its single entry and no heap creation is attempted.
+        create_sampler(std::ptr::null(), &b, handle);
+        assert!(matches!(view(handle), Some(View::Sampler(desc)) if desc == b));
+        assert!(heap.host_with(|| t0, |_, _| panic!("backing off")).is_none());
+        assert_eq!(heap.pending.lock().unwrap().slots, [0, 1]);
+        let made = heap
+            .host_with(|| t0 + Duration::from_secs(1), host::HostHeap::new)
+            .expect("D3D12 sampler heap");
         assert!(heap.pending.lock().unwrap().slots.is_empty());
+        // D3D12 has no sampler readback. The host records the key after
+        // CreateSampler. Replaying B means a second pass need not remake it.
+        assert!(!made.mirror_for_heap_pass_entry(0, handle).2, "replay made slot 0 from a stale sampler");
+        // The same check tells the earlier sampler apart.
+        assert!(write_record(handle, View::Sampler(a)));
+        assert!(made.mirror_for_heap_pass_entry(0, handle).2);
+        assert!(!made.mirror_for_heap_pass_entry(0, handle).2);
         assert!(std::ptr::eq(made, heap.host_after_replay().unwrap()));
         let cached = heap.host_with(Instant::now, |_, _| panic!("already published")).unwrap();
         assert!(std::ptr::eq(made, cached));

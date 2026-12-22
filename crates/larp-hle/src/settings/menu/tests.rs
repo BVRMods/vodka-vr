@@ -225,8 +225,7 @@ fn escape_beats_a_fresh_key_and_click_on_release_or_during_rebind() {
         std::fs::create_dir(&root).unwrap();
         let path = root.join("bindings.ini");
         std::fs::File::create_new(&path).unwrap();
-        let blocker = path.with_extension("ini.new");
-        std::fs::create_dir(&blocker).unwrap();
+        let blocker = mnk::block_binding_save(&path);
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
             .env(CHILD, &root)
@@ -234,7 +233,7 @@ fn escape_beats_a_fresh_key_and_click_on_release_or_during_rebind() {
             .env("LARP_MNK_BINDINGS", &path)
             .env("LARP_DATA_DIR", &path)
             .output();
-        std::fs::remove_dir(blocker).unwrap();
+        drop(blocker);
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(root).unwrap();
         let output = output.unwrap();
@@ -250,7 +249,7 @@ fn escape_beats_a_fresh_key_and_click_on_release_or_during_rebind() {
     let path = root.join("bindings.ini");
     assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
     assert_eq!(std::env::var_os("LARP_MNK_BINDINGS").as_deref(), Some(path.as_os_str()));
-    assert!(path.is_file() && path.with_extension("ini.new").is_dir());
+    assert!(path.is_file());
     assert_eq!(mnk::bindings_path(), Some(path));
 
     for (capturing, click) in [(false, false), (true, false), (true, true)] {
@@ -977,6 +976,66 @@ fn choosing_xess_frame_generation_waits_for_the_next_start() {
 }
 
 #[test]
+fn overlay_key_persists_the_same_mode_as_the_menu() {
+    if !isolated(&[("LARP_PERF_OVERLAY", "")]) { return }
+    use larp_gpu::overlay::perf::{self, Size};
+    let path = std::env::temp_dir().join(format!("larp-overlay-{}.ini", std::process::id()));
+    let text = "[picture]\r\nperf_overlay = simple ; keep\r\n";
+    std::fs::write(&path, text).unwrap();
+    crate::settings::load(path.clone());
+    for (mode, name) in [(Size::Full, "full"), (Size::Off, "off"), (Size::Simple, "simple")] {
+        cycle_overlay();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text.replace("simple", name));
+        crate::settings::load(path.clone());
+        assert_eq!(perf::size(), mode);
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn overlay_environment_does_not_replace_the_saved_mode() {
+    if !isolated(&[("LARP_PERF_OVERLAY", "1")]) { return }
+    use larp_gpu::overlay::perf::{self, Size};
+    let path = std::env::temp_dir().join(format!("larp-overlay-env-{}.ini", std::process::id()));
+    let text = "perf_overlay = simple\n";
+    std::fs::write(&path, text).unwrap();
+    crate::settings::load(path.clone());
+    assert_eq!(perf::size(), Size::Full);
+    for mode in [Size::Off, Size::Simple, Size::Full] {
+        cycle_overlay();
+        assert_eq!(perf::size(), mode);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn overlay_cycles_through_failed_saves_and_recovers() {
+    if !isolated(&[("LARP_PERF_OVERLAY", "")]) { return }
+    use larp_gpu::overlay::perf::{self, Size};
+    let path = std::env::temp_dir().join(format!("larp-overlay-locked-{}.ini", std::process::id()));
+    let text = "perf_overlay = simple\n";
+    std::fs::write(&path, text).unwrap();
+    crate::settings::load(path.clone());
+    // Refuse writes deterministically, including when running with elevated permissions.
+    std::fs::write(&path, b"\0").unwrap();
+    for mode in [Size::Full, Size::Off, Size::Simple] {
+        cycle_overlay();
+        assert_eq!(perf::size(), mode);
+        let guard = state();
+        let s = guard.as_ref().unwrap();
+        let opt = option(s, "perf_overlay").unwrap();
+        assert_eq!(change::effective(s, opt), Some(mode as u32 as f64));
+        assert_eq!(opt.wanted, Some(Size::Simple as usize));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "\0");
+    }
+    std::fs::write(&path, text).unwrap();
+    cycle_overlay();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "perf_overlay = full\n");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn panel_key_previews_saves_and_resets_without_a_frame_reset() {
     if !isolated(&[]) { return }
     use crate::modules::gameinput::is_perf_key;
@@ -1004,6 +1063,25 @@ fn panel_key_previews_saves_and_resets_without_a_frame_reset() {
         assert!(!QUEUED.load(std::sync::atomic::Ordering::Acquire));
     }
     std::fs::remove_file(s.path).unwrap();
+}
+
+#[test]
+fn resetting_the_overlay_key_can_reclaim_f9_from_an_action() {
+    mnk::tests::with_hotkey_bindings(|ini| {
+        let mut s = menu_with_options();
+        s.path = ini.with_file_name("settings.ini");
+        let index = s.opts.iter().position(|o| o.def.key == "panel_key").unwrap();
+        let def = s.opts[index].def;
+        change(&mut s, index, def.choice_index("f12"));
+        mnk::set_binding("MoveUp", Some(0x78)).unwrap();
+        assert!(mnk::uses_key(0x78));
+        change(&mut s, index, def.choice_index("f9"));
+        assert!(s.menu.status.as_ref().unwrap().problem);
+        change(&mut s, index, None);
+        assert!(crate::modules::gameinput::is_perf_key(0x78));
+        assert!(std::fs::read_to_string(&s.path).unwrap().contains("panel_key = default"));
+        std::fs::remove_file(s.path).unwrap();
+    });
 }
 
 #[test]

@@ -28,6 +28,7 @@
 
 mod file;
 mod menu;
+pub(crate) use menu::cycle_overlay;
 mod panels;
 
 use std::path::{Path, PathBuf};
@@ -403,7 +404,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::PerfAlerts => None,
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
-        Target::PanelKey => {
+        Target::PerfOverlay => larp_gpu::overlay::perf::Size::from_env(&text).map(|s| s as u32 as f64),
+        Target::PanelKey(_) => {
             let trimmed = text.trim();
             match parse(s, trimmed) {
                 Some(Some(index)) => {
@@ -514,9 +516,13 @@ fn ours(def: &Setting, value: Option<f64>) {
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::ColorFilter => larp_gpu::color_filter::ask(value),
         Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
-        Target::PanelKey | Target::PanelScale => panels::apply(def, value),
+        Target::PanelKey(_) | Target::PanelScale => panels::apply(def, value),
         Target::StickSensitivity(stick) => sticks::set_sensitivity(stick, value.unwrap_or(1.0)),
         Target::StickCurve(stick) => sticks::set_quadratic(stick, value == Some(1.0)),
+        Target::PerfOverlay => {
+            use larp_gpu::overlay::perf::{self, Size};
+            perf::set_size(Size::of(value.unwrap_or_default() as u32));
+        }
         Target::PerfAlerts => {
             use larp_gpu::overlay::advisor;
             advisor::set_mode(advisor::Mode::from_setting(value));
@@ -583,17 +589,18 @@ fn ours_status(def: &Setting) -> String {
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
-        | Target::PanelKey
+        | Target::PerfOverlay
+        | Target::PanelKey(_)
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
 }
 
-fn read_settings(path: &Path) -> std::io::Result<Option<String>> {
+pub(crate) fn read_ini(path: &Path) -> std::io::Result<Option<String>> {
     match std::fs::read_to_string(path) {
         Ok(text) if text.contains('\0') => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "settings.ini contains NUL bytes (expected UTF-8)",
+            "INI file contains NUL bytes (expected UTF-8)",
         )),
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -603,7 +610,7 @@ fn read_settings(path: &Path) -> std::io::Result<Option<String>> {
 
 /// Flush a private sibling file, then check that the source has not changed
 /// while writing. Never truncate a different writer's pending .ini.new file.
-fn save(path: &Path, previous: Option<&str>, text: &str) -> std::io::Result<()> {
+pub(crate) fn save_ini(path: &Path, previous: Option<&str>, text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -613,8 +620,8 @@ fn save(path: &Path, previous: Option<&str>, text: &str) -> std::io::Result<()> 
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        if read_settings(path)?.as_deref() != previous {
-            return Err(std::io::Error::other("settings.ini changed while saving"));
+        if read_ini(path)?.as_deref() != previous {
+            return Err(std::io::Error::other("INI file changed while saving"));
         }
         std::fs::rename(&new, path)
     })();
@@ -632,13 +639,13 @@ fn save_choice(
     def: &Setting,
     value: &str,
 ) -> std::io::Result<()> {
-    let previous = read_settings(path)?;
+    let previous = read_ini(path)?;
     let mut pending = match &previous {
         Some(text) => file::File::parse(text),
         None => file::File::parse(&file.text()),
     };
     pending.set(def.key, value, def.page);
-    save(path, previous.as_deref(), &pending.text())?;
+    save_ini(path, previous.as_deref(), &pending.text())?;
     *file = pending;
     Ok(())
 }
@@ -648,7 +655,7 @@ fn save_choice(
 /// not create settings, initialize the F10 menu, or apply unrelated options
 /// when preparing shaders.
 pub fn prepare_options(path: &Path) {
-    let text = read_settings(path).unwrap_or_else(|e| {
+    let text = read_ini(path).unwrap_or_else(|e| {
         tracing::warn!(error = ?e.kind(), "settings: could not read the options for shader preparation, using defaults");
         None
     });
@@ -664,11 +671,11 @@ pub fn prepare_options(path: &Path) {
 /// if there is none, and says in the log what it changes. Call before the
 /// title runs.
 pub fn load(path: PathBuf) {
-    let text = match read_settings(&path) {
+    let text = match read_ini(&path) {
         Ok(Some(text)) => text,
         Ok(None) => {
             let text = file::default_text();
-            match save(&path, None, &text) {
+            match save_ini(&path, None, &text) {
                 Ok(()) => println!(
                     "settings       {} written with its defaults",
                     path.display()
@@ -768,6 +775,16 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
     }
     for o in &mut opts {
         o.running = o.wanted;
+    }
+    // An invalid manual combination must never consume the settings shortcut.
+    let key = |name| opts.iter().find(|o| o.def.key == name).and_then(Opt::written);
+    if let Some(menu) = key("menu_key")
+        && key("panel_key") == Some(menu)
+    {
+        tracing::warn!("Overlay shortcut conflicts with settings, restoring the F10 menu key");
+        let menu = opts.iter_mut().find(|o| o.def.key == "menu_key").unwrap();
+        menu.wanted = None;
+        menu.running = None;
     }
     opts
 }
@@ -1026,7 +1043,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TrafficDensity
             | Target::ColorFilter
             | Target::PanelScale
-            | Target::PanelKey
+            | Target::PerfOverlay
+            | Target::PanelKey(_)
             | Target::RainFix
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
@@ -1086,7 +1104,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TrafficDensity
             | Target::ColorFilter
             | Target::PanelScale
-            | Target::PanelKey
+            | Target::PerfOverlay
+            | Target::PanelKey(_)
             | Target::RainFix
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
@@ -2465,11 +2484,11 @@ mod tests {
         }
         save_choice(&path, &mut parsed, def, "85").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), actual.replace("80", "85"));
-        assert!(save(&path, Some(actual), "stale").is_err());
+        assert!(save_ini(&path, Some(actual), "stale").is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), actual.replace("80", "85"));
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         fs::remove_file(&path).unwrap();
-        save(&path, None, actual).unwrap();
+        save_ini(&path, None, actual).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), actual);
         fs::remove_dir_all(&root).unwrap();
     }

@@ -417,7 +417,15 @@ fn load_vram_observed(data_dir: PathBuf) -> Option<settings::VramObserved> {
 #[tauri::command]
 fn save_settings(state: State<'_, Launcher>, data_dir: PathBuf, changes: Values) -> Reply<Values> {
     let _lock = settings_write(&state.settings_io)?;
-    reply(config::data_dir(&data_dir).and_then(|dir| settings::save(&dir, &changes)))
+    reply(config::data_dir(&data_dir).and_then(|dir| {
+        if changes.iter().any(|(k, v)| v != settings::DEFAULT && matches!(k.as_str(), "menu_key" | "panel_key" | "first_person_key"))
+            && let Some(config) = Config::read_saved(&state.base)?
+        {
+            let path = bindings::resolve_path(&config.paths.bindings, &config.paths.game_dir, &dir, &state.base);
+            bindings::check_assigned_keys(&path, &changes)?;
+        }
+        settings::save(&dir, &changes)
+    }))
 }
 
 #[tauri::command]
@@ -444,7 +452,10 @@ fn save_bindings(
     let _lock = settings_write(&state.settings_io)?;
     reply(bindings::write_resolved(
         &bindings_path, &game_dir, &data_dir, &state.base, Some(&expected),
-        |path| bindings::edit(path, &expected, Some(bindings.clone())),
+        |path| {
+            bindings::check_shortcuts(path, &data_dir, &bindings)?;
+            bindings::edit(path, &expected, Some(bindings.clone()))
+        },
     ))
 }
 

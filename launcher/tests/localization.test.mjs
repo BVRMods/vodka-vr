@@ -506,14 +506,14 @@ test('PlayStation input uses one localized select and preserves effects while SD
   }
 })
 
-test('Display groups the overlay shortcut with its launch switch and localizes the controls', async () => {
-  const overlay = groups.display.find(([, keys]) => keys.includes('perfOverlay'))[1]
-  assert.deepEqual(overlay.slice(0, 4), ['perfOverlay', 'panel_scale', 'panel_key', 'perf_alerts'])
+test('Display groups the overlay shortcut with its saved mode and localizes the controls', async () => {
+  const overlay = groups.display.find(([, keys]) => keys.includes('perf_overlay'))[1]
+  assert.deepEqual(overlay.slice(0, 4), ['perf_overlay', 'panel_scale', 'panel_key', 'perf_alerts'])
   for (const code of languages) {
     const catalog = (await import('../src/locales/' + code + '.ts')).default
     assert.ok(catalog[settingCopy.panel_scale.label], code)
     for (const text of [
-      launchFields.find(field => field.key === 'perfOverlay').description, friendlyDescriptions.panel_scale,
+      friendlyDescriptions.perf_overlay, friendlyDescriptions.panel_scale,
       settingCopy.panel_key.label, friendlyDescriptions.panel_key, 'Off',
     ]) assert.ok(catalog[text] && catalog[text] !== text, code + ' ' + text)
   }
@@ -591,6 +591,21 @@ test('Frame Warp and reach show localized requirements and preserve degree choic
     assert.ok(row.includes(esc(help)) && /1[.,]9/.test(help), code)
     assert.ok(row.includes(esc(t('Auto ({0})', '1.9'))), code)
     for (const choice of reach.choices) assert.ok(row.includes('<option value="' + choice + '">'), code)
+
+    // A saved preference stays on and switchable and says when upscaling pauses it.
+    // The generator conflict is warned on the Frame Generation row, so this row keeps its description.
+    const paused = 'Frame Warp is paused with TAAU. Choose DLSS, FSR or XeSS.'
+    assert.notEqual(t(paused), paused, code)
+    for (const [generator, upscaler, reason] of [['xess', 'off', paused], ['dlss', 'off', paused], ['xess', 'fsr']]) {
+      Object.assign(values, { frame_generator: generator, upscaler })
+      const kept = state.renderTitleSettingRow(warp)
+      assert.match(kept, /data-title-switch="frame_warp"[^>]* checked>/, code)
+      assert.doesNotMatch(kept, /data-title-switch="frame_warp"[^>]* disabled/, code)
+      assert.ok(!kept.includes(esc(t(hint))), code)
+      assert.equal(kept.includes(esc(description)), !reason, code)
+      if (reason) assert.equal(kept.split('<p class="setting-desc">' + esc(t(reason)) + '</p>').length, 2, code)
+    }
+    Object.assign(values, { frame_generator: 'dlss', upscaler: 'fsr' })
     delete values.frame_warp
   }
 })
@@ -1391,6 +1406,21 @@ test('key capture distinguishes numpad digits and respects layout letters', () =
   ]) assert.equal(token({ code, key }), expected, code)
 })
 
+test('key capture records the virtual key of punctuation on any layout', () => {
+  const capture = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'domKeyToToken')
+  const token = runInNewContext(launcherScript(capture.getText() + '\ndomKeyToToken'))
+  for (const [layout, code, key, keyCode, expected] of [
+    ['US', 'Semicolon', ';', 0xba, '0xBA'], ['US', 'Slash', '/', 0xbf, '0xBF'],
+    ['German', 'Semicolon', 'ö', 0xc0, '0xC0'], ['German', 'Slash', '-', 0xbd, '0xBD'],
+    ['German', 'IntlBackslash', '<', 0xe2, '0xE2'], ['German', 'Backquote', 'Dead', 0xdc, '0xDC'],
+    ['French', 'KeyM', ',', 0xbc, '0xBC'], ['French', 'Semicolon', 'm', 0x4d, 'M'],
+    ['French', 'Slash', '!', 0xdf, '0xDF'], ['Brazilian', 'IntlRo', '/', 0xc1, '0xC1'],
+    ['Russian', 'KeyW', 'ц', 0x57, 'W'],
+    // No usable virtual key (an input method, or none reported): the US position.
+    ['input method', 'Semicolon', 'Process', 0xe5, '0xBA'], ['none', 'Comma', ',', 0, '0xBC'],
+  ]) assert.equal(token({ code, key, keyCode }), expected, layout + ' ' + code)
+})
+
 // The updater's progress lines reach the update banner as English text over IPC.
 // Read them from the native source so a pattern here cannot drift from what is sent.
 function updaterProgress() {
@@ -1483,6 +1513,30 @@ test('profile labels, dialogs and errors use all 13 catalogs and keep stable opt
     }
     assert.doesNotMatch(error, /\{\d+\}|256 KiB/)
     assert.equal(state.profileError('profile-field:bad'), state.profileError('invalid-profile'))
+  }
+  await setLanguage('en', null)
+})
+
+test('the rendered Allow tearing row is disabled and explained in every language while VSync is on', async () => {
+  const names = ['getFieldDimState', 'renderLaunchFieldRow']
+  const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  const launch = { vsync: true, allowTearing: true }
+  const field = launchFields.find(f => f.key === 'allowTearing')
+  const state = {
+    config: { launch }, launchFields, icons: {}, isLaunchModified: () => false,
+    renderSwitch, t, esc, tx: (...args) => esc(t(...args)), settingValue: () => undefined, isNvidiaGpu: () => false, hdrSliderFields,
+  }
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
+  const hint = 'No effect while VSync is on. Turn off VSync to use it.'
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    if (code !== 'en') assert.notEqual(t(hint), hint, code)
+    launch.vsync = true
+    const on = state.renderLaunchFieldRow(field)
+    assert.ok(on.includes('is-dimmed') && /<input[^>]*\sdisabled/.test(on) && on.includes(esc(t(hint))), code)
+    launch.vsync = false
+    const off = state.renderLaunchFieldRow(field)
+    assert.ok(!off.includes('is-dimmed') && !/<input[^>]*\sdisabled/.test(off) && !off.includes(esc(t(hint))), code)
   }
   await setLanguage('en', null)
 })

@@ -193,9 +193,10 @@ function settingValue(key: string, source: 'effective' | 'saved' = 'effective'):
 function isTitleModified(key: string): boolean {
   if (state.config?.linux?.pins && Object.hasOwn(state.config.linux.pins, key)) return false
   const saved = settingValue(key, 'saved')
-  // F10 writes the default's own name (sharp, on), and the first-person switch an explicit off.
+  // These switches save an explicit Off at their default position.
+  if (saved === 'off' && ['first_person', 'ray_reconstruction', 'neural_rendering', 'frame_warp'].includes(key)) return false
   const same = segmentedTitleControls[key]?.find(option => option.value === 'default')?.matches
-  return saved !== 'default' && !same?.includes(saved) && !(key === 'first_person' && saved === 'off')
+  return saved !== 'default' && !same?.includes(saved)
 }
 
 function isLaunchModified(key: keyof LaunchOptions): boolean {
@@ -303,6 +304,12 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (state.config.launch.dsInput === 'sdl' && ['dsTriggers', 'dsTriggerStrength', 'dsLightbar'].includes(key)) {
     return { disabled: true, offHint: t('SDL mode disables adaptive triggers and light bar. USB haptics still work.') }
   }
+  // The runtime paces with VSync whenever LARP_VSYNC is set, so the tearing
+  // flag never applies while it is on (#4933). Show that precedence instead
+  // of rewriting either saved choice.
+  if (key === 'allowTearing' && state.config.launch.vsync) {
+    return { disabled: true, offHint: t('No effect while VSync is on. Turn off VSync to use it.') }
+  }
   if (key === 'first_person_fov' && settingValue('first_person') !== 'on') {
     return { disabled: true, offHint: t('Turn on {0} first.', t('First-person view')) }
   }
@@ -314,7 +321,12 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (key === 'frame_warp' || key === 'frame_warp_reach') {
     // A saved conflict can be switched off, but its reach cannot be adjusted.
     const enabled = settingValue('frame_warp') === 'on'
-    if (key === 'frame_warp' && enabled) return { disabled: false }
+    if (key === 'frame_warp' && enabled) {
+      // The launcher labels the game's built-in upscaler (off) as TAAU.
+      return isNvidiaGpu() && up === 'off'
+        ? { disabled: false, offHint: t('Frame Warp is paused with TAAU. Choose DLSS, FSR or XeSS.') }
+        : { disabled: false }
+    }
     if (!isNvidiaGpu()) return { disabled: true, offHint: t(friendlyDescriptions.frame_warp) }
     if (up === 'off') return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }
     const dlssGen = gen === 'dlss' || gen === 'default' // Auto selects DLSS on NVIDIA.
@@ -579,7 +591,10 @@ function renderTitleSettingRow(def: Definition): string {
   const modified = isRes ? isLaunchModified('resolution') : isTitleModified(def.key)
   const dim = getFieldDimState(def.key)
   const id = 'setting-' + def.key
-  const desc = dim.disabled && dim.offHint ? dim.offHint
+  // An enabled row can carry a hint too, such as a saved preference that is paused.
+  const desc = dim.offHint ? dim.offHint
+    : def.key === 'first_person' && (settingValue('first_person_key') === 'off' || settingValue('panel_key') === 'f7')
+      ? 'Switches between first-person and third-person camera views.'
     : def.key === 'upscaler_mode' && isSeriesS() && !nativeAvailable()
       ? 'Series S DLAA requires DLSS and a resolution up to 2560×1440.'
       : friendlyDescriptions[def.key] ?? (def.advanced ? '' : def.description)

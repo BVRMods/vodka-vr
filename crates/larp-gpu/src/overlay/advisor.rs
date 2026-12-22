@@ -54,6 +54,18 @@ pub(crate) mod vram;
 /// by the pass recorder; F5, F6, F7, F9 and F10 are VODKA's too.
 pub const DISMISS_KEY: &str = "F11";
 
+static MENU_KEY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0x79);
+
+pub fn menu_key() -> u8 {
+    MENU_KEY.load(Ordering::Relaxed)
+}
+
+pub fn set_menu_key(vk: u8) {
+    if MENU_KEY.swap(vk, Ordering::Relaxed) != vk {
+        GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// True while the user remapped the performance overlay key onto [`DISMISS_KEY`].
 static DISMISS_OVERRIDDEN: AtomicBool = AtomicBool::new(false);
 
@@ -604,9 +616,9 @@ impl Diagnosis {
             ),
             Self::FrameCap { cap } => {
                 let tip = if cap < HIGHEST_CAP {
-                    "Raise the frame rate limit in F10"
+                    "Raise the frame rate limit in Settings"
                 } else {
-                    "F10 has no higher frame rate limit"
+                    "Settings has no higher frame rate limit"
                 };
                 (format!("Capped at {cap} FPS"), None, tip)
             }
@@ -862,7 +874,7 @@ impl Cause {
                 "The game may stutter or show objects late until the shaders are ready.".into(),
             ),
         };
-        let mut keys = vec![KeyHint { keys: vec!["F10".into()], action: "Settings".into() }];
+        let mut keys = vec![KeyHint { keys: vec![format!("F{}", menu_key() - 0x6f)], action: "Settings".into() }];
         if !dismiss_overridden {
             keys.push(KeyHint { keys: vec![DISMISS_KEY.into()], action: "Dismiss".into() });
         }
@@ -1780,7 +1792,7 @@ mod tests {
             assert!(tip.starts_with("Turn on upscaling") && !tip.contains("mode"), "{tip}");
         }
         let cap_tip = |cap| Diagnosis::FrameCap { cap }.limiter().unwrap().tip.unwrap();
-        assert_eq!(cap_tip(60), "Raise the frame rate limit in F10");
+        assert_eq!(cap_tip(60), "Raise the frame rate limit in Settings");
         for cap in [HIGHEST_CAP, 240] {
             assert!(!cap_tip(cap).starts_with("Raise"));
         }

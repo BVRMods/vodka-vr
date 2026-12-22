@@ -1,5 +1,12 @@
 // Simplified Chinese launcher translations — originally contributed by @megumiss (PR #137).
 export default {
+  "Simple": "简洁",
+  "Settings menu key": "设置菜单按键",
+  "First-person key": "第一人称按键",
+  "Open or close settings. Reset to restore F10.": "打开或关闭设置。重置后恢复为 F10。",
+  "Choose Off to free F7 for another action.": "选择关闭，即可将 F7 用于其他操作。",
+  "That key is already in use.": "该按键已被占用。",
+  "Switches between first-person and third-person camera views.": "在第一人称和第三人称视角之间切换。",
   "shader-replace uses 9-bit tiles (build {0}). The selected vodka.exe is {1}. Mixing formats causes horizontal shadow striping and broken lighting. Use both from the same release.": "shader-replace 使用 9 位图块（构建 {0}）。所选的 vodka.exe 为 {1}。混用格式会导致阴影出现横纹和光照异常。请使用同一发行版中的两者。",
   "shader-replace uses 9-bit tiles (build {0}). This custom/dev vodka.exe has no matching stamp. Builds based on v0.8.1 or older cause horizontal shadow striping. If lighting looks wrong, restore the official vodka.exe from this release.": "shader-replace 使用 9 位图块（构建 {0}）。此自定义或开发版 vodka.exe 缺少匹配的构建标记。基于 v0.8.1 或更早版本的程序会导致阴影出现横纹。如果光照异常，请还原本发行版的官方 vodka.exe。",
   "Incompatible lighting-tile shaders: pre-v0.9.0 shaders use an 8-bit tile layout. This v0.9.0+ vodka.exe uses a 9-bit wide-tile layout. Mixing them causes horizontal shadow striping and broken lighting. Restore vodka.exe and shader-replace/ together from the same complete VODKA release.": "v0.9.0 之前的着色器使用 8 位图块，与此 vodka.exe 的 9 位图块不兼容。混用会导致阴影出现横纹和光照异常。请从同一个完整的 VODKA 发行包还原 vodka.exe 和 shader-replace/。",
@@ -718,6 +725,7 @@ export default {
   "All recommended runtimes are verified.": "所有推荐运行库均已校验。",
   "All settings": "全部设置",
   "Allow tearing": "允许画面撕裂",
+  "No effect while VSync is on. Turn off VSync to use it.": "VSync 开启时无效。关闭 VSync 后即可使用。",
   "Amber": "琥珀色",
   "Appearance": "外观",
   "Appearance & Language": "外观与语言",
@@ -1531,6 +1539,7 @@ export default {
   "Frame Warp reach": "帧变换最大旋转角度",
   "Experimental. Adjusts the camera just before display without moving the HUD. Requires an NVIDIA RTX GPU, nvngx_latewarp.dll (install via Get Runtimes under System) and an active upscaler. Works without Frame Generation or with DLSS Frame Generation. FSR and XeSS Frame Generation are unsupported. Off by default.": "实验性功能。在画面显示前的最后一刻调整相机视角，保持 HUD 位置不变。需要 NVIDIA RTX 显卡和 nvngx_latewarp.dll（可在“系统 → 运行库”中一键安装），并须启用超分辨率。可以关闭帧生成，也可以搭配 DLSS 帧生成使用。不支持 FSR 或 XeSS 帧生成。默认关闭。",
   "Frame Warp with Frame Generation requires DLSS Frame Generation.": "如需同时使用帧变换和帧生成，请选择 DLSS 帧生成。",
+  "Frame Warp is paused with TAAU. Choose DLSS, FSR or XeSS.": "使用 TAAU 时，帧变换会暂停。请选择 DLSS、FSR 或 XeSS。",
   "Limits how far Frame Warp can rotate each frame. The default of 1.9° matches the NGX single-pass gather kernel. Higher values may cause artifacts at the edges of the screen.": "限制每帧画面的旋转角度。默认值 1.9° 与 NGX 单遍采样内核的范围一致。更高的值可能会导致屏幕边缘出现伪影。",
   "Refresh": "刷新",
   "Reload": "重新加载",

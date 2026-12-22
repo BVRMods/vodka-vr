@@ -1,6 +1,13 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "Simple": "簡潔",
+  "Settings menu key": "設定選單按鍵",
+  "First-person key": "第一人稱按鍵",
+  "Open or close settings. Reset to restore F10.": "開啟或關閉設定。重設後恢復為 F10。",
+  "Choose Off to free F7 for another action.": "選擇關閉，即可將 F7 用於其他操作。",
+  "That key is already in use.": "此按鍵已被使用。",
+  "Switches between first-person and third-person camera views.": "在第一人稱和第三人稱視角之間切換。",
   "shader-replace uses 9-bit tiles (build {0}). The selected vodka.exe is {1}. Mixing formats causes horizontal shadow striping and broken lighting. Use both from the same release.": "shader-replace 使用 9 位元圖塊（組建 {0}）。所選的 vodka.exe 為 {1}。混用格式會導致陰影出現橫紋和光照異常。請使用同一發行版本中的兩者。",
   "shader-replace uses 9-bit tiles (build {0}). This custom/dev vodka.exe has no matching stamp. Builds based on v0.8.1 or older cause horizontal shadow striping. If lighting looks wrong, restore the official vodka.exe from this release.": "shader-replace 使用 9 位元圖塊（組建 {0}）。此自訂或開發版 vodka.exe 缺少相符的組建標記。以 v0.8.1 或更早版本為基礎的程式會導致陰影出現橫紋。若光照異常，請還原本發行版本的官方 vodka.exe。",
   "Incompatible lighting-tile shaders: pre-v0.9.0 shaders use an 8-bit tile layout. This v0.9.0+ vodka.exe uses a 9-bit wide-tile layout. Mixing them causes horizontal shadow striping and broken lighting. Restore vodka.exe and shader-replace/ together from the same complete VODKA release.": "v0.9.0 之前的著色器使用 8 位元圖塊，與此 vodka.exe 的 9 位元圖塊不相容。混用會導致陰影出現橫紋和光照異常。請從同一個完整的 VODKA 發行套件還原 vodka.exe 和 shader-replace/。",
@@ -724,6 +731,7 @@ export default {
   "All settings": "全部設定",
   "Allow Tearing (VRR / Low Latency)": "允許畫面撕裂（VRR / 低延遲）",
   "Allow tearing": "允許畫面撕裂",
+  "No effect while VSync is on. Turn off VSync to use it.": "VSync 開啟時無效。關閉 VSync 即可使用。",
   "Amber": "琥珀色",
   "Appearance": "外觀",
   "Appearance & Language": "外觀與語言",
@@ -1556,6 +1564,7 @@ export default {
   "Frame Warp reach": "影格變形最大旋轉角度",
   "Experimental. Adjusts the camera just before display without moving the HUD. Requires an NVIDIA RTX GPU, nvngx_latewarp.dll (install via Get Runtimes under System) and an active upscaler. Works without Frame Generation or with DLSS Frame Generation. FSR and XeSS Frame Generation are unsupported. Off by default.": "實驗性功能。在畫面顯示前的最後一刻調整攝影機視角，保持 HUD 位置不變。需要 NVIDIA RTX 顯示卡和 nvngx_latewarp.dll（可在「系統 → 執行環境」中一鍵安裝），並須啟用升頻功能。可關閉影格生成，或搭配 DLSS 影格生成使用。不支援 FSR 或 XeSS 影格生成。預設關閉。",
   "Frame Warp with Frame Generation requires DLSS Frame Generation.": "若要同時使用影格變形和影格生成，請選擇 DLSS 影格生成。",
+  "Frame Warp is paused with TAAU. Choose DLSS, FSR or XeSS.": "使用 TAAU 時，影格變形會暫停。請選擇 DLSS、FSR 或 XeSS。",
   "Limits how far Frame Warp can rotate each frame. The default of 1.9° matches the NGX single-pass gather kernel. Higher values may cause artifacts at the edges of the screen.": "限制每個影格的旋轉角度。預設值 1.9° 符合 NGX 單次取樣核心的範圍。較高的值可能導致螢幕邊緣出現瑕疵。",
   "Refresh": "重新整理",
   "Reload": "重新載入",
