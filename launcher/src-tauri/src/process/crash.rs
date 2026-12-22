@@ -60,6 +60,8 @@ struct Evidence<'a> {
     archive: bool,
     watchdog: bool,
     rtss_dlss_fg: bool,
+    card_wait: bool,
+    offset: Option<u64>,
 }
 
 struct Rule(
@@ -86,10 +88,9 @@ const RTSS_STEPS: &[&str] = &[
     "Close RTSS or set Application detection level to None for vodka.exe, then restart the game. MSI Afterburner can stay open without its overlay.",
     "If the game still crashes, try disabling Frame Generation.",
 ];
-
-pub(super) fn rtss_message() -> String {
-    format!("{RTSS_CAUSE}\n{}", RTSS_STEPS.join("\n"))
-}
+/// Where players of driver 621.47 crashed again and again (#911, #1176 and
+/// #4317, #4513, with frame generation). Another driver has other code there.
+const NVIDIA_SITES: [u64; 3] = [0x460b97, 0xfd8ab9, 0xb1722c];
 
 // Specific evidence precedes code-only fallbacks. One row per rule, first match wins.
 #[rustfmt::skip]
@@ -106,8 +107,10 @@ const RULES: &[Rule] = &[
     Rule("load-image", |e| e.image == Some(ImageError::Load), Likely, "Windows could not load the cached game image.", &[LOGS, VERIFY, UPDATE]),
     Rule("panic", |e| e.panic, Likely, "VODKA stopped on an internal error.", &[UPDATE]),
     Rule("archive", |e| e.archive, Likely, "The game repeatedly failed to read an archive.", &[VERIFY, "Check the storage drive for errors."]),
+    Rule("gpu-wait", |e| e.watchdog && e.card_wait, Likely, "The graphics card stopped responding.", &[SYSTEM, PROFILE]),
     Rule("watchdog", |e| e.watchdog, Likely, "The game may have timed out waiting for a frame or shader compilation.", &["Try Play again to reuse completed shaders.", "Close memory-intensive apps."]),
     Rule("rtss-dlss-fg", |e| e.rtss_dlss_fg, Likely, RTSS_CAUSE, RTSS_STEPS),
+    Rule("nvidia-driver", |e| e.module == Some("nvwgf2umx.dll") && e.offset.is_some_and(|at| NVIDIA_SITES.contains(&at)), Likely, "The game crashed inside the NVIDIA driver. Other players reported the same address with driver 621.47. The cause is not known yet.", &["Turn off frame generation.", "Close overlays such as RTSS, MSI Afterburner and Discord.", "Try another NVIDIA driver version."]),
     Rule("amd-compiler", |e| e.code == ACCESS && e.module == Some("amdxc64.dll"), Likely, "The crash occurred in the AMD shader compiler.", &[UPDATE, PROFILE]),
     Rule("frame-gen", |e| e.code == ACCESS && matches!(e.module, Some("nvwgf2umx.dll" | "sl.interposer.dll" | "mfgunlocker.dll")), Likely, "The crash occurred in a graphics driver or frame generation component.", &[FRAME_GEN, SYSTEM]),
     Rule("access", |e| e.code == ACCESS, Unknown, "The game tried to access invalid memory. The cause is unknown.", &[LOGS, SYSTEM]),
@@ -151,7 +154,9 @@ pub(super) fn classify(
         rtss_dlss_fg: fault == ACCESS
             && matches!(super::last_unhandled(&lower), Some((ACCESS, _)))
             && stack.rtss_dlss_fg(),
+        card_wait: diagnostics.stuck_on_card(),
         module,
+        offset: site.map(|(_, offset)| offset),
         header: lower_header.strip_prefix("larp: ").unwrap_or(&lower_header),
         import,
         startup,
@@ -191,6 +196,17 @@ pub(super) fn classify(
 }
 
 impl Crash {
+    /// The cause and the steps that are its own, a line each, for the exit
+    /// notice and the launcher log.
+    pub(super) fn message(&self) -> String {
+        let steps = self.next_steps.iter().filter(|step| **step != REPORT);
+        std::iter::once(&self.likely_cause)
+            .chain(steps)
+            .copied()
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// Says that the next runs record details (`gpu_details`), before the
     /// request for a report that ends the steps.
     pub(super) fn details_follow(&mut self) {
@@ -418,6 +434,49 @@ mod tests {
         // A fault without a site still names the primary code.
         let crash = card(FAST_FAIL, &["larp: unhandled exception 0xc0000005 at 0x7ff612340000"], None);
         assert_eq!((crash.id, crash.exception_code, crash.faulting_module), ("access", Some(ACCESS), None));
+    }
+
+    #[test]
+    fn a_watchdog_after_a_long_card_wait_names_the_graphics_card() {
+        let av = "larp: unhandled exception 0xc0000005 at larp-image-abc.dll+0x23cf683";
+        let bp = "larp: unhandled exception 0x80000003 at larp-image-abc.dll+0x2215c35";
+        let trace = |said: &str| format!("2026-12-20T10:00:00.000000Z  WARN larp_gpu::host::cardwait: card wait{said}");
+        let stuck = trace(": the relay not finished after 20 s; it waits for the graphics queue to reach 7");
+        let slow = trace(r#" ended what="the relay" ms=6100"#);
+        let late = trace(r#" ended what="the relay" ms=27100"#);
+        for (code, fault) in [(ACCESS, av), (0x8000_0003, bp)] {
+            for lines in [vec![&*stuck, fault], vec![&*slow, &*stuck, fault], vec![&*stuck, &*late, fault]] {
+                assert_eq!(card(code, &lines, None).id, "gpu-wait", "{lines:?}");
+            }
+            // The card went on, or the words are the title's or another module's.
+            let quoted = format!("title said: {stuck}");
+            let other = stuck.replace("cardwait", "other");
+            for lines in [vec![fault], vec![&*stuck, &*slow, fault], vec![&*quoted, fault], vec![&*other, fault]] {
+                assert_eq!(card(code, &lines, None).id, "watchdog", "{lines:?}");
+            }
+        }
+        // Not the watchdog: the wait explains nothing.
+        assert_eq!(card(ACCESS, &[&stuck, "larp: unhandled exception 0xc0000005 at other.dll+0x1"], None).id, "access");
+    }
+
+    #[test]
+    fn known_nvidia_addresses_get_their_own_advice() {
+        for site in ["0x460b97", "0xb1722c", "0xfd8ab9"] {
+            let line = format!("larp: unhandled exception 0xc0000005 at nvwgf2umx.dll+{site} (read 0x8: unmapped)");
+            let crash = card(ACCESS, &[&line], Some(0x10de));
+            assert_eq!(crash.id, "nvidia-driver", "{site}");
+            assert!(crash.likely_cause.contains("not known yet"));
+            let message = crash.message();
+            assert!(message.lines().eq([crash.likely_cause].into_iter().chain(crash.next_steps[..3].iter().copied())), "{message}");
+        }
+        for site in ["nvwgf2umx.dll+0x460be7", "nvwgf2umx.dll+0xb1724e"] {
+            assert_eq!(card(ACCESS, &[&format!("larp: unhandled exception 0xc0000005 at {site}")], None).id, "frame-gen");
+        }
+        let other = "larp: unhandled exception 0xc0000005 at other.dll+0x460b97";
+        assert_eq!(card(ACCESS, &[other], None).id, "access");
+        // The fail-fast that only Windows Error Reporting sees has no address
+        // in the log: nothing is claimed for it.
+        assert_eq!(card(FAST_FAIL, &[], Some(0x10de)).id, "unknown");
     }
 
     #[test]

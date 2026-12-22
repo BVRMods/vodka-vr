@@ -44,6 +44,27 @@ test('the RTSS crash notice uses the translated Play card text', async () => {
   await setLanguage('en', null)
 })
 
+test('Card wait and NVIDIA driver notices use the translated Play card text', async () => {
+  const notices = [
+    ['The graphics card stopped responding.', 'Review the PC checks in System.', 'Try one session with the Series S profile.'],
+    [
+      'The game crashed inside the NVIDIA driver. Other players reported the same address with driver 621.47. The cause is not known yet.',
+      'Turn off frame generation.',
+      'Close overlays such as RTSS, MSI Afterburner and Discord.',
+      'Try another NVIDIA driver version.',
+    ],
+  ]
+  for (const lang of languages) {
+    await setLanguage(lang, null)
+    for (const lines of notices) {
+      const translated = backendText(lines.join('\n')).split('\n')
+      assert.deepEqual(translated, lines.map(line => t(line)), lang)
+      for (const [i, line] of lines.entries()) assert.notEqual(translated[i], line, lang)
+    }
+  }
+  await setLanguage('en', null)
+})
+
 test('Aspect controls and display hints are translated in every locale', async () => {
   const keys = [
     settingCopy.aspectRatio.label, settingCopy.ultrawide.label, settingCopy.ultrawide.description,

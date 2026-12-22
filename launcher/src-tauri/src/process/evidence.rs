@@ -233,6 +233,9 @@ pub(super) struct Diagnostics {
     pub(super) archive_failures: [Option<ArchiveFailure>; 2],
     pub(super) stderr_lines: u64,
     pub(super) archive_fault: Option<(Instant, &'static str)>,
+    /// When the log last had a wait for the graphics card that did not end,
+    /// or ended only after most of the title's 30 seconds.
+    card_wait: Option<Instant>,
 }
 
 impl Diagnostics {
@@ -393,6 +396,7 @@ impl Diagnostics {
             .map_or(trimmed, |(_, rest)| rest.trim_start());
         if self.fault.is_empty() {
             self.observe_storage(trace);
+            self.observe_card_wait(trace);
         }
         // Older runtimes wrap a failed offline host in this generic error.
         // Only the immediately preceding host diagnostic identifies the SDK.
@@ -428,6 +432,28 @@ impl Diagnostics {
                 _ => None,
             }
         };
+    }
+
+    fn observe_card_wait(&mut self, trace: &str) {
+        let Some(said) = trace.strip_prefix("warn larp_gpu::host::cardwait: card wait") else {
+            return;
+        };
+        if said.starts_with(": ") && said.contains(" not finished after ") {
+            self.card_wait = Some(Instant::now());
+        } else if let Some(ms) = said
+            .strip_prefix(" ended ")
+            .and_then(|fields| fields.rsplit_once("ms=")?.1.parse::<u64>().ok())
+        {
+            // Slow, but the card went on: a later stop is something else.
+            self.card_wait = (ms >= 20_000).then(Instant::now);
+        }
+    }
+
+    /// Whether the title's watchdog, which ends a run after 30 seconds
+    /// without a frame, can have ended this one for the graphics card.
+    pub(super) fn stuck_on_card(&self) -> bool {
+        self.card_wait
+            .is_some_and(|at| at.elapsed() <= Duration::from_secs(30))
     }
 
     fn observe_storage(&mut self, trace: &str) {

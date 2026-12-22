@@ -123,7 +123,9 @@ pub(super) fn diagnose_exit(
     // Use the same rule for the Play card and the launcher log, before
     // falling back to generic access violation or paging file advice.
     let message = match &crash {
-        Some(card) if card.id == "rtss-dlss-fg" => crash::rtss_message(),
+        Some(card) if matches!(card.id, "rtss-dlss-fg" | "gpu-wait" | "nvidia-driver") => {
+            card.message()
+        }
         _ => diagnose_run(kind, code, diagnostics.panic.as_deref(), &tail),
     };
     (message, startup, crash)
