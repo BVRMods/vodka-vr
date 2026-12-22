@@ -122,9 +122,13 @@ struct Copies {
 static COPIES: Mutex<Option<Copies>> = Mutex::new(None);
 
 pub(crate) fn release() {
-    let old = COPIES.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let old = {
+        let mut copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
+        // Under the lock `keep` checks the turn with.
+        forget_traced();
+        copies.take()
+    };
     drop(old);
-    forget_traced();
 }
 
 /// The copies of the recording in `list` never ran: the slot still holds an
@@ -310,7 +314,9 @@ fn constants_on_card(list: &HostList, address: u64, size: u32) -> Result<Option<
 /// shaders write them, so title memory only has leftovers there: the bytes
 /// are read back from the host copy, without a wait, and the last answer
 /// stands for this frame.
-fn traced(list: &HostList, i: usize, frame: u64, texture: [u32; 2], (address, size): (u64, u32)) -> Option<[u32; 2]> {
+fn traced(
+    list: &HostList, i: usize, frame: u64, turn: u64, texture: [u32; 2], (address, size): (u64, u32),
+) -> Option<[u32; 2]> {
     use crate::askwhy::{Ask, Who};
     use crate::barriers::{Wait, wait_for_copy};
     const LEN: u64 = 8;
@@ -338,7 +344,6 @@ fn traced(list: &HostList, i: usize, frame: u64, texture: [u32; 2], (address, si
         wait_for_copy(list, Wait::CopyAfter, &shadow.buffer, None);
         list.keep(&shadow.buffer);
         let resource = ID3D12Resource::clone(&buffer);
-        let turn = TRACED_TURN.load(Relaxed);
         let mut read = Box::new(TracedRead { i, at: frame, turn, texture, words: vec![0; 2], _buffer: buffer });
         // As in `motion`: the vector never moves or resizes its words, and
         // the list owns it past the read.
@@ -357,6 +362,7 @@ fn fits(size: [u32; 2], render: [u32; 2]) -> bool {
 /// `constants`: the title range that starts with the traced size.
 pub(crate) fn keep(list: &HostList, frame: u64, kind: Source, resource: Option<usize>, constants: Option<(u64, u32)>) {
     let i = usize::from(kind != Source::Scene);
+    let turn = TRACED_TURN.load(Relaxed);
     // Before the lock: the refresh of the constants takes others.
     let size = if list.compute || !crate::queues::told_by_list() {
         None
@@ -365,10 +371,13 @@ pub(crate) fn keep(list: &HostList, frame: u64, kind: Source, resource: Option<u
             let held = crate::resource::held_texture(resource)?;
             // SAFETY: the host copy pins the texture.
             let desc = unsafe { crate::resource::host_copy_made(held.get())?.texture.GetDesc() };
-            traced(list, i, frame, [u32::try_from(desc.Width).ok()?, desc.Height], constants)
+            traced(list, i, frame, turn, [u32::try_from(desc.Width).ok()?, desc.Height], constants)
         })
     };
     let mut guard = COPIES.lock().unwrap_or_else(|e| e.into_inner());
+    if turn != TRACED_TURN.load(Relaxed) {
+        return;
+    }
     let copies = guard.get_or_insert_with(Copies::default);
     if frame < copies.first {
         return;
