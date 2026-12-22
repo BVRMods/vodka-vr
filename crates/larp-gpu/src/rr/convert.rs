@@ -138,6 +138,26 @@ float distance_guide(float d) {
     return isfinite(d) && d > 0.0 ? min(d, 65504.0) : 65504.0;
 }
 
+#if BIAS_GLOSS
+bool glossy(uint2 p) {
+    if ((flags & 16u) != 0u) {
+        float4 s = water_in[p];
+        uint bits = (uint)round(saturate(s.a) * 255.0);
+        float w = water_depth_in[p];
+        float d = depth_in[p];
+        if ((bits >> 6) == (flags >> 6) && any(s.rgb) && (bits & 63u) != 0u
+            && w > 0.0 && w <= 1.0 && d >= 0.0 && w >= d * 0.999) {
+            return float(bits & 63u) / 63.0 < 0.45;
+        }
+    }
+    float roughness = saturate(rough_in[p][ROUGH_CHANNEL]);
+#if GLOSS
+    roughness = 1.0 - roughness;
+#endif
+    return roughness < 0.45 && any(specular_in[p].rgb > 0.0);
+}
+#endif
+
 void scene(uint3 id) {
     if ((flags & 1u) != 0u) {
         uint2 hit_size;
@@ -154,6 +174,9 @@ void scene(uint3 id) {
             float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
             float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
             bias = saturate((luma - 4.0) / 12.0) * 0.85;
+#if BIAS_GLOSS
+            if (bias > 0.0 && glossy(id.xy)) bias = 0.0;
+#endif
         }
         if ((flags & 8u) != 0u) {
             bias = max(bias, saturate(transparency_in[id.xy]));
@@ -306,7 +329,8 @@ unsafe impl Sync for Made {}
 
 impl Made {
     fn new(device: &ID3D12Device, kinds: Kinds) -> Result<Made, String> {
-        let source = format!("{}{SOURCE}", kinds.defines());
+        let protect = super::env_flag("LARP_RR_BIAS_GLOSS") == Some(true);
+        let source = format!("{}#define BIAS_GLOSS {}\n{SOURCE}", kinds.defines(), u32::from(protect));
         let root = root_signature(device).map_err(|e| format!("root signature: {e}"))?;
         let pipeline = |source: &str, entry| -> Result<ID3D12PipelineState, String> {
             let code = crate::host::compile(source, entry, windows::core::s!("cs_5_1")).map_err(|e| format!("HLSL compile: {e}"))?;
@@ -921,6 +945,17 @@ mod tests {
         static PANICKED: Behind<u32> = Behind::new();
         assert!(PANICKED.get(|| panic!("on purpose")).is_none());
         assert_eq!(PANICKED.made.wait(), &Err("panicked while being made".to_owned()));
+    }
+
+    #[test]
+    fn gloss_trial_only_suppresses_generated_luminance() {
+        let map = Map::parse(super::super::BUILT_IN).unwrap();
+        let shader = format!("{}#define BIAS_GLOSS 1\n{SOURCE}", Kinds::of(&map).defines());
+        crate::host::compile(&shader, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+        let fallback = block_after("} else {");
+        assert!(fallback.contains("glossy(id.xy)"));
+        assert!(!block_after("if ((flags & 4u) != 0u) {").contains("glossy"));
+        assert!(!block_after("if ((flags & 8u) != 0u) {").contains("glossy"));
     }
 
     #[test]

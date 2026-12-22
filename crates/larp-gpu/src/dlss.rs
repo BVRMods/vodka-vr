@@ -1313,6 +1313,11 @@ fn halton(index: i32, base: i32) -> f32 {
     result
 }
 
+fn phase_count(render: u32, display: u32, rr_trial: bool) -> i32 {
+    let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+    if rr_trial { count.max(32) } else { count }
+}
+
 /// `ffxQuery(context, description)`: on an FSR context the runtime's
 /// answer ([`crate::fsr::query`]), else answered here.
 pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
@@ -1321,10 +1326,12 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
     }
     // SAFETY: the title's slot, holding what `create_context` wrote.
     let ctx = if context.is_null() { std::ptr::null_mut() } else { unsafe { context.read() } };
+    let mut other_backend = false;
     if !ctx.is_null() {
         // SAFETY: made by `create_context`, alive until the title destroys
         // it.
         let ctx = unsafe { &*ctx.cast::<Context>() };
+        other_backend = ctx.fsr.is_some() || ctx.xess.is_some();
         if let Some(fsr) = &ctx.fsr
             && let Some(code) = crate::fsr::query(fsr, desc)
         {
@@ -1347,8 +1354,10 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            static TRIAL: OnceLock<bool> = OnceLock::new();
+            let trial = !other_backend && upscaler() == DLSS && crate::rr::ready()
+                && *TRIAL.get_or_init(|| std::env::var("LARP_RR_JITTER").is_ok_and(|s| s.trim() == "1"));
+            let count = phase_count(render, display, trial);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -2640,6 +2649,14 @@ pub(crate) fn signed_jitter(jitter: [f32; 2], negate: bool) -> [f32; 2] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rr_jitter_trial_preserves_longer_cycles_and_the_default() {
+        for (render, count) in [(1920, 8), (1280, 18), (960, 32), (640, 72)] {
+            assert_eq!(super::phase_count(render, 1920, false), count);
+            assert_eq!(super::phase_count(render, 1920, true), count.max(32));
+        }
+    }
+
     #[test]
     fn jitter_overrides_apply_only_to_the_selected_backend() {
         let j = [0.25, -0.5];
