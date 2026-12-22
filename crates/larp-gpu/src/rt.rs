@@ -96,6 +96,7 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
+pub(crate) mod instances;
 mod prebuild;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -176,7 +177,6 @@ struct Ready {
     /// instance misses: written by shaders, read here, plus its cached GPU address.
     counts: ID3D12Resource,
     counts_gpu: u64,
-    #[cfg(feature = "diagnostics")]
     counts_data: usize,
     copies: Copies,
 }
@@ -195,7 +195,8 @@ struct Copies {
     instances: Pass,
 }
 
-// SAFETY: D3D12 objects are free-threaded; `counts_data` is a persistent mapping only read.
+// SAFETY: D3D12 objects are free-threaded; `counts_data` is a persistent mapping (one dword of it
+// written, see `instances`).
 unsafe impl Send for Ready {}
 // SAFETY: as above.
 unsafe impl Sync for Ready {}
@@ -329,7 +330,6 @@ fn make_ready() -> Option<Ready> {
         empty_gpu,
         counts,
         counts_gpu,
-        #[cfg(feature = "diagnostics")]
         counts_data: data as usize,
         copies,
     })
@@ -2488,7 +2488,9 @@ fn live_with(
         let cap = m.as_ref().map_or(0, BTreeMap::len);
         let mut table: Vec<u64> = Vec::with_capacity(cap * 2);
         let mut offsets: Vec<u32> = Vec::with_capacity(cap);
-        let mut seen_bufs: crate::host::FastSet<usize> = crate::host::FastSet::default();
+        // (each buffer's card addresses: where it begins and ends)
+        let mut seen_bufs: crate::host::FastMap<usize, (u64, u64)> = crate::host::FastMap::default();
+        let mut outside = (0, 0);
         let mut buffers: Vec<ID3D12Resource> = Vec::with_capacity(32);
         let mut ranges: Vec<Arc<Range>> = Vec::with_capacity(cap);
         // Leases (prebuilt levels) and spans (reserved blocks) are each a
@@ -2520,8 +2522,14 @@ fn live_with(
                 table.push(a);
                 table.push(s.gpu);
                 offsets.push(s.range.as_ref().map_or(NONE, |r| r.at as u32));
-                if seen_bufs.insert(s.resource.as_raw() as usize) {
+                let (from, to) = *seen_bufs.entry(s.resource.as_raw() as usize).or_insert_with(|| {
                     buffers.push(s.resource.clone());
+                    // SAFETY: plain queries of a live buffer.
+                    let (at, bytes) = unsafe { (s.resource.GetGPUVirtualAddress(), s.resource.GetDesc().Width) };
+                    (at, at + bytes)
+                });
+                if s.gpu < from || s.gpu >= to {
+                    outside = (outside.0 + 1, if outside.0 == 0 { s.gpu } else { outside.1 });
                 }
                 if let Some(r) = &s.range {
                     ranges.push(r.clone());
@@ -2534,6 +2542,7 @@ fn live_with(
                 }
             }
         }
+        instances::OUTSIDE.add(outside.0, outside.1);
         (at, scoped, table, offsets, buffers, ranges, leases, spans, awaited)
     };
     let entries = (table.len() / 2) as u32;
@@ -6278,6 +6287,9 @@ fn record_jobs(
     };
     l.hold(Box::new(access));
     l.note_rt_write();
+    if !tables.is_empty() {
+        instances::look(false);
+    }
     let mut instances_prepared = InstanceBatch::default();
     let mut bound_table = None;
     let mut table_cursor = 0;
@@ -7626,6 +7638,8 @@ void main(uint3 id : SV_DispatchThreadID) {
             d3.zw = uint2(0u, 0u);
             uint was;
             misses.InterlockedAdd(0, 1u, was);
+            misses.InterlockedCompareExchange(4, 0u, 1u, was);
+            if (was == 0u) misses.Store2(8, blas);
         }
     }
     outb.Store4(64u * i, d0);
@@ -8814,9 +8828,9 @@ fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY
 mod meshlet_bounds_tests {
     #[test]
     fn decode_and_positions_shaders_compile() {
-        use super::{D3DCompile, DECODE, ID3DBlob, PCSTR, POSITIONS, s};
+        use super::{D3DCompile, DECODE, ID3DBlob, INSTANCES, PCSTR, POSITIONS, s};
 
-        for (name, src) in [("DECODE", DECODE), ("POSITIONS", POSITIONS)] {
+        for (name, src) in [("DECODE", DECODE), ("POSITIONS", POSITIONS), ("INSTANCES", INSTANCES)] {
             let mut code: Option<ID3DBlob> = None;
             let mut errors: Option<ID3DBlob> = None;
             // SAFETY: static source string and entry/target literals live for the call.

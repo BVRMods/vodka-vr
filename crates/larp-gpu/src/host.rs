@@ -3803,6 +3803,7 @@ fn report_failure(host: Option<&Host>, mut text: String, removed: bool) -> ! {
         }
     }
     tracing::error!("{text}");
+    crate::rt::instances::look(true);
     // The card driver's dump of the fault, if Aftermath is on: written by
     // a thread of the driver's, which the end of the process would cut off.
     #[cfg(feature = "aftermath")]
