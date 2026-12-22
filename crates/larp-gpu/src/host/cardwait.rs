@@ -1,11 +1,11 @@
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
 
-use super::{FlightReport, HostList};
+use super::{FlightReport, Host, HostList};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -25,7 +25,8 @@ pub(super) fn mode() -> Mode {
     )
 }
 
-fn bound() -> Option<Duration> {
+/// The seconds a wait may stand (`LARP_CARD_WAIT_BOUND_S`, 30; 0: no end).
+fn bound() -> Option<u64> {
     static SECONDS: OnceLock<u64> = OnceLock::new();
     let seconds = *SECONDS.get_or_init(|| {
         std::env::var("LARP_CARD_WAIT_BOUND_S")
@@ -33,7 +34,7 @@ fn bound() -> Option<Duration> {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(30)
     });
-    (seconds != 0).then(|| Duration::from_secs(seconds))
+    (seconds != 0).then_some(seconds)
 }
 
 /// What a wait for the card waits for.
@@ -68,8 +69,7 @@ fn reports_due(s: u64) -> usize {
 /// each. Two queues that stand behind each other and a shader that does not
 /// end look the same without it. A thread that stands may hold any lock:
 /// they are only tried, and what is locked is said to be.
-fn report(awaited: Awaited, elapsed: Duration, own: &[&HostList]) {
-    let Some(host) = super::host() else { return };
+fn report(host: &Host, awaited: Awaited, id: u64, s: u64, own: &[&HostList]) {
     let [graphics, compute] = &host.fences;
     // SAFETY: plain queries of our fences.
     let reached = [graphics, compute, &host.copy_fence].map(|f| unsafe { f.GetCompletedValue() });
@@ -78,7 +78,7 @@ fn report(awaited: Awaited, elapsed: Duration, own: &[&HostList]) {
     let waited = super::try_snapshot(&host.waited, |w| *w);
     tracing::warn!(
         "{}",
-        describe(awaited, elapsed.as_secs(), reached, sent, waited)
+        describe(awaited, id, s, reached, sent, waited)
     );
     if !own.is_empty() {
         for (n, list) in own.iter().take(LISTS).enumerate() {
@@ -144,6 +144,7 @@ fn oldest_unfinished(flights: &[FlightReport], reached: [u64; 2]) -> Vec<&Flight
 
 fn describe(
     awaited: Awaited,
+    id: u64,
     s: u64,
     reached: [u64; 3],
     sent: [u64; 3],
@@ -152,7 +153,7 @@ fn describe(
     use std::fmt::Write;
     let queue = crate::queues::name(awaited.queue);
     let mut text = format!(
-        "card wait: {} not finished after {s} s; it waits for the {queue} queue",
+        "card wait {id}: {} not finished after {s} s; it waits for the {queue} queue",
         awaited.what
     );
     match awaited.value {
@@ -186,28 +187,78 @@ fn describe(
     text
 }
 
+/// What a wait does after a slice that did not end it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Next {
+    Wait,
+    /// The bound is reached: say so, then look once more without waiting.
+    LastLook,
+    End,
+}
+
+/// The time a wait has stood, counted in slices waited in full: a PC that
+/// slept or a process that was stopped does not use it up.
+#[derive(Default)]
+struct Stood {
+    /// Slices in all, and those since a host queue last finished something.
+    all: u64,
+    still: u64,
+    reached: Option<[u64; 2]>,
+    last_look: bool,
+}
+
+impl Stood {
+    /// A slice of a second that took longer than this was not only waited.
+    const GAP: Duration = Duration::from_secs(3);
+
+    fn slice(&mut self, took: Duration, reached: [u64; 2], bound: Option<u64>) -> Next {
+        let looked = std::mem::take(&mut self.last_look);
+        let moved = self.reached.replace(reached).is_some_and(|before| before != reached);
+        if moved || took >= Self::GAP {
+            self.still = 0;
+            return Next::Wait;
+        }
+        if looked {
+            return Next::End;
+        }
+        self.all += 1;
+        self.still += 1;
+        self.last_look = bound.is_some_and(|bound| self.still >= bound);
+        if self.last_look { Next::LastLook } else { Next::Wait }
+    }
+}
+
 /// Waits in one-second slices so removal and a stuck GPU are recognized
 /// before the title's own watchdog times out. `own`: the lists waited for,
 /// where the caller has them (else the line of flights does).
+///
+/// The run ends here only after [`bound`] seconds in which neither host queue
+/// finished anything, and only if a last look, after everything that is said
+/// about it, still finds the wait unfinished.
 pub(super) fn wait(event: HANDLE, awaited: Awaited, own: &[&HostList], on_slow: impl FnOnce()) {
+    // Tells the launcher which wait has ended (0: this one was not said).
+    static SAID: AtomicU64 = AtomicU64::new(0);
     let what = awaited.what;
-    let mut said = 0;
+    let (mut id, mut said) = (0, 0);
     let mode = mode();
     let start = Instant::now();
     let bound = bound();
     let mut on_slow = Some(on_slow);
+    let mut stood = Stood::default();
     loop {
-        let slice = if mode == Mode::Watchdog {
-            1000
-        } else {
-            INFINITE
+        let slice = match mode {
+            Mode::Watchdog if stood.last_look => 0,
+            Mode::Watchdog => 1000,
+            _ => INFINITE,
         };
+        let began = Instant::now();
         // SAFETY: the caller owns this event for the duration of the wait.
         let result = unsafe { WaitForSingleObject(event, slice) };
+        let took = began.elapsed();
         if result == WAIT_OBJECT_0 {
             let elapsed = start.elapsed();
             if elapsed >= Duration::from_secs(1) {
-                tracing::warn!(what, ms = elapsed.as_millis() as u64, "card wait ended");
+                tracing::warn!(what, wait = id, ms = elapsed.as_millis() as u64, "card wait ended");
             }
             return;
         }
@@ -217,32 +268,37 @@ pub(super) fn wait(event: HANDLE, awaited: Awaited, own: &[&HostList], on_slow: 
                 result.0
             ));
         }
-        if let Some(host) = super::host() {
-            super::fail_if_removed(host, own, || {
-                format!("host GPU device removed while waiting for {what}")
-            });
-        }
-        let elapsed = start.elapsed();
-        let ends = bound.is_some_and(|bound| elapsed >= bound);
-        let due = reports_due(elapsed.as_secs());
-        if due > said || ends {
-            said = due;
-            report(awaited, elapsed, own);
-        }
-        if ends {
-            let context = format!(
+        let Some(host) = super::host() else { continue };
+        super::fail_if_removed(host, own, || {
+            format!("host GPU device removed while waiting for {what}")
+        });
+        // SAFETY: plain queries of our fences.
+        let reached = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+        let next = stood.slice(took, reached, bound);
+        let context = || {
+            format!(
                 "card wait for {what} exceeded LARP_CARD_WAIT_BOUND_S after {} s, submissions started {}, finished {}",
-                elapsed.as_secs(),
+                stood.all,
                 super::started(),
                 super::finished(),
-            );
-            crate::stall::say(&context);
-            match super::host() {
-                Some(host) => super::fail_in_flight(super::ending::claim(&context), host, context, None, own),
-                None => super::fail(format_args!("{context}")),
-            }
+            )
+        };
+        if next == Next::End {
+            let context = context();
+            super::fail_in_flight(super::ending::claim(&context), host, context, None, own);
         }
-        if elapsed >= Duration::from_secs(5)
+        let due = reports_due(stood.all);
+        if due > said || next == Next::LastLook {
+            said = due;
+            if id == 0 {
+                id = SAID.fetch_add(1, Relaxed) + 1;
+            }
+            report(host, awaited, id, stood.all, own);
+        }
+        if next == Next::LastLook {
+            crate::stall::say(&context());
+        }
+        if stood.all >= 5
             && let Some(on_slow) = on_slow.take()
         {
             on_slow();
@@ -268,6 +324,51 @@ mod tests {
         assert_eq!(at, [5, 20, 30]);
     }
 
+    const SECOND: Duration = Duration::from_millis(1005);
+
+    /// Slices until something other than waiting on is asked for.
+    fn stand(stood: &mut Stood, reached: [u64; 2]) -> (u64, Next) {
+        (1..=100)
+            .map(|n| (n, stood.slice(SECOND, reached, Some(30))))
+            .find(|(_, next)| *next != Next::Wait)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_wait_ends_the_run_only_after_a_last_look() {
+        let mut stood = Stood::default();
+        assert_eq!(stand(&mut stood, [7, 3]), (30, Next::LastLook));
+        assert!(stood.last_look);
+        assert_eq!(stood.slice(Duration::ZERO, [7, 3], Some(30)), Next::End);
+        // The card finished something while the lines were written.
+        let mut stood = Stood::default();
+        stand(&mut stood, [7, 3]);
+        assert_eq!(stood.slice(Duration::ZERO, [8, 3], Some(30)), Next::Wait);
+        assert!(!stood.last_look);
+        assert_eq!(stand(&mut stood, [8, 3]), (30, Next::LastLook));
+        // No bound: waits for ever.
+        let mut stood = Stood::default();
+        assert!((0..100).all(|_| stood.slice(SECOND, [7, 3], None) == Next::Wait));
+        assert_eq!(stood.all, 100);
+    }
+
+    #[test]
+    fn sleep_and_progress_give_a_wait_its_whole_time_again() {
+        for (took, reached) in [(Duration::from_secs(8 * 3600), [7, 3]), (SECOND, [7, 4])] {
+            let mut stood = Stood::default();
+            for _ in 0..29 {
+                assert_eq!(stood.slice(SECOND, [7, 3], Some(30)), Next::Wait);
+            }
+            assert_eq!(stood.slice(took, reached, Some(30)), Next::Wait);
+            assert_eq!(stand(&mut stood, reached), (30, Next::LastLook));
+        }
+        // Slept through the last look.
+        let mut stood = Stood::default();
+        stand(&mut stood, [7, 3]);
+        assert_eq!(stood.slice(Duration::from_secs(60), [7, 3], Some(30)), Next::Wait);
+        assert!(!stood.last_look);
+    }
+
     #[test]
     fn the_line_has_each_queue_reached_and_wanted() {
         let relay = Awaited {
@@ -275,9 +376,9 @@ mod tests {
             queue: COMPUTE,
             value: Some(88),
         };
-        let text = describe(relay, 20, [120, 87, 9], [124, 90, 9], Some([88, 121]));
+        let text = describe(relay, 3, 20, [120, 87, 9], [124, 90, 9], Some([88, 121]));
         for part in [
-            "card wait: the relay not finished after 20 s; it waits for the compute queue to reach 88;",
+            "card wait 3: the relay not finished after 20 s; it waits for the compute queue to reach 88;",
             "graphics queue reached 120 of 124 wanted",
             "compute queue reached 87 of 90 wanted",
             "copy queue reached 9 of 9 wanted",
@@ -288,6 +389,7 @@ mod tests {
         }
         let text = describe(
             Awaited::own_fence("card copies fetched"),
+            4,
             5,
             [u64::MAX, 1, 2],
             [3, 1, 2],

@@ -17698,19 +17698,27 @@ impl Host {
                         working(false);
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
                         let _noted = crate::stall::doing(crate::stall::Doing::CardWait, this_submission);
+                        // (With timing on each group is one of `runs`.)
+                        #[cfg(feature = "diagnostics")]
+                        let held = if timing() { &runs[i..=i] } else { runs };
+                        #[cfg(not(feature = "diagnostics"))]
+                        let held = runs;
                         let on_slow = || {
                             #[cfg(feature = "diagnostics")]
                             {
-                                let held = if timing() { &runs[i..=i] } else { &runs[..] };
                                 tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
                                 for (n, run) in held.iter().enumerate() {
-                                    let pipelines = run.record.session().pipelines();
-                                    let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
-                                    tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
+                                    let pipelines = describe_pipelines(run.record.try_pipelines().as_deref());
+                                    let Some(notes) = try_snapshot(&run.notes, |notes| notes.iter().map(|n| n.0.clone()).collect::<Vec<_>>())
+                                    else {
+                                        tracing::warn!("  unfinished list {n}: notes unavailable, pipelines {pipelines}");
+                                        continue;
+                                    };
+                                    tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines}", notes.len());
                                     // (all of them: the one the card stopped in may be the
                                     // list's first, as vkd3d-proton's breadcrumbs showed)
                                     for note in notes.iter().take(400) {
-                                        tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
+                                        tracing::warn!("  unfinished list {n} command: {}", note.chars().take(6000).collect::<String>());
                                     }
                                 }
                             }
@@ -17721,7 +17729,7 @@ impl Host {
                                 queue: crate::queues::GRAPHICS,
                                 value: Some(self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire)),
                             };
-                            cardwait::wait(self.event, awaited, runs, on_slow);
+                            cardwait::wait(self.event, awaited, held, on_slow);
                         } else {
                             #[cfg(feature = "diagnostics")]
                             if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
