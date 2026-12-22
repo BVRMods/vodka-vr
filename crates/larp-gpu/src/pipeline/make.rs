@@ -1103,10 +1103,10 @@ fn first_ready(p: &Arc<Pending>) -> Option<&Option<HostPipeline>> {
 }
 
 fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
-    if p.culls() {
-        wait_for(p, frame);
-    } else if p.slow.load(Ordering::Relaxed) {
+    if p.slow.load(Ordering::Relaxed) {
         wait(p, frame);
+    } else if p.culls() {
+        wait_for(p, frame);
     } else if waits_for_all() {
         // Non-lasting quad mask variants seamlessly fall back to their base
         // pipeline (`draw::State::quad_pipeline`) while workers finish building
@@ -1338,12 +1338,16 @@ fn warning_due(elapsed: Duration, next: &mut Duration) -> bool {
     true
 }
 
+/// How long a draw or dispatch waits for a worker: to the end only while
+/// the title starts, behind its loading screen.
+///
+/// Without a cull, indirect draws read another frame's counts: objects
+/// flicker until it is made, so it gets the longer limit. It had none, and
+/// froze the title for as long as the driver walked its cache (#4984). The
+/// counts cannot hang the GPU, `crate::indirect` clamps every record.
 fn worker_wait_limit(p: &Pending, startup: bool) -> Option<Duration> {
-    // Missing a cull leaves indirect draws reading another frame's counts.
-    if startup || p.culls() {
-        return None;
-    }
-    Some(Duration::from_secs(if p.lasting() { 10 } else { 4 }))
+    let secs = if p.lasting() || p.culls() { 10 } else { 4 };
+    (!startup).then_some(Duration::from_secs(secs))
 }
 
 fn wait_for_worker(p: &Pending, frame: u64, started: Instant, limit: Option<Duration>) {
@@ -1366,8 +1370,8 @@ fn wait_for_worker(p: &Pending, frame: u64, started: Instant, limit: Option<Dura
         if limit.is_some_and(|max| elapsed >= max) {
             if p.made.get().is_none() && !p.slow.swap(true, Ordering::Relaxed) {
                 tracing::warn!(
-                    key = %p.key(), frame, s = elapsed.as_secs(), lasting = p.lasting(),
-                    "pipeline: world wait expired, dropping work until ready; hair or lighting may stay incorrect"
+                    key = %p.key(), frame, s = elapsed.as_secs(), lasting = p.lasting(), culls = p.culls(),
+                    "pipeline: world wait expired, dropping work until ready; hair or lighting may stay incorrect, objects may flicker"
                 );
             }
             break;
@@ -4370,12 +4374,21 @@ mod tests {
     }
 
     #[test]
-    fn cull_wait_is_unbounded_in_world() {
+    fn cull_wait_ends_in_world_and_leaves_the_pipeline_to_a_worker() {
         for stage in ["pixel", "compute"] {
             let mut shader = test_shader(stage, "0123456789abcdef");
             Arc::get_mut(&mut shader).unwrap().cull = true;
-            let p = Pending::new(vec![shader], None);
-            assert_eq!(worker_wait_limit(&p, false), None);
+            let p = Arc::new(Pending::new(vec![shader], None));
+            assert_eq!(worker_wait_limit(&p, true), None);
+            assert_eq!(worker_wait_limit(&p, false), Some(Duration::from_secs(10)));
+            wait_for_worker(&p, 45, Instant::now(), Some(Duration::ZERO));
+            assert!(p.slow.load(Ordering::Relaxed));
+            // The next frame spends its budget, not another whole limit, and
+            // does not enter the driver itself.
+            p.queue_state.store(REQUESTED, Ordering::Relaxed);
+            wait_until_ready(&p, 46);
+            assert_eq!(p.queue_state.load(Ordering::Relaxed), REQUESTED);
+            assert!(p.made.get().is_none());
         }
     }
 

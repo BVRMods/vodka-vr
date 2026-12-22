@@ -11,9 +11,9 @@
 //! `CS_Visibility`, `CS_CullMaskPass`) into the counts its indirect mesh
 //! dispatches read. One of them dropped leaves those draws with another
 //! frame's counts: trees and objects flicker in and out. So a pipeline with
-//! one of these programs is waited for however long it takes to make (as
-//! every pipeline is where the title's watchdog is fed,
-//! `crate::pipeline::make`), and `LARP_SKIP_PIPELINES` does not skip it.
+//! one of these programs is waited for to the end while the title starts and
+//! as long as any pipeline is in the world (10 s, `crate::pipeline::make`),
+//! and `LARP_SKIP_PIPELINES` does not skip it.
 
 use std::sync::OnceLock;
 
