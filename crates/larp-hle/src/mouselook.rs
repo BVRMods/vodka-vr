@@ -1134,6 +1134,16 @@ fn add_raw_packet(batch: &mut MouseBatch, bytes: &[u8]) -> Option<usize> {
     Some(len)
 }
 
+// The return value counts records. The size parameter supplies capacity and
+// need not describe the bytes written on a successful call.
+fn add_raw_records(batch: &mut MouseBatch, mut bytes: &[u8], count: u32) -> Option<()> {
+    for _ in 0..count {
+        let len = add_raw_packet(batch, bytes)?;
+        bytes = bytes.get(len.next_multiple_of(8)..)?;
+    }
+    Some(())
+}
+
 /// Only the dedicated mouse window owns every raw message on its thread.
 /// Bound the work per wake so focus changes and the reclaim timer get a turn.
 fn drain_raw_buffer(batch: &mut MouseBatch) {
@@ -1153,11 +1163,8 @@ fn drain_raw_buffer(batch: &mut MouseBatch) {
         if count == 0 || count == u32::MAX {
             return;
         }
-        let Some(mut bytes) = buf.0.get(..size as usize) else { return };
-        for _ in 0..count {
-            let Some(len) = add_raw_packet(batch, bytes) else { return };
-            let Some(rest) = bytes.get(len.next_multiple_of(8)..) else { return };
-            bytes = rest;
+        if add_raw_records(batch, &buf.0, count).is_none() {
+            return;
         }
     }
 }
@@ -2215,6 +2222,22 @@ mod tests {
         assert_eq!(batch.dx, 4);
         batch.add(-4, 0);
         assert_eq!((batch.dx, batch.dy, batch.moved, batch.loud), (0, 0, true, true));
+    }
+
+    #[test]
+    fn buffered_mouse_respects_record_count_and_storage_bounds() {
+        use windows_sys::Win32::UI::Input::{RAWINPUT, RAWMOUSE, RIM_TYPEMOUSE};
+        let mut packet = [0u8; size_of::<RAWINPUT>().next_multiple_of(8)];
+        let x = std::mem::offset_of!(RAWINPUT, data) + std::mem::offset_of!(RAWMOUSE, lLastX);
+        packet[..4].copy_from_slice(&RIM_TYPEMOUSE.to_ne_bytes());
+        packet[4..8].copy_from_slice(&(size_of::<RAWINPUT>() as u32).to_ne_bytes());
+        packet[x..x + 4].copy_from_slice(&3i32.to_ne_bytes());
+        let storage = packet.repeat(2);
+        for (count, result, dx) in [(0, Some(()), 0), (1, Some(()), 3), (2, Some(()), 6), (3, None, 6)] {
+            let mut batch = MouseBatch::default();
+            assert_eq!(super::add_raw_records(&mut batch, &storage, count), result);
+            assert_eq!(batch.dx, dx);
+        }
     }
 
     #[test]
