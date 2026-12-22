@@ -142,9 +142,13 @@ static LAST_KEEP: AtomicU64 = AtomicU64::new(WARM_CAP_NORMAL);
 static LAST_ADMIT: AtomicU64 = AtomicU64::new(WARM_CAP_NORMAL);
 /// What a falling cap gives back at most in one refresh, whoever does it:
 /// the threads that stream and the low-RAM sweep read the same cap. At once
-/// the pool was up to 512 MiB of decommits in one call. Blocks go whole, so
-/// the last one of a step can pass it.
+/// the pool was up to 512 MiB of decommits in one call. The cap waits for the
+/// pool to be down at the last step, so no more than one step is ever left to
+/// the next thread that frees something. Blocks go whole, so the last one of
+/// a step can pass it.
 const CAP_FALL: u64 = 64 << 20;
+/// Between two sweeps of one step, which scattered blocks do not finish.
+const SWEEP_PAUSE: Duration = Duration::from_millis(16);
 /// Headroom past a threshold before the cap rises over it again, so pages
 /// just given back are not collected anew at the same threshold.
 const CAP_RISE: u64 = 512 << 20;
@@ -320,16 +324,19 @@ impl Caps {
         LAST_ADMIT.store(self.admit, Relaxed);
     }
 
-    /// The limits after `self`, for `held` bytes kept now: down to `target`
-    /// in steps, up only to `risen`, the cap with [`CAP_RISE`] less headroom.
-    fn settle(self, held: u64, target: u64, risen: u64) -> Self {
+    /// The limits after `self`, for `held` bytes kept now (`None`: the pager
+    /// is busy): down to `target` in steps, up only to `risen`, the cap with
+    /// [`CAP_RISE`] less headroom.
+    fn settle(self, held: Option<u64>, target: u64, risen: u64) -> Self {
         let admit = if target < self.admit { target } else { self.admit.max(risen) };
-        let keep = if target < self.keep {
-            // From what is there, so an unused cap costs no time.
-            let step = self.keep.min(held).saturating_sub(CAP_FALL) & !(PAGE as u64 - 1);
-            target.max(step)
-        } else {
+        let keep = if target >= self.keep {
             self.keep.max(admit)
+        } else if let Some(held) = held.filter(|&held| held <= self.keep) {
+            // From what is there, so an unused cap costs no time.
+            target.max(held.saturating_sub(CAP_FALL) & !(PAGE as u64 - 1))
+        } else {
+            // The last step is not done, or not known to be.
+            self.keep
         };
         Self { keep, admit }
     }
@@ -338,7 +345,14 @@ impl Caps {
     /// back its reserves (`crate::ram`), whatever the installed memory. Other
     /// hosts with more than [`KEEP_INSTALLED`] follow their headroom at once,
     /// as ever.
-    fn next(self, held: u64, giving: bool, keep: bool, installed: Option<u64>, headroom: Option<(u64, u64)>) -> Self {
+    fn next(
+        self,
+        held: Option<u64>,
+        giving: bool,
+        keep: bool,
+        installed: Option<u64>,
+        headroom: Option<(u64, u64)>,
+    ) -> Self {
         let cap = |headroom| if giving { 0 } else { warm_cap_for(keep, installed, headroom) };
         let target = cap(headroom);
         if !giving && !small_host(installed) {
@@ -351,11 +365,12 @@ impl Caps {
 }
 
 /// What the pool holds, as a falling cap counts it: tails have a share of the
-/// cap, so many of them are as good as a pool of that share. While the pager
-/// is busy, the most it can be.
-fn held_for_cap() -> u64 {
-    let Ok(guard) = STATE.try_lock() else { return u64::MAX };
-    guard.as_ref().map_or(0, |st| st.kept().max(st.tail_bytes.saturating_mul(TAIL_SHARE)))
+/// cap, so many of them are as good as a pool of that share. No more than a
+/// cap says once [`State::enforce_cap`] is done with it. None while the pager
+/// is busy.
+fn held_for_cap() -> Option<u64> {
+    let guard = STATE.try_lock().ok()?;
+    Some(guard.as_ref().map_or(0, |st| st.kept().max(st.tail_bytes.saturating_mul(TAIL_SHARE))))
 }
 
 /// Samples the host's cap, reusing the last sample between refreshes.
@@ -1197,8 +1212,13 @@ pub(crate) fn reclaim_kept() {
         std::thread::Builder::new().name("larp-stream-trim".into()).spawn(move || {
             while rx.recv().is_ok() {
                 // One step of the cap a refresh, as on the streaming threads.
-                while crate::ram::giving() && sweep_kept(cached_caps()) {
-                    std::thread::sleep(HEADROOM_REFRESH);
+                while crate::ram::giving() {
+                    let caps = cached_caps();
+                    std::thread::sleep(match sweep_kept(caps) {
+                        Some(0) => break,
+                        Some(held) if held > caps.keep => SWEEP_PAUSE,
+                        _ => HEADROOM_REFRESH,
+                    });
                 }
             }
         }).ok().map(|_| tx)
@@ -1208,9 +1228,9 @@ pub(crate) fn reclaim_kept() {
     }
 }
 
-/// Brings what is kept under `caps`. Returns whether anything may be left to
-/// give back.
-fn sweep_kept(caps: Caps) -> bool {
+/// Brings what is kept nearer to `caps`. Returns what is left, as
+/// [`held_for_cap`] counts it.
+fn sweep_kept(caps: Caps) -> Option<u64> {
     sweep_to(|st| {
         st.set_caps(caps);
         caps.keep
@@ -1219,17 +1239,17 @@ fn sweep_kept(caps: Caps) -> bool {
 
 /// Brings what is kept under the cap `cap` says, in at most 16 decommits.
 /// Skips a busy pager.
-fn sweep_to(cap: impl FnOnce(&mut State) -> u64) -> bool {
+fn sweep_to(cap: impl FnOnce(&mut State) -> u64) -> Option<u64> {
     let pending = {
-        let Ok(mut guard) = STATE.try_lock() else { return true };
-        let Some(st) = guard.as_mut() else { return false };
+        let mut guard = STATE.try_lock().ok()?;
+        let Some(st) = guard.as_mut() else { return Some(0) };
         let cap = cap(st);
         st.settle_inherited(16);
         st.enforce_cap_within(cap, 16);
         st.take_pending_up_to(16)
     };
     finish_decommits(pending);
-    kept_bytes() != Some(0)
+    held_for_cap()
 }
 
 impl Drop for State {
@@ -3358,7 +3378,7 @@ mod tests {
     fn a_falling_cap_gives_back_in_steps_and_rises_only_past_the_margin() {
         const GB: u64 = 1 << 30;
         let small = Some(16 * GB);
-        let next = |last: Caps, held, physical| last.next(held, false, true, small, Some((40 * GB, physical)));
+        let next = |last: Caps, held, physical| last.next(Some(held), false, true, small, Some((40 * GB, physical)));
         // 512 MiB kept as RAM falls under 3 GiB: never all of it in one call,
         // and nothing freed meanwhile takes the place of what went.
         let mut caps = Caps::flat(WARM_CAP_NORMAL);
@@ -3370,11 +3390,15 @@ mod tests {
             (caps, steps) = (to, steps + 1);
         }
         assert_eq!(steps, 8, "two seconds");
-        // The steps start at what is kept, not at a cap nothing filled. A
-        // busy pager counts as full.
+        // The steps start at what is kept, not at a cap nothing filled.
         let full = Caps::flat(WARM_CAP_NORMAL);
         assert_eq!(next(full, 100 << 20, 2 * GB), Caps { keep: 36 << 20, admit: 0 });
-        assert_eq!(next(full, u64::MAX, 2 * GB), Caps { keep: WARM_CAP_NORMAL - CAP_FALL, admit: 0 });
+        // None is taken before the last is done, or while the pager is too
+        // busy to say. What is freed is refused all the same.
+        let step = Caps { keep: 448 << 20, admit: 0 };
+        assert_eq!(next(step, (448 << 20) + PAGE as u64, 2 * GB), step);
+        assert_eq!(next(step, 448 << 20, 2 * GB), Caps { keep: 384 << 20, admit: 0 });
+        assert_eq!(full.next(None, false, true, small, Some((40 * GB, 2 * GB))), Caps { admit: 0, ..full });
         // Hovering at a threshold neither refills nor drains the pool.
         let (none, low) = (Caps::flat(0), Caps::flat(WARM_CAP_LOW));
         assert_eq!(next(none, 0, HEADROOM_CRITICAL + CAP_RISE - 1), none);
@@ -3382,7 +3406,7 @@ mod tests {
         assert_eq!(next(low, WARM_CAP_LOW, HEADROOM_CRITICAL), low);
         assert_eq!(next(low, WARM_CAP_LOW, HEADROOM_LOW), low);
         assert_eq!(next(low, WARM_CAP_LOW, HEADROOM_LOW + CAP_RISE), full);
-        assert_eq!(none.next(0, false, true, small, None), full);
+        assert_eq!(none.next(Some(0), false, true, small, None), full);
         // A fall that stops half way stops, and still admits nothing.
         let falling = Caps { keep: 100 << 20, admit: 0 };
         assert_eq!(next(falling, 100 << 20, HEADROOM_CRITICAL), falling);
@@ -3410,15 +3434,15 @@ mod tests {
         assert_eq!(kept_bytes(), Some(160 * MB));
 
         TEST_HEADROOM.set(40 * GB, 2 * GB);
-        assert!(sweep_kept(cached_caps()));
-        assert_eq!(kept_bytes(), Some(96 * MB), "one step");
+        assert_eq!(sweep_kept(cached_caps()), Some(96 * MB), "one step");
+        assert_eq!(kept_bytes(), Some(96 * MB));
         // SAFETY: as above.
         unsafe { free_map(live.as_mut_ptr().cast()) };
         assert_eq!(kept_bytes(), Some(32 * MB), "the next step, and none of what was freed");
         for block in 0..4 {
             assert_eq!(query_page_state(live[3 + 3 * block] as usize), MEM_RESERVE);
         }
-        assert!(!sweep_kept(cached_caps()));
+        assert_eq!(sweep_kept(cached_caps()), Some(0));
         assert_eq!(kept_bytes(), Some(0));
 
         // Past the margin again, a freed block is kept as before.
@@ -3433,6 +3457,62 @@ mod tests {
     }
 
     #[test]
+    fn scattered_blocks_leave_the_next_free_no_more_than_one_step() {
+        const GB: u64 = 1 << 30;
+        const MB: u64 = 1 << 20;
+        // A map holds up to 255 chunks.
+        const MAPS: usize = 4;
+        const EACH: usize = 128;
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _arena = TestArena::open(1024 * MB as usize / PAGE, 1024 * MB);
+        let _hooks = WarmCapHooks::set(40 * GB, 16 * GB, 16 * GB, TEST_ARENA_KEEP_UNSET);
+        Caps::flat(WARM_CAP_NORMAL).store();
+        TEST_STEPS.store(true, Relaxed);
+        let mut maps = [(); MAPS].map(|()| resource_map(EACH as u8, &[MB; EACH]));
+        let mut live = resource_map(1, &[MB]);
+        for map in maps.iter_mut().chain([&mut live]) {
+            // SAFETY: valid maps in the test arena.
+            assert!(unsafe { alloc_map(map.as_mut_ptr().cast()) });
+        }
+        // The same blocks in another order: none freed in a row are neighbours.
+        let places: Vec<u64> = maps.iter().flat_map(|map| (0..EACH).map(|i| map[3 + 3 * i])).collect();
+        for (m, map) in maps.iter_mut().enumerate() {
+            for i in 0..EACH {
+                map[3 + 3 * i] = places[i * MAPS + m];
+            }
+            // SAFETY: each live block of 1 MiB is in one map, freed once.
+            unsafe { free_map(map.as_mut_ptr().cast()) };
+        }
+        assert_eq!(kept_bytes(), Some(512 * MB));
+
+        // Short of RAM with nothing streaming: a sweep takes 16 blocks, so
+        // four of them make a step, and the cap waits for each step.
+        TEST_HEADROOM.set(40 * GB, 2 * GB);
+        for refresh in 1..=8 {
+            let caps = cached_caps();
+            let left = sweep_kept(caps).expect("nothing else streams");
+            assert_eq!(left, (512 - 16 * refresh) * MB);
+            assert!(left - caps.keep < CAP_FALL && caps.admit == 0, "{refresh}: {caps:?}");
+        }
+        // The first block freed after that pays for one step, not for all.
+        // SAFETY: the live map above.
+        unsafe { free_map(live.as_mut_ptr().cast()) };
+        assert_eq!(kept_bytes(), Some(320 * MB));
+        // Nor while the pager was busy at every refresh.
+        {
+            let _busy = state();
+            for _ in 0..8 {
+                assert_eq!(cached_caps(), Caps { keep: 320 * MB, admit: 0 });
+            }
+        }
+        let mut sweeps = 0;
+        while sweep_kept(cached_caps()) != Some(0) {
+            sweeps += 1;
+            assert!(sweeps < 64, "the steps end");
+        }
+    }
+
+    #[test]
     fn large_hosts_follow_their_headroom_at_once_unless_the_layer_gives_back() {
         const GB: u64 = 1 << 30;
         for installed in [Some(16 * GB + 1), Some(32 * GB), Some(64 * GB)] {
@@ -3440,10 +3520,10 @@ mod tests {
                 let headroom = Some((commit * GB, physical * GB));
                 let before = warm_cap_for(true, installed, headroom);
                 for last in [0, WARM_CAP_LOW, WARM_CAP_KEEP] {
-                    assert_eq!(Caps::flat(last).next(last, false, true, installed, headroom), Caps::flat(before));
+                    assert_eq!(Caps::flat(last).next(Some(last), false, true, installed, headroom), Caps::flat(before));
                 }
             }
-            let giving = |last: u64| Caps::flat(last).next(last, true, true, installed, Some((40 * GB, GB)));
+            let giving = |last: u64| Caps::flat(last).next(Some(last), true, true, installed, Some((40 * GB, GB)));
             assert_eq!(giving(WARM_CAP_KEEP), Caps { keep: WARM_CAP_KEEP - CAP_FALL, admit: 0 });
             assert_eq!(giving(CAP_FALL), Caps::flat(0));
         }
