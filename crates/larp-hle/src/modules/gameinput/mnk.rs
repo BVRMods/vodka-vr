@@ -3618,7 +3618,7 @@ fn settings_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> O
         // Alt and F10 normally enter a modal system menu. The overlay
         // reads keys through GameInput, including with bindings disabled.
         // Keep Alt+Enter, Alt+Tab and Alt+F4 on their normal paths.
-        wm::WM_SYSKEYDOWN | wm::WM_SYSKEYUP if super::is_alt(wparam as u8) || wparam == 0x79 || wparam == usize::from(super::menu_key()) => {
+        wm::WM_SYSKEYDOWN | wm::WM_SYSKEYUP if super::is_alt(wparam as u8) || wparam == 0x79 => {
             if message == wm::WM_SYSKEYUP && !hwnd.is_null() {
                 post_menu_cursor(hwnd);
             }
@@ -5876,8 +5876,10 @@ pub(crate) mod tests {
         }
         assert_eq!(send(wm::WM_SYSCOMMAND, wm::SC_KEYMENU as usize), Some(0));
         assert_eq!(send(wm::WM_MENUCHAR, 0), Some((wm::MNC_CLOSE as isize) << 16));
+        super::super::set_menu_key(0x73);
         for key in [0x0d, 0x09, 0x73] {
             assert_eq!(send(wm::WM_SYSKEYDOWN, key), None);
+            assert_eq!(send(wm::WM_SYSKEYUP, key), None);
         }
         assert!(menu_open());
         assert!(send(wm::WM_INPUT, 0).is_some());
@@ -5903,6 +5905,7 @@ pub(crate) mod tests {
         assert_eq!(menu::take_zoom_wheel(), 0);
         assert_eq!(menu::take_drag(), None);
         set_menu_open(false);
+        assert_eq!(send(wm::WM_SYSKEYDOWN, 0x73), None);
         assert_eq!(send(wm::WM_INPUT, 0), None);
         for (vk, up, param) in [(1, wm::WM_LBUTTONUP, 0), (6, wm::WM_XBUTTONUP, 2 << 16)] {
             assert!(!mouse_button_held(vk, 1 << vk));

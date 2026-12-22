@@ -548,6 +548,13 @@ fn shortcuts_share_the_registry_and_the_menu_remains_reachable() {
     assert!(mnk::closing_key(0x70, crate::settings::TOGGLE));
     assert_eq!(held(0x76), 0);
     assert!(!shortcut(0x76));
+    set_menu_key(0x73);
+    assert_eq!(held(0x73), crate::settings::TOGGLE);
+    for alt in [0x12, 0xa4, 0xa5] {
+        let keys = [alt, 0x73].map(|virtual_key| KeyState { virtual_key, ..Default::default() });
+        assert_eq!(menu_held(&PadState::default(), &keys, 0, false), 0);
+        assert_eq!(menu_held(&PadState::default(), &keys, 0, true), crate::settings::TOGGLE);
+    }
     for menu in ["off", "f2", "f8", "unknown"] {
         std::fs::write(&path, format!("menu_key = {menu}\npanel_key = f2\n")).unwrap();
         crate::settings::load(path.clone());
@@ -690,9 +697,11 @@ pub(crate) fn is_alt(vk: u8) -> bool {
 /// Menu inputs held on the host's pads (joined) and keyboard.
 fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
     use crate::settings as menu;
-    // Virtual keys: F10, F7, the arrows, Enter, Escape, Delete, Page Up, Page Down.
+    // Leave Alt+F4 to the window even if F4 opens settings.
+    let alt = keys.iter().any(|k| is_alt(k.virtual_key));
+    let toggle = menu_key();
     let shortcuts = [
-        (menu_key(), menu::TOGGLE),
+        (if alt && toggle == 0x73 { 0 } else { toggle }, menu::TOGGLE),
         (FIRST_PERSON_KEY.load(Ordering::Relaxed), menu::FIRST_PERSON),
         (0x26, menu::UP),
         (0x28, menu::DOWN),
@@ -721,7 +730,6 @@ fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
     // Fullscreen owns Enter until it lifts. Mask only keyboard confirmation,
     // before joining the controller buttons below.
     thread_local! { static FULLSCREEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-    let alt = keys.iter().any(|k| is_alt(k.virtual_key));
     FULLSCREEN.set(held & menu::CONFIRM != 0 && (alt || FULLSCREEN.get()));
     if FULLSCREEN.get() {
         held &= !menu::CONFIRM;
