@@ -77,8 +77,8 @@ test('the driver cache row is translated in every locale', async () => {
   const lines = [
     "NVIDIA shader cache for VODKA",
     'About 17.3 GB, estimated from the files the driver opened for VODKA. A very large cache makes starting the game slower. To clear the cache of all games, set Shader Cache Size to Off in the NVIDIA app under Graphics, restart Windows and follow NVIDIA\'s guide "Deleting NVIDIA Shader Cache files".',
-    'Play for a minute first. Its size is shown here afterwards.',
-    'Empty. The driver fills it again while you play.',
+    'No estimate yet.',
+    'No matching files observed.',
   ]
   const rust = read('../src-tauri/src/platform/windows/driver_cache.rs')
   for (const line of lines) {

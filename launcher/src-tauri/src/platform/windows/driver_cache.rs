@@ -50,14 +50,16 @@ pub(crate) fn check(facts: &Facts, cache_dir: &Path) -> Option<Check> {
         return None;
     }
     let list = fs::read_to_string(cache_dir.join(LIST)).ok();
-    Some(row(list.map(|list| folder().map_or(0, |dir| listed(&dir, &list).values().sum()))))
+    Some(row(list.zip(folder()).map(|(list, dir)| listed(&dir, &list).values().sum())))
 }
 
 fn row(bytes: Option<u64>) -> Check {
     let new = |status, detail: String| Check::new("drivercache", TITLE, status, detail);
     match bytes {
-        None => new(Status::Info, "Play for a minute first. Its size is shown here afterwards.".into()),
-        Some(0) => new(Status::Ok, "Empty. The driver fills it again while you play.".into()),
+        None => new(Status::Info, "No estimate yet.".into()),
+        // Not the same as an empty cache: the list can be older than a driver
+        // update, or a file's data can be out of reach.
+        Some(0) => new(Status::Info, "No matching files observed.".into()),
         // NVIDIA's own steps (its support answer 5735). There is none for the
         // files of one game.
         Some(bytes) => new(
@@ -98,10 +100,12 @@ mod tests {
 
     #[test]
     fn the_row_is_an_estimate_with_nothing_to_apply() {
-        for (bytes, status) in [(None, Status::Info), (Some(0), Status::Ok), (Some(1), Status::Info), (Some(17 << 30), Status::Info)] {
+        for bytes in [None, Some(0), Some(1), Some(17 << 30)] {
             let row = row(bytes);
-            assert_eq!((row.status, row.fix.is_none(), row.admin, row.reboot), (status, true, false, false));
+            assert_eq!((row.status, row.fix.is_none(), row.admin, row.reboot), (Status::Info, true, false, false));
         }
+        assert_eq!(row(None).detail, "No estimate yet.");
+        assert_eq!(row(Some(0)).detail, "No matching files observed.");
         assert!(row(Some(17 << 30)).detail.starts_with("About 17.0 GB, estimated"));
         assert!(row(Some(300 << 20)).detail.starts_with("About 0.3 GB, estimated"));
         let other = Facts { vendor: 0x1002, ..Facts::default() };
