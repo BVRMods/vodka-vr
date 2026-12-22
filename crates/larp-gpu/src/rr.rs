@@ -387,7 +387,19 @@ pub(crate) struct View {
 }
 
 impl View {
-    pub(crate) fn of_constants(words: &[u32]) -> Option<View> {
+    fn from_title(v: crate::dlssfg::View) -> View {
+        use crate::dlssfg::single;
+        let view_to_world = single(&v.to_world);
+        let [x, y, z, _] = view_to_world[3];
+        View {
+            view_to_world,
+            world_to_view: single(&v.from_world),
+            position: [x, y, z],
+            scale: [v.to_clip[0][0] as f32, v.to_clip[1][1] as f32],
+        }
+    }
+
+    fn of_constants(words: &[u32]) -> Option<View> {
         if words.len() < 51 {
             return None;
         }
@@ -404,7 +416,8 @@ impl View {
         if !(rotation_rows && no_translation && transposed) {
             return None;
         }
-        let position = [w(48), w(49), w(50)];
+        // The resolve stores the origin relative to the eye.
+        let position = [-w(48), -w(49), -w(50)];
         if !position.iter().all(|p| p.is_finite()) {
             return None;
         }
@@ -461,14 +474,43 @@ fn hit_off() -> bool {
     turned_off(&OFF, "LARP_RR_HIT", Some("DARNER_RR_HIT"))
 }
 
-fn view(fresh: &std::ops::RangeInclusive<u64>) -> Option<(View, u64)> {
+pub(crate) fn title_mode() -> bool {
+    static TITLE: OnceLock<bool> = OnceLock::new();
+    *TITLE.get_or_init(|| !std::env::var("LARP_RR_CAMERA").is_ok_and(|s| s.trim().eq_ignore_ascii_case("old")) && !camera_off())
+}
+
+#[derive(Default)]
+pub(crate) struct Camera {
+    pub title: Option<crate::dlssfg::View>,
+    pub projection: Option<[[f32; 4]; 4]>,
+}
+
+fn view(fresh: &std::ops::RangeInclusive<u64>, camera: &Camera) -> Option<(View, u64)> {
     if camera_off() {
         return None;
     }
-    let (mut v, frame) = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
-    if !fresh.contains(&frame) {
-        return None;
-    }
+    let now = *fresh.end();
+    let (mut v, frame) = if let Some(title) = camera.title {
+        (View::from_title(title), now)
+    } else {
+        let (mut v, frame) = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
+        if title_mode() {
+            if frame != now {
+                return None;
+            }
+            v.scale = camera.projection.map_or([0.0; 2], |m| [m[0][0], m[1][1]]);
+        } else {
+            if !fresh.contains(&frame) {
+                return None;
+            }
+            // Reproduce the old offset convention for comparison.
+            for i in 0..3 {
+                v.position[i] *= -1.0;
+                v.world_to_view[3][i] *= -1.0;
+            }
+        }
+        (v, frame)
+    };
     if translation_off() {
         v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
     }
@@ -653,6 +695,7 @@ pub(crate) fn gather(
     flags: u32,
     color: Option<&ID3D12Resource>,
     depth: Option<&ID3D12Resource>,
+    camera: &Camera,
 ) -> Option<Guides> {
     STALE_GAP.set(None);
     if !ready() {
@@ -702,7 +745,7 @@ pub(crate) fn gather(
         let &addr = bound.slots.get(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
         prepared_texture(list, addr, name, &mut held, render)
     };
-    let view = view(&fresh).map(|(view, frame)| {
+    let view = view(&fresh, camera).map(|(view, frame)| {
         check.camera = Some(frame);
         view
     });
@@ -874,7 +917,7 @@ mod tests {
         let list = crate::host::host().expect("D3D12 device").new_list().unwrap();
         ASKED_OVERRIDE.store(1, Relaxed);
         STALE_GAP.set(Some(5));
-        assert!(gather(&list, [16, 16], FFX_HDR, None, None).is_none());
+        assert!(gather(&list, [16, 16], FFX_HDR, None, None, &Camera::default()).is_none());
         assert_eq!(STALE_GAP.get(), None);
     }
 
@@ -919,6 +962,20 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_camera_uses_the_inverse_pose_and_real_lens() {
+        let camera = crate::dlssfg::Camera {
+            matrix: [[0., 1., 0., 0.], [-1., 0., 0., 0.], [0., 0., 1., 0.], [3., 7., -2., 1.]],
+            near: 0.1, far: 500., fov_degrees: 90., aspect: 2.,
+        };
+        let get = |fov| crate::dlssfg::View::validated(&camera, [500., 0.1], fov, true);
+        assert!(get(1.).is_none());
+        let view = View::from_title(get(std::f32::consts::FRAC_PI_2).unwrap());
+        assert_eq!(view.position, [3., 7., -2.]);
+        assert_eq!(view.world_to_view[3], [-7., 3., 2., 1.]);
+        assert_eq!(view.scale, [0.5, 1.]);
+    }
+
+    #[test]
     fn view_world_to_view_maps_camera_position_to_origin() {
         // 90-deg yaw rotation around Z: view_to_world rows, world_to_view = transpose.
         let r = [
@@ -943,9 +1000,9 @@ mod tests {
         }
         words[16] = 1.0f32.to_bits();
         words[21] = 1.0f32.to_bits();
-        words[48] = pos[0].to_bits();
-        words[49] = pos[1].to_bits();
-        words[50] = pos[2].to_bits();
+        words[48] = (-pos[0]).to_bits();
+        words[49] = (-pos[1]).to_bits();
+        words[50] = (-pos[2]).to_bits();
 
         let view = View::of_constants(&words).expect("valid camera constants");
         let p = [pos[0], pos[1], pos[2], 1.0f32];

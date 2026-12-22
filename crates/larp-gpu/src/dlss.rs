@@ -2332,8 +2332,21 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             Some((texture.clone(), format))
         });
         let combining = masks.is_some();
+        let title = if crate::rr::ready() && crate::rr::title_mode() {
+            crate::dlssfg::title_camera().and_then(|c| crate::dlssfg::View::validated(&c, planes, fov, depth_inverted))
+        } else {
+            None
+        };
+        let vtc = if crate::rr::ready() {
+            title.map(|v| crate::dlssfg::single(&v.to_clip)).or_else(|| {
+                view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted)
+            })
+        } else {
+            None
+        };
+        let camera = crate::rr::Camera { title, projection: vtc };
         let guides = with_rr_masks(masks.unwrap_or_default(), || {
-            crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), depth_res.as_ref())
+            crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), depth_res.as_ref(), &camera)
         });
         // Only the conversion reads the transparency texture. SR retains
         // the original reactive input even if RR creation or evaluation fails.
@@ -2345,7 +2358,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 crate::cardzones::own(list, "layer: DLSS Ray Reconstruction");
                 let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
                 let wtv = guides.view.map(|v| v.world_to_view);
-                let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
                 let rr_reset = reset || crate::rr::switching(true);
                 let generated = guides.reactive.as_ref().map(Interface::as_raw);
                 let title = if combining { generated.or(reactive) } else { reactive };
