@@ -684,9 +684,10 @@ mod tests {
         }
     }
 
-    // A four-lane group. Each iteration splits into two pairs, exchanges
-    // values within each pair and publishes one word per lane. After a
-    // barrier each lane reads a word written by the opposite pair.
+    // Split into pairs. The left arm reads a pre-branch value from the
+    // opposite arm, the right arm reads its partner. Model availability
+    // of the source in all lanes, even where DXIL leaves an inactive
+    // lane read undefined. Each pair also reads the other's group stores.
     fn random_group(mut seed: u32) -> Module {
         let mut next = || {
             seed ^= seed << 13;
@@ -732,7 +733,7 @@ mod tests {
         for branch in [left, right] {
             let shared = m.bin(branch, Bin::Add, x, salt);
             let mut value = if branch == left {
-                m.call(branch, read, vec![at, source, peer])
+                m.call(branch, read, vec![at, source, other])
             } else {
                 m.call(branch, read, vec![at, x, peer])
             };
@@ -822,7 +823,7 @@ mod tests {
                             "dx.op.waveGetLaneIndex" => lane as u32,
                             "dx.op.waveReadLaneAt.i32" => {
                                 let peer = read(args[2]) as usize;
-                                assert!(active[peer] && peer != lane);
+                                assert_ne!(peer, lane);
                                 assert_eq!(active.iter().filter(|&&on| on).count(), 2);
                                 get(&values, peer, args[1])
                             }
@@ -853,6 +854,29 @@ mod tests {
             }
         }
         panic!("group did not finish")
+    }
+
+    // Model the bad sink that results from treating waveReadLaneAt as
+    // reading only its own lane. The opposite pair never makes the product.
+    fn sink_group_source(m: &mut Module) {
+        let Some(Term::Br(header)) = m.blocks[0].term else { unreachable!() };
+        let Some(Term::CondBr(_, left, _)) = m.blocks[header].term else { unreachable!() };
+        let source = m.blocks[left].body.iter().find_map(|&id| {
+            let Op::Call(_, args) = &m.insts[id as usize].op else { return None };
+            let V::Inst(source) = args[1] else { return None };
+            Some(source)
+        }).unwrap();
+        assert!(m.blocks[header].body.contains(&source));
+        m.blocks[header].body.retain(|&id| id != source);
+        m.blocks[left].body.insert(0, source);
+    }
+
+    #[test]
+    #[should_panic(expected = "undefined lane value")]
+    fn opposite_pair_must_have_computed_the_wave_source() {
+        let mut m = random_group(1);
+        sink_group_source(&mut m);
+        run_group(&m);
     }
 
     #[test]
