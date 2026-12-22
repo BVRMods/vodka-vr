@@ -308,6 +308,7 @@ fn alias_report_rechecks_only_published_object_generations() {
 }
 
 pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>) -> u32 {
+    let start_walk = std::time::Instant::now();
     let heaps: Vec<_> = VIEW_HEAPS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -322,8 +323,9 @@ pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>) -> u32 {
         cleared += done;
         deferred += left;
     }
-    crate::poolheap::retry_views(retry);
-    crate::poolheap::log_reset(cleared, deferred);
+    let walk = start_walk.elapsed();
+    crate::poolheap::retry_views(retry, cleared);
+    crate::poolheap::log_reset(cleared, deferred, walk);
     cleared
 }
 

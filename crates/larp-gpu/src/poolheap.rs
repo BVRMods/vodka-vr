@@ -270,6 +270,9 @@ struct ResetViews {
     // and attempts that find new work during the queue wait.
     last_drain: Option<u64>,
     interval: u64,
+    // After eight fruitless drains, retain the keys with after == 0.
+    // Only a real batch with new keys can wake a parked retry.
+    without_clear: u8,
     /// Of targets outside a layout, not yet [`LOOSE_LEAST`] together.
     loose: HashSet<u64>,
     loose_bytes: u64,
@@ -284,7 +287,7 @@ impl ResetViews {
         self.loose.extend(keys);
         self.loose_bytes = self.loose_bytes.saturating_add(bytes);
         let join = self.after == frame.saturating_add(3);
-        if join || (self.loose_bytes >= LOOSE_LEAST && self.keys.is_empty()) {
+        if join || (self.loose_bytes >= LOOSE_LEAST && self.after == 0) {
             let keys = std::mem::take(&mut self.loose);
             self.enqueue(keys, frame);
         }
@@ -293,31 +296,48 @@ impl ResetViews {
     fn enqueue(&mut self, keys: impl IntoIterator<Item = u64>, frame: u64) {
         let mut keys = keys.into_iter();
         if let Some(first) = keys.next() {
+            let before = self.keys.len();
             self.keys.insert(first);
             self.keys.extend(keys);
             self.keys.extend(self.loose.drain());
+            if self.keys.len() > before {
+                self.without_clear = 0;
+            }
             self.loose_bytes = 0;
             self.schedule(frame);
         }
     }
 
     fn schedule(&mut self, frame: u64) {
+        if self.without_clear >= 8 {
+            self.after = 0;
+            return;
+        }
         let earliest = self.last_drain.map_or(0, |last| last.saturating_add(self.interval));
         self.after = self.after.max(frame.saturating_add(3)).max(earliest);
     }
 
-    fn retry(&mut self, keys: HashSet<u64>, frame: u64) {
+    fn retry(&mut self, keys: HashSet<u64>, frame: u64, cleared: u32) {
+        if cleared != 0 {
+            self.without_clear = 0;
+        }
+        let retry = !keys.is_empty();
         self.keys.extend(keys);
-        self.schedule(frame);
+        if retry || (self.after == 0 && !self.keys.is_empty()) {
+            self.schedule(frame);
+        }
     }
 
     fn drained(&mut self, frame: u64, submissions: (u64, u64)) -> Option<HashSet<u64>> {
         const MAX_WAIT: u64 = 96;
         self.interval = match self.last_drain {
-            Some(last) if frame.saturating_sub(last) <= MAX_WAIT => (self.interval * 2).min(MAX_WAIT),
+            Some(last) if frame.saturating_sub(last) <= 2 * MAX_WAIT => (self.interval * 2).min(MAX_WAIT),
             _ => 3,
         };
         self.last_drain = Some(frame);
+        // Count even a drain that lost the race with another submission.
+        // A successful walk or a new batch arriving during it resets this.
+        self.without_clear = self.without_clear.saturating_add(1);
         let batch = self.take(frame, submissions);
         if !self.keys.is_empty() {
             self.schedule(frame);
@@ -326,7 +346,7 @@ impl ResetViews {
     }
 
     fn take(&mut self, frame: u64, (started, finished): (u64, u64)) -> Option<HashSet<u64>> {
-        if self.keys.is_empty() || frame < self.after || started != finished {
+        if self.after == 0 || self.keys.is_empty() || frame < self.after || started != finished {
             return None;
         }
         self.after = 0;
@@ -367,10 +387,10 @@ pub(crate) fn reset_due() -> bool {
     true
 }
 
-pub(crate) fn log_reset(slots: u32, retry_slots: u32) {
+pub(crate) fn log_reset(slots: u32, retry_slots: u32, walk: std::time::Duration) {
     if let Some(elapsed) = DRAIN_TIME.take() {
         tracing::info!(
-            slots, retry_slots, drain_ms = elapsed.as_secs_f64() * 1000.0,
+            slots, retry_slots, drain_ms = elapsed.as_secs_f64() * 1000.0, walk_ms = walk.as_secs_f64() * 1000.0,
             "view slots: cleared of the targets the title let go"
         );
     }
@@ -386,7 +406,7 @@ pub(crate) fn reset_views() -> Option<HashSet<u64>> {
     RESET_AFTER.store(reset.after, Release);
     drop(g);
     if keys.is_none() {
-        log_reset(0, 0);
+        log_reset(0, 0, std::time::Duration::ZERO);
     }
     keys
 }
@@ -398,13 +418,13 @@ pub(crate) fn waiting_views() -> HashSet<u64> {
 }
 
 /// Called only after releasing every heap's slot locks.
-pub(crate) fn retry_views(keys: HashSet<u64>) {
-    if keys.is_empty() {
+pub(crate) fn retry_views(keys: HashSet<u64>, cleared: u32) {
+    if keys.is_empty() && cleared == 0 {
         return;
     }
     let mut g = state();
     let s = g.get_or_insert_with(State::default);
-    s.reset.retry(keys, crate::frame::current());
+    s.reset.retry(keys, crate::frame::current(), cleared);
     RESET_AFTER.store(s.reset.after, Release);
 }
 
@@ -546,7 +566,7 @@ pub(crate) fn late_objects(layout: u64) -> Option<usize> {
 
 pub(crate) fn revisit_expired(keys: HashSet<u64>) {
     if reset_targets() && let_go() && !keys.is_empty() {
-        retry_views(keys);
+        retry_views(keys, 0);
     }
 }
 
@@ -1924,7 +1944,7 @@ mod reset_tests {
     #[test]
     fn reset_timer_is_consumed_once_on_the_submission_thread() {
         DRAIN_TIME.set(Some(std::time::Duration::from_millis(3)));
-        log_reset(0, 2);
+        log_reset(0, 2, std::time::Duration::from_millis(1));
         assert!(DRAIN_TIME.take().is_none());
     }
 
@@ -1960,7 +1980,7 @@ mod reset_tests {
             reset.enqueue_loose([frame], LOOSE_LEAST, frame);
         }
         assert_eq!(reset.take(13, (4, 4)), Some(HashSet::from([1])));
-        reset.retry(HashSet::from([1]), 13);
+        reset.retry(HashSet::from([1]), 13, 0);
         assert!(reset.take(15, (4, 4)).is_none());
         assert!(reset.take(16, (5, 4)).is_none());
         assert_eq!(reset.take(16, (5, 5)), Some(HashSet::from([1, 11, 12, 13])));
@@ -1973,7 +1993,7 @@ mod reset_tests {
         let mut frame = 3;
         for wait in [3, 6, 12, 24, 48, 96, 96, 96] {
             let keys = reset.drained(frame, (5, 5)).unwrap();
-            reset.retry(keys, frame);
+            reset.retry(keys, frame, 0);
             reset.enqueue([2], frame);
             assert!(reset.take(frame + wait - 1, (5, 5)).is_none());
             frame += wait;
@@ -1982,6 +2002,53 @@ mod reset_tests {
         reset.enqueue([3], frame + 200);
         assert_eq!(reset.drained(frame + 203, (6, 6)), Some(HashSet::from([3])));
         assert_eq!(reset.interval, 3);
+    }
+
+    #[test]
+    fn fruitless_drains_park_keys_until_the_next_real_batch() {
+        for loose in [false, true] {
+            let mut reset = ResetViews::default();
+            reset.enqueue([1], 0);
+            for attempt in 1..=8 {
+                let frame = reset.after;
+                let keys = reset.drained(frame, (5, 5)).unwrap();
+                reset.retry(keys, frame, 0);
+                assert_eq!(reset.after == 0, attempt == 8);
+            }
+            let later = reset.last_drain.unwrap() + 200;
+            // A delayed inspection and a duplicate release cannot rearm it.
+            reset.retry(HashSet::from([1]), later, 0);
+            reset.enqueue([1], later);
+            assert_eq!(reset.after, 0);
+            assert!(reset.take(later, (5, 5)).is_none());
+            assert_eq!(reset.keys, HashSet::from([1]));
+            if loose {
+                reset.enqueue_loose([2], LOOSE_LEAST, later);
+            } else {
+                reset.enqueue([2], later);
+            }
+            assert_eq!(reset.after, later + 3);
+            assert_eq!(reset.drained(later + 3, (6, 6)), Some(HashSet::from([1, 2])));
+        }
+    }
+
+    #[test]
+    fn a_clear_restarts_the_attempt_count_and_a_late_frame_keeps_backoff() {
+        let mut reset = ResetViews::default();
+        reset.enqueue([1, 2], 0);
+        for _ in 0..7 {
+            let frame = reset.after;
+            let keys = reset.drained(frame, (5, 5)).unwrap();
+            reset.retry(keys, frame, 0);
+        }
+        let late = reset.after + 1;
+        assert_eq!(reset.drained(late, (5, 5)), Some(HashSet::from([1, 2])));
+        reset.retry(HashSet::from([2]), late, 1);
+        assert_eq!(reset.after, late + 96);
+        assert_eq!(reset.without_clear, 0);
+        assert!(reset.drained(late + 96, (6, 5)).is_none());
+        assert_eq!(reset.after, late + 192);
+        assert_eq!(reset.without_clear, 1);
     }
 
     #[test]
@@ -2020,7 +2087,7 @@ mod reset_tests {
         assert_eq!(keys, HashSet::from([5, 7]));
         assert_eq!(reset.loose_bytes, 0);
         // One let go while slots wait for another try does not hurry it.
-        reset.retry(keys, 44);
+        reset.retry(keys, 44, 0);
         reset.enqueue_loose([6], 1, 45);
         assert_eq!(reset.take(47, (90, 90)), Some(HashSet::from([5, 7])));
         assert_eq!(reset.loose, HashSet::from([6]));
