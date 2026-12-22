@@ -588,6 +588,7 @@ fn backbuffer_budget(
     // The first settings apply settles any pending resolution. Patch each
     // site once and only certify the actual output for Series S DLAA.
     larp_hle::settings::on_output(move |w, h| {
+        let valid_output = w != 0 && h != 0;
         let ((w, h), ui) = backbuffer_target((w, h), target, larp_ultrawide::settle);
         crate::evidence::startup_output(w, h);
         let ready = match early {
@@ -597,7 +598,25 @@ fn backbuffer_budget(
         if enlarged && ready {
             larp_hle::dlss::render_pools_ready(w, h);
         }
+        approved_ui_plane(
+            ui,
+            valid_output && ready && enlarged && early.is_none(),
+            larp_gpu::console::current(),
+            larp_ultrawide::enable_ui_plane,
+        )
     });
+}
+
+// Only a settled hosted target has a UI extent. The map stubs and the
+// title must agree on that extent before the title creates its buffers.
+fn approved_ui_plane(
+    ui: Option<(u32, u32)>,
+    budget_ready: bool,
+    console: larp_gpu::console::Console,
+    enable: impl FnOnce() -> bool,
+) -> Option<(u32, u32)> {
+    let size = ui?;
+    (budget_ready && console == larp_gpu::console::Console::SeriesX && enable()).then_some(size)
 }
 
 /// A listed environment size always takes precedence over the Ultrawide
@@ -3854,6 +3873,19 @@ mod range_allocator_tests {
 mod backbuffer_budget_tests {
     use super::{backbuffer_budget_for, backbuffer_target, budget_now};
     use crate::mods::UltrawideTarget;
+
+    #[test]
+    fn a_scaled_ui_plane_requires_both_budgets_and_installed_map_hooks() {
+        use super::approved_ui_plane;
+        use larp_gpu::console::Console::{SeriesS, SeriesX};
+
+        let ui = Some((5160, 2160));
+        assert_eq!(approved_ui_plane(ui, true, SeriesX, || true), ui);
+        assert_eq!(approved_ui_plane(ui, true, SeriesX, || false), None);
+        assert_eq!(approved_ui_plane(ui, false, SeriesX, || panic!()), None);
+        assert_eq!(approved_ui_plane(None, true, SeriesX, || panic!()), None);
+        assert_eq!(approved_ui_plane(ui, true, SeriesS, || panic!()), None);
+    }
 
     #[test]
     fn only_listed_sizes_are_budgeted_before_the_title_runs() {
