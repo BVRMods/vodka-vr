@@ -400,6 +400,9 @@ fn legacy_tile_dxil(bytes: &[u8]) -> bool {
 
 const SHADOW_OD_PATH: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
 
+/// `CS_GenerateMaterialMasks`, one of the five programs with a raw form (`crate::rrraw`).
+const RAW_MATERIAL: ReplacementKey = (ReplacementHash(0xf0c9_1b4d_2578_f5bf), "compute");
+
 struct Replacements {
     files: HashMap<ReplacementKey, File>,
     // The folder opens before adapter selection. Only the affected host activates this file.
@@ -488,6 +491,11 @@ impl Replacements {
     /// must agree. A missing or refused sidecar never falls back to -O3.
     fn active(&self, key: ReplacementKey, use_od: bool) -> Option<&File> {
         let base = self.files.get(&key)?;
+        // The raw reflections run their own form of this program, made from the title's. Asked
+        // here: the folder is read before the settings are.
+        if key == RAW_MATERIAL && crate::rrraw::requested() {
+            return None;
+        }
         if base.uses_promoted_bindings() && !larp_shader::emit::promote_bindings_enabled() {
             return None;
         }

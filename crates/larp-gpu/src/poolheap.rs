@@ -833,7 +833,16 @@ struct AliasPolicy {
     whole: Vec<i32>,
     min: f64,
     automatic: bool,
+    /// The raw reflections' formats are in `own` ([`AliasPolicy::for_raw_reflections`]).
+    raw: bool,
 }
+
+/// What the title's reflection trace writes: colour, distances, owners.
+const RAW_REFLECTIONS: [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT; 3] = [
+    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT,
+    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16_FLOAT,
+    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+];
 
 impl AliasPolicy {
     fn new(own: Option<&str>, whole: Option<&str>, min: Option<&str>) -> Self {
@@ -849,18 +858,33 @@ impl AliasPolicy {
             // Do not raise the global overlap threshold on tight budgets.
             min: min.and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(TILED_MIN).clamp(0.0, 1.0),
             automatic: own.is_none(),
+            raw: false,
         }
     }
 
     fn current() -> &'static Self {
         static POLICY: std::sync::LazyLock<AliasPolicy> = std::sync::LazyLock::new(|| {
-            AliasPolicy::new(
+            let policy = AliasPolicy::new(
                 std::env::var("LARP_ALIAS_OWN").ok().as_deref(),
                 std::env::var("LARP_ALIAS_WHOLE").ok().as_deref(),
                 std::env::var("LARP_ALIAS_SHARE_MIN").ok().as_deref(),
-            )
+            );
+            if crate::rrraw::requested() { policy.for_raw_reflections() } else { policy }
         });
         &POLICY
+    }
+
+    /// The raw reflections read what the trace made after the title is done with it: no other
+    /// texture may lie over the memory of its formats, whatever else is asked for.
+    fn for_raw_reflections(mut self) -> Self {
+        for format in RAW_REFLECTIONS {
+            if !self.own.contains(&format.0) {
+                self.own.push(format.0);
+            }
+        }
+        self.automatic = false;
+        self.raw = true;
+        self
     }
 
     /// Count distinct shared guest pages against the smaller member's
@@ -962,13 +986,15 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
     let policy = AliasPolicy::current();
     match try_layout(members, range, placement, policy) {
-        Err(Why::NoHeap) if policy.automatic
+        Err(Why::NoHeap) if (policy.automatic || policy.raw)
             && members.range(range.0..range.1)
                 .any(|(_, m)| m.fits(placement, range.1) && policy.own.contains(&m.desc.Format.0)) =>
         {
             // Retry before publishing any places. Never fall straight to
             // a committed allocation for *every* member on an 8 GiB card.
-            tracing::warn!("alias pool: retrying without automatic R11G11B10 isolation");
+            tracing::warn!("alias pool: retrying without automatic isolation");
+            // Raw reflections cannot do without theirs. The game's own can.
+            crate::rrraw::state::stand_down("too little video memory for their textures");
             let fallback = AliasPolicy { own: Vec::new(), automatic: false, ..policy.clone() };
             try_layout(members, range, placement, &fallback)
         }
@@ -1893,6 +1919,15 @@ mod alias_policy_tests {
         assert!(shares.iter().flatten().all(|&v| !v));
         let (_, forced) = fixture(AliasPolicy::new(Some("26"), Some("26"), Some("0")), true);
         assert!(!forced[0][1] && forced[1][2]);
+    }
+
+    #[test]
+    fn raw_reflections_add_their_formats_to_whatever_is_asked_for() {
+        for (asked, own) in [(None, vec![26, 34, 42]), (Some(""), vec![26, 34, 42]), (Some("10,34"), vec![10, 34, 26, 42])] {
+            let policy = AliasPolicy::new(asked, None, None).for_raw_reflections();
+            assert_eq!(policy.own, own);
+            assert!(!policy.automatic && policy.fits(None, 1), "never given up for streaming headroom");
+        }
     }
 
     #[test]

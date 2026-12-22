@@ -69,6 +69,11 @@ fn override_value(s: &Setting, text: &str) -> Option<f64> {
                 _ => None,
             }
         }
+        Target::RawReflections => match t.to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "on" | "true" | "yes" | "arm" => Some(1.0),
+            _ => None,
+        },
         Target::DisplayMode => match t.to_ascii_lowercase().as_str() {
             "windowed" | "window" | "0" => Some(0.0),
             "borderless"

@@ -307,6 +307,7 @@ pub(super) fn legacy_pass() -> blake3::Hash {
     let crlf = source.contains("\r\n");
     let s = source
         .replace("\r\n", "\n")
+        .replace("pub(crate) mod rr_raw;\n", "")
         .replace(
             "super::inline_v2::legacy_pass()",
             r#"blake3::hash(include_bytes!("pipeline.rs"))"#,

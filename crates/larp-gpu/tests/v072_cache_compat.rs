@@ -79,6 +79,26 @@ fn pin(label: &str, inputs: impl IntoIterator<Item = impl AsRef<str>>, expected:
     assert_eq!(actual.as_str(), expected, "{label} changed since v0.7.2");
 }
 
+/// `text` without the marked raw reflection blocks, which no stock program's key covers
+/// (`translation_format::stock_source`).
+fn stock(text: &str) -> String {
+    let mut inside = false;
+    text.replace("\r\n", "\n")
+        .split_inclusive('\n')
+        .filter(|line| match line.trim() {
+            "// rr-raw:begin" => {
+                inside = true;
+                false
+            }
+            "// rr-raw:end" => {
+                inside = false;
+                false
+            }
+            _ => !inside,
+        })
+        .collect()
+}
+
 fn files(dir: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
@@ -98,7 +118,7 @@ fn translation_inputs() {
     // build() hashes both the translator and shader_cache.rs itself.
     pin(
         "translator",
-        larp_shader::sources().iter().copied().chain([SHADER]),
+        larp_shader::sources().iter().copied().chain([SHADER]).map(stock),
         "37fb3a9b5e90af80c81564bc2b46355b72cfde7c7896bd3f6cce9e8bd6a68e5d",
     );
     // Per-program rules are deliberately excluded from sources().
@@ -109,9 +129,11 @@ fn translation_inputs() {
             path.extension().is_some_and(|e| e == "rs")
                 && !path.ends_with("reflection_tests.rs")
                 && !path.ends_with("sun_tile_tests.rs")
+                && !path.ends_with("rr_raw.rs")
         })
         .chain([src.join("sites/table.rs")])
         .map(|path| fs::read_to_string(path).unwrap());
+    let rules = rules.map(|text| stock(&text));
     pin(
         "per-program rules",
         rules,

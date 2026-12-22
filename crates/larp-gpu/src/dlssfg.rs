@@ -468,15 +468,50 @@ pub struct Camera {
 
 static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
 
-/// Read on the dispatching title thread. The source selects a viewport using TLS.
-pub(crate) fn title_camera() -> Option<Camera> {
-    CAMERA_SOURCE.get().and_then(|read| read())
-}
-
 /// Sets what reads the title's camera on the thread that records its
 /// upscaler dispatch. Without one no frame is generated.
 pub fn set_camera_source(source: fn() -> Option<Camera>) {
     let _ = CAMERA_SOURCE.set(source);
+}
+
+/// What a dispatch of the title's reads besides its description, taken as the
+/// title makes the call, for one that is recorded later on another thread
+/// (`crate::list::defer_rr_evaluate`).
+#[derive(Clone, Copy)]
+pub(crate) struct TitleFrameInputs {
+    camera: Option<Camera>,
+    consumed: crate::framewarp::ConsumedInput,
+}
+
+thread_local! {
+    static TITLE_FRAME_INPUTS: std::cell::Cell<Option<TitleFrameInputs>> = const { std::cell::Cell::new(None) };
+}
+
+impl TitleFrameInputs {
+    pub(crate) fn capture() -> Self {
+        Self { camera: title_camera(), consumed: consumed_input() }
+    }
+
+    /// Runs `run` with these in place of what the title has now.
+    pub(crate) fn replay<T>(self, run: impl FnOnce() -> T) -> T {
+        let before = TITLE_FRAME_INPUTS.replace(Some(self));
+        let result = run();
+        TITLE_FRAME_INPUTS.set(before);
+        result
+    }
+}
+
+/// The title's camera, on the thread that records its upscaler dispatch: the source selects a
+/// viewport using TLS.
+pub(crate) fn title_camera() -> Option<Camera> {
+    match TITLE_FRAME_INPUTS.get() {
+        Some(inputs) => inputs.camera,
+        None => CAMERA_SOURCE.get().and_then(|read| read()),
+    }
+}
+
+fn consumed_input() -> crate::framewarp::ConsumedInput {
+    TITLE_FRAME_INPUTS.get().map_or_else(crate::framewarp::snapshot_consumed, |inputs| inputs.consumed)
 }
 
 /// Asks each generator whether it is there, and keeps the answers for
@@ -939,8 +974,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         depth_inverted: d.depth_inverted,
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
-        camera: CAMERA_SOURCE.get().and_then(|read| read()),
-        consumed: crate::framewarp::snapshot_consumed(),
+        camera: title_camera(),
+        consumed: consumed_input(),
         serial,
         nr_epoch,
     };
@@ -960,7 +995,7 @@ pub(crate) fn missed_upscale(title_list: Option<This>) {
 }
 
 fn missed_upscale_for(epoch: u64, title_list: Option<This>) {
-    let warp = crate::framewarp::active().then(|| (None, crate::framewarp::snapshot_consumed()));
+    let warp = crate::framewarp::active().then(|| (None, consumed_input()));
     pending_input(epoch, title_list, None, warp);
 }
 

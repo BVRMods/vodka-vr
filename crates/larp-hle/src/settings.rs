@@ -114,6 +114,10 @@ impl Opt {
     // A live block may already contain our zero from native TAAU. Use
     // the original positive title choice or its documented default (1).
     fn block_value(&self, protect: bool, title: Option<f64>) -> Option<f64> {
+        // The title traces unfiltered reflections at that level only.
+        if self.def.key == "reflection_quality" && crate::beer::armed() {
+            return Some(3.0);
+        }
         let value = self.written();
         if protect && self.def.key == "taa" && value == Some(0.0) {
             static NOTE: std::sync::Once = std::sync::Once::new();
@@ -134,6 +138,13 @@ impl Opt {
             }
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
                 When::Start("none of DLSS, FSR and XeSS is there, or no hook of the title's frame reset")
+            }
+            // They go on cleaning what the title hands on unfiltered.
+            When::Now | When::Reset
+                if matches!(self.def.target, Target::Upscaler | Target::RayReconstruction)
+                    && larp_gpu::rrraw::running() =>
+            {
+                When::Start("raw reflections keep DLSS and Ray Reconstruction on for this run")
             }
             When::Now if self.waits_for_xess() => When::Start("XeSS frame generation is chosen at startup"),
             w => w,
@@ -378,6 +389,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 _ => None,
             }
         }
+        Target::RawReflections => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "on" | "true" | "yes" | "arm" => Some(1.0),
+            _ => None,
+        },
         Target::DisplayMode => match text.trim().to_ascii_lowercase().as_str() {
             "windowed" | "window" | "0" => Some(0.0),
             "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" | "1" => {
@@ -494,6 +510,7 @@ fn ours(def: &Setting, value: Option<f64>) {
         Target::TextureSharpness => larp_gpu::ask_texture_sharpness(value.unwrap_or(0.0) as u32),
         Target::AnisotropicFiltering => larp_gpu::ask_aniso16(value != Some(0.0)),
         Target::FullReflections => FULL_REFLECTIONS.store(value == Some(1.0), Ordering::Relaxed),
+        Target::RawReflections => larp_gpu::rrraw::ask(value == Some(1.0)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => FIRST_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
         // Read once, at the first translation; the aim vignette by `apps/larp` through
@@ -555,6 +572,7 @@ fn ours_status(def: &Setting) -> String {
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
+        Target::RawReflections => larp_gpu::rrraw::status(),
         Target::NeuralRendering
         | Target::NeuralRenderingScale
         | Target::NeuralRenderingPasses
@@ -661,7 +679,16 @@ pub fn prepare_options(path: &Path) {
     });
     let file = file::File::parse(text.as_deref().unwrap_or_default());
     for o in options(path, &file) {
-        if matches!(o.def.target, Target::ScreenEffect(_) | Target::AnisotropicFiltering) {
+        // The last three decide together whether the game runs with raw reflections, which leave
+        // out one replacement shader.
+        if matches!(
+            o.def.target,
+            Target::ScreenEffect(_)
+                | Target::AnisotropicFiltering
+                | Target::Upscaler
+                | Target::RayReconstruction
+                | Target::RawReflections
+        ) {
             ours(o.def, o.written());
         }
     }
@@ -1032,6 +1059,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureSharpness
             | Target::AnisotropicFiltering
             | Target::FullReflections
+            | Target::RawReflections
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -1093,6 +1121,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureSharpness
             | Target::AnisotropicFiltering
             | Target::FullReflections
+            | Target::RawReflections
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -2091,6 +2120,67 @@ mod tests {
         load(path.clone());
         assert_eq!(larp_gpu::sampler_options(), expected);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn offline_preparation_knows_whether_the_game_will_have_raw_reflections() {
+        const CHILD: &str = "LARP_TEST_PREPARED_RAW";
+        let cases = [
+            ("raw_reflections = on\nray_reconstruction = on\n", true),
+            ("raw_reflections = on\nray_reconstruction = on\nupscaler = dlss\n", true),
+            ("raw_reflections = on\n", false),
+            ("raw_reflections = on\nray_reconstruction = on\nupscaler = fsr\n", false),
+            ("ray_reconstruction = on\nupscaler = dlss\n", false),
+        ];
+        let Ok(case) = std::env::var(CHILD) else {
+            for case in 0..cases.len() {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CHILD, case.to_string())
+                    .env_remove("LARP_RR_RAW")
+                    .env_remove("LARP_RR")
+                    .env_remove("LARP_UPSCALER")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(output.status.success() && stdout.contains("1 passed;"), "{case}: {stdout}");
+            }
+            return;
+        };
+        let (text, expected) = cases[case.parse::<usize>().unwrap()];
+        let path = std::env::temp_dir().join(format!("larp-prepared-raw-{}.ini", std::process::id()));
+        std::fs::write(&path, format!("[picture]\n{text}")).unwrap();
+        prepare_options(&path);
+        assert_eq!(larp_gpu::rrraw::requested(), expected);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn raw_reflections_hold_dlss_and_ray_reconstruction_until_the_next_start() {
+        const CHILD: &str = "LARP_TEST_RAW_HOLDS";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .env("LARP_RR_RAW", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed;"), "{stdout}");
+            return;
+        }
+        use larp_gpu::rrraw::{ArmReport, TitleMode, arm, running, status};
+        let file = file::File::parse("[picture]\n");
+        let opts = options(Path::new("settings.ini"), &file);
+        let when = |target| opts.iter().find(|o| o.def.target == target).unwrap().when(true);
+        assert_eq!(when(Target::RayReconstruction), When::Now);
+        assert!(!running() && status().contains("Needs DLSS"), "{}", status());
+        assert!(arm(ArmReport { sites: ArmReport::ALL_SITES, hooks: 0, title: TitleMode::Beer, reason: "ok" }));
+        assert!(running() && status().contains("stay on"), "{}", status());
+        for target in [Target::RayReconstruction, Target::Upscaler] {
+            assert!(matches!(when(target), When::Start(why) if why.contains("raw reflections")));
+        }
+        assert_eq!(when(Target::Sharpening), When::Now);
     }
 
     #[test]

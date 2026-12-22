@@ -15,7 +15,13 @@ pub(crate) enum Source {
     WaterFallback,
 }
 
+/// Whether this run copies the title's distances while it filters its reflections itself. The raw
+/// reflections ([`crate::rrraw`]) read the rays, not what the title's filters keep of them.
 pub(crate) fn enabled() -> bool {
+    !crate::rrraw::state::boot_mode() && asked()
+}
+
+pub(super) fn asked() -> bool {
     static NEW: OnceLock<bool> = OnceLock::new();
     *NEW.get_or_init(|| !super::hit_off() && !std::env::var("LARP_RR_HIT").is_ok_and(|s| s.trim().eq_ignore_ascii_case("old")))
 }

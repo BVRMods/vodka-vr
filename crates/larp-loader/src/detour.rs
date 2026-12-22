@@ -316,6 +316,42 @@ pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourE
     Ok(())
 }
 
+/// [`patch`] while the title runs. A thread that executes the bytes meanwhile
+/// runs the old instruction or the new one, never a mix: they change in one
+/// store. On an error the code is as it was.
+///
+/// # Safety
+/// `target` is mapped code whose bytes `old` are one instruction, and `new` is
+/// one instruction that may stand there from any moment on. Nothing else
+/// writes to the 16 bytes around them.
+pub unsafe fn patch_live(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourError> {
+    use std::arch::x86_64::cmpxchg16b;
+    let len = old.len();
+    let block = target & !15;
+    let at = target - block;
+    if len == 0 || new.len() != len || at + len > 16 || !std::arch::is_x86_feature_detected!("cmpxchg16b") {
+        return Err(DetourError::Length(new.len()));
+    }
+    // SAFETY: mapped code, by contract; one aligned block of it, which stays executable while it
+    // is writable and gets its protection back.
+    unsafe {
+        let mut before = 0u32;
+        if VirtualProtect(block as *const _, 16, PAGE_EXECUTE_READWRITE, &mut before) == 0 {
+            return Err(DetourError::Protect(target));
+        }
+        let was = (block as *const u128).read_volatile();
+        let mut bytes = was.to_le_bytes();
+        let there = &mut bytes[at..at + len];
+        let known = there == old;
+        there.copy_from_slice(new);
+        let written = known
+            && cmpxchg16b(block as *mut u128, was, u128::from_le_bytes(bytes), Ordering::SeqCst, Ordering::SeqCst) == was;
+        VirtualProtect(block as *const _, 16, before, &mut before);
+        FlushInstructionCache(GetCurrentProcess(), block as *const _, 16);
+        written.then_some(()).ok_or(DetourError::OtherCode(target))
+    }
+}
+
 /// Puts `stub` (position-independent code that ends in `ret` and leaves
 /// every register the title's code at `target` still needs) in a page of
 /// ours near `target` and writes a call to it over the instructions `old`
@@ -365,4 +401,30 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
     new[1..5].copy_from_slice(&to.to_le_bytes());
     // SAFETY: as this function's contract.
     unsafe { patch(target, old, &new) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_live_patch_changes_whole_bytes_of_one_block_or_nothing() {
+        #[repr(align(16))]
+        struct Code([u8; 32]);
+        let code = Box::leak(Box::new(Code(std::array::from_fn(|i| i as u8))));
+        let base = code.0.as_ptr() as usize;
+        let read = || (0..32).map(|i| unsafe { ((base + i) as *const u8).read_volatile() }).collect::<Vec<_>>();
+        let start = read();
+        // SAFETY: our own bytes, which nothing runs.
+        unsafe {
+            assert!(patch_live(base + 14, &[14, 15, 16], &[0; 3]).is_err(), "across two blocks");
+            assert!(patch_live(base + 4, &[4, 9], &[0; 2]).is_err(), "other bytes than expected");
+            assert!(patch_live(base + 4, &[4, 5], &[0; 3]).is_err());
+            assert_eq!(read(), start);
+            patch_live(base + 13, &[13, 14, 15], &[0xa, 0xb, 0xc]).unwrap();
+        }
+        let mut now = start;
+        now[13..16].copy_from_slice(&[0xa, 0xb, 0xc]);
+        assert_eq!(read(), now);
+    }
 }
