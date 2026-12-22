@@ -33,8 +33,8 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 const LOW_RAM_RETRIM_BYTES: u64 = 2 << 30;
 const PRESSURE_RETRIM_COOLDOWN_MS: u64 = 60_000;
 static LAST_PRESSURE_RETRIM_MS: AtomicU64 = AtomicU64::new(0);
-/// When the last pass that trimmed ended (0: none did).
-static LAST_PASS_MS: AtomicU64 = AtomicU64::new(0);
+/// When the worker's cooldown ends ([`BurstTimer::cool_down`]).
+static RESTED_MS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn adaptive() -> bool {
     WORKER.get().is_some()
@@ -143,14 +143,9 @@ pub(crate) fn on_low_ram(headroom: Option<(u64, u64)>) -> bool {
         && request_retrim(false)
     {
         worker.unpark();
-        return rested(LAST_PASS_MS.load(Ordering::Relaxed), crate::host::now_ms());
+        return crate::host::now_ms() >= RESTED_MS.load(Ordering::Relaxed);
     }
     false
-}
-
-/// Whether [`BurstTimer`] lets a pass start at `now_ms`.
-fn rested(last_ms: u64, now_ms: u64) -> bool {
-    last_ms == 0 || now_ms.saturating_sub(last_ms) >= BurstTimer::COOLDOWN.as_millis() as u64
 }
 
 fn take_retrim(look: Option<u32>) -> bool {
@@ -209,11 +204,14 @@ impl BurstTimer {
     }
 
     /// A scheduled look trimmed as well. A request it left pending waits as
-    /// long as after any other pass.
+    /// long as after any other pass. The one place a cooldown starts, so
+    /// [`on_low_ram`] knows of each, also after a pass that found nothing.
     fn cool_down(&mut self, now: Instant) {
         let allowed = now + Self::COOLDOWN;
         self.allowed = Some(allowed);
         self.due = self.due.map(|due| due.max(allowed));
+        let rested = crate::host::now_ms().saturating_add(Self::COOLDOWN.as_millis() as u64);
+        RESTED_MS.store(rested, Ordering::Relaxed);
     }
 
     /// After a scheduled look. One that RAM pressure pulled forward wants the
@@ -970,7 +968,6 @@ fn run(schedule: Schedule, mut adaptive: bool) {
         }
         drop(state);
         if trimmed {
-            LAST_PASS_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
             crate::pipeline::memory_freed();
         }
         if trial && (early || !fresh.is_empty()) {
@@ -2225,8 +2222,10 @@ mod tests {
         assert!(!try_request_pressure_retrim(false, Some((8 * gib, gib)), 500, &zero_last));
         assert!(try_request_pressure_retrim(false, Some((8 * gib, gib)), 60_001, &zero_last));
 
-        // A pass asked for right after another waits: no head start for it.
-        assert!(rested(0, 0) && rested(10_000, 15_000));
-        assert!(!rested(10_000, 10_000) && !rested(10_000, 14_999));
+        // A pass asked for right after another waits, so it gets no head
+        // start, whether the other trimmed anything or not.
+        let before = crate::host::now_ms();
+        BurstTimer::default().completed(Instant::now());
+        assert!(RESTED_MS.load(Ordering::Relaxed) >= before + BurstTimer::COOLDOWN.as_millis() as u64);
     }
 }
