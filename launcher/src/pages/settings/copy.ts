@@ -333,6 +333,10 @@ export const settingCopy: Record<string, SettingCopy> = {
     label: 'GPU crash diagnostics',
     description: 'Records extra detail for crash reports. Slightly lowers the frame rate.',
   },
+  gpuCrashAuto: {
+    label: 'Crash details after a graphics failure',
+    description: 'After a graphics failure, the next runs record light crash details. This stops after three clean runs.',
+  },
   cardBudget: { label: 'VRAM limit', description: 'VRAM budget cap in MB (minimum 512, e.g. 8192 for 8 GB). Leave blank for Default.' },
   streamBudget: {
     label: 'Texture streaming budget',

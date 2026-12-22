@@ -2468,6 +2468,46 @@ fn live(list: u64) -> Arc<Live> {
     live_with(list, &LIVE, upload_live_tables)
 }
 
+/// Entries of a table that start outside the buffer their record holds: how
+/// many, and the first one's address. The instance pass ([`INSTANCES`]) puts
+/// these addresses in place of the title's, so a wrong one here gives a top level
+/// a bottom level that is not there. It is only said.
+#[derive(Default, Debug, PartialEq)]
+struct Outside {
+    count: usize,
+    first: u64,
+}
+
+impl Outside {
+    fn look(&mut self, at: u64, (from, to): (u64, u64)) {
+        if at < from || at >= to {
+            if self.count == 0 {
+                self.first = at;
+            }
+            self.count += 1;
+        }
+    }
+
+    /// Said for one table in half a minute at most.
+    fn say(&self, entries: u32) {
+        const EVERY_US: u64 = 30_000_000;
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if self.count == 0 {
+            return;
+        }
+        let now = crate::host::now_us().max(1);
+        let due = |said: u64| (said == 0 || now.saturating_sub(said) >= EVERY_US).then_some(now);
+        if SAID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, due).is_ok() {
+            tracing::warn!(
+                "host ray tracing: {} of {entries} bottom levels for top levels start outside the buffer that holds \
+                 them, the first at {:#x}",
+                self.count,
+                self.first
+            );
+        }
+    }
+}
+
 fn live_with(
     list: u64,
     cache: &std::sync::RwLock<LiveCache<Live>>,
@@ -2478,7 +2518,7 @@ fn live_with(
         return live;
     }
     let mut kept = cache.write().unwrap_or_else(|e| e.into_inner());
-    let (at, scoped, table, offsets, buffers, ranges, leases, spans, awaited) = {
+    let (at, scoped, table, offsets, buffers, ranges, leases, spans, awaited, outside) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Acquire);
         if let Some(live) = kept.get(at, list) {
@@ -2488,7 +2528,9 @@ fn live_with(
         let cap = m.as_ref().map_or(0, BTreeMap::len);
         let mut table: Vec<u64> = Vec::with_capacity(cap * 2);
         let mut offsets: Vec<u32> = Vec::with_capacity(cap);
-        let mut seen_bufs: crate::host::FastSet<usize> = crate::host::FastSet::default();
+        // (each buffer's card addresses: where it begins and ends)
+        let mut seen_bufs: crate::host::FastMap<usize, (u64, u64)> = crate::host::FastMap::default();
+        let mut outside = Outside::default();
         let mut buffers: Vec<ID3D12Resource> = Vec::with_capacity(32);
         let mut ranges: Vec<Arc<Range>> = Vec::with_capacity(cap);
         // Leases (prebuilt levels) and spans (reserved blocks) are each a
@@ -2520,9 +2562,13 @@ fn live_with(
                 table.push(a);
                 table.push(s.gpu);
                 offsets.push(s.range.as_ref().map_or(NONE, |r| r.at as u32));
-                if seen_bufs.insert(s.resource.as_raw() as usize) {
+                let held = *seen_bufs.entry(s.resource.as_raw() as usize).or_insert_with(|| {
                     buffers.push(s.resource.clone());
-                }
+                    // SAFETY: plain queries of a live buffer.
+                    let (at, bytes) = unsafe { (s.resource.GetGPUVirtualAddress(), s.resource.GetDesc().Width) };
+                    (at, at + bytes)
+                });
+                outside.look(s.gpu, held);
                 if let Some(r) = &s.range {
                     ranges.push(r.clone());
                 }
@@ -2534,7 +2580,7 @@ fn live_with(
                 }
             }
         }
-        (at, scoped, table, offsets, buffers, ranges, leases, spans, awaited)
+        (at, scoped, table, offsets, buffers, ranges, leases, spans, awaited, outside)
     };
     let entries = (table.len() / 2) as u32;
     let gpu = upload(&table, &offsets);
@@ -2555,6 +2601,7 @@ fn live_with(
     let old = kept.put(at, live.list, live.clone());
     drop(kept);
     drop(old);
+    outside.say(entries);
     live
 }
 
@@ -8808,6 +8855,24 @@ fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY
         }
     }
     h.finish()
+}
+
+#[cfg(test)]
+mod outside_tests {
+    use super::Outside;
+
+    #[test]
+    fn an_entry_outside_its_buffer_is_counted_and_the_first_kept() {
+        let mut found = Outside::default();
+        for at in [0x1000, 0x1fff] {
+            found.look(at, (0x1000, 0x2000));
+        }
+        assert_eq!(found, Outside::default());
+        for at in [0x2000, 0xfff, 0] {
+            found.look(at, (0x1000, 0x2000));
+        }
+        assert_eq!(found, Outside { count: 3, first: 0x2000 });
+    }
 }
 
 #[cfg(test)]

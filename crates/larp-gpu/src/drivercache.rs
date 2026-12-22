@@ -580,7 +580,12 @@ fn wait_for_probe(
     let start = Instant::now();
     loop {
         let remaining = limit.saturating_sub(start.elapsed());
-        match recv.recv_timeout(interval.min(remaining)) {
+        // (Not over `progress`: one that stands is a stall like any other.)
+        let received = {
+            let _planned = crate::stall::planned_wait();
+            recv.recv_timeout(interval.min(remaining))
+        };
+        match received {
             Err(RecvTimeoutError::Timeout) if start.elapsed() < limit => progress(start.elapsed()),
             result => return result,
         }
@@ -600,11 +605,17 @@ fn probe(
         drop(guard);
         let _ = send.send(ok);
     });
-    let worker = worker.map_err(|_| "spawn failed")?;
+    // Not joined: it has nothing more to do once it answers, but its end can
+    // still stand in a DLL that is told of it.
+    drop(worker.map_err(|_| "spawn failed")?);
     // Mapping the file precedes the driver's CRC walk. Keep the render
     // phase held and the watchdog fed until the driver actually returns.
     let result = wait_for_probe(&recv, Duration::from_secs(15), Duration::from_secs(600), |elapsed| {
-        tracing::info!(elapsed_s = elapsed.as_secs(), "driver shader cache: waiting for startup probe");
+        // By the writer: a log that stands must not hold up the 600 s.
+        let elapsed_s = elapsed.as_secs();
+        crate::stall::later(move || {
+            tracing::info!(elapsed_s, "driver shader cache: waiting for startup probe");
+        });
     });
     if result == Err(RecvTimeoutError::Timeout) {
         // Never release the title into the driver's global lock.
@@ -612,7 +623,6 @@ fn probe(
             "NVIDIA driver cache probe exceeded 600 s. Retry with LARP_DRIVER_CACHE_WARM=0.",
         );
     }
-    worker.join().map_err(|_| "thread exited")?;
     match result {
         Ok(true) => Ok(()),
         Ok(false) => Err("compile failed"),

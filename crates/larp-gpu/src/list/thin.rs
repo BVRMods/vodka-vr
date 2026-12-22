@@ -1367,6 +1367,14 @@ pub fn dstorage_backlog() -> Option<(u64, u64)> {
     })
 }
 
+/// What [`update_dstorage_pressure`] was last told, with no lock taken.
+pub(crate) fn storage_waiting() -> Option<(u64, u64)> {
+    stream_enabled().then(|| {
+        let (waiting, age, ..) = stream().backlog(stream_ms(std::time::Instant::now()));
+        (waiting, age)
+    })
+}
+
 /// A zero-sized queue entry marker. Dequeue and queue destruction both
 /// release the count. Failed or inline submissions never acquire it.
 pub(crate) struct DetileQueued {
@@ -4102,6 +4110,7 @@ impl Batch {
         let mut tail_boosts = 0usize;
         let incomplete = pending.len();
         if !pending.is_empty() || !placed.waits.is_empty() {
+            let _noted = crate::stall::doing(crate::stall::Doing::ListsLeft, incomplete as u64);
             // Immediately elevate any worker already translating an in-flight
             // recording from this batch so it runs in parallel with our inline work.
             if demand_boost {

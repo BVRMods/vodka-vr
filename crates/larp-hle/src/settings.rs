@@ -1155,6 +1155,9 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
+    if !first {
+        larp_gpu::settings_applied();
+    }
     let draw_scale = draw_scale_value(&s.opts);
     let protect = protect_jitter();
     let mut ours = Vec::new();

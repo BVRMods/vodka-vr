@@ -90,6 +90,8 @@ pub mod frame;
 pub mod hdr;
 mod finals;
 pub mod cardzones;
+/// The graphics pipe drained between listed mesh programs' dispatches.
+mod meshdrain;
 mod fillclose;
 mod formatviews;
 mod hairtables;
@@ -142,6 +144,7 @@ mod texture;
 mod titleviews;
 mod planes;
 mod stall;
+pub use stall::{disk_read, settings_applied};
 #[cfg(feature = "diagnostics")]
 pub use stall::ticks;
 pub mod streamed;
@@ -158,7 +161,7 @@ mod writers;
 pub use draw::world_drawn_for;
 pub use heaps::on_ram_pressure;
 pub use host::{
-    alt_enter, ask_display_mode, closes_game_window, display_mode_status, mesh_shader_support, on_background_thread,
+    alt_enter, ask_display_mode, card_wait_standing, closes_game_window, display_mode_status, mesh_shader_support, on_background_thread,
     on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input,
     require_gameplay_device, set_frame_threads, window_input,
 };

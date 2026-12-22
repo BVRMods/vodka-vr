@@ -25,6 +25,7 @@ use crate::heapfeed::heap_scatter_enabled as heap_scatter_on;
 use crate::hostmem::Pool;
 
 mod cardwait;
+mod ending;
 mod hitch_detail;
 mod sweepfree;
 mod vblanks;
@@ -3368,14 +3369,37 @@ pub(crate) fn private_resident() -> u64 {
     c.pagefile as u64
 }
 
+/// What [`Host::video_memory`] last had: the budget and the use of the card's
+/// own memory, and the use of the PC's shared with it (0: not looked yet).
+static CARD_MEMORY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The first two of [`CARD_MEMORY`], with nothing asked of the driver.
+pub(crate) fn card_memory_seen() -> Option<[u64; 2]> {
+    let [budget, used, _] = CARD_MEMORY.each_ref().map(|v| v.load(Ordering::Relaxed));
+    (budget != 0).then_some([budget, used])
+}
+
 /// What the runtime does when the host GPU fails for good: report it like a
 /// crash and end the run. The console has no such state, and carrying on
 /// draws nothing at seconds per frame.
-static ON_FAILURE: OnceLock<fn(&str) -> !> = OnceLock::new();
+static ON_FAILURE: OnceLock<(fn(&str), fn(&str) -> !)> = OnceLock::new();
 
-/// Sets what a host GPU failure does (the runtime's crash report).
-pub fn on_failure(report: fn(&str) -> !) {
-    let _ = ON_FAILURE.set(report);
+/// Sets what a host GPU failure does: `save` puts a line in the crash log and
+/// comes back (the last one counts), `end` prints it and ends the process.
+pub fn on_failure(save: fn(&str), end: fn(&str) -> !) {
+    let _ = ON_FAILURE.set((save, end));
+}
+
+/// The seconds the longest wait for the card under way has stood with nothing
+/// done by it, from 5 s on. Plain loads: for the crash report.
+pub fn card_wait_standing() -> Option<u64> {
+    cardwait::standing_now()
+}
+
+fn save_failure(what: &str) {
+    if let Some((save, _)) = ON_FAILURE.get() {
+        save(what);
+    }
 }
 
 /// What the runtime prints with the diagnostics report, after the GPU side's
@@ -3562,21 +3586,87 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
 /// query or reading debug messages could block the failure report.
 #[cold]
 pub(crate) fn fail_without_device(what: &str) -> ! {
-    finish_failure(None, Failure { text: what.into(), reason: None, runs: &[] })
+    finish_failure(ending::claim(what), None, failure_details(what.into(), None::<String>, &[]))
+}
+
+/// For the stall watchdog ([`crate::stall`]): if no frame has begun for `s`
+/// seconds and the device is already removed, the run ends here as a host
+/// GPU failure. Without this check, a removal that happens while the
+/// relay is blocked inside the D3D12 runtime is never reported, and the
+/// title's own 30 s watchdog ends the run instead.
+pub(crate) fn fail_if_removed_in_stall(s: u64, frame: u64) {
+    // The watchdog must not create (or block on creating) the device: with
+    // no published host nothing has been submitted that could be removed.
+    let Some(host) = HOST.get().and_then(|h| h.as_ref().ok()) else { return };
+    fail_if_removed(host, &[], || stall_removal_text(s, frame));
+}
+
+fn stall_removal_text(s: u64, frame: u64) -> String {
+    format!(
+        "host GPU device removed while no frame began for {s} s (frame {frame}), submissions started {}, finished {}",
+        started(),
+        finished(),
+    )
+}
+
+/// Ends the run with `text` if the device is removed, with the lists of the
+/// flights in the line and `own`, those of a submission the caller waits
+/// for, so that the report names what the card stood in.
+fn fail_if_removed(host: &Host, own: &[&HostList], text: impl FnOnce() -> String) {
+    // SAFETY: a plain query.
+    if let Err(reason) = unsafe { host.device.GetDeviceRemovedReason() } {
+        let text = text();
+        fail_in_flight(ending::claim(&text), host, text, Some(reason), own);
+    }
+}
+
+/// Ends the run on a failure found by a thread that waits: the flights are
+/// taken out of the line, so that their lists outlive the report. With no
+/// `reason` the card did not finish in time ([`Failure::stuck`]).
+#[cold]
+fn fail_in_flight(
+    claim: ending::Claim, host: &Host, text: String, reason: Option<windows::core::Error>, own: &[&HostList],
+) -> ! {
+    let items = take_line();
+    let flights = items.as_deref().map(flights_of).unwrap_or_default();
+    let mut runs = own.to_vec();
+    runs.extend(flight_runs(&flights));
+    let stuck = reason.is_none();
+    let line = match items {
+        Some(_) => "in the line at the failure",
+        None => "in the line at the failure (held by another thread)",
+    };
+    let flights = (line, flight_snapshot(&flights, 3));
+    finish_failure(claim, Some(host), Failure { stuck, flights, ..failure_details(text, reason, &runs) })
+}
+
+/// Everything in the line, for a run that ends: no settle goes on after it.
+/// The line is held for moments only, so it is asked for a tenth of a
+/// second; a thread that stands with it held is not waited for (`None`).
+fn take_line() -> Option<Vec<Late>> {
+    for _ in 0..20 {
+        if let Ok(mut line) = LINE.try_lock() {
+            line.settling = true;
+            return Some(std::mem::take(&mut line.line));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    None
 }
 
 /// A failed operation or a fence reading UINT64_MAX can report removal
 /// before the device query does. Prefer the device's more specific reason.
 #[cold]
 pub(crate) fn fail_hr(code: windows::core::HRESULT, what: std::fmt::Arguments) -> ! {
+    let text = what.to_string();
+    let claim = ending::claim(&text);
     // Never start or wait for device initialization from a failure handler.
     let Some(host) = HOST.get().and_then(|h| h.as_ref().ok()) else {
-        finish_failure(None, Failure { text: what.to_string(), reason: None, runs: &[] });
+        finish_failure(claim, None, failure_details(text, None::<String>, &[]));
     };
     // SAFETY: a plain query on the published device.
     let status = unsafe { host.device.GetDeviceRemovedReason() };
-    let details = generic_failure_details(what, status, code);
-    finish_failure(Some(host), details)
+    finish_failure(claim, Some(host), generic_failure_details(what, status, code))
 }
 
 fn generic_failure_details(
@@ -3596,66 +3686,21 @@ fn removal_reason(status: windows::core::Result<()>, code: windows::core::HRESUL
     })
 }
 
-// One process-wide host. Only the writer touches DRED. Keep ownership
-// through the crash callback: it writes the crash log and terminates the
-// process without returning. Unwinding must also release other reporters.
-struct DredGate {
-    owner: AtomicU32,
-    finished: AtomicBool,
-}
-
-const DRED_WAIT: std::time::Duration = std::time::Duration::from_millis(2500);
-
-impl DredGate {
-    const fn new() -> Self {
-        Self { owner: AtomicU32::new(0), finished: AtomicBool::new(false) }
-    }
-
-    fn report<T>(
-        &self, timeout: std::time::Duration, collect: impl FnOnce() -> String, finish: impl FnOnce(String) -> T,
-    ) -> T {
-        let thread = thread_id();
-        // Claim with a single atomic operation, without taking a lock on the failure path.
-        let Err(owner) = self.owner.compare_exchange(0, thread, Ordering::Relaxed, Ordering::Relaxed) else {
-            struct Writer<'a>(&'a AtomicBool);
-            impl Drop for Writer<'_> {
-                fn drop(&mut self) {
-                    self.0.store(true, Ordering::Release);
-                }
-            }
-            let _writer = Writer(&self.finished);
-            let data = collect();
-            // Publish before walking other diagnostics or waiting for driver dumps.
-            tracing::error!("device removal: DRED{data}");
-            return finish(data);
-        };
-        // A failing thread may hold a lock needed by the driver's query
-        // (#2752). Never wait indefinitely or wait on our own report.
-        let start = std::time::Instant::now();
-        while !self.finished.load(Ordering::Acquire) {
-            if owner == thread {
-                return finish("; DRED already in progress on this thread".into());
-            }
-            if start.elapsed() >= timeout {
-                return finish("; timed out waiting for DRED on another thread".into());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        finish("; another thread handled DRED".into())
-    }
-}
-
 struct Failure<'a> {
     text: String,
     reason: Option<String>,
     // Empty when no submission is pinned.
     runs: &'a [&'a HostList],
+    /// The card did not finish in time, and the device is still there.
+    stuck: bool,
+    /// What was sent and may be what failed, said after the report.
+    flights: (&'static str, Vec<FlightReport>),
 }
 
 fn failure_details<'a>(
     text: String, reason: Option<impl std::fmt::Display>, runs: &'a [&'a HostList],
 ) -> Failure<'a> {
-    Failure { text, reason: reason.map(|r| r.to_string()), runs }
+    Failure { text, reason: reason.map(|r| r.to_string()), runs, stuck: false, flights: ("", Vec::new()) }
 }
 
 /// Query the device only on a failed signal. Keep the original runs alive
@@ -3675,32 +3720,77 @@ fn signal_result<'a, T, E: std::fmt::Display, D: std::fmt::Display>(
     }
 }
 
-fn removal_text(mut text: String, data: &str, notes: &str, reason: &str) -> String {
-    text.push_str(data);
-    text.push_str(notes);
-    // The launcher requires the reason to be the last field before debug-layer messages.
-    text.push_str(&format!("; device removed: {reason}"));
-    text
-}
-
-fn finish_failure(host: Option<&Host>, Failure { text, reason, runs }: Failure<'_>) -> ! {
-    static DRED: DredGate = DredGate::new();
-    // The run ends here: nothing is released into the failed device from
-    // now on ([`release_later`]).
-    HOST_FAILING.store(true, Ordering::Release);
-    if let (Some(host), Some(reason)) = (host, reason) {
-        DRED.report(DRED_WAIT, || host.removal_data(runs), |data| {
-            let text = removal_text(text, &data, &last_notes(runs), &reason);
-            log_removal_context();
-            report_failure(Some(host), text, true)
-        })
-    } else {
-        report_failure(host, text, false)
+/// The last place in `text` at or before `at` that lies between characters.
+fn char_floor(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
     }
+    at
 }
 
-fn report_failure(host: Option<&Host>, mut text: String, removed: bool) -> ! {
+/// `text` in pieces of `most` bytes (4 or more) at the most, none cut in a
+/// character.
+fn pieces(mut text: &str, most: usize) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        let (piece, rest) = text.split_at(char_floor(text, most));
+        text = rest;
+        (!piece.is_empty()).then_some(piece)
+    })
+}
+
+/// The report of a removal, and whether `data` and `notes` were cut. The
+/// launcher reads no more than 16 KB of a line and needs the reason, which it
+/// takes from the last field before the debug layer's message.
+fn removal_text(mut text: String, data: &str, notes: &str, reason: &str) -> (String, bool) {
+    const MOST: usize = 12 << 10;
+    let mut found = format!("{data}{notes}");
+    let cut = found.len() > MOST;
+    if cut {
+        found.truncate(char_floor(&found, MOST));
+        found.push_str(" (cut, whole in the log)");
+    }
+    text.push_str(&found);
+    text.push_str(&format!("; device removed: {reason}"));
+    (text, cut)
+}
+
+/// The reason given where the device was still there and the layer removed
+/// it ([`Host::remove_device`]).
+const REMOVED_HERE: &str = "by VODKA after this wait, to read what the card was doing (0x887A0005)";
+
+/// Writes the report and ends the run, on the one thread that does
+/// ([`ending::claim`]). What a stop of the driver or of the log could cost
+/// comes last: the crash log has the cause already, then gets the whole
+/// report, then the log its lists.
+fn finish_failure(claim: ending::Claim, host: Option<&Host>, failure: Failure<'_>) -> ! {
+    let Failure { mut text, mut reason, runs, stuck, flights: (what, flights) } = failure;
+    let mut saved = claim.saved;
+    let mut save = |text: &str| {
+        if text != saved {
+            save_failure(text);
+            text.clone_into(&mut saved);
+        }
+    };
+    if stuck {
+        if claim.bounded && dred_hw_on() && host.is_some_and(Host::remove_device) {
+            reason = Some(REMOVED_HERE.into());
+        } else {
+            text.push_str(missing_dred(dred_hw_on()));
+        }
+    }
+    let mut whole = None;
+    if let (Some(host), Some(reason)) = (host, &reason) {
+        let (data, notes) = (host.removal_data(runs), last_notes(runs));
+        let (report, cut) = removal_text(text, &data, &notes, reason);
+        text = report;
+        whole = cut.then(|| data + &notes);
+    }
     if let Some(host) = host {
+        if host.messages.is_some() {
+            // (Read from the runtime, so not before the rest is safe.)
+            save(&text);
+        }
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
             None if host.messages.is_none() => text.push_str(
@@ -3712,26 +3802,47 @@ fn report_failure(host: Option<&Host>, mut text: String, removed: bool) -> ! {
             None => {}
         }
     }
+    save(&text);
     tracing::error!("{text}");
+    if let Some(whole) = whole {
+        // (The launcher reads no more than 16 KB of a line.)
+        for (n, piece) in pieces(&whole, 12 << 10).enumerate() {
+            tracing::error!("device removal: DRED, part {}: {piece}", n + 1);
+        }
+    }
+    if reason.is_some() {
+        log_removal_context();
+    } else if stuck {
+        tracing::error!("card wait: {}", removal_context());
+    }
     // The card driver's dump of the fault, if Aftermath is on: written by
     // a thread of the driver's, which the end of the process would cut off.
     #[cfg(feature = "aftermath")]
-    if removed {
+    if reason.is_some() {
         crate::aftermath::wait_dump();
     }
-    // vkd3d-proton marks the device removed before it writes its fault
-    // report (up to 5 s to see the loss, 1 s for the driver's report: its
-    // `device.c`, `d3d12_device_report_fault`); ending the process at once
-    // would cut the report off.
-    if removed && let Some(config) = vkd3d_reports_faults() {
-        tracing::error!("device removal: the process ends in 6 s, after vkd3d-proton's fault report (VKD3D_CONFIG={config})");
-        std::thread::sleep(std::time::Duration::from_secs(6));
+    if reason.is_some() && let Some(config) = vkd3d_reports_faults() {
+        tracing::error!(
+            "device removal: the process ends in {} s, after vkd3d-proton's fault report (VKD3D_CONFIG={config})",
+            VKD3D_REPORT.as_secs()
+        );
+        std::thread::sleep(VKD3D_REPORT);
+    }
+    // Last: the longest, and the least missed if the time runs out.
+    if !what.is_empty() {
+        say_flights(&flights, what, true);
     }
     match ON_FAILURE.get() {
-        Some(report) => report(&text),
+        Some((_, end)) => end(&text),
         None => std::process::abort(),
     }
 }
+
+/// vkd3d-proton marks the device removed before it writes its fault
+/// report (up to 5 s to see the loss, 1 s for the driver's report: its
+/// `device.c`, `d3d12_device_report_fault`); ending the process at once
+/// would cut the report off.
+const VKD3D_REPORT: std::time::Duration = std::time::Duration::from_secs(6);
 
 /// `VKD3D_CONFIG`, if it asks vkd3d-proton for its fault report or its
 /// breadcrumbs (`fault`, `breadcrumbs`, `breadcrumbs_sync`,
@@ -3930,6 +4041,8 @@ impl DeviceFailure {
 fn host_for(usage: HostUse) -> Result<&'static Host, &'static str> {
     initialize_once(&HOST, || {
         crate::ownedslab::log_mode();
+        ending::prepare();
+        crate::stall::start_writer();
         let host = create(usage, select_device)?;
         if usage == HostUse::Gameplay {
             sample_shadow_ram(false);
@@ -4844,16 +4957,33 @@ struct PipelineIds {
 }
 
 impl PipelineIds {
-    fn resolve(&self, mut lookup: impl FnMut(u64) -> Option<std::sync::Arc<str>>) -> Vec<std::sync::Arc<str>> {
-        let mut names = Vec::with_capacity(self.ids.len() + self.labels.len());
-        for &id in &self.ids {
+    /// The first `most` names.
+    fn resolve(
+        &self, most: usize, mut lookup: impl FnMut(u64) -> Option<std::sync::Arc<str>>,
+    ) -> Vec<std::sync::Arc<str>> {
+        let mut names = Vec::with_capacity((self.ids.len() + self.labels.len()).min(most));
+        for &id in self.ids.iter().take(most) {
             names.push(lookup(id).unwrap_or_else(|| "unavailable".into()));
         }
-        for &(at, label) in &self.labels {
+        // (In the order of their places, each counted with those before it.)
+        for &(at, label) in self.labels.iter().filter(|&&(at, _)| at < most) {
             names.insert(at, label.into());
         }
+        names.truncate(most);
         names
     }
+}
+
+/// Pipelines of a list, and lists of a submission, that a report names.
+const PIPELINES_NAMED: usize = 48;
+const LISTS_NAMED: usize = 64;
+
+/// The first [`PIPELINES_NAMED`] pipelines of a list, and how many it has:
+/// no more is copied while its lock is held.
+#[derive(Debug, PartialEq)]
+struct Names {
+    first: Vec<std::sync::Arc<str>>,
+    all: usize,
 }
 
 impl Recording {
@@ -4877,10 +5007,15 @@ impl Recording {
         }
     }
 
-    fn try_pipelines(&self) -> Option<Vec<std::sync::Arc<str>>> {
+    fn try_pipelines(&self) -> Option<Names> {
         match self {
-            Self::Single(record) => try_snapshot(record, |r| r.pipelines.resolve(crate::pipeline::pipeline_name)),
-            Self::Split(record) => try_snapshot(&record.pipelines, Clone::clone),
+            Self::Single(record) => try_snapshot(record, |r| {
+                let p = &r.pipelines;
+                Names { first: p.resolve(PIPELINES_NAMED, crate::pipeline::pipeline_name), all: p.ids.len() + p.labels.len() }
+            }),
+            Self::Split(record) => try_snapshot(&record.pipelines, |p| {
+                Names { first: p[..p.len().min(PIPELINES_NAMED)].to_vec(), all: p.len() }
+            }),
         }
     }
 }
@@ -4913,7 +5048,7 @@ impl HostListSession<'_> {
 
     fn pipelines(&self) -> Vec<std::sync::Arc<str>> {
         match self {
-            Self::Single(r) => r.pipelines.resolve(crate::pipeline::pipeline_name),
+            Self::Single(r) => r.pipelines.resolve(usize::MAX, crate::pipeline::pipeline_name),
             Self::Split(r) => r.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         }
     }
@@ -4951,18 +5086,23 @@ mod recording_tests {
             let HostListSession::Single(r) = session else { panic!() };
             let ids = [crate::pipeline::pipeline_id(&a), crate::pipeline::pipeline_id(&b)];
             assert_eq!(r.pipelines.ids, ids);
-            let resolved = r.pipelines.resolve(|id| (id == ids[0]).then(|| a.clone()));
+            let lookup = |id: u64| (id == ids[0]).then(|| a.clone());
+            let resolved = r.pipelines.resolve(usize::MAX, lookup);
+            for most in 0..=4 {
+                assert_eq!(r.pipelines.resolve(most, lookup), resolved[..most]);
+            }
             assert!(Arc::ptr_eq(&resolved[0], &a));
             assert_eq!(resolved.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
                 ["[vertex abc]", "[layer: first]", "[layer: second]", "unavailable"]);
         }
         // These synthetic names never entered the retained PSO index.
         let report = record.try_pipelines().unwrap();
-        assert_eq!(&*report[0], "unavailable");
-        assert_eq!(&*report[3], "unavailable");
+        assert_eq!(report.all, 4);
+        assert_eq!(&*report.first[0], "unavailable");
+        assert_eq!(&*report.first[3], "unavailable");
         record.session().clear_pipelines();
-        assert!(record.try_pipelines().unwrap().is_empty());
-        assert_eq!(&*report[1], "[layer: first]");
+        assert_eq!(record.try_pipelines().unwrap().all, 0);
+        assert_eq!(&*report.first[1], "[layer: first]");
         assert_eq!(Arc::strong_count(&a), 1);
     }
 
@@ -4979,13 +5119,20 @@ mod recording_tests {
         {
             let _deferred = record.deferred();
             let report = record.try_pipelines().unwrap();
-            assert_eq!(report.len(), 2);
-            assert!(Arc::ptr_eq(&report[0], &name));
-            assert_eq!(report, record.session().pipelines());
+            assert_eq!(report.all, 2);
+            assert!(Arc::ptr_eq(&report.first[0], &name));
+            assert_eq!(report.first, record.session().pipelines());
         }
         record.session().clear_pipelines();
         assert_eq!(Arc::strong_count(&name), 1);
-        assert!(record.try_pipelines().unwrap().is_empty());
+        for _ in 0..PIPELINES_NAMED + 3 {
+            record.session().used_pipeline(&name);
+        }
+        let report = record.try_pipelines().unwrap();
+        assert_eq!((report.first.len(), report.all), (PIPELINES_NAMED, PIPELINES_NAMED + 3));
+        assert!(describe_pipelines(Some(&report)).ends_with(" and 3 more"));
+        record.session().clear_pipelines();
+        assert_eq!(record.try_pipelines().unwrap().all, 0);
     }
 
     #[test]
@@ -5015,7 +5162,7 @@ mod recording_tests {
             session.clear_pipelines();
             drop(session);
             assert!(!record.deferred().ends_at_write);
-            assert!(record.try_pipelines().unwrap().is_empty());
+            assert_eq!(record.try_pipelines().unwrap().all, 0);
         }
     }
 }
@@ -6312,19 +6459,38 @@ fn record_twin_copy(
 /// ([`HostList::note_program`]), so the report of either names the programs
 /// the card stood in.
 pub(crate) fn dred_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("LARP_D3D12_DRED")
-            .is_some_and(|v| !v.to_string_lossy().trim().eq_ignore_ascii_case("hw"))
+    dred_mode() == DredMode::Full
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DredMode {
+    Off,
+    Hardware,
+    Full,
+}
+
+fn dred_mode() -> DredMode {
+    static MODE: OnceLock<DredMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var_os("LARP_D3D12_DRED");
+        dred_mode_of(value.as_deref().map(|v| v.to_string_lossy()).as_deref())
     })
+}
+
+/// `0` or `off` keeps it off, also where a launcher would have set it.
+fn dred_mode_of(value: Option<&str>) -> DredMode {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "0" | "off") => DredMode::Off,
+        Some("hw") => DredMode::Hardware,
+        Some(_) => DredMode::Full,
+    }
 }
 
 /// Hardware DRED (auto-breadcrumbs + page-fault allocation data + resource
 /// names) without disabling `fold_barriers` / `can_park` or emitting markers:
 /// enabled by either `LARP_D3D12_DRED=1` or `LARP_D3D12_DRED=hw`.
 pub(crate) fn dred_hw_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_D3D12_DRED").is_some())
+    dred_mode() != DredMode::Off
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -6930,7 +7096,7 @@ impl<T> Surplus<T> {
     }
 }
 
-/// Set once the run ends on a host failure ([`finish_failure`]): a removed
+/// Set once the run ends on a host failure ([`ending::claim`]): a removed
 /// or hung device. The process is about to end, and a release into that
 /// device gains nothing and may not come back, so from then on what was to
 /// be released is left alone.
@@ -12370,19 +12536,14 @@ fn relay_worker() {
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
                 let Some(n) = landable(&fences, completed) else {
-                    // Keep all detached lists alive, but never hold LINE during
-                    // a driver query, a wait for another reporter, or logging.
-                    line.settling = true;
-                    let items = std::mem::take(&mut line.line);
+                    // Never hold LINE during a driver query, a wait for the
+                    // thread that reports, or logging.
                     drop(line);
-                    let flights = flights_of(&items);
-                    let runs = flight_runs(&flights);
+                    let text = format!("device removed while checking relay fences ({completed:?})");
+                    let claim = ending::claim(&text);
                     // SAFETY: a plain query. MAX alone already proves removal.
                     let status = unsafe { host.device.GetDeviceRemovedReason() };
-                    let reason = removal_reason(status, DXGI_ERROR_DEVICE_REMOVED);
-                    let text = format!("device removed while checking relay fences ({completed:?})");
-                    say_flights(&flight_snapshot(&flights, 3), "checking relay fences at the removal", true);
-                    finish_failure(Some(host), failure_details(text, reason, &runs));
+                    fail_in_flight(claim, host, text, removal_reason(status, DXGI_ERROR_DEVICE_REMOVED), &[]);
                 };
                 if n == 0 {
                     // The first thing is a flight the card has not run.
@@ -12407,7 +12568,7 @@ fn relay_worker() {
                 // SAFETY: the flight's queue's fence and this thread's event.
                 let waited = unsafe {
                     host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
-                        wait_card(event, "the relay");
+                        wait_card(event, cardwait::Awaited { what: "the relay", queue, value: Some(target) });
                     })
                 };
                 if waited.is_err() {
@@ -15573,7 +15734,7 @@ impl Host {
                 self.card_mark(crate::queues::GRAPHICS, ClockMark::Private(fence.clone(), sent));
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
-                wait_card(event, "a mip level read back");
+                wait_card(event, cardwait::Awaited::own_fence("a mip level read back"));
                 Ok(())
             })
         };
@@ -15738,7 +15899,7 @@ impl Host {
                 self.card_mark(crate::queues::GRAPHICS, ClockMark::Private(fence.clone(), sent));
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
-                wait_card(event, "card copies fetched");
+                wait_card(event, cardwait::Awaited::own_fence("card copies fetched"));
                 drop(waiting);
                 Ok(after)
             })()
@@ -15964,13 +16125,14 @@ impl Host {
                     // not known here, so all are named. (With the fault
                     // report on, fences stay blocked and the wait for the
                     // first unfinished flight names it, [`wait_card`].)
-                    say_flights(&flight_snapshot(&flights, 3), "landing at the removal", true);
                     let runs = flight_runs(&flights);
                     let text = format!(
                         "host GPU device removed after {} submissions sent ahead of {} lists",
                         flights.len(), runs.len()
                     );
-                    finish_failure(Some(self), failure_details(text, Some(reason), &runs));
+                    let claim = ending::claim(&text);
+                    let flights = ("landing at the removal", flight_snapshot(&flights, 3));
+                    finish_failure(claim, Some(self), Failure { flights, ..failure_details(text, Some(reason), &runs) });
                 }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);
@@ -16161,7 +16323,8 @@ impl Host {
                     self.card_sent_at(crate::queues::GRAPHICS, value);
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
                     let was_working = working(false);
-                    wait_card(self.event, "a submission waited for at once");
+                    let what = "a submission waited for at once";
+                    wait_card(self.event, cardwait::Awaited { what, queue: crate::queues::GRAPHICS, value: Some(value) });
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -17501,12 +17664,16 @@ impl Host {
             ends.clear();
             SUBMIT_ENDS.set(ends);
             crate::submitzones::to(crate::submitzones::Place::After);
+            let claim = std::cell::Cell::new(None);
             let (marks, fence) = signal_result(
                 signalled,
-                // SAFETY: a plain query on the device that submitted these runs.
-                |e| removal_reason(unsafe { self.device.GetDeviceRemovedReason() }, e.code()),
+                |e| {
+                    claim.set(Some(ending::claim(&format!("a submission could not be followed by a signal ({e})"))));
+                    // SAFETY: a plain query on the device that submitted these runs.
+                    removal_reason(unsafe { self.device.GetDeviceRemovedReason() }, e.code())
+                },
                 runs,
-                |details| finish_failure(Some(self), details),
+                |details| finish_failure(claim.take().expect("claimed with the status"), Some(self), details),
             );
             self.card_sent_at(queue, fence);
             let (mark, marks) = submission_marks(&marks, fence, split_prelude);
@@ -17605,25 +17772,39 @@ impl Host {
                         working(false);
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
                         let _noted = crate::stall::doing(crate::stall::Doing::CardWait, this_submission);
+                        // (With timing on each group is one of `runs`.)
+                        #[cfg(feature = "diagnostics")]
+                        let held = if timing() { &runs[i..=i] } else { runs };
+                        #[cfg(not(feature = "diagnostics"))]
+                        let held = runs;
                         let on_slow = || {
                             #[cfg(feature = "diagnostics")]
                             {
-                                let held = if timing() { &runs[i..=i] } else { &runs[..] };
-                                tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
+                                let mut lines = vec![format!("host submission: {this_submission} not finished after 5 s; its {} lists follow", held.len())];
                                 for (n, run) in held.iter().enumerate() {
-                                    let pipelines = run.record.session().pipelines();
-                                    let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
-                                    tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
+                                    let pipelines = describe_pipelines(run.record.try_pipelines().as_ref());
+                                    let Some(notes) = try_snapshot(&run.notes, |notes| notes.iter().map(|n| n.0.clone()).collect::<Vec<_>>())
+                                    else {
+                                        lines.push(format!("  unfinished list {n}: notes unavailable, pipelines {pipelines}"));
+                                        continue;
+                                    };
+                                    lines.push(format!("  unfinished list {n}: {} commands, pipelines {pipelines}", notes.len()));
                                     // (all of them: the one the card stopped in may be the
                                     // list's first, as vkd3d-proton's breadcrumbs showed)
                                     for note in notes.iter().take(400) {
-                                        tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
+                                        lines.push(format!("  unfinished list {n} command: {}", note.chars().take(6000).collect::<String>()));
                                     }
                                 }
+                                crate::stall::later(move || lines.iter().for_each(|line| tracing::warn!("{line}")));
                             }
                         };
                         if cardwait::mode() != cardwait::Mode::Off {
-                            cardwait::wait(self.event, "a synchronous submission", on_slow);
+                            let awaited = cardwait::Awaited {
+                                what: "a synchronous submission",
+                                queue: crate::queues::GRAPHICS,
+                                value: Some(self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire)),
+                            };
+                            cardwait::wait(self.event, awaited, held, on_slow);
                         } else {
                             #[cfg(feature = "diagnostics")]
                             if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
@@ -17712,12 +17893,19 @@ impl Host {
         if let Err(reason) = unsafe { self.device.GetDeviceRemovedReason() } {
             // Flights sent ahead were settled before this submission was
             // sent: the card stood in one of these lists.
-            for (n, run) in runs.iter().enumerate() {
-                let pipelines = describe_pipelines(run.record.try_pipelines().as_deref());
-                tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines}", runs.len());
-            }
             let text = format!("host GPU device removed after a submission of {} lists", runs.len());
-            finish_failure(Some(self), failure_details(text, Some(reason), runs));
+            let claim = ending::claim(&text);
+            let lists = runs.iter().enumerate().map(|(n, run)| ListReport {
+                index: n, order: n,
+                pipelines: run.record.try_pipelines(),
+                #[cfg(feature = "diagnostics")]
+                notes: None,
+            });
+            let queue = crate::queues::GRAPHICS;
+            let fence = self.signalled[queue].load(Ordering::Acquire);
+            let sent = FlightReport { number: this_submission, queue, fence, total: runs.len(), lists: lists.collect() };
+            let flights = ("the submission at the removal", vec![sent]);
+            finish_failure(claim, Some(self), Failure { flights, ..failure_details(text, Some(reason), runs) });
         }
         submitting(3, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Back);
@@ -17781,6 +17969,23 @@ impl Host {
         bury(this_submission);
         working(was_working);
         None
+    }
+
+    /// Removes the device, where its removed data can be read then. The
+    /// runtime gives none before a removal, and a card that waits for ever
+    /// (two queues each behind the other) is never removed by the system.
+    /// Only for a run that ends either way, and with its end certain
+    /// ([`ending::Claim::bounded`]): a driver that stands may not come back
+    /// from it.
+    fn remove_device(&self) -> bool {
+        if self.device.cast::<ID3D12DeviceRemovedExtendedData1>().is_err() {
+            return false;
+        }
+        let Ok(device) = self.device.cast::<ID3D12Device5>() else { return false };
+        // SAFETY: the run ends here; every thread that uses the device
+        // sees it removed, as after a removal by the system.
+        unsafe { device.RemoveDevice() };
+        true
     }
 
     /// With `LARP_D3D12_DRED`: the faulting address and the allocations
@@ -20997,13 +21202,17 @@ struct FlightReport {
 struct ListReport {
     index: usize,
     order: usize,
-    pipelines: Option<Vec<std::sync::Arc<str>>>,
+    pipelines: Option<Names>,
     #[cfg(feature = "diagnostics")]
     notes: Option<(usize, Vec<String>)>,
 }
 
-fn describe_pipelines(pipelines: Option<&[std::sync::Arc<str>]>) -> String {
-    pipelines.map_or_else(|| "unavailable".into(), |p| format!("{p:?}"))
+fn describe_pipelines(pipelines: Option<&Names>) -> String {
+    match pipelines {
+        None => "unavailable".into(),
+        Some(p) if p.all > p.first.len() => format!("{:?} and {} more", p.first, p.all - p.first.len()),
+        Some(p) => format!("{:?}", p.first),
+    }
 }
 
 fn line_snapshot(noted: usize) -> Option<Vec<FlightReport>> {
@@ -21017,8 +21226,8 @@ fn flight_snapshot(flights: &[&Flight], noted: usize) -> Vec<FlightReport> {
     for (i, f) in flights.iter().enumerate() {
         #[cfg(not(feature = "diagnostics"))]
         let _ = (i, noted);
-        let mut lists = Vec::with_capacity(f.order.len());
-        for (order, &index) in f.order.iter().enumerate() {
+        let mut lists = Vec::with_capacity(f.order.len().min(LISTS_NAMED));
+        for (order, &index) in f.order.iter().enumerate().take(LISTS_NAMED) {
             let Some(list) = f.lists.get(index).map(crate::list::Detached::host) else { continue };
             lists.push(ListReport {
                 index, order,
@@ -21043,10 +21252,14 @@ fn say_flights(flights: &[FlightReport], what: &str, error: bool) {
     }
     let numbers: Vec<u64> = flights.iter().map(|f| f.number).collect();
     say!("{what}: {} flights, oldest first (the order they land in): submissions {numbers:?}", flights.len());
+    // (The ones after these had not begun, or not long before.)
+    let mut left = LISTS_NAMED;
     for f in flights {
         for list in &f.lists {
+            let Some(less) = left.checked_sub(1) else { return };
+            left = less;
             let n = list.index;
-            let pipelines = describe_pipelines(list.pipelines.as_deref());
+            let pipelines = describe_pipelines(list.pipelines.as_ref());
             #[cfg(feature = "diagnostics")]
             let count = list.notes.as_ref().map_or_else(|| "notes unavailable, ".into(), |(n, _)| format!("{n} commands noted, "));
             #[cfg(not(feature = "diagnostics"))]
@@ -21073,14 +21286,14 @@ fn say_flights(flights: &[FlightReport], what: &str, error: bool) {
 #[cfg(feature = "diagnostics")]
 fn unfinished_flights() {
     let Some(flights) = line_snapshot(1) else {
-        tracing::warn!("unfinished: line of flights unavailable");
+        crate::stall::later(|| tracing::warn!("unfinished: line of flights unavailable"));
         return;
     };
     if flights.is_empty() {
-        tracing::warn!("unfinished: no flight in the line");
+        crate::stall::later(|| tracing::warn!("unfinished: no flight in the line"));
         return;
     }
-    say_flights(&flights, "unfinished", false);
+    crate::stall::later(move || say_flights(&flights, "unfinished", false));
 }
 
 /// Diagnostics: the rest of a wait for the card that already took long, in
@@ -21104,16 +21317,18 @@ fn wait_long(event: HANDLE, what: &str) {
     }
 }
 
-/// Waits for `event`, which the card sets at a fence value. With the
-/// debugging aids, a wait of more than 10 s is said (once per wait, and
-/// again when it ends): a title that stops making frames with no other
-/// line then shows whether the card is what it waits for (a shader that
-/// does not end, a fence nothing signals) or not; a removed device found
-/// after that ends the run ([`wait_long`]).
-fn wait_card(event: HANDLE, what: &'static str) {
+/// Waits for `event`, which the card sets at a fence value. One that takes
+/// long is said with where the queues stand ([`cardwait::wait`]). Without
+/// that watchdog (`LARP_CARD_WAIT=0`) and with the debugging aids, a wait
+/// of more than 10 s is said (once per wait, and again when it ends): a
+/// title that stops making frames with no other line then shows whether the
+/// card is what it waits for (a shader that does not end, a fence nothing
+/// signals) or not; a removed device found after that ends the run
+/// ([`wait_long`]).
+fn wait_card(event: HANDLE, awaited: cardwait::Awaited) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     if cardwait::mode() != cardwait::Mode::Off {
-        cardwait::wait(event, what, || {
+        cardwait::wait(event, awaited, &[], || {
             #[cfg(feature = "diagnostics")]
             unfinished_flights();
         });
@@ -21121,6 +21336,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
     }
     #[cfg(feature = "diagnostics")]
     {
+        let what = awaited.what;
         let started = std::time::Instant::now();
         // SAFETY: an event of ours.
         if unsafe { WaitForSingleObject(event, 10_000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
@@ -21133,7 +21349,6 @@ fn wait_card(event: HANDLE, what: &'static str) {
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = what;
         // SAFETY: an event of ours.
         unsafe { WaitForSingleObject(event, INFINITE) };
     }
@@ -23318,9 +23533,8 @@ impl Host {
         // the first world frame in seven runs, and the memory line,
         // seconds later, was the first to show it. We reserve nothing
         // and make the swap chain once, at the start.)
-        static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
-        let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
+        let last = [0, 1, 2].map(|i| CARD_MEMORY[i].swap(now[i], Ordering::Relaxed));
         if last[0] != 0 && last[0].abs_diff(own.Budget) >= (256u64 << 20) {
             tracing::debug!(
                 "card memory: the system changed its budget from {} MB to {} MB (frame {}); at the last look {} MB of \
@@ -23840,8 +24054,29 @@ impl Host {
 mod removal_tests {
     use super::*;
 
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
+    #[test]
+    fn device_removed_data_stays_off_when_the_player_says_so() {
+        for off in [None, Some(""), Some("0"), Some(" off "), Some("OFF")] {
+            assert_eq!(dred_mode_of(off), DredMode::Off, "{off:?}");
+        }
+        assert_eq!(dred_mode_of(Some("HW ")), DredMode::Hardware);
+        assert_eq!(dred_mode_of(Some("1")), DredMode::Full);
+    }
+
+    #[test]
+    fn stall_removal_names_the_stall_and_the_submissions() {
+        let text = stall_removal_text(20, 61700);
+        assert!(text.starts_with("host GPU device removed while no frame began for 20 s (frame 61700)"), "{text}");
+        assert!(text.contains("submissions started ") && text.contains(", finished "), "{text}");
+    }
+
+    #[test]
+    fn stall_removal_check_never_creates_the_host() {
+        // Library tests run without a hardware host (see the drawn-manifest
+        // test in pipeline/created.rs); the stall check must keep it so.
+        fail_if_removed_in_stall(20, 1);
+        assert!(!hardware_host_attempted(), "the stall watchdog created the host");
+    }
 
     #[test]
     fn successful_signal_never_queries_or_reports() {
@@ -23892,90 +24127,23 @@ mod removal_tests {
     }
 
     #[test]
-    fn launcher_removal_reason_follows_dred_and_notes_for_winner_and_loser() {
-        let gate = DredGate::new();
-        let report = |reason: &str, collect: fn() -> String| {
-            let failure = failure_details("signal failed".into(), Some(reason), &[]);
-            gate.report(DRED_WAIT, collect, |data| {
-                removal_text(failure.text, &data, "; list 0 notes unavailable", &failure.reason.unwrap())
-            })
-        };
-        let winner = report("Hung (0x887A0006)", || "; breadcrumbs".into());
-        assert_eq!(winner, "signal failed; breadcrumbs; list 0 notes unavailable; device removed: Hung (0x887A0006)");
-        let loser = report("Reset (0x887A0007)", || panic!("collected twice"));
-        assert_eq!(loser, "signal failed; another thread handled DRED; list 0 notes unavailable; device removed: Reset (0x887A0007)");
-    }
-
-    #[test]
-    fn dred_loser_waits_through_crash_log_write() {
-        let gate = DredGate::new();
-        let written = AtomicBool::new(false);
-        let (started, entering) = mpsc::sync_channel(0);
-        let (exit, exiting) = mpsc::channel();
-        std::thread::scope(|scope| {
-            gate.report(DRED_WAIT, || "; breadcrumbs".into(), |data| {
-                assert_eq!(data, "; breadcrumbs");
-                scope.spawn(|| {
-                    started.send(()).unwrap();
-                    gate.report(DRED_WAIT, || panic!("collected twice"), |note| {
-                        exit.send((written.load(Ordering::Relaxed), note)).unwrap();
-                    });
-                });
-                entering.recv().unwrap();
-                // The DRED walk is over, but the crash callback is still writing.
-                assert_eq!(exiting.recv_timeout(Duration::from_millis(50)), Err(mpsc::RecvTimeoutError::Timeout));
-                written.store(true, Ordering::Relaxed);
-            });
-            let (logged, note) = exiting.recv_timeout(DRED_WAIT).unwrap();
-            assert!(logged);
-            assert!(note.contains("another thread"));
-        });
-    }
-
-    #[test]
-    fn dred_loser_can_exit_while_the_driver_is_stalled() {
-        let gate = DredGate::new();
-        let (exit, exiting) = mpsc::channel();
-        std::thread::scope(|scope| {
-            gate.report(DRED_WAIT, || {
-                scope.spawn(|| {
-                    let timeout = Duration::from_millis(50);
-                    let start = Instant::now();
-                    gate.report(timeout, || panic!("collected twice"), |note| {
-                        assert!(start.elapsed() >= timeout);
-                        exit.send(note).unwrap();
-                    });
-                });
-                // Model a driver call waiting for a lock held by the loser.
-                assert!(exiting.recv_timeout(Duration::from_secs(2)).unwrap().contains("timed out"));
-                "; breadcrumbs".into()
-            }, |_| {});
-        });
-    }
-
-    #[test]
-    fn dred_recursive_report_never_waits_on_itself() {
-        let gate = DredGate::new();
-        gate.report(DRED_WAIT, || {
-            let start = Instant::now();
-            let note = gate.report(DRED_WAIT, || panic!("collected twice"), |note| note);
-            assert!(note.contains("this thread"));
-            assert!(start.elapsed() < DRED_WAIT);
-            "; breadcrumbs".into()
-        }, |_| {});
-    }
-
-    #[test]
-    fn dred_unwind_releases_other_reporters() {
-        let gate = DredGate::new();
-        let result = std::panic::catch_unwind(|| {
-            gate.report(DRED_WAIT, String::new, |_| panic!("crash logger failed"));
-        });
-        assert!(result.is_err());
-        std::thread::scope(|scope| {
-            let note = scope.spawn(|| gate.report(Duration::ZERO, || panic!("collected twice"), |note| note));
-            assert!(note.join().unwrap().contains("another thread"));
-        });
+    fn the_removal_reason_ends_the_report_however_long_the_rest_is() {
+        let report = |data: &str| removal_text("signal failed".into(), data, "; list 0 notes unavailable", "Hung (0x887A0006)");
+        assert_eq!(
+            report("; breadcrumbs"),
+            ("signal failed; breadcrumbs; list 0 notes unavailable; device removed: Hung (0x887A0006)".into(), false)
+        );
+        // Cut between characters, below what the launcher reads of a line.
+        let (text, cut) = report(&format!("; stopped{}", "\u{e9}".repeat(20_000)));
+        assert!(cut && text.len() < 14 << 10);
+        assert!(text.starts_with("signal failed; stopped"));
+        assert!(text.ends_with(" (cut, whole in the log); device removed: Hung (0x887A0006)"));
+        // The log has all of it, in lines short enough.
+        let whole = format!("a{}", "\u{e9}".repeat(10));
+        let parts: Vec<&str> = pieces(&whole, 8).collect();
+        assert!(parts.iter().all(|p| !p.is_empty() && p.len() <= 8), "{parts:?}");
+        assert_eq!(parts.concat(), whole);
+        assert_eq!(pieces("", 8).count(), 0);
     }
 
     #[test]
@@ -23992,9 +24160,9 @@ mod removal_tests {
             panic!("poison local notes");
         });
         assert!(tail_notes(&notes).is_none());
-        let pipelines = Mutex::new(Vec::<std::sync::Arc<str>>::new());
-        let _busy = pipelines.lock().unwrap();
-        assert_eq!(describe_pipelines(try_snapshot(&pipelines, Clone::clone).as_deref()), "unavailable");
+        let record = Recording::new(true);
+        let _busy = record.session();
+        assert_eq!(describe_pipelines(record.try_pipelines().as_ref()), "unavailable");
         let busy_line = LINE.lock().unwrap();
         assert!(line_snapshot(3).is_none());
         drop(busy_line);
@@ -24114,11 +24282,15 @@ unsafe fn append_breadcrumbs(
             "; {list} stopped at command {done} of {} ({})", p.BreadcrumbCount, op_text(history[done as usize])
         ));
         let run = index.map(|i| runs[i]);
+        // Without markers (`LARP_D3D12_DRED=hw`) the list's pipelines are all
+        // that names a program.
+        if (done == 0 || !history.contains(&D3D12_AUTO_BREADCRUMB_OP_SETMARKER))
+            && let Some(r) = run
+        {
+            let pipelines = describe_pipelines(r.record.try_pipelines().as_ref());
+            stopped.push_str(&format!(", its pipelines {pipelines}"));
+        }
         if done == 0 {
-            if let Some(r) = run {
-                let pipelines = describe_pipelines(r.record.try_pipelines().as_deref());
-                stopped.push_str(&format!(", its pipelines {pipelines}"));
-            }
             continue;
         }
         // The k-th marker command is the k-th note.
@@ -24139,11 +24311,12 @@ unsafe fn append_breadcrumbs(
     if progress.is_empty() {
         text.push_str("; DRED returned no command lists. The failing operation is unknown.");
     } else {
-        text.push_str(&format!("; breadcrumbs (commands done/recorded): {}", progress.join(", ")));
+        // Where the card stood comes before the long list of what it did.
+        text.push_str(&stopped);
         if !unfinished {
             text.push_str("; every reported command list had finished. The failing operation is unknown.");
         }
-        text.push_str(&stopped);
+        text.push_str(&format!("; breadcrumbs (commands done/recorded): {}", progress.join(", ")));
     }
 }
 

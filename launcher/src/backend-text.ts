@@ -64,8 +64,8 @@ export function backendText(source: string): string {
     return t('Scanning game shader archives (~1–2 min on first pass)…')
   }
   if (getLanguage() === 'en') return source
-  // The RTSS notice combines the same translated cause and steps as the Play card.
-  if (source.startsWith('RivaTuner Statistics Server (RTSS) ') && source.includes('\n')) {
+  // These notices combine the same translated cause and steps as the Play card.
+  if (/^(?:RivaTuner Statistics Server \(RTSS\) |At one point the game waited 20 seconds or longer for the graphics card\.|The game may have timed out waiting for a frame or shader compilation\.|The game crashed inside the NVIDIA driver\.).*\n/.test(source)) {
     return source.split('\n').map(line => t(line)).join('\n')
   }
   const conflict = /^The selected core differs from this installation\. Select (.+)\.$/.exec(source)

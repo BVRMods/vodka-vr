@@ -150,6 +150,7 @@ fn portable_launch(json: &str) -> Result<LaunchOptions> {
         "autoMinimize",
         "autoRuntimes",
         "gpuCrashDiagnostics",
+        "gpuCrashAuto",
     ] {
         fields.remove(local_key);
     }
@@ -835,6 +836,7 @@ mod tests {
         config.launch.auto_minimize = false;
         config.launch.auto_runtimes = false;
         config.launch.gpu_crash_diagnostics = true;
+        config.launch.gpu_crash_auto = false;
         let (mut config, _) = edit(base, config, Action::Create("Mine".into())).unwrap();
         config.launch.mip_bias = Some(-0.5);
         let path = base.join("Shared.json");
@@ -850,6 +852,7 @@ mod tests {
         assert_eq!(shared["launch"]["autoMinimize"], true);
         assert_eq!(shared["launch"]["autoRuntimes"], true);
         assert_eq!(shared["launch"]["gpuCrashDiagnostics"], false);
+        assert_eq!(shared["launch"]["gpuCrashAuto"], true);
         shared["launch"]["mfgUnlocker"] = serde_json::json!("Z:\\untrusted.dll");
         shared["launch"]["ultimateEdition"] = false.into();
         shared["launch"]["viceCityPack"] = false.into();
@@ -864,7 +867,7 @@ mod tests {
         assert_eq!(config.launch.mfg_unlocker, local);
         assert!(config.launch.ultimate_edition && config.launch.vice_city_pack);
         assert_eq!(config.launch.game_language, "fr-FR");
-        assert!(!config.launch.auto_runtimes);
+        assert!(!config.launch.auto_runtimes && !config.launch.gpu_crash_auto);
         assert!(config.launch.disable_native_mods && !config.launch.auto_minimize && config.launch.gpu_crash_diagnostics);
         assert!(
             config.profiles["Mine"]
@@ -884,7 +887,7 @@ mod tests {
         assert_eq!(config.launch.mfg_unlocker, local);
         assert!(config.launch.ultimate_edition && config.launch.vice_city_pack);
         assert_eq!(config.launch.game_language, "fr-FR");
-        assert!(!config.launch.auto_runtimes);
+        assert!(!config.launch.auto_runtimes && !config.launch.gpu_crash_auto);
         assert!(config.launch.disable_native_mods && !config.launch.auto_minimize && config.launch.gpu_crash_diagnostics);
         assert_eq!(Config::load(base).unwrap().active_profile, "Default");
         let (config, _) = edit(base, config, Action::Select("Mine (2)".into())).unwrap();
