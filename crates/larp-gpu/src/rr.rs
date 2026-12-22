@@ -640,7 +640,7 @@ impl Check {
             water_bound = self.water.is_some(), water_age = ?self.age(self.water),
             water_hit_bound = self.water_hit.is_some(), water_hit_age = ?self.age(self.water_hit),
             missed = MISSED.load(Relaxed), refused_copies = hit::REFUSED.load(Relaxed),
-            no_traced_size = hit::NO_SIZE.load(Relaxed), busy = hit::BUSY.load(Relaxed),
+            no_traced_size = hit::NO_SIZE.load(Relaxed), traced = ?hit::traced_now(), busy = hit::BUSY.load(Relaxed),
             pressure = crate::cardmem::pressure_level(),
             specular_motion = motion, mask_bound = self.glass, mask_upscale = ?probe.map(|p| p.frame),
             motion_samples = ?probe.map(|p| p.samples), reflection_pct = ?probe.map(|p| p.reflection_pct),

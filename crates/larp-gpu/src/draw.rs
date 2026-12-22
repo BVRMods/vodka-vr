@@ -11371,6 +11371,17 @@ impl State {
             .collect()
     }
 
+    /// The title address of the constants a compute root table names.
+    fn constants_at(&self, slot: u8, table_offset_dwords: u32) -> Option<u64> {
+        let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+            return None;
+        };
+        match crate::descriptor::view(table + u64::from(table_offset_dwords) * 4)? {
+            View::Constant(address, size) if size >= 8 => Some(address),
+            _ => None,
+        }
+    }
+
     fn resolve_table_resource(
         &self,
         compute: bool,
@@ -11418,7 +11429,7 @@ impl State {
                     });
                     (if p.indirect.water_resolve { Source::Water } else { Source::WaterFallback }, source)
                 };
-                hit::keep(list, rr_frame, kind, source, &self.probe_view_words(true, 0, 1032, 0, 2));
+                hit::keep(list, rr_frame, kind, source, self.constants_at(0, 1032));
             }
         }
         if p.indirect.rr_hit_distance && !crate::rr::hit::enabled()
