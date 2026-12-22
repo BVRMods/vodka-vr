@@ -10,6 +10,7 @@ enum Rule {
     Title,
     Soft,
     Off,
+    #[cfg(feature = "diagnostics")]
     Force,
 }
 
@@ -18,13 +19,18 @@ impl Rule {
         match value.map(str::trim) {
             Some("soft") => Self::Soft,
             Some("off") => Self::Off,
+            #[cfg(feature = "diagnostics")]
             Some("force") => Self::Force,
             _ => Self::Title,
         }
     }
 
     fn applies(self, wanted: u8, current: u8, at_speed: impl FnOnce() -> bool) -> bool {
-        wanted > current && self != Self::Off && (self == Self::Force || at_speed())
+        #[cfg(feature = "diagnostics")]
+        let forced = self == Self::Force;
+        #[cfg(not(feature = "diagnostics"))]
+        let forced = false;
+        wanted > current && self != Self::Off && (forced || at_speed())
     }
 
     fn limit(self, wanted: u8, current: u8, large: bool, side: bool, pressure: u32, age_us: u64) -> u8 {
@@ -112,12 +118,21 @@ mod tests {
         for value in [None, Some("title"), Some("1"), Some("unknown")] {
             assert_eq!(Rule::parse(value), Rule::Title);
         }
-        for rule in [Rule::Title, Rule::Soft, Rule::Off, Rule::Force] {
+        #[cfg(not(feature = "diagnostics"))]
+        assert_eq!(Rule::parse(Some("force")), Rule::Title);
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(Rule::parse(Some("force")), Rule::Force);
+        for rule in [Rule::Title, Rule::Soft, Rule::Off] {
             assert!(!rule.applies(2, 3, || unreachable!()));
             assert!(!rule.applies(2, 2, || unreachable!()));
         }
+        #[cfg(feature = "diagnostics")]
+        {
+            assert!(!Rule::Force.applies(2, 3, || unreachable!()));
+            assert!(!Rule::Force.applies(2, 2, || unreachable!()));
+            assert!(Rule::Force.applies(3, 0, || unreachable!()));
+        }
         assert!(!Rule::Off.applies(3, 0, || unreachable!()));
-        assert!(Rule::Force.applies(3, 0, || unreachable!()));
         assert!(!Rule::Soft.applies(3, 0, || false));
         assert!(Rule::Title.applies(3, 0, || true));
     }
@@ -127,6 +142,7 @@ mod tests {
         for (large, side, title, soft) in [
             (false, false, 0, 2), (true, false, 2, 3), (true, true, 1, 3),
         ] {
+            #[cfg(feature = "diagnostics")]
             assert_eq!(Rule::Force.limit(3, 0, large, side, 0, 0), title);
             assert_eq!(Rule::Title.limit(3, 0, large, side, 0, 0), title);
             assert_eq!(Rule::Soft.limit(3, 0, large, side, 0, 25_000), soft);
@@ -144,6 +160,7 @@ mod tests {
         }
         assert_eq!(Rule::Soft.limit(3, 2, true, true, 0, 0), 3);
         assert_eq!(Rule::Title.limit(3, 2, false, false, 0, 0), 0);
+        #[cfg(feature = "diagnostics")]
         assert_eq!(Rule::Force.limit(3, 2, true, true, 0, 0), 1);
     }
 
