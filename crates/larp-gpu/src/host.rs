@@ -6402,19 +6402,38 @@ fn record_twin_copy(
 /// ([`HostList::note_program`]), so the report of either names the programs
 /// the card stood in.
 pub(crate) fn dred_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("LARP_D3D12_DRED")
-            .is_some_and(|v| !v.to_string_lossy().trim().eq_ignore_ascii_case("hw"))
+    dred_mode() == DredMode::Full
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DredMode {
+    Off,
+    Hardware,
+    Full,
+}
+
+fn dred_mode() -> DredMode {
+    static MODE: OnceLock<DredMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var_os("LARP_D3D12_DRED");
+        dred_mode_of(value.as_deref().map(|v| v.to_string_lossy()).as_deref())
     })
+}
+
+/// `0` or `off` keeps it off, also where a launcher would have set it.
+fn dred_mode_of(value: Option<&str>) -> DredMode {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "0" | "off") => DredMode::Off,
+        Some("hw") => DredMode::Hardware,
+        Some(_) => DredMode::Full,
+    }
 }
 
 /// Hardware DRED (auto-breadcrumbs + page-fault allocation data + resource
 /// names) without disabling `fold_barriers` / `can_park` or emitting markers:
 /// enabled by either `LARP_D3D12_DRED=1` or `LARP_D3D12_DRED=hw`.
 pub(crate) fn dred_hw_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_D3D12_DRED").is_some())
+    dred_mode() != DredMode::Off
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -23967,6 +23986,15 @@ mod removal_tests {
 
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn device_removed_data_stays_off_when_the_player_says_so() {
+        for off in [None, Some(""), Some("0"), Some(" off "), Some("OFF")] {
+            assert_eq!(dred_mode_of(off), DredMode::Off, "{off:?}");
+        }
+        assert_eq!(dred_mode_of(Some("HW ")), DredMode::Hardware);
+        assert_eq!(dred_mode_of(Some("1")), DredMode::Full);
+    }
 
     #[test]
     fn stall_removal_names_the_stall_and_the_submissions() {

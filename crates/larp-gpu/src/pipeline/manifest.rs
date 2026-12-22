@@ -174,6 +174,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SL_REFLEX_MARKERS_OPT",
     "LARP_SL_REFLEX_SLEEP",
     "LARP_D3D12_BG_MODE",
+    // Changes barriers and markers in lists, no pipeline. The launcher sets
+    // it for a few runs after a graphics failure.
+    "LARP_D3D12_DRED",
     "LARP_REFLEX_WITH_XEFG",
     "LARP_REFLEX_CPU_SLEEP",
     "LARP_THIN_TRACE_MS",
@@ -1389,7 +1392,7 @@ mod tests {
             "LARP_SEND_AS_PREPARED", "LARP_SEND_AS_PREPARED_PARTS", "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
             "LARP_SEND_AS_PREPARED_MAX_INFLIGHT",
             "LARP_SL_REFLEX_LIMIT", "LARP_SL_REFLEX_MARKERS_OPT", "LARP_SL_REFLEX_SLEEP",
-            "LARP_D3D12_BG_MODE", "LARP_REFLEX_WITH_XEFG", "LARP_REFLEX_CPU_SLEEP",
+            "LARP_D3D12_BG_MODE", "LARP_D3D12_DRED", "LARP_REFLEX_WITH_XEFG", "LARP_REFLEX_CPU_SLEEP",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
@@ -1415,6 +1418,7 @@ mod tests {
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for key in [
             "LARP_CACHE_GC", "LARP_CACHE_GC_GRACE_DAYS",
+            "LARP_D3D12_DRED",
             "LARP_THROTTLE_NV_COMPILER",
             "LARP_TEXEVENTS_DEFER_BLOCKED",
             "LARP_TEXEVENTS_WAIT_LOG",

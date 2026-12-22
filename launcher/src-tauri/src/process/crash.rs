@@ -76,6 +76,7 @@ const VERIFY: &str =
     "Check the selected game folder and verify the files against your original copy.";
 const UPDATE: &str = "Check for a VODKA update and try again.";
 const REPORT: &str = "If it happens again, copy diagnostics and include them in a bug report.";
+const DETAILS: &str = "The next runs record light crash details for a report. You can turn this off in Settings → Advanced.";
 const PROFILE: &str = "Try one session with the Series S profile.";
 const FRAME_GEN: &str = "Try disabling frame generation and Settings → Graphics → Frame generation → Unlock frame generation.";
 const SYSTEM: &str = "Review the PC checks in System.";
@@ -189,6 +190,15 @@ pub(super) fn classify(
     }
 }
 
+impl Crash {
+    /// Says that the next runs record details (`gpu_details`), before the
+    /// request for a report that ends the steps.
+    pub(super) fn details_follow(&mut self) {
+        let last = self.next_steps.len().saturating_sub(1);
+        self.next_steps.insert(last, DETAILS);
+    }
+}
+
 /// The card for an exit code alone, for other modules' tests.
 #[cfg(test)]
 pub(crate) fn for_exit(code: u32) -> Crash {
@@ -285,6 +295,15 @@ mod tests {
             assert_eq!(crash.faulting_module, None);
             assert!(!crash.next_steps.join(" ").contains("driver"));
         }
+    }
+
+    #[test]
+    fn details_for_the_next_runs_are_announced_before_the_report_step() {
+        let mut crash = card(0x887a_0005, &[], None);
+        let steps = crash.next_steps.len();
+        crash.details_follow();
+        assert_eq!(crash.next_steps.len(), steps + 1);
+        assert_eq!(crash.next_steps[steps - 1..], [DETAILS, REPORT]);
     }
 
     #[test]

@@ -111,6 +111,8 @@ pub struct LaunchOptions {
     /// Restore missing rainfall during free roam.
     pub rain_fix: bool,
     pub gpu_crash_diagnostics: bool,
+    /// Light details for the runs after a graphics failure.
+    pub gpu_crash_auto: bool,
     #[serde(flatten, with = "ds_input")]
     pub ds_input: PlayStationInput,
     pub ds_triggers: bool,
@@ -137,6 +139,7 @@ impl LaunchOptions {
             auto_minimize: defaults.auto_minimize,
             auto_runtimes: defaults.auto_runtimes,
             gpu_crash_diagnostics: defaults.gpu_crash_diagnostics,
+            gpu_crash_auto: defaults.gpu_crash_auto,
             ..self.clone()
         }
     }
@@ -154,6 +157,7 @@ impl LaunchOptions {
             auto_minimize: local.auto_minimize,
             auto_runtimes: local.auto_runtimes,
             gpu_crash_diagnostics: local.gpu_crash_diagnostics,
+            gpu_crash_auto: local.gpu_crash_auto,
             ..self.clone()
         }
     }
@@ -191,6 +195,7 @@ impl Default for LaunchOptions {
             weather_fix: false,
             rain_fix: true,
             gpu_crash_diagnostics: false,
+            gpu_crash_auto: true,
             ds_input: PlayStationInput::Auto,
             ds_triggers: true,
             ds_trigger_strength: "strong".into(),
