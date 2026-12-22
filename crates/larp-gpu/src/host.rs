@@ -16917,6 +16917,9 @@ impl Host {
             assert!(started.elapsed() < std::time::Duration::from_secs(10), "the card did not finish a test's lists");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        // Else what other tests of the process retire would wait for it for good.
+        FINISHED.fetch_max(sent.number, Ordering::AcqRel);
+        bury(sent.number);
     }
 
     /// The device removal sentinel (u64::MAX) is not a completed flight.
@@ -17840,7 +17843,7 @@ impl Host {
                 |details| finish_failure(claim.take().expect("claimed with the status"), Some(self), details),
             );
             self.card_sent_at(queue, fence);
-            if cfg!(test) || crate::rrraw::armed() {
+            if cfg!(test) || crate::rrraw::ever_armed() {
                 for list in runs {
                     let work = std::mem::take(&mut list.deferred().after_signal);
                     for done in work {
@@ -19236,7 +19239,6 @@ impl HostList {
     /// written where the entry says so.
     pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
         self.mark_dirty(DIRTY_NAMED | DIRTY_ENTRIES);
-        copy.note_recorded(sub, layout);
         let mut session = self.record.session();
         session.named(|named| {
             named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
@@ -19279,29 +19281,36 @@ impl HostList {
         })
     }
 
-    /// [`HostList::layout_of_now`], and where this list has said nothing of the texture yet, the
-    /// layout the latest barrier on any list left it in: the raw reflection passes read what a list
-    /// recorded beside this one made.
-    pub(crate) fn guide_layout_of_now(
+    /// The layout a pass of the layer's finds subresource 0 of `copy` in, right behind a program of
+    /// the title's on this list that has it bound as `bound`. None where nothing on this list tells.
+    ///
+    /// The lists of a frame are translated in any order and on several threads, so what other
+    /// lists said last tells nothing about the point of the frame this one runs at. This list's own
+    /// last barrier does. Where it has none, the binding does: D3D12 lets a program read a texture
+    /// only in a layout that holds shader reads, and write it only in one that holds writes. Of the
+    /// layouts the title's barriers can leave a texture in, those are the common and the generic
+    /// read layouts, which all hold copies from it too, and the one for unordered access
+    /// (`crate::barriers` tests `a_title_texture_a_program_reads_may_be_copied_from`).
+    pub(crate) fn layout_behind(
         &self,
         copy: &std::sync::Arc<crate::resource::HostTexture>,
-        subresource: u32,
+        bound: crate::rrraw::Binding,
     ) -> Option<u32> {
-        let own = subresource == 0
-            && self.has_dirty(DIRTY_ENTRIES)
-            && self.record.session().entries(|entries| {
-                entries.iter().any(|(held, sub, _)| {
-                    std::sync::Arc::ptr_eq(held, copy)
-                        && crate::barriers::subresource_in_range(copy.shape(), *sub, 0)
-                })
-            });
-        if subresource == 0
-            && !own
-            && let Some(recorded) = copy.recorded_layout0()
-        {
-            return Some(recorded);
-        }
-        self.layout_of_now(copy, subresource)
+        let own = self.has_dirty(DIRTY_ENTRIES).then(|| {
+            self.record.session().entries(|entries| {
+                entries.iter().rev()
+                    .find(|(held, sub, _)| {
+                        std::sync::Arc::ptr_eq(held, copy)
+                            && crate::barriers::subresource_in_range(copy.shape(), *sub, 0)
+                    })
+                    .map(|&(_, _, layout)| layout)
+            })
+        });
+        own.flatten().or(match bound {
+            crate::rrraw::Binding::Read => Some(crate::barriers::LAYOUT_GENERIC_READ),
+            crate::rrraw::Binding::Write => Some(crate::barriers::LAYOUT_UNORDERED_ACCESS),
+            crate::rrraw::Binding::None => None,
+        })
     }
 
     /// Work done once the list was submitted and the fence value behind it is known.

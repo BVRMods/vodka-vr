@@ -533,8 +533,10 @@ pub(super) fn make_buffer(
             &mut resource,
         )
     }
-    .map_err(|_| "raw reflection stamp buffer creation failed")?;
-    resource.ok_or("raw reflection stamp buffer creation returned no resource")
+    .map_err(|_| "raw reflection buffer creation failed")?;
+    let resource: ID3D12Resource = resource.ok_or("raw reflection buffer creation returned no resource")?;
+    crate::hostmem::committed(crate::hostmem::Pool::RayReconstruction, &heap, &resource);
+    Ok(resource)
 }
 
 fn write<const N: usize>(

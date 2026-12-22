@@ -16295,7 +16295,7 @@ impl State {
                     Some(Ok(gate)) => gate.run(list, || self.raw_dispatched(list, p)),
                     Some(Err(why)) => {
                         if let Some((_, Some(frame))) = self.raw_binding.take().map(|b| *b) {
-                            crate::rrraw::state::boot_refused(frame, why);
+                            crate::rrraw::state::boot_refused(list, frame, why);
                         }
                     }
                     None if counter.is_none() => self.raw_dispatched(list, p),

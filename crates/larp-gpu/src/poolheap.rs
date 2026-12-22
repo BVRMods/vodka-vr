@@ -807,6 +807,7 @@ pub(crate) fn send(host: &crate::host::Host) {
     host.geometry_tiles_sent();
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Why {
     Busy,
     NoHeap,
@@ -826,8 +827,8 @@ struct AliasPolicy {
     whole: Vec<i32>,
     min: f64,
     automatic: bool,
-    /// The raw reflections' formats are in `own` ([`AliasPolicy::for_raw_reflections`]).
-    raw: bool,
+    /// Those of `own` that are there for raw reflections alone ([`AliasPolicy::for_raw_reflections`]).
+    raw: Vec<i32>,
 }
 
 /// What the title's reflection trace writes: colour, distances, owners.
@@ -851,33 +852,34 @@ impl AliasPolicy {
             // Do not raise the global overlap threshold on tight budgets.
             min: min.and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(TILED_MIN).clamp(0.0, 1.0),
             automatic: own.is_none(),
-            raw: false,
+            raw: Vec::new(),
         }
     }
 
-    fn current() -> &'static Self {
+    /// What the player's settings ask for.
+    fn player() -> &'static Self {
         static POLICY: std::sync::LazyLock<AliasPolicy> = std::sync::LazyLock::new(|| {
-            let policy = AliasPolicy::new(
+            AliasPolicy::new(
                 std::env::var("LARP_ALIAS_OWN").ok().as_deref(),
                 std::env::var("LARP_ALIAS_WHOLE").ok().as_deref(),
                 std::env::var("LARP_ALIAS_SHARE_MIN").ok().as_deref(),
-            );
-            if crate::rrraw::requested() { policy.for_raw_reflections() } else { policy }
+            )
         });
         &POLICY
     }
 
-    /// The raw reflections read what the trace made after the title is done with it: no other
-    /// texture may lie over the memory of its formats, whatever else is asked for.
-    fn for_raw_reflections(mut self) -> Self {
-        for format in RAW_REFLECTIONS {
-            if !self.own.contains(&format.0) {
-                self.own.push(format.0);
-            }
-        }
-        self.automatic = false;
-        self.raw = true;
-        self
+    /// This policy for a pool raw reflections read from: they read what the trace made after the
+    /// title is done with it, so no other texture may lie over the memory of its formats, whatever
+    /// else is asked for.
+    fn for_raw_reflections(&self) -> Self {
+        let raw = RAW_REFLECTIONS.iter().map(|format| format.0).filter(|format| !self.own.contains(format));
+        let raw: Vec<_> = raw.collect();
+        Self { own: self.own.iter().chain(&raw).copied().collect(), raw, ..self.clone() }
+    }
+
+    /// Without the formats kept apart by default.
+    fn sharing_all(&self) -> Self {
+        Self { own: Vec::new(), raw: Vec::new(), automatic: false, ..self.clone() }
     }
 
     /// Count distinct shared guest pages against the smaller member's
@@ -955,8 +957,16 @@ impl AliasPolicy {
         members.filter_map(|(format, size)| self.own.contains(&format).then_some(size)).sum()
     }
 
-    fn fits(&self, memory: Option<crate::cardmem::Figures>, bytes: u64) -> bool {
-        !self.automatic || memory.is_some_and(|f| {
+    /// The bytes of those kept apart only where the card has room for it: not the formats the
+    /// player asks for, which are kept apart whatever it costs.
+    fn optional_bytes(&self, members: impl Iterator<Item = (i32, u64)>) -> u64 {
+        let optional = if self.automatic { &self.own } else { &self.raw };
+        members.filter_map(|(format, size)| optional.contains(&format).then_some(size)).sum()
+    }
+
+    /// Whether `bytes` more leave the streaming its reserve.
+    fn fits(memory: Option<crate::cardmem::Figures>, bytes: u64) -> bool {
+        bytes == 0 || memory.is_some_and(|f| {
             bytes <= f.target().saturating_sub(f.used).saturating_sub(f.reserve())
         })
     }
@@ -977,19 +987,44 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
-    let policy = AliasPolicy::current();
-    match try_layout(members, range, placement, policy) {
-        Err(Why::NoHeap) if (policy.automatic || policy.raw)
-            && members.range(range.0..range.1)
-                .any(|(_, m)| m.fits(placement, range.1) && policy.own.contains(&m.desc.Format.0)) =>
-        {
+    by_policy(
+        AliasPolicy::player(),
+        crate::rrraw::state::isolating(),
+        |formats| {
+            members.range(range.0..range.1).any(|(_, m)| m.fits(placement, range.1) && formats.contains(&m.desc.Format.0))
+        },
+        |policy| try_layout(members, range, placement, policy),
+        || crate::rrraw::state::refuse_reads("too little video memory for their textures"),
+    )
+}
+
+/// Lays a pool out, nothing of it published before the last try. `raw`: raw reflections read from
+/// it. Where the card has no room to keep their formats apart too, `end_raw` stops every read of
+/// theirs first, and the pool is the player's own again. `holds`: whether a member has one of
+/// these formats.
+fn by_policy<T>(
+    player: &AliasPolicy,
+    raw: bool,
+    holds: impl Fn(&[i32]) -> bool,
+    lay: impl Fn(&AliasPolicy) -> Result<T, Why>,
+    end_raw: impl FnOnce(),
+) -> Result<T, Why> {
+    if raw {
+        let policy = player.for_raw_reflections();
+        match lay(&policy) {
+            Err(Why::NoHeap) if holds(&RAW_REFLECTIONS.map(|format| format.0)) => {
+                tracing::warn!("alias pool: no room for raw reflections, whose formats need memory of their own");
+                end_raw();
+            }
+            result => return result,
+        }
+    }
+    match lay(player) {
+        Err(Why::NoHeap) if player.automatic && holds(&player.own) => {
             // Retry before publishing any places. Never fall straight to
             // a committed allocation for *every* member on an 8 GiB card.
             tracing::warn!("alias pool: retrying without automatic isolation");
-            // Raw reflections cannot do without theirs. The game's own can.
-            crate::rrraw::state::stand_down("too little video memory for their textures");
-            let fallback = AliasPolicy { own: Vec::new(), automatic: false, ..policy.clone() };
-            try_layout(members, range, placement, &fallback)
+            lay(&player.sharing_all())
         }
         result => result,
     }
@@ -1276,10 +1311,11 @@ fn try_layout(
         [D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]
     };
     let protected_bytes = policy.protected_bytes(ones.iter().map(|o| (o.desc.Format.0, o.size)));
-    if protected_bytes != 0 && policy.automatic {
+    let optional_bytes = policy.optional_bytes(ones.iter().map(|o| (o.desc.Format.0, o.size)));
+    if optional_bytes != 0 {
         let memory = crate::cardmem::fresh_figures();
-        if !policy.fits(memory, protected_bytes) {
-            tracing::info!(protected_bytes, ?memory, "alias pool: isolated layout cannot confirm streaming headroom");
+        if !AliasPolicy::fits(memory, optional_bytes) {
+            tracing::info!(optional_bytes, ?memory, "alias pool: isolated layout cannot confirm streaming headroom");
             return Err(Why::NoHeap);
         }
     }
@@ -1917,10 +1953,71 @@ mod alias_policy_tests {
     #[test]
     fn raw_reflections_add_their_formats_to_whatever_is_asked_for() {
         for (asked, own) in [(None, vec![26, 34, 42]), (Some(""), vec![26, 34, 42]), (Some("10,34"), vec![10, 34, 26, 42])] {
-            let policy = AliasPolicy::new(asked, None, None).for_raw_reflections();
-            assert_eq!(policy.own, own);
-            assert!(!policy.automatic && policy.fits(None, 1), "never given up for streaming headroom");
+            let player = AliasPolicy::new(asked, None, None);
+            let policy = player.for_raw_reflections();
+            assert_eq!((policy.own, policy.automatic), (own, player.automatic));
+            assert!(player.raw.is_empty() && player.own.len() < 3, "the player's own stays as it was");
         }
+    }
+
+    /// Lays a pool of `members` (format, bytes) out as [`lay_out`] does: `heaps` says which of the
+    /// tries find a heap. The formats kept apart at each try and at the last, and whether raw
+    /// reflections were ended, ahead of which try.
+    fn tries(player: &AliasPolicy, raw: bool, memory: Figures, members: &[(i32, u64)], heaps: &[bool])
+        -> (Vec<Vec<i32>>, Result<Vec<i32>, Why>, Option<usize>)
+    {
+        let tried = std::cell::RefCell::new(Vec::new());
+        let ended = std::cell::Cell::new(None);
+        let result = by_policy(
+            player, raw,
+            |formats| members.iter().any(|(format, _)| formats.contains(format)),
+            |policy| {
+                let n = tried.borrow().len();
+                tried.borrow_mut().push(policy.own.clone());
+                let room = AliasPolicy::fits(Some(memory), policy.optional_bytes(members.iter().copied()));
+                if room && heaps[n] { Ok(policy.own.clone()) } else { Err(Why::NoHeap) }
+            },
+            || ended.set(Some(tried.borrow().len())),
+        );
+        (tried.into_inner(), result, ended.get())
+    }
+
+    #[test]
+    fn raw_reflections_end_before_their_textures_share_memory() {
+        let member = 40 << 20;
+        let members = [(26, member), (34, member), (42, member), (28, 1 << 30)];
+        let roomy = Figures { system: 8 << 30, budget: 7 << 30, used: 4 << 30 };
+        let room = roomy.target() - roomy.used - roomy.reserve();
+        // Room for the one kept apart by default, not for all three.
+        let tight = Figures { used: roomy.used + room - 2 * member, ..roomy };
+        let (own, raw, none) = (vec![26], vec![26, 34, 42], Vec::<i32>::new());
+        let auto = AliasPolicy::new(None, None, None);
+
+        assert_eq!(tries(&auto, true, roomy, &members, &[true]), (vec![raw.clone()], Ok(raw.clone()), None));
+        assert_eq!(tries(&auto, false, roomy, &members, &[true]), (vec![own.clone()], Ok(own.clone()), None));
+        assert_eq!(
+            tries(&auto, true, tight, &members, &[true; 2]), (vec![raw.clone(), own.clone()], Ok(own.clone()), Some(1)),
+            "a heap could be had, but it would take the streaming's reserve",
+        );
+        assert_eq!(
+            tries(&auto, true, roomy, &members, &[false, false, true]),
+            (vec![raw.clone(), own.clone(), none.clone()], Ok(none.clone()), Some(1)),
+        );
+        let (tried, result, ended) = tries(&auto, true, roomy, &members, &[false; 3]);
+        assert_eq!((tried.len(), result, ended), (3, Err(Why::NoHeap), Some(1)));
+        // What the player asks for is kept apart whatever happens to raw reflections.
+        let asked = AliasPolicy::new(Some("28 34"), None, None);
+        let tighter = Figures { used: tight.used + member, ..roomy };
+        assert_eq!(
+            tries(&asked, true, tighter, &members, &[true; 2]),
+            (vec![vec![28, 34, 26, 42], vec![28, 34]], Ok(vec![28, 34]), Some(1)),
+        );
+        let (tried, result, _) = tries(&asked, true, roomy, &members, &[false; 2]);
+        assert_eq!((tried.last(), result), (Some(&vec![28, 34]), Err(Why::NoHeap)));
+        // The next pool, at another size, is the player's from the first try.
+        assert_eq!(tries(&auto, false, tight, &members, &[true]), (vec![own.clone()], Ok(own), None));
+        // One without any of them says nothing about them.
+        assert_eq!(tries(&auto, true, roomy, &[(28, 1 << 30)], &[false]), (vec![raw], Err(Why::NoHeap), None));
     }
 
     #[test]
@@ -1945,15 +2042,18 @@ mod alias_policy_tests {
         let members = [(28, 2 << 30), (26, 32 << 20), (10, 1 << 30), (26, 16 << 20)];
         let protected = auto.protected_bytes(members.into_iter());
         assert_eq!(protected, 48 << 20);
-        assert!(auto.fits(Some(memory), protected));
-        assert!(!auto.fits(Some(memory), members.iter().map(|m| m.1).sum()));
-        assert!(!auto.fits(Some(Figures { used: memory.used + room - protected + 1, ..memory }), protected));
-        assert!(auto.fits(Some(memory), room));
-        assert!(!auto.fits(Some(memory), room + 1));
-        assert!(!auto.fits(Some(Figures { used: 8 << 30, ..memory }), 1));
-        assert!(!auto.fits(None, 1));
+        assert_eq!(auto.optional_bytes(members.into_iter()), protected);
+        let fits = AliasPolicy::fits;
+        assert!(fits(Some(memory), protected));
+        assert!(!fits(Some(memory), members.iter().map(|m| m.1).sum()));
+        assert!(!fits(Some(Figures { used: memory.used + room - protected + 1, ..memory }), protected));
+        assert!(fits(Some(memory), room));
+        assert!(!fits(Some(memory), room + 1));
+        assert!(!fits(Some(Figures { used: 8 << 30, ..memory }), 1));
+        assert!(!fits(None, 1));
         let forced = AliasPolicy::new(Some("26"), None, None);
-        assert!(forced.fits(None, 1));
+        assert_eq!(forced.optional_bytes(members.into_iter()), 0);
+        assert!(fits(None, 0));
     }
 }
 

@@ -129,6 +129,19 @@ impl Opt {
         value
     }
 
+    /// Why the menu cannot change it in this run: raw reflections go on needing it.
+    fn held(&self) -> Option<&'static str> {
+        if !matches!(self.def.target, Target::Upscaler | Target::RayReconstruction) || !larp_gpu::rrraw::running() {
+            return None;
+        }
+        let forced = std::env::var_os("LARP_RR_RAW").is_some_and(|value| !value.is_empty());
+        Some(if forced {
+            "Stays on while Raw reflections run. To change it, remove the environment variable LARP_RR_RAW and restart the game."
+        } else {
+            "Stays on while Raw reflections run. To change it, turn off Raw reflections and restart the game."
+        })
+    }
+
     /// When a change takes effect in this run. One of the layer's own
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
@@ -139,12 +152,8 @@ impl Opt {
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
                 When::Start("none of DLSS, FSR and XeSS is there, or no hook of the title's frame reset")
             }
-            // They go on cleaning what the title hands on unfiltered.
-            When::Now | When::Reset
-                if matches!(self.def.target, Target::Upscaler | Target::RayReconstruction)
-                    && larp_gpu::rrraw::running() =>
-            {
-                When::Start("raw reflections keep DLSS and Ray Reconstruction on for this run")
+            When::Now | When::Reset if self.held().is_some() => {
+                When::Start("raw reflections keep DLSS and Ray Reconstruction on while they run")
             }
             When::Now if self.waits_for_xess() => When::Start("XeSS frame generation is chosen at startup"),
             w => w,
@@ -2374,14 +2383,32 @@ mod tests {
         use larp_gpu::rrraw::{ArmReport, TitleMode, arm, running, status};
         let file = file::File::parse("[picture]\n");
         let opts = options(Path::new("settings.ini"), &file);
-        let when = |target| opts.iter().find(|o| o.def.target == target).unwrap().when(true);
+        let opt = |target| opts.iter().find(|o| o.def.target == target).unwrap();
+        let when = |target| opt(target).when(true);
+        let start = |target| match when(target) {
+            When::Start(why) => why,
+            other => panic!("{other:?}"),
+        };
+        let held = [Target::RayReconstruction, Target::Upscaler];
         assert_eq!(when(Target::RayReconstruction), When::Now);
+        assert!(held.iter().all(|&target| opt(target).held().is_none()));
         assert!(!running() && status().contains("Needs DLSS"), "{}", status());
         assert!(arm(ArmReport { sites: ArmReport::ALL_SITES, hooks: 0, title: TitleMode::Beer, reason: "ok" }));
         assert!(running() && status().contains("stay on"), "{}", status());
-        for target in [Target::RayReconstruction, Target::Upscaler] {
-            assert!(matches!(when(target), When::Start(why) if why.contains("raw reflections")));
+        for target in held {
+            let why = opt(target).held().unwrap();
+            assert!(why.contains("Raw reflections run") && why.contains("LARP_RR_RAW"), "it is set here: {why}");
         }
+        assert!(opt(Target::Sharpening).held().is_none());
+        // When a change would come is told apart from that: without the hook of the frame reset the
+        // upscaler waits for the next start in any run.
+        let raw = "raw reflections keep DLSS";
+        assert!(start(Target::RayReconstruction).contains(raw));
+        assert!(!larp_gpu::dlss::live() && start(Target::Upscaler).contains("frame reset"));
+        larp_gpu::dlss::reset_hooked(Box::leak(Box::new(0u8)) as *mut u8 as usize);
+        larp_gpu::dlss::render_thread_hooked();
+        assert!(larp_gpu::dlss::live() && start(Target::Upscaler).contains(raw));
+        assert!(start(Target::RayReconstruction).contains(raw));
         assert_eq!(when(Target::Sharpening), When::Now);
     }
 

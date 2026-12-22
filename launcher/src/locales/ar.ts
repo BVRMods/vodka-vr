@@ -174,7 +174,7 @@ export default {
   "Full-detail reflections": "انعكاسات بكامل التفاصيل",
   "Reflections in water and glass look sharper. Costs some FPS.": "تبدو الانعكاسات في الماء والزجاج أكثر حدة. تخفض معدل الإطارات قليلًا.",
   "Raw reflections": "انعكاسات خام",
-  "Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on until you quit. Restart required.": "انعكاسات أكثر حدة وامتلاءً، خصوصًا على الماء. تخفض معدل الإطارات قليلًا. تحتاج إلى DLSS مع إعادة بناء الأشعة، ويبقى كلاهما مفعّلًا حتى تخرج من اللعبة. يتطلب إعادة التشغيل.",
+  "Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on while raw reflections run. Restart required.": "انعكاسات أكثر حدة وامتلاءً، خصوصًا على الماء. تخفض معدل الإطارات قليلًا. تحتاج إلى DLSS مع إعادة بناء الأشعة، ويبقى كلاهما مفعّلًا ما دامت الانعكاسات الخام تعمل. يتطلب إعادة التشغيل.",
   "How far away the game draws detailed objects. Lowering it raises the frame rate, most in the city.": "اخفض هذه القيمة لعرض عدد أقل من الأجسام البعيدة ورفع معدل الإطارات.",
   "Fewer pedestrians reduce CPU load in busy areas.": "قد يؤدي تقليل عدد المشاة إلى رفع معدل الإطارات في المناطق المزدحمة.",
   "Fewer vehicles reduce CPU load in busy areas.": "قد يؤدي تقليل عدد المركبات إلى رفع معدل الإطارات في المناطق المزدحمة.",

@@ -541,10 +541,10 @@ test('Display groups the overlay shortcut with its saved mode and localizes the 
   }
 })
 
-test('Raw reflections name their needs and stay on until the game quits in every locale', async () => {
+test('Raw reflections name their needs and what they hold in every locale', async () => {
   const { label, description } = settingCopy.raw_reflections
   assert.equal(friendlyDescriptions.raw_reflections, description)
-  assert.match(description, /both stay on until you quit.*Restart required/)
+  assert.match(description, /both stay on while raw reflections run.*Restart required/)
   for (const code of languages) {
     await setLanguage(code, null)
     assert.notEqual(t(label), label, code)

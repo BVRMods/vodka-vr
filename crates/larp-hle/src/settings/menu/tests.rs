@@ -1165,6 +1165,66 @@ fn overlay_environment_overrides_are_fixed_and_leave_the_file_alone() {
 }
 
 #[test]
+fn raw_reflections_lock_dlss_and_ray_reconstruction_and_nothing_else_turns_them_off() {
+    if !isolated(&[]) { return }
+    use larp_gpu::rrraw::{ArmReport, TitleMode, arm, running};
+    let mut s = menu_with_options();
+    s.path = std::env::temp_dir().join(format!("larp-raw-held-{}.ini", std::process::id()));
+    let text = "[picture]\nupscaler = dlss\nray_reconstruction = on\nraw_reflections = on\n";
+    std::fs::write(&s.path, text).unwrap();
+    s.file = file::File::parse(text);
+    s.opts = crate::settings::options(&s.path, &s.file);
+    for opt in &mut s.opts {
+        opt.env = None;
+        if matches!(opt.def.key, "upscaler" | "ray_reconstruction" | "raw_reflections") {
+            crate::settings::ours(opt.def, opt.written());
+        }
+    }
+    let shown = |s: &State| {
+        let v = s.menu.shown.as_ref().unwrap();
+        let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
+        (row.control.clone(), v.info.notice.clone())
+    };
+    let held = ["upscaler", "ray_reconstruction"];
+    for key in held {
+        select(&mut s, Tab::Graphics, Item::Option(key));
+        assert!(!matches!(shown(&s).0, Control::Fixed(_)), "{key} is free before the start");
+    }
+    assert!(arm(ArmReport { sites: ArmReport::ALL_SITES, hooks: 0, title: TitleMode::Beer, reason: "ok" }) && running());
+    for (key, value) in held.into_iter().zip(["DLSS", "On"]) {
+        select(&mut s, Tab::Graphics, Item::Option(key));
+        let (control, notice) = shown(&s);
+        assert_eq!(control, Control::Fixed(value.into()));
+        assert!(notice.unwrap().contains("turn off Raw reflections and restart"));
+        for action in [Action::Press, Action::Reset, Action::Step(1), Action::Step(-1), Action::Fraction(0.0)] {
+            assert!(!act(&mut s, action, Instant::now()), "{key} {action:?}");
+        }
+        let at = s.opts.iter().position(|o| o.def.key == key).unwrap();
+        change(&mut s, at, Some(0));
+        assert_eq!(std::fs::read_to_string(&s.path).unwrap(), text);
+    }
+    // The way out stays open, for the next start.
+    select(&mut s, Tab::Graphics, Item::Option("raw_reflections"));
+    assert!(matches!(shown(&s).0, Control::Switch(true)));
+    let raw = s.opts.iter().position(|o| o.def.key == "raw_reflections").unwrap();
+    change(&mut s, raw, Some(0));
+    assert!(std::fs::read_to_string(&s.path).unwrap().contains("raw_reflections = off"));
+    // Every value of the picture's own settings, frame generation and quality among them.
+    for def in larp_game::settings::SETTINGS.iter().filter(|def| matches!(
+        def.target,
+        OptionTarget::Upscaler | OptionTarget::UpscalerScale | OptionTarget::RayReconstruction | OptionTarget::RawReflections
+            | OptionTarget::FrameGeneration | OptionTarget::FrameGenerator | OptionTarget::Sharpening | OptionTarget::Sharpener
+            | OptionTarget::FullReflections | OptionTarget::TextureSharpness
+    )) {
+        for value in def.choices.iter().map(|c| Some(c.value)).chain([None]) {
+            crate::settings::ours(def, value);
+            assert!(running() && larp_gpu::rr::asked(), "{} = {value:?}", def.key);
+        }
+    }
+    std::fs::remove_file(&s.path).unwrap();
+}
+
+#[test]
 fn dragging_menu_size_keeps_the_row_captured_through_redraw_and_release() {
     if !isolated(&[]) { return }
     let mut s = menu_with_options();

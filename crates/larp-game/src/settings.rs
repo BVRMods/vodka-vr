@@ -855,7 +855,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "raw_reflections",
         page: Page::Picture,
         label: "Raw reflections",
-        about: "Sharper, fuller reflections: the title hands them on unfiltered and Ray Reconstruction cleans them. Costs GPU time. Needs DLSS with ray_reconstruction on at the start; both stay on for the run.",
+        about: "Sharper, fuller reflections: the title hands them on unfiltered and Ray Reconstruction cleans them. Costs GPU time. Needs DLSS with ray_reconstruction on at the start; both stay on while they run.",
         target: Target::RawReflections,
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("the title is patched for it at the start"),

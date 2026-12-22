@@ -166,11 +166,13 @@ fn pipeline_keys() {
         "warm identity",
         [
             section(MANIFEST, "impl Parts {", "fn exe_hash()"),
-            section(
+            // Off, the marked block leaves nothing out:
+            // `material_masks_are_left_out_only_where_raw_reflections_are_asked_for`.
+            &stock(section(
                 include_str!("../src/shader_replace.rs"),
                 "pub(crate) fn identity()",
                 "fn folder()",
-            ),
+            )),
         ],
         "1119186be6a310fdb4205c91bf77116f48e532130ce80f2c46a630494e8a8b49",
     );

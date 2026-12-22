@@ -129,7 +129,7 @@ fn setting(s: &State, item: Item) -> Setting {
             let control = if matches!(def.target, OptionTarget::OutputSize { .. }) {
                 let (w, h) = output();
                 Control::Fixed(if w == 0 { value(opt, current) } else { format!("{w}×{h}") })
-            } else if opt.env.is_some() {
+            } else if opt.env.is_some() || opt.held().is_some() {
                 Control::Fixed(shown_value(s, opt, current))
             } else {
                 let steps = Steps::option(s, opt);
@@ -150,6 +150,8 @@ fn setting(s: &State, item: Item) -> Setting {
                 Some(Tag { text, warn: true })
             } else if opt.env.is_some() && !def.at_launch() {
                 Some("Environment".into())
+            } else if opt.held().is_some() {
+                Some("Raw reflections".into())
             } else if waits_for_start(s, opt, saved) {
                 Some("Next start".into())
             } else {
@@ -206,6 +208,11 @@ fn info(s: &State, item: Item) -> Info {
             if opt.env.is_some() && let Some(var) = opt.def.env {
                 let facts = framegen::facts(s, key);
                 return Info { notice: report.notice, facts, ..fixed_info(words.label, words.about, var) };
+            }
+            if let Some(why) = opt.held() {
+                return Info {
+                    title: words.label.into(), about: words.about.into(), notice: Some(why.into()), ..Info::default()
+                };
             }
             let applies = match opt.when(s.live) {
                 When::Now => "Now",

@@ -51,18 +51,6 @@ pub(crate) enum GuidePolicy {
     Surfaces,
 }
 
-pub(crate) fn boot_guide_policy(raw: bool, setting: Option<&str>) -> GuidePolicy {
-    if raw
-        && setting
-            .and_then(state::parse_guides)
-            .unwrap_or(state::Knobs::BOOT.guides)
-    {
-        GuidePolicy::Surfaces
-    } else {
-        GuidePolicy::Off
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     Shader,
@@ -139,6 +127,18 @@ impl TitleView {
 
     pub(crate) fn kind(&self) -> Kind {
         self.kind
+    }
+
+    /// Its layout right behind the program that has it bound.
+    fn layout_behind(&self, list: &HostList) -> Option<u32> {
+        if self.copy.rest().is_some() {
+            return list.layout_of_now(&self.copy, 0);
+        }
+        let bound = match self.kind {
+            Kind::Shader => super::super::Binding::Read,
+            Kind::Unordered => super::super::Binding::Write,
+        };
+        list.layout_behind(&self.copy, bound).filter(|&layout| layout != barriers::LAYOUT_UNDEFINED)
     }
 
     fn shape(&self, own: DXGI_FORMAT) -> (DXGI_FORMAT, bool, u32, u32) {
@@ -220,7 +220,9 @@ impl TitleView {
             writable: desc
                 .Flags
                 .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
-            layout: list.guide_layout_of_now(&self.copy, 0),
+            // A snapshot, which rests in one layout. (The hooked title's own route, not in use,
+            // would read the title's textures behind the lists submitted so far.)
+            layout: list.layout_of_now(&self.copy, 0),
         }
     }
 }
@@ -511,6 +513,20 @@ enum Role {
     GlassOwners,
 }
 
+impl Role {
+    fn name(self) -> &'static str {
+        match self {
+            Self::WaterSurface => "water surface",
+            Self::WaterDepth => "water depth",
+            Self::WaterHit => "water distance",
+            Self::WaterOwners => "water owners",
+            Self::GlassLayer => "glass layer",
+            Self::GlassDistance => "glass distance",
+            Self::GlassOwners => "glass owners",
+        }
+    }
+}
+
 struct Snapshot {
     role: Role,
     size: [u32; 2],
@@ -519,8 +535,6 @@ struct Snapshot {
     /// Its render target view, where nothing drawn reads as zero.
     clear: Option<ID3D12DescriptorHeap>,
     cleared: Option<FrameKey>,
-    /// The title's texture last copied, and the layout it was in.
-    source: Option<(std::sync::Weak<HostTexture>, u32)>,
 }
 
 static SNAPSHOTS: Mutex<Vec<Snapshot>> = Mutex::new(Vec::new());
@@ -589,7 +603,6 @@ fn make_snapshot(role: Role, size: [u32; 2], format: DXGI_FORMAT) -> Result<Snap
         copy: Arc::new(HostTexture::resting(texture, super::GUIDES_READ_LAYOUT)),
         clear,
         cleared: None,
-        source: None,
     })
 }
 
@@ -610,12 +623,12 @@ fn snapshot(list: &HostList, key: FrameKey, role: Role, view: &TitleView) -> Res
     }
     let size = [u32::try_from(desc.Width).map_err(|_| "a raw reflection surface is too wide")?, desc.Height];
     let format = copied_format(desc.Format);
-    let (copy, clear, before) = {
+    let (copy, clear) = {
         let mut all = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
         let at = match all.iter().position(|s| s.role == role && s.size == size && s.format == format) {
             Some(at) => at,
             None => {
-                let made = make_snapshot(role, size, format)?;
+                let made = super::super::made_once(role.name(), size, format, || make_snapshot(role, size, format))?;
                 all.retain(|s| s.role != role);
                 all.push(made);
                 all.len() - 1
@@ -624,23 +637,10 @@ fn snapshot(list: &HostList, key: FrameKey, role: Role, view: &TitleView) -> Res
         let held = &mut all[at];
         // Once a frame, ahead of the first program: one the card then skips leaves an empty surface.
         let clear = held.clear.clone().filter(|_| held.cleared.replace(key) != Some(key));
-        let before = held.source.as_ref()
-            .filter(|(source, _)| std::ptr::eq(source.as_ptr(), Arc::as_ptr(&view.copy)))
-            .map(|&(_, layout)| layout);
-        (held.copy.clone(), clear, before)
+        (held.copy.clone(), clear)
     };
     barriers::flush(list);
-    let layout = list.guide_layout_of_now(&view.copy, 0)
-        .filter(|&layout| layout != barriers::LAYOUT_UNDEFINED)
-        // The list that readies it for this program is not recorded yet: as the program had it before.
-        .or(before)
-        .ok_or("a raw reflection surface has no defined layout")?;
-    if before != Some(layout)
-        && let Some(held) = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut()
-            .find(|s| Arc::ptr_eq(&s.copy, &copy))
-    {
-        held.source = Some((Arc::downgrade(&view.copy), layout));
-    }
+    let layout = view.layout_behind(list).ok_or("a raw reflection surface has no defined layout")?;
     let around = (!barriers::holds(layout, barriers::ACCESS_COPY_SOURCE))
         .then(|| barriers::around(source, [0; 6], layout, barriers::ACCESS_COPY_SOURCE));
     let target = &copy.texture;
@@ -1353,20 +1353,6 @@ mod tests {
         assert!(take_for_eval(key(71)).water_owners.is_some());
         assert!(take_for_eval(key(72)).water_owners.is_none());
         frames().clear();
-    }
-
-    #[test]
-    fn rrraw_surfaces_policy_is_on_for_raw_boots_unless_switched_off() {
-        assert_eq!(boot_guide_policy(true, None), GuidePolicy::Surfaces);
-        assert_eq!(
-            boot_guide_policy(true, Some("surfaces")),
-            GuidePolicy::Surfaces
-        );
-        for setting in [" OFF ", "none", "0", "false"] {
-            assert_eq!(boot_guide_policy(true, Some(setting)), GuidePolicy::Off);
-        }
-        assert_eq!(boot_guide_policy(false, None), GuidePolicy::Off);
-        assert_eq!(boot_guide_policy(false, Some("surfaces")), GuidePolicy::Off);
     }
 
     #[test]

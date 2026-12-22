@@ -174,7 +174,7 @@ export default {
   "Full-detail reflections": "전체 디테일 반사",
   "Reflections in water and glass look sharper. Costs some FPS.": "물과 유리의 반사가 더 선명해집니다. FPS가 조금 낮아집니다.",
   "Raw reflections": "원본 반사",
-  "Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on until you quit. Restart required.": "특히 물의 반사가 더 선명하고 풍부해집니다. FPS가 조금 낮아집니다. DLSS와 레이 리컨스트럭션이 필요하며, 둘 다 게임을 종료할 때까지 켜져 있습니다. 재시작이 필요합니다.",
+  "Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on while raw reflections run. Restart required.": "특히 물의 반사가 더 선명하고 풍부해집니다. FPS가 조금 낮아집니다. DLSS와 레이 리컨스트럭션이 필요하며, 둘 다 원본 반사가 작동하는 동안 켜져 있습니다. 재시작이 필요합니다.",
   "How far away the game draws detailed objects. Lowering it raises the frame rate, most in the city.": "이 값을 낮추면 멀리 있는 물체가 적게 표시되어 FPS가 높아집니다.",
   "Fewer pedestrians reduce CPU load in busy areas.": "보행자 수를 줄이면 혼잡한 지역에서 FPS가 높아질 수 있습니다.",
   "Fewer vehicles reduce CPU load in busy areas.": "차량 수를 줄이면 혼잡한 지역에서 FPS가 높아질 수 있습니다.",

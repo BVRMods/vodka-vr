@@ -175,7 +175,7 @@ export default {
   "Full-detail reflections": "フルディテールの反射",
   "Reflections in water and glass look sharper. Costs some FPS.": "水面やガラスの反射がよりシャープになります。FPS が少し下がります。",
   "Raw reflections": "未加工の反射",
-  "Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on until you quit. Restart required.": "特に水面の反射がよりシャープで豊かになります。FPS が少し下がります。DLSS と「レイ再構成」が必要で、どちらもゲームを終了するまでオンのままです。再起動が必要です。",
+  "Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on while raw reflections run. Restart required.": "特に水面の反射がよりシャープで豊かになります。FPS が少し下がります。DLSS と「レイ再構成」が必要で、どちらも未加工の反射の動作中はオンのままです。再起動が必要です。",
   "How far away the game draws detailed objects. Lowering it raises the frame rate, most in the city.": "下げると遠くの物体の表示が減り、FPS が向上します。",
   "Fewer pedestrians reduce CPU load in busy areas.": "歩行者を減らすと、混雑した場所で FPS が向上することがあります。",
   "Fewer vehicles reduce CPU load in busy areas.": "車両を減らすと、混雑した場所で FPS が向上することがあります。",

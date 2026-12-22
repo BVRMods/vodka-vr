@@ -267,7 +267,7 @@ fn note_render(size: [u32; 2]) {
     let packed = u64::from(size[0]) << 32 | u64::from(size[1]);
     let before = RENDER.swap(packed, Relaxed);
     if before != 0 && before != packed {
-        crate::rrraw::state::reset_boot_generation();
+        crate::rrraw::clear();
     }
 }
 
@@ -281,9 +281,9 @@ pub(crate) fn raw_render() -> Option<[u32; 2]> {
 /// reset (module comment).
 pub fn ask_upscaler(which: Option<u32>) {
     // The title's reflections come unfiltered for this whole run: only Ray Reconstruction cleans them.
-    if crate::rrraw::state::boot_mode() && which.is_some_and(|w| w != DLSS) {
+    if crate::rrraw::running() && which.is_some_and(|w| w != DLSS) {
         static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| tracing::warn!("raw reflections are on: another upscaler comes with the next start"));
+        SAID.call_once(|| tracing::warn!("raw reflections are on: another upscaler can be chosen once they are not"));
         return;
     }
     let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | XESS)).unwrap_or(DEFAULT);
@@ -361,7 +361,7 @@ pub fn status() -> String {
         }
         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
             DLSS if crate::rrraw::running() => {
-                said.push("DLSS is active. Raw reflections keep it on for this run.".to_owned());
+                said.push("DLSS is active. Raw reflections keep it on while they run.".to_owned());
             }
             DLSS => said.push("DLSS is active.".to_owned()),
             FSR => said.push(crate::fsr::version().map_or("FSR is active.".to_owned(), |v| format!("FSR {v} is active."))),
@@ -386,11 +386,13 @@ fn taken() -> u64 {
 /// what the title was answered with, its request for the frame reset is
 /// raised, here and on this thread so that the frame's end finds it at its
 /// first test (module comment), and at every frame until the reset has
-/// taken it.
+/// taken it. So is it where raw reflections are to end, which they do in the
+/// reset ([`crate::rrraw::frame_reset`]).
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
+    let raised = taken != asked_for() || crate::rrraw::state::reset_wanted();
+    if request != 0 && taken != NOT_TAKEN && raised {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -432,6 +434,7 @@ fn dlss_mip_scale(selected: u64, measured: Option<f32>) -> Option<f32> {
 pub fn resetting() {
     SIZES.store(0, Relaxed);
     crate::slotfree::frame_reset();
+    crate::rrraw::frame_reset();
     crate::rr::reset_guides(None);
     let asked = asked_for();
     let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
@@ -1099,6 +1102,8 @@ struct Feature {
     /// None for Super Resolution, or whether RR packs roughness with normals.
     packed: Option<bool>,
     last_evaluated: AtomicU64,
+    /// The pictures its history holds, as the card was sent them ([`history_reset`]).
+    history: Arc<AtomicU64>,
     motion: Mutex<crate::rr::motion::History>,
 }
 
@@ -1326,6 +1331,7 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     let ctx = unsafe { Arc::from_raw(ctx.cast::<Context>().cast_const()) };
     if ctx.fsr.is_none() && ctx.xess.is_none() {
         crate::rr::hit::release();
+        crate::rrraw::clear();
     }
     drop(ctx);
     // SAFETY: the title's slot.
@@ -1588,6 +1594,7 @@ fn make_feature(
         auto_exposure,
         packed,
         last_evaluated: AtomicU64::new(0),
+        history: Arc::default(),
         motion: Mutex::default(),
     })
 }
@@ -1719,15 +1726,36 @@ struct RrPicture {
     dispatch: u64,
     last_rr_present: u64,
     output: usize,
+    /// [`crate::rrraw::state::history_epoch`] as it was made.
+    epoch: u64,
+}
+
+/// Whether Ray Reconstruction must drop its history for a picture of `epoch`: raw reflections
+/// started over at another render size, or ended, since the last one the card was sent.
+fn history_reset(history: &AtomicU64, epoch: u64) -> bool {
+    history.load(Relaxed) != epoch
+}
+
+/// The card was sent a picture of `epoch`. `clean`: it was reconstructed, from what a picture of
+/// its kind needs. `reset`: it dropped the history before it. A list that is never sent, or that
+/// began before the last change, leaves the next picture to drop it.
+fn history_sent(history: &AtomicU64, epoch: u64, clean: bool, reset: bool) {
+    if clean && reset {
+        history.store(epoch, Relaxed);
+    } else if !clean || history.load(Relaxed) != epoch {
+        // Of no epoch, or two mixed: the next picture starts over.
+        history.store(u64::MAX, Relaxed);
+    }
 }
 
 impl RrPicture {
-    fn can_hold(self, hold: u64, dispatch: u64, present: u64, output: usize, rr_ready: bool, sr_resident: bool) -> bool {
+    fn can_hold(self, hold: u64, dispatch: u64, present: u64, output: usize, epoch: u64, rr_ready: bool, sr_resident: bool) -> bool {
         // A loading screen can present hundreds of frames without a single
         // upscale dispatch. Never extend either window on a held picture.
         rr_ready
             && !sr_resident
             && output == self.output
+            && epoch == self.epoch
             && dispatch.checked_sub(self.dispatch).is_some_and(|gap| (1..=hold).contains(&gap))
             && present.checked_sub(self.last_rr_present).is_some_and(|gap| gap <= 2)
     }
@@ -1931,6 +1959,9 @@ fn raw_guides(
     camera: Option<crate::rrraw::hit::Camera>,
 ) -> Result<ID3D12Resource, &'static str> {
     use crate::rrraw;
+    if !rrraw::state::reads() {
+        return Err("the reflections' textures share memory");
+    }
     if !guides.converted {
         return Err("the guides of this frame are the title's own textures");
     }
@@ -2539,9 +2570,8 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                     [wtv, vtc] = forward_z([to_view, to_clip]).map(Some);
                 }
                 let color = guides.color.as_ref().map_or(color, Interface::as_raw);
-                let raw_reset = (raw_frame.is_some() && crate::rrraw::state::boot_eval_reset())
-                    || crate::rrraw::state::take_reset_owed();
-                let rr_reset = reset || crate::rr::switching(true) || raw_reset;
+                let epoch = raw_frame.map_or_else(crate::rrraw::state::history_epoch, |frame| frame.generation);
+                let rr_reset = reset || crate::rr::switching(true) || history_reset(&feature.history, epoch);
                 if guides.specular_mv.is_none() && guides.converted
                     && ctx.flags & (FFX_DISPLAY_RESOLUTION_MV | FFX_MV_JITTERED) == 0
                     && depth_inverted && crate::rr::motion::enabled()
@@ -2566,7 +2596,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                 drop(restore_glass.take());
                 let raw_hit = raw_frame.and_then(|frame| {
                     raw_guides(list, frame, &guides, title_depth, render, title_jitter, raw_camera)
-                        .inspect_err(|why| crate::rrraw::state::boot_refused(frame, why))
+                        .inspect_err(|why| crate::rrraw::state::boot_refused(list, frame, why))
                         .ok()
                 });
                 let hit_guide = raw_hit.as_ref().or(guides.hit.as_ref()).map(Interface::as_raw);
@@ -2592,14 +2622,20 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                     })
                 };
                 state.after_foreign(list);
+                let history = feature.history.clone();
                 list.hold(Box::new(feature));
                 guides.check.submitted(guides.hit.is_some(), guides.specular_mv.is_some());
                 evaluated_reset = result.map_err(crate::rr::eval_failed).ok();
-                if let Some(frame) = raw_frame {
-                    let (hit, reconstructed) = (raw_hit.is_some(), evaluated_reset.is_some());
+                if crate::rrraw::ever_armed() {
+                    let (hit, reconstructed, reset) = (raw_hit.is_some(), evaluated_reset.is_some(), evaluated_reset == Some(true));
                     list.after_signal(move |fence| {
-                        let sent = fence.queue == crate::queues::GRAPHICS && fence.value != u64::MAX;
-                        crate::rrraw::state::boot_evaluated(frame, hit && sent, reconstructed && sent, sent);
+                        if fence.queue != crate::queues::GRAPHICS || fence.value == u64::MAX {
+                            return;
+                        }
+                        history_sent(&history, epoch, reconstructed && (hit || raw_frame.is_none()), reset);
+                        if let Some(frame) = raw_frame {
+                            crate::rrraw::state::boot_evaluated(frame, hit, reconstructed);
+                        }
                     });
                 }
                 if evaluated_reset.is_some() {
@@ -2607,6 +2643,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                         dispatch,
                         last_rr_present: crate::queue::presented(),
                         output: out as usize,
+                        epoch,
                     });
                     let keep = keep_sr_with_rr();
                     if keep != Some(true) && release_idle(&ctx.feature, |idle| {
@@ -2649,7 +2686,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
             if let Some(last) = last_rr {
                 let sr_resident = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).feature.is_some();
                 let present = crate::queue::presented();
-                if last.can_hold(u64::from(rr_hold_frames()), dispatch, present, out as usize, crate::rr::ready(), sr_resident) {
+                if last.can_hold(u64::from(rr_hold_frames()), dispatch, present, out as usize, crate::rrraw::state::history_epoch(), crate::rr::ready(), sr_resident) {
                     let held = RR_HELD.fetch_add(1, Relaxed) + 1;
                     if held <= 5 || held.is_multiple_of(100) {
                         tracing::info!(
@@ -2662,6 +2699,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                     return;
                 }
             }
+            crate::rrraw::state::boot_unserved(list);
             // A brief hold has first refusal. For longer menu gaps write a
             // fresh picture into the same target as NGX, keeping RR history
             // untouched and sharing sharpening and frame generation below.
@@ -2685,7 +2723,6 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
         }
 
         if evaluated_reset.is_none() {
-            crate::rrraw::state::boot_unserved();
             if !crate::rr::ready() && release_idle(&ctx.rr_feature, |_| true) {
                 crate::rr::release_guides();
             }
@@ -3550,17 +3587,49 @@ mod tests {
 
     #[test]
     fn rr_miss_hold_only_takes_short_misses_while_sr_is_released() {
-        let last = super::RrPicture { dispatch: 100, last_rr_present: 200, output: 1 };
-        assert!(last.can_hold(8, 101, 201, 1, true, false));
-        assert!(last.can_hold(8, 102, 202, 1, true, false));
-        assert!(!last.can_hold(8, 103, 203, 1, true, false));
+        let last = super::RrPicture { dispatch: 100, last_rr_present: 200, output: 1, epoch: 3 };
+        assert!(last.can_hold(8, 101, 201, 1, 3, true, false));
+        assert!(last.can_hold(8, 102, 202, 1, 3, true, false));
+        assert!(!last.can_hold(8, 103, 203, 1, 3, true, false));
         // The next dispatch after 210 black/2D presents is still only one dispatch later.
-        assert!(!last.can_hold(60, 101, 410, 1, true, false));
-        assert!(!last.can_hold(8, 109, 201, 1, true, false));
-        assert!(!last.can_hold(8, 101, 201, 2, true, false));
-        assert!(!last.can_hold(8, 101, 201, 1, true, true));
-        assert!(!last.can_hold(0, 101, 201, 1, true, false));
-        assert!(!last.can_hold(8, 101, 201, 1, false, false));
-        assert!(!last.can_hold(8, 101, 199, 1, true, false));
+        assert!(!last.can_hold(60, 101, 410, 1, 3, true, false));
+        assert!(!last.can_hold(8, 109, 201, 1, 3, true, false));
+        assert!(!last.can_hold(8, 101, 201, 2, 3, true, false));
+        assert!(!last.can_hold(8, 101, 201, 1, 3, true, true));
+        assert!(!last.can_hold(0, 101, 201, 1, 3, true, false));
+        assert!(!last.can_hold(8, 101, 201, 1, 3, false, false));
+        assert!(!last.can_hold(8, 101, 199, 1, 3, true, false));
+        assert!(!last.can_hold(8, 101, 201, 1, 4, true, false), "made before raw reflections started over or ended");
+    }
+
+    #[test]
+    fn rr_history_is_dropped_until_the_card_was_sent_a_picture_of_its_kind() {
+        use super::{history_reset, history_sent};
+        use std::sync::atomic::AtomicU64;
+        let history = AtomicU64::default();
+        assert!(!history_reset(&history, 0), "a run without raw reflections never does");
+        // Raw reflections start: the first evaluates are recorded before one is sent.
+        assert!(history_reset(&history, 1) && history_reset(&history, 1));
+        history_sent(&history, 1, true, true);
+        assert!(!history_reset(&history, 1));
+        // A frame without its distances, sent after the next one was recorded without a reset.
+        history_sent(&history, 1, false, false);
+        history_sent(&history, 1, true, false);
+        assert!(history_reset(&history, 1));
+        history_sent(&history, 1, true, true);
+        assert!(!history_reset(&history, 1));
+        // They end while a worker still holds a raw evaluate back: it is sent last.
+        assert!(history_reset(&history, 2));
+        history_sent(&history, 1, true, false);
+        assert!(history_reset(&history, 2), "the raw one does not count");
+        // The first of the title's own is recorded, but its list is never sent.
+        assert!(history_reset(&history, 2));
+        history_sent(&history, 2, true, true);
+        assert!(!history_reset(&history, 2));
+        history_sent(&history, 1, true, false);
+        assert!(history_reset(&history, 2), "a raw one behind it gets into its history");
+        // A resize with an evaluate of the size before it under way.
+        history_sent(&history, 2, true, true);
+        assert!(history_reset(&history, 3));
     }
 }

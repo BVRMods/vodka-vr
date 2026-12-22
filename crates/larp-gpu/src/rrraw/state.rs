@@ -62,26 +62,6 @@ pub enum Role {
     Sibling,
 }
 
-/// The stock-only list after `+hash` and `-hash` amendments separated by commas; a bare hash adds.
-pub fn amend_stock_only(listed: &[u64], amendments: &str) -> Result<Vec<u64>, String> {
-    let mut list = listed.to_vec();
-    for word in amendments.split(',').map(str::trim).filter(|word| !word.is_empty()) {
-        let (remove, digits) = match word.strip_prefix('-') {
-            Some(digits) => (true, digits),
-            None => (false, word.strip_prefix('+').unwrap_or(word)),
-        };
-        let hash = (digits.len() == 16)
-            .then(|| u64::from_str_radix(digits, 16).ok())
-            .flatten()
-            .ok_or_else(|| word.chars().filter(char::is_ascii_alphanumeric).take(17).collect::<String>())?;
-        list.retain(|listed| *listed != hash);
-        if !remove {
-            list.push(hash);
-        }
-    }
-    Ok(list)
-}
-
 pub fn role_in(program: u64, stock_only: &[u64]) -> Option<Role> {
     if stock_only.contains(&program) {
         return Some(Role::StockOnly);
@@ -163,14 +143,12 @@ impl ArmReport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Off,
-    Arm,
     Wanted,
 }
 
 pub fn parse_mode(value: Option<&str>) -> Mode {
     match value.map(str::trim) {
         Some("1") => Mode::Wanted,
-        Some(text) if text.eq_ignore_ascii_case("arm") => Mode::Arm,
         _ => Mode::Off,
     }
 }
@@ -180,7 +158,6 @@ pub fn parse_mode(value: Option<&str>) -> Mode {
 pub enum KeepError {
     NotHex12,
     AllZero,
-    NeedsDiagnostics,
 }
 
 impl fmt::Display for KeepError {
@@ -188,7 +165,6 @@ impl fmt::Display for KeepError {
         f.write_str(match self {
             Self::NotHex12 => "not_12_bit_hex",
             Self::AllZero => "all_zero",
-            Self::NeedsDiagnostics => "needs_diagnostics_build",
         })
     }
 }
@@ -236,14 +212,6 @@ fn faulted(fault: Option<Fault>, hash: u64, result: SiblingResult) -> SiblingRes
     }
 }
 
-pub fn parse_guides(text: &str) -> Option<bool> {
-    match text.trim().to_ascii_lowercase().as_str() {
-        "surfaces" => Some(true),
-        "off" | "none" | "0" | "false" => Some(false),
-        _ => None,
-    }
-}
-
 pub fn parse_switch(text: &str) -> Option<bool> {
     match text.trim() {
         "1" => Some(true),
@@ -263,23 +231,14 @@ pub struct Knobs {
 impl Knobs {
     pub const BOOT: Self = Self { keep: DEFAULT_KEEP, guides: true, specmv: false };
 
-    pub fn from_env(diagnostics: bool, keep: Option<&str>, guides: Option<&str>, specmv: Option<&str>) -> (Self, Option<KeepError>) {
-        use super::guides::surfaces::{GuidePolicy, boot_guide_policy};
-
+    /// The settings a diagnostics build starts with.
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn asked(keep: Option<&str>, specmv: Option<&str>) -> (Self, Option<KeepError>) {
         let asked = keep.map(parse_keep);
-        let guides = boot_guide_policy(true, guides) == GuidePolicy::Surfaces;
-        if !diagnostics {
-            let refused = match asked {
-                Some(Ok(mask)) if mask != Self::BOOT.keep => Some(KeepError::NeedsDiagnostics),
-                Some(Err(why)) => Some(why),
-                _ => None,
-            };
-            return (Self { guides, ..Self::BOOT }, refused);
-        }
         let knobs = Self {
             keep: asked.and_then(Result::ok).unwrap_or(Self::BOOT.keep),
-            guides,
             specmv: specmv.and_then(parse_switch).unwrap_or(Self::BOOT.specmv),
+            ..Self::BOOT
         };
         (knobs, asked.and_then(Result::err))
     }
@@ -777,6 +736,7 @@ impl BeerPasses {
                 self.layer_attempts += 1;
                 self.layers += u32::from(recorded);
             }
+            BootNote::Refused(why) => return Some(Taint::Refused(why)),
         }
         None
     }
@@ -792,10 +752,57 @@ struct BeerWork {
     stamp: Option<bool>,
     stamp_logged: Option<(bool, bool, u32, u32)>,
     pending_reports: usize,
+    outcome: Outcome,
     failure: Option<Taint>,
 }
 
+/// What became of the title's unfiltered reflections in one submitted frame. Of several upscales
+/// the best counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Outcome {
+    /// Nothing was upscaled, or the last clean picture was shown once more.
+    #[default]
+    None,
+    /// Shown without Ray Reconstruction.
+    Unfiltered,
+    /// Cleaned without this frame's distances.
+    Flawed,
+    Served,
+}
+
+/// One frame for [`Beer::judge`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Judged {
+    /// Its reports are not all in yet.
+    Later,
+    /// It says nothing: no traced reflections (a menu, an interior), or no picture of its own.
+    Gap,
+    /// Cleaned, with a program that is still being made: making it says how it went.
+    Unready,
+    Clean,
+    Flawed,
+    Unfiltered,
+}
+
 impl BeerWork {
+    /// `late`: nothing more is waited for.
+    fn judged(&self, late: bool) -> Judged {
+        let unstamped = self.outcome == Outcome::Served && self.failure.is_none() && self.stamp.is_none();
+        if self.pending_reports > 0 || unstamped {
+            return if late { Judged::Gap } else { Judged::Later };
+        }
+        if self.completed.programs & program_bit(OPAQUE) == 0 {
+            return Judged::Gap;
+        }
+        match (self.outcome, self.failure) {
+            (Outcome::None, _) => Judged::Gap,
+            (Outcome::Unfiltered, _) => Judged::Unfiltered,
+            (Outcome::Served, None) => Judged::Clean,
+            (Outcome::Served, Some(Taint::Refused(crate::rrraw::SIBLING_ABSENT))) => Judged::Unready,
+            (Outcome::Served | Outcome::Flawed, _) => Judged::Flawed,
+        }
+    }
+
     fn evaluated(self) -> bool {
         self.hit && self.reconstructed && self.failure.is_none()
     }
@@ -857,17 +864,31 @@ impl BeerWork {
     }
 }
 
-/// How many upscales in a row may go wrong while the title hands its reflections on unfiltered
+/// How many frames in a row may go wrong while the title hands its reflections on unfiltered
 /// before the run goes back to its own: five to ten seconds.
 const FAILING_LIMIT: u32 = 300;
-/// How far back the frame is whose reports are all in.
-const REPORTED_BACK: usize = 3;
+/// Traced frames in a row that nothing cleaned, once Ray Reconstruction had cleaned one of this
+/// render size: a loading screen or a menu misses none. The last clean picture is shown for the
+/// first ones (`LARP_RR_HOLD_FRAMES`).
+const UNCLEANED_LIMIT: u32 = 10;
+/// How far back the frame is whose reports are in as a rule.
+const REPORTED_BACK: u64 = 3;
+/// And the one whose missing reports are waited for no longer.
+const REPORTS_LATE: u64 = 32;
+/// Frames kept.
+const KEPT: u64 = 64;
 
 struct Beer {
+    /// Traced frames in a row whose reflections were not cleaned with their own distances.
     failing: u32,
+    /// Traced frames in a row that Ray Reconstruction did not clean at all.
+    uncleaned: u32,
+    /// It cleaned one of this generation without a fault: its passes are made.
+    cleaned: bool,
+    /// The last frame [`Beer::judge`] is done with.
+    judged_to: u64,
     generation: u64,
     next_id: u64,
-    reset_pending: bool,
     frames: std::collections::VecDeque<BeerWork>,
     reports: std::collections::VecDeque<BootReport>,
 }
@@ -875,18 +896,26 @@ struct Beer {
 struct BootReport {
     frame: BootFrame,
     note: BootNote,
-    count: Option<(crate::host::QueueFence, super::indirect::Count)>,
+    count: Option<(crate::host::QueueFence, ReadCount)>,
 }
+
+/// Reads whether a count on the card was above zero, behind its fence.
+type ReadCount = Box<dyn Fn() -> Option<bool> + Send>;
 
 #[derive(Clone, Copy)]
 pub(crate) enum BootNote {
     Dispatch { program: u64, sibling: bool },
     Producer(Producer),
+    /// A pass that could not be recorded.
+    Refused(&'static str),
 }
 
 impl Beer {
     const fn new() -> Self {
-        Self { failing: 0, generation: 1, next_id: 0, reset_pending: true, frames: std::collections::VecDeque::new(), reports: std::collections::VecDeque::new() }
+        Self {
+            failing: 0, uncleaned: 0, cleaned: false, judged_to: 0, generation: 1, next_id: 0,
+            frames: std::collections::VecDeque::new(), reports: std::collections::VecDeque::new(),
+        }
     }
 
     fn frame(&mut self, sequence: u64, knobs: Knobs) -> BootFrame {
@@ -908,23 +937,26 @@ impl Beer {
             knobs,
         };
         let frame = BootFrame { generation, sequence, id: self.next_id, token };
-        self.frames.retain(|work| work.frame.sequence.saturating_add(64) >= sequence);
+        self.frames.retain(|work| work.frame.sequence.saturating_add(KEPT) >= sequence);
         self.frames.push_back(BeerWork {
             frame, recorded: BeerPasses::default(), completed: BeerPasses::default(),
-            hit: false, reconstructed: false, stamp: None, stamp_logged: None, pending_reports: 0, failure: None,
+            hit: false, reconstructed: false, stamp: None, stamp_logged: None, pending_reports: 0,
+            outcome: Outcome::None, failure: None,
         });
         frame
     }
 
     fn poll_reports(&mut self) {
+        self.poll_reports_with(crate::host::capture_completed);
+    }
+
+    fn poll_reports_with(&mut self, completed: impl Fn(usize) -> u64) {
         while let Some(next) = self.reports.front() {
             let ran = match &next.count {
-                Some((fence, count)) => {
-                    if crate::host::capture_completed(fence.queue) < fence.value {
-                        break;
-                    }
-                    count.nonempty()
-                }
+                // The device is gone: its buffers say nothing, and the report counts for nothing.
+                Some((fence, _)) if completed(fence.queue) == u64::MAX => Some(false),
+                Some((fence, _)) if !fence.reached(&completed) => break,
+                Some((_, read)) => read(),
                 None => Some(true),
             };
             let report = self.reports.pop_front().unwrap();
@@ -949,26 +981,47 @@ impl Beer {
         Some(work)
     }
 
-    /// Counts an upscale: `served` is whether Ray Reconstruction cleaned it with this frame's
-    /// distances. True once too many in a row went wrong. A frame without traced reflections (a
-    /// menu, an interior) says nothing.
-    fn failed_too_often(&mut self, served: bool) -> bool {
-        let traced = |work: &BeerWork| work.recorded.programs & program_bit(OPAQUE) != 0;
-        if !self.frames.iter().rev().take(REPORTED_BACK + 1).any(traced) {
-            return false;
+    /// Judges every frame up to [`REPORTED_BACK`] behind the last present, each once and in the
+    /// order they were submitted. Why raw reflections are to end, once too many in a row went wrong.
+    fn judge(&mut self, presented: u64) -> Option<&'static str> {
+        let newest = presented.saturating_sub(REPORTED_BACK);
+        if newest.saturating_sub(self.judged_to) > KEPT {
+            (self.failing, self.uncleaned) = (0, 0);
+            self.judged_to = newest - KEPT;
         }
-        // One whose raw program is not made yet is no failure: making it says how it went.
-        let waiting = Taint::Refused(crate::rrraw::SIBLING_ABSENT);
-        let refused = self.frames.iter().rev().nth(REPORTED_BACK)
-            .and_then(|work| work.failure).is_some_and(|failure| failure != waiting);
-        self.failing = if served && !refused { 0 } else { self.failing + 1 };
-        self.failing >= FAILING_LIMIT
+        while self.judged_to < newest {
+            let sequence = self.judged_to + 1;
+            let judged = self.frames.iter()
+                .find(|work| work.frame.generation == self.generation && work.frame.sequence == sequence)
+                .map_or(Judged::Gap, |work| work.judged(sequence + REPORTS_LATE <= presented));
+            (self.failing, self.uncleaned) = match judged {
+                Judged::Later => return None,
+                Judged::Gap | Judged::Unready | Judged::Clean => (0, 0),
+                Judged::Flawed => (self.failing + 1, 0),
+                Judged::Unfiltered => (self.failing + 1, self.uncleaned + 1),
+            };
+            self.cleaned |= judged == Judged::Clean;
+            self.judged_to = sequence;
+            if self.cleaned && self.uncleaned >= UNCLEANED_LIMIT {
+                return Some("Ray Reconstruction did not run for too many frames in a row");
+            }
+            if self.failing >= FAILING_LIMIT {
+                return Some("the reflections of too many frames in a row could not be used");
+            }
+        }
+        None
+    }
+
+    /// Another render size, or the end: what earlier frames still report counts for nothing.
+    fn next_generation(&mut self) {
+        self.generation += 1;
+        (self.failing, self.uncleaned, self.cleaned) = (0, 0, false);
+        HISTORY.store(self.generation, Relaxed);
     }
 
     /// Forgets every frame; what submitted lists still report finds nothing.
     fn leave(&mut self) {
-        self.generation += 1;
-        self.failing = 0;
+        self.next_generation();
         self.frames.clear();
         self.reports.clear();
     }
@@ -980,12 +1033,47 @@ impl Beer {
 
 static BEER: Mutex<Beer> = Mutex::new(Beer::new());
 
+/// Which pictures Ray Reconstruction's history may hold: those of one generation of raw
+/// reflections, or none of them once they ended. 0 in a run without any.
+static HISTORY: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn history_epoch() -> u64 {
+    HISTORY.load(Relaxed)
+}
+
+/// How raw reflections stand in this run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Phase {
+    /// The run has none (or the shared state machine of the hooked title, which is not in use).
+    None,
+    /// The title hands its reflections on unfiltered.
+    Raw,
+    /// Still so, until the title's next frame reset, which is asked for.
+    Asked,
+    /// Its own filters were turned on at a frame reset; not yet seen to run.
+    Turned,
+    /// Its own filters were seen to run.
+    Stopped,
+}
+
+static PHASE: AtomicU8 = AtomicU8::new(Phase::None as u8);
+
+fn phase() -> Phase {
+    [Phase::None, Phase::Raw, Phase::Asked, Phase::Turned, Phase::Stopped][usize::from(PHASE.load(Relaxed))]
+}
+
+fn enter(phase: Phase) {
+    PHASE.store(phase as u8, Relaxed);
+}
+
 fn beer() -> MutexGuard<'static, Beer> {
     BEER.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Whether every frame is a raw one: until the frame reset that ends them.
 pub(crate) fn boot_mode() -> bool {
-    BEER_BOOT.load(Relaxed)
+    matches!(phase(), Phase::Raw | Phase::Asked)
 }
 
 pub(crate) fn boot_surfaces() -> bool {
@@ -1002,15 +1090,9 @@ pub(crate) fn boot_generation() -> u64 {
 
 pub(crate) fn reset_boot_generation() {
     if boot_mode() {
-        let mut beer = beer();
-        beer.generation += 1;
-        beer.reset_pending = true;
+        beer().next_generation();
         super::guides::surfaces::clear();
     }
-}
-
-pub(crate) fn boot_eval_reset() -> bool {
-    std::mem::take(&mut beer().reset_pending)
 }
 
 fn submitted_boot_frame(beer: &mut Beer, frame: BootFrame) -> BootFrame {
@@ -1033,11 +1115,15 @@ pub(crate) fn boot_note(list: &crate::host::HostList, frame: BootFrame, note: Bo
             return;
         }
         let mut beer = beer();
+        if !boot_mode() || frame.generation != beer.generation {
+            return;
+        }
         let frame = submitted_boot_frame(&mut beer, frame);
         if let Some(work) = beer.work(frame) {
             let _ = work.recorded.note(note);
             work.pending_reports += 1;
-            beer.reports.push_back(BootReport { frame, note, count: count.map(|count| (fence, count)) });
+            let count = count.map(|count| (fence, Box::new(move || count.nonempty()) as ReadCount));
+            beer.reports.push_back(BootReport { frame, note, count });
             beer.poll_reports();
         }
     });
@@ -1053,110 +1139,196 @@ pub(crate) fn poll_boot_reports() {
     }
 }
 
-pub(crate) fn boot_refused(frame: BootFrame, why: &'static str) {
+/// A pass of `frame` could not be recorded on `list`; it counts for the frame the list is sent in.
+pub(crate) fn boot_refused(list: &crate::host::HostList, frame: BootFrame, why: &'static str) {
     static REFUSED: AtomicU64 = AtomicU64::new(0);
     let n = REFUSED.fetch_add(1, Relaxed) + 1;
     if n <= 8 || n.is_power_of_two() {
         tracing::warn!(n, why, "LARP_RR_RAW_REFUSED");
     }
-    if let Some(work) = beer().work(frame) {
-        work.failure.get_or_insert(Taint::Refused(why));
-    }
+    boot_note(list, frame, BootNote::Refused(why));
 }
 
-pub(crate) fn boot_evaluated(frame: BootFrame, hit: bool, reconstructed: bool, submitted: bool) {
+/// How an upscale of `frame` that was sent ended: whether it had the frame's own distances, and
+/// whether Ray Reconstruction cleaned it.
+pub(crate) fn boot_evaluated(frame: BootFrame, hit: bool, reconstructed: bool) {
     let mut beer = beer();
-    let frame = if submitted { submitted_boot_frame(&mut beer, frame) } else { frame };
-    if let Some(work) = beer.work(frame) {
-        work.hit = hit;
-        work.reconstructed = reconstructed;
+    if !boot_mode() || frame.generation != beer.generation {
+        return;
     }
-    if !(hit && reconstructed) && frame.generation == beer.generation {
-        beer.reset_pending = true;
-    }
-    let failed = submitted && reconstructed && beer.failed_too_often(hit);
-    drop(beer);
-    if failed {
-        stand_down("the reflections of too many frames in a row could not be used");
-    }
-}
-
-/// An upscale without Ray Reconstruction: nothing cleaned the title's unfiltered reflections.
-pub(crate) fn boot_unserved() {
-    if boot_mode() && beer().failed_too_often(false) {
-        stand_down("Ray Reconstruction did not run for too many frames in a row");
+    let frame = submitted_boot_frame(&mut beer, frame);
+    let outcome = match (reconstructed, hit) {
+        (true, true) => Outcome::Served,
+        (true, false) => Outcome::Flawed,
+        (false, _) => Outcome::Unfiltered,
+    };
+    if let Some(work) = beer.work(frame)
+        && outcome >= work.outcome
+    {
+        (work.hit, work.reconstructed, work.outcome) = (hit, reconstructed, outcome);
     }
 }
 
-static STAND_DOWN: Mutex<Option<&'static str>> = Mutex::new(None);
+/// An upscale on `list` without Ray Reconstruction: nothing cleaned the title's unfiltered reflections.
+pub(crate) fn boot_unserved(list: &crate::host::HostList) {
+    let Some(frame) = boot_frame() else { return };
+    list.after_signal(move |fence| {
+        if fence.queue == crate::queues::GRAPHICS && fence.value != u64::MAX {
+            boot_evaluated(frame, false, false);
+        }
+    });
+}
+
+/// Every present: ends raw reflections once too many frames in a row went wrong.
+pub(super) fn judge() {
+    if phase() == Phase::Raw {
+        let why = beer().judge(crate::queue::presented());
+        if let Some(why) = why {
+            stand_down(why);
+        }
+    }
+}
+
+/// What gives the title its own reflection filters back.
+#[derive(Clone, Copy)]
+pub struct TitleSwitch {
+    /// Turns them on, in the title's frame reset: none of its frames is under way there.
+    pub turn: fn(),
+    /// Whether the title was seen to run them since.
+    pub turned: fn() -> bool,
+}
+
+static SWITCH: OnceLock<TitleSwitch> = OnceLock::new();
+static ENDING: Mutex<Ending> = Mutex::new(Ending { why: "", waited: 0 });
 static STOOD_DOWN: OnceLock<&'static str> = OnceLock::new();
-static RESTORE: OnceLock<fn() -> Result<(), String>> = OnceLock::new();
-static RESET_OWED: AtomicBool = AtomicBool::new(false);
+/// The end took longer than [`OVERDUE_AFTER`].
+static OVERDUE: AtomicBool = AtomicBool::new(false);
+/// Presents after which the title's filters should have been seen again.
+const OVERDUE_AFTER: u32 = 300;
 
-/// Asks for the end of raw reflections in this run, where a pass they cannot do without failed:
-/// from the next present on the title filters its reflections itself again. Once, for good.
+struct Ending {
+    why: &'static str,
+    waited: u32,
+}
+
+fn ending() -> MutexGuard<'static, Ending> {
+    ENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Asks for the end of raw reflections in this run, where a pass they cannot do without failed.
+/// Once, for good: the title's frame reset is asked for, and there it gets its own filters back
+/// ([`frame_reset`]). Until they are seen to run ([`finish`]) the run counts as one with raw
+/// reflections, and the menus hold DLSS and Ray Reconstruction.
 pub(crate) fn stand_down(why: &'static str) {
-    if boot_mode() {
-        STAND_DOWN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(why);
+    let mut ending = ending();
+    if phase() == Phase::Raw {
+        ending.why = why;
+        enter(Phase::Asked);
+        tracing::warn!(why, "raw reflections: ending, the game's own filters come back at its next frame reset");
     }
 }
 
-pub(super) fn stand_down_asked() -> Option<&'static str> {
-    let asked = STAND_DOWN.lock().unwrap_or_else(|e| e.into_inner()).take();
-    asked.filter(|_| boot_mode())
+/// Whether the title's frame reset is needed to end them.
+pub(crate) fn reset_wanted() -> bool {
+    phase() == Phase::Asked
 }
 
-/// Every program and pass of the title's is its own from here on.
-pub(super) fn leave_boot_mode(why: &'static str) {
-    let _ = STOOD_DOWN.set(why);
+/// The title begins its frame reset. True where raw reflections end with it: every program and
+/// pass of the title's is its own from here on.
+pub(super) fn frame_reset() -> bool {
+    if phase() != Phase::Asked {
+        return false;
+    }
+    let _ending = ending();
+    if let Some(switch) = SWITCH.get() {
+        (switch.turn)();
+    }
     let mut beer = beer();
-    beer.leave();
-    BEER_BOOT.store(false, Relaxed);
+    enter(Phase::Turned);
     ARMED.store(false, Relaxed);
-    RESET_OWED.store(true, Relaxed);
+    beer.leave();
+    true
 }
 
-/// Gives the title its own filters back ([`on_stand_down`]).
-pub(super) fn restore_title(why: &'static str) {
-    match RESTORE.get().map_or(Ok(()), |restore| restore()) {
-        Ok(()) => tracing::warn!(why, "raw reflections: off for the rest of this run, the game's own filters are back"),
-        Err(error) => tracing::error!(why, %error, "raw reflections: off, but the game's own filters could not be put back"),
+/// Every present: true once, when the title's own filters were seen to run again.
+pub(super) fn finish() -> bool {
+    if !matches!(phase(), Phase::Asked | Phase::Turned) {
+        return false;
     }
+    let mut ending = ending();
+    let turned = phase() == Phase::Turned && SWITCH.get().is_none_or(|switch| (switch.turned)());
+    if turned {
+        let _ = STOOD_DOWN.set(ending.why);
+        // Frames sent before this may still have been unfiltered ones.
+        beer().next_generation();
+        enter(Phase::Stopped);
+        tracing::warn!(why = ending.why, "raw reflections: off for the rest of this run, the game's own filters are back");
+        return true;
+    }
+    ending.waited += 1;
+    if ending.waited == OVERDUE_AFTER {
+        OVERDUE.store(true, Relaxed);
+        tracing::error!(why = ending.why, reset = phase() == Phase::Turned, "raw reflections: the game's own filters are not back yet");
+    }
+    false
 }
 
-/// What gives the title its own filters back while it runs. Set before the boot is armed.
-pub fn on_stand_down(restore: fn() -> Result<(), String>) {
-    let _ = RESTORE.set(restore);
+/// Tells how the title gets its own filters back. Set before the boot is armed.
+pub fn on_stand_down(switch: TitleSwitch) {
+    let _ = SWITCH.set(switch);
 }
 
-/// Why raw reflections ended in this run, if they did.
+/// Why raw reflections ended in this run, if they did and the title filters its own again.
 pub fn stood_down() -> Option<&'static str> {
     STOOD_DOWN.get().copied()
 }
 
-/// Whether the title hands its reflections on unfiltered right now: DLSS and Ray Reconstruction
-/// stay on for it, whatever is chosen meanwhile.
+/// Whether the title's reflections may still come unfiltered: DLSS and Ray Reconstruction stay on
+/// for them, whatever is chosen meanwhile.
 pub fn running() -> bool {
-    boot_mode()
+    matches!(phase(), Phase::Raw | Phase::Asked | Phase::Turned)
 }
 
 /// For the settings menu: how raw reflections stand in this run; empty where they are not asked for.
 pub fn status() -> String {
-    if stood_down().is_some() {
-        "Stopped for this run, the game's own filters are back. The next start tries again."
-    } else if running() {
-        "Active. DLSS and Ray Reconstruction stay on for this run."
-    } else if configured() {
-        "Not active. Needs DLSS with Ray Reconstruction at the start."
-    } else {
-        ""
+    match phase() {
+        Phase::Raw => "Active. DLSS and Ray Reconstruction stay on while they run.",
+        Phase::Asked | Phase::Turned if OVERDUE.load(Relaxed) => {
+            "A part of them failed and they could not be switched off. Restart the game."
+        }
+        Phase::Asked | Phase::Turned => "A part of them failed. Switching to the game's own filters.",
+        Phase::Stopped => "Stopped for this run, the game's own filters are back. The next start tries again.",
+        Phase::None if configured() => "Not active. Needs DLSS with Ray Reconstruction at the start.",
+        Phase::None => "",
     }
     .to_owned()
 }
 
-/// Ray Reconstruction's history holds unfiltered reflections: dropped once after they end.
-pub(crate) fn take_reset_owed() -> bool {
-    RESET_OWED.load(Relaxed) && RESET_OWED.swap(false, Relaxed)
+/// The textures raw passes read are no longer theirs alone.
+static READS_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// Whether textures of the title's that raw passes read must have memory of their own.
+pub(crate) fn isolating() -> bool {
+    requested() && matches!(phase(), Phase::None | Phase::Raw) && !READS_REFUSED.load(Relaxed)
+}
+
+/// Whether raw passes may read them.
+pub(crate) fn reads() -> bool {
+    !READS_REFUSED.load(Relaxed)
+}
+
+/// No raw pass reads the title's textures from here on, and raw reflections end. Called before
+/// those textures share memory.
+pub(crate) fn refuse_reads(why: &'static str) {
+    READS_REFUSED.store(true, std::sync::atomic::Ordering::SeqCst);
+    stand_down(why);
+}
+
+/// Whether this run had raw reflections at its start: what its lists report behind their fence
+/// is then listened to for as long as it lasts.
+#[inline]
+pub(crate) fn ever_armed() -> bool {
+    WAS_ARMED.load(Relaxed)
 }
 
 pub(crate) fn stamp_serial(serial: u16) -> u64 {
@@ -1794,7 +1966,7 @@ impl Chain {
 
     fn set_wanted(&mut self, wanted: bool) -> Result<(), &'static str> {
         if !self.armed {
-            return Err("rr_raw needs a boot armed with LARP_RR_RAW=1 or LARP_RR_RAW=arm");
+            return Err("rr_raw needs a boot armed with LARP_RR_RAW=1");
         }
         match (self.title, wanted) {
             (TitleMode::Full, true) => return Err("title_full"),
@@ -2075,7 +2247,6 @@ static TAINT_SAID: Mutex<Option<Taint>> = Mutex::new(None);
 static TAINT_SHOWN: Mutex<Option<Taint>> = Mutex::new(None);
 static ARM_BITS: AtomicU32 = AtomicU32::new(0);
 static ARM_DECIDED: AtomicBool = AtomicBool::new(false);
-static BEER_BOOT: AtomicBool = AtomicBool::new(false);
 /// Whether this run was armed; it stays so after raw reflections ended ([`stand_down`]).
 static WAS_ARMED: AtomicBool = AtomicBool::new(false);
 /// What the settings ask ([`ask`]): [`ASKED_BY_ENV`] before they are read.
@@ -2107,17 +2278,19 @@ pub fn ask(on: bool) {
     ASKED.store(if on { ASKED_ON } else { ASKED_OFF }, Relaxed);
 }
 
+#[cfg(not(feature = "diagnostics"))]
+fn boot_knobs() -> Knobs {
+    Knobs::BOOT
+}
+
+/// Diagnostics builds take a keep mask and the specular motion from `LARP_RR_RAW_KEEP` and `LARP_RR_RAW_SPECMV`.
+#[cfg(feature = "diagnostics")]
 fn boot_knobs() -> Knobs {
     static KNOBS: OnceLock<Knobs> = OnceLock::new();
     *KNOBS.get_or_init(|| {
         let read = |name: &str| std::env::var(name).ok();
         let keep = read("LARP_RR_RAW_KEEP");
-        let (knobs, refused) = Knobs::from_env(
-            cfg!(feature = "diagnostics"),
-            keep.as_deref(),
-            read("LARP_RR_RAW_GUIDES").as_deref(),
-            read("LARP_RR_RAW_SPECMV").as_deref(),
-        );
+        let (knobs, refused) = Knobs::asked(keep.as_deref(), read("LARP_RR_RAW_SPECMV").as_deref());
         if let Some(why) = refused {
             tracing::warn!("{}", keep_refused_line(keep.as_deref().unwrap_or_default(), why, knobs.keep));
         }
@@ -2125,7 +2298,7 @@ fn boot_knobs() -> Knobs {
     })
 }
 
-/// The keep mask this boot starts with (`LARP_RR_RAW_KEEP`, else the default).
+/// The keep mask this boot starts with.
 pub fn boot_keep() -> u16 {
     boot_knobs().keep
 }
@@ -2139,6 +2312,7 @@ fn preparing_for(requested: bool, armed: bool, arm_decided: bool) -> bool {
     requested && (armed || !arm_decided)
 }
 
+#[cfg(any(test, feature = "diagnostics"))]
 fn keep_refused_line(asked: &str, why: KeepError, used: u16) -> String {
     let asked: String = asked.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
     format!("LARP_RR_RAW_KEEP_REFUSED asked={asked} reason={why} keep={used:03x}")
@@ -2208,11 +2382,14 @@ fn arm_when(asked: bool, report: ArmReport) -> bool {
         (chain.ledger.siblings_made(chain.boot_keep), chain.ledger.host_made())
     };
     ARM_BITS.store(report.bits(), Relaxed);
-    BEER_BOOT.store(armed && report.title == TitleMode::Beer && wanted, Relaxed);
     if armed {
         WANTED.store(if wanted { WANTED_ON } else { WANTED_OFF }, Relaxed);
     }
     ARMED.store(armed, Relaxed);
+    if armed && report.title == TitleMode::Beer && wanted {
+        HISTORY.store(boot_generation(), Relaxed);
+        enter(Phase::Raw);
+    }
     WAS_ARMED.store(armed, Relaxed);
     ARM_DECIDED.store(true, Relaxed);
     tracing::info!("{}", arm_line(armed, report, siblings, host_pso, reason));
@@ -2506,8 +2683,12 @@ pub fn note_layer() {
     PRESENT.layers.fetch_add(1, Relaxed);
 }
 
-/// Whether `LARP_RR_RAW_WORDS=1` asks the host passes to count sentinel and canonical-NaN words on an armed boot.
+/// Whether `LARP_RR_RAW_WORDS=1` asks the host passes of a diagnostics build to count sentinel and
+/// canonical-NaN words on an armed boot.
 pub fn words_asked() -> bool {
+    if !cfg!(any(test, feature = "diagnostics")) {
+        return false;
+    }
     static ASKED: OnceLock<bool> = OnceLock::new();
     armed() && *ASKED.get_or_init(|| std::env::var("LARP_RR_RAW_WORDS").ok().as_deref().and_then(parse_switch) == Some(true))
 }
@@ -2608,30 +2789,12 @@ fn count_stray(chain: &Chain, observed: Option<u32>, was_tainted: bool) {
     }
 }
 
-fn stock_only() -> &'static [u64] {
-    static LIST: OnceLock<Vec<u64>> = OnceLock::new();
-    LIST.get_or_init(|| {
-        let asked = std::env::var("LARP_RR_RAW_STOCK_ONLY").ok();
-        let list = amend_stock_only(&STOCK_ONLY, asked.as_deref().unwrap_or_default()).unwrap_or_else(|word| {
-            tracing::warn!("LARP_RR_RAW_STOCK_ONLY_REFUSED word={word}");
-            STOCK_ONLY.to_vec()
-        });
-        tracing::info!("{}", stock_only_line(&list));
-        list
-    })
-}
-
-fn stock_only_line(list: &[u64]) -> String {
-    let shown: Vec<String> = list.iter().map(|hash| format!("{hash:016x}")).collect();
-    format!("LARP_RR_RAW_STOCK_ONLY n={} list={}", list.len(), shown.join(","))
-}
-
 /// What the program with this hash means to the raw chain; none on an unarmed boot and for every other program.
 pub fn role_of(program: u64) -> Option<Role> {
     if !armed() {
         return None;
     }
-    role_in(program, stock_only())
+    role_in(program, &STOCK_ONLY)
 }
 
 /// The count of tokens issued up to this one: a frame number that never wraps, for a token still in the ring.
@@ -2793,111 +2956,288 @@ mod tests {
         assert_eq!(program_bit(CULL), 1 << 3);
     }
 
-    fn traced_frames(beer: &mut Beer, sequences: std::ops::Range<u64>) {
-        for sequence in sequences {
+    const RAN: BootNote = BootNote::Dispatch { program: OPAQUE, sibling: true };
+
+    /// Frame `sequence` was sent: it traced reflections, and its upscale ended with `outcome`.
+    fn sent(beer: &mut Beer, sequence: u64, outcome: Outcome) {
+        let frame = beer.frame(sequence, Knobs::BOOT);
+        let work = beer.work(frame).unwrap();
+        assert_eq!(work.completed.note(RAN), None);
+        (work.outcome, work.stamp) = (outcome, Some(true));
+    }
+
+    /// Sends frames with `outcome` and judges at every present; the frame it ended at.
+    fn run(beer: &mut Beer, sequences: std::ops::Range<u64>, outcome: Outcome) -> Option<u64> {
+        sequences.into_iter().find(|&sequence| {
+            sent(beer, sequence, outcome);
+            beer.judge(sequence).is_some()
+        })
+    }
+
+    #[test]
+    fn beer_ends_with_the_tenth_traced_frame_in_a_row_that_nothing_cleaned() {
+        let mut beer = Beer::new();
+        assert_eq!(run(&mut beer, 1..20, Outcome::Served), None);
+        assert_eq!(run(&mut beer, 20..29, Outcome::Unfiltered), None, "nine");
+        assert_eq!(run(&mut beer, 29..40, Outcome::Served), None, "a clean one starts the count again");
+        assert_eq!(run(&mut beer, 40..80, Outcome::Unfiltered), Some(49 + REPORTED_BACK), "known once its reports are in");
+    }
+
+    #[test]
+    fn beer_counts_a_frame_once_however_often_it_is_upscaled() {
+        let mut beer = Beer::new();
+        run(&mut beer, 1..20, Outcome::Served);
+        for sequence in 20..25 {
+            for _ in 0..10 {
+                sent(&mut beer, sequence, Outcome::Unfiltered);
+                assert_eq!(beer.judge(sequence), None);
+            }
+        }
+        assert_eq!(beer.uncleaned, 2, "20 and 21, with 24 the last one shown");
+    }
+
+    #[test]
+    fn beer_judges_in_the_order_of_the_frames_not_of_their_reports() {
+        let mut beer = Beer::new();
+        run(&mut beer, 1..20, Outcome::Served);
+        for sequence in 20..40 {
+            sent(&mut beer, sequence, Outcome::Unfiltered);
             let frame = beer.frame(sequence, Knobs::BOOT);
-            beer.work(frame).unwrap().recorded.programs = program_bit(OPAQUE);
+            beer.work(frame).unwrap().pending_reports = usize::from(sequence == 20);
+            assert_eq!(beer.judge(sequence), None, "frame 20 has not reported");
+        }
+        let first = beer.frame(20, Knobs::BOOT);
+        beer.work(first).unwrap().pending_reports = 0;
+        assert!(beer.judge(39).is_some());
+        assert_eq!(beer.judged_to, 29);
+
+        // Reports that never come end the streak, not the run.
+        let mut beer = Beer::new();
+        run(&mut beer, 1..20, Outcome::Served);
+        for sequence in 20..29 {
+            sent(&mut beer, sequence, Outcome::Unfiltered);
+        }
+        let lost = beer.frame(29, Knobs::BOOT);
+        beer.work(lost).unwrap().pending_reports = 1;
+        assert_eq!(run(&mut beer, 30..39, Outcome::Unfiltered), None);
+        assert_eq!(run(&mut beer, 39..29 + REPORTS_LATE, Outcome::Served), None);
+        assert_eq!((beer.judged_to, beer.uncleaned), (28, 9));
+        assert_eq!(run(&mut beer, 29 + REPORTS_LATE..80, Outcome::Served), None);
+    }
+
+    #[test]
+    fn beer_never_ends_in_a_menu_a_map_or_a_loading_screen() {
+        for cleaned in [false, true] {
+            let mut beer = Beer::new();
+            if cleaned {
+                run(&mut beer, 1..100, Outcome::Served);
+            }
+            run(&mut beer, 100..109, Outcome::Unfiltered);
+            // Upscaled without Ray Reconstruction, and nothing traced.
+            for sequence in 109..2000 {
+                let frame = beer.frame(sequence, Knobs::BOOT);
+                beer.work(frame).unwrap().outcome = Outcome::Unfiltered;
+                assert_eq!(beer.judge(sequence), None);
+            }
+            // Nothing upscaled, or nothing at all.
+            assert_eq!(run(&mut beer, 2000..2500, Outcome::None), None);
+            assert_eq!(beer.judge(90_000), None);
+            assert_eq!((beer.uncleaned, beer.failing), (0, 0));
         }
     }
 
     #[test]
-    fn beer_failing_counts_only_traced_frames_in_a_row() {
+    fn beer_waits_longer_before_the_first_clean_frame_of_a_size() {
         let mut beer = Beer::new();
-        beer.frame(1, Knobs::BOOT);
-        for _ in 0..2 * FAILING_LIMIT {
-            assert!(!beer.failed_too_often(false), "nothing was traced: a menu is no failure");
+        let end = u64::from(FAILING_LIMIT) + REPORTED_BACK;
+        assert_eq!(run(&mut beer, 1..1000, Outcome::Unfiltered), Some(end), "a cold cutscene may make its passes");
+        let mut beer = Beer::new();
+        run(&mut beer, 1..20, Outcome::Served);
+        beer.next_generation();
+        assert_eq!(run(&mut beer, 20..200, Outcome::Unfiltered), None, "and so may another render size");
+    }
+
+    #[test]
+    fn beer_counts_what_was_cleaned_wrongly_but_not_a_program_still_being_made() {
+        for (failure, ends) in [
+            (Some(Taint::Refused(crate::rrraw::SIBLING_ABSENT)), false),
+            (Some(Taint::Refused("no energy")), true),
+            (Some(Taint::Stamp), true),
+            (None, false),
+        ] {
+            let mut beer = Beer::new();
+            let ended = (1..400).any(|sequence| {
+                sent(&mut beer, sequence, Outcome::Served);
+                let frame = beer.frame(sequence, Knobs::BOOT);
+                beer.work(frame).unwrap().failure = failure;
+                beer.judge(sequence).is_some()
+            });
+            assert_eq!((ended, beer.cleaned), (ends, failure.is_none()), "{failure:?}");
         }
-        traced_frames(&mut beer, 2..8);
-        for _ in 1..FAILING_LIMIT {
-            assert!(!beer.failed_too_often(false));
+        assert_eq!(run(&mut Beer::new(), 1..400, Outcome::Flawed), Some(u64::from(FAILING_LIMIT) + REPORTED_BACK));
+    }
+
+    #[test]
+    fn beer_forgets_the_frames_of_the_render_size_before() {
+        let mut beer = Beer::new();
+        run(&mut beer, 1..20, Outcome::Served);
+        for sequence in 20..29 {
+            sent(&mut beer, sequence, Outcome::Unfiltered);
         }
-        assert!(!beer.failed_too_often(true), "one good frame starts the count again");
-        for _ in 1..FAILING_LIMIT {
-            assert!(!beer.failed_too_often(false));
-        }
-        assert!(beer.failed_too_often(false));
+        let old = beer.frame(28, Knobs::BOOT);
+        beer.next_generation();
+        assert_eq!(beer.judge(28), None);
+        // A list of the old size that comes last: `boot_evaluated` leaves it out by this.
+        assert_ne!(old.generation, beer.generation);
+        assert_eq!(run(&mut beer, 29..60, Outcome::Unfiltered), None);
+        assert!(!beer.cleaned);
         beer.leave();
-        assert_eq!((beer.failing, beer.frames.len()), (0, 0));
+        assert_eq!((beer.failing, beer.uncleaned, beer.frames.len(), beer.reports.len()), (0, 0, 0, 0));
     }
 
     #[test]
-    fn beer_failing_counts_a_refused_pass_but_not_a_program_still_being_made() {
-        let mut beer = Beer::new();
-        traced_frames(&mut beer, 1..9);
-        let at = beer.frames.len() - 1 - REPORTED_BACK;
-        beer.frames[at].failure = Some(Taint::Refused(crate::rrraw::SIBLING_ABSENT));
-        assert!(!beer.failed_too_often(true) && beer.failing == 0);
-        beer.frames[at].failure = Some(Taint::Refused("no energy"));
-        for _ in 1..FAILING_LIMIT {
-            assert!(!beer.failed_too_often(true));
+    fn beer_reads_a_count_only_behind_its_fence_and_never_after_the_device_is_gone() {
+        for (done, reads, waits, programs) in [(6, 0, 1, 0), (7, 1, 0, program_bit(OPAQUE)), (u64::MAX, 0, 0, 0)] {
+            let read = std::sync::Arc::new(AtomicU32::new(0));
+            let mut beer = Beer::new();
+            let frame = beer.frame(5, Knobs::BOOT);
+            beer.work(frame).unwrap().pending_reports = 1;
+            let fence = crate::host::QueueFence { queue: crate::queues::GRAPHICS, value: 7 };
+            let count = read.clone();
+            beer.reports.push_back(BootReport {
+                frame,
+                note: RAN,
+                count: Some((fence, Box::new(move || {
+                    count.fetch_add(1, Relaxed);
+                    Some(true)
+                }))),
+            });
+            beer.poll_reports_with(|_| done);
+            let work = beer.work(frame).unwrap();
+            assert_eq!((work.pending_reports, work.completed.programs, work.failure), (waits, programs, None), "{done}");
+            assert_eq!(read.load(Relaxed), reads, "{done}");
         }
-        assert!(beer.failed_too_often(true));
+    }
+
+    /// Runs the test it is called from in a process of its own, with raw reflections asked for;
+    /// true in that process.
+    fn alone(case: &str, env: &[(&str, &str)]) -> bool {
+        if std::env::var_os(case).is_some() {
+            return true;
+        }
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env_remove("LARP_UPSCALER").env_remove("LARP_RR")
+            .env(case, "1").env("LARP_RR_RAW", "1").envs(env.iter().copied());
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed;"),
+            "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+        false
+    }
+
+    fn arm_beer() {
+        crate::rr::ask(Some(true));
+        assert!(arm(ArmReport { sites: ArmReport::ALL_SITES, hooks: 0, title: TitleMode::Beer, reason: "ok" }));
     }
 
     #[test]
-    fn beer_leaves_the_run_for_good_and_gives_the_title_its_filters_back() {
-        const CASE: &str = "LARP_TEST_RR_RAW_STAND_DOWN";
-        static RESTORED: AtomicU32 = AtomicU32::new(0);
-        if std::env::var_os(CASE).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
-                .env(CASE, "1")
-                .env("LARP_RR_RAW", "1")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(output.status.success() && stdout.contains("1 passed;"),
-                "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+    fn beer_leaves_the_run_at_a_frame_reset_and_holds_the_menus_until_the_title_filters_again() {
+        static TURNS: AtomicU32 = AtomicU32::new(0);
+        static TURNED: AtomicBool = AtomicBool::new(false);
+        if !alone("LARP_TEST_RR_RAW_STAND_DOWN", &[]) {
             return;
         }
-
         stand_down("too early");
-        assert_eq!(stand_down_asked(), None, "an unarmed run has nothing to end");
+        assert!(!reset_wanted(), "an unarmed run has nothing to end");
+        assert_eq!((history_epoch(), running(), ever_armed()), (0, false, false));
         assert!(configured() && !requested(), "it needs Ray Reconstruction on");
         crate::rr::ask(Some(true));
-        assert!(requested());
+        assert!(requested() && isolating());
         crate::dlss::ask_upscaler(Some(crate::dlss::FSR));
         assert!(!requested(), "and DLSS");
         crate::dlss::ask_upscaler(None);
-        on_stand_down(|| {
-            RESTORED.fetch_add(1, Relaxed);
-            Ok(())
+        on_stand_down(TitleSwitch {
+            turn: || {
+                assert!(boot_mode(), "turned before any pass of ours is left out");
+                TURNS.fetch_add(1, Relaxed);
+            },
+            turned: || TURNED.load(Relaxed),
         });
-        let report = ArmReport { sites: ArmReport::ALL_SITES, hooks: 0, title: TitleMode::Beer, reason: "ok" };
-        assert!(arm(report) && boot_mode() && requested() && preparing());
+        arm_beer();
+        assert!(boot_mode() && requested() && preparing() && running() && ever_armed() && isolating());
+        assert_eq!(history_epoch(), boot_generation());
 
         crate::rr::ask(Some(false));
         assert!(crate::rr::asked() && !crate::rr::own_choice(), "Ray Reconstruction stays on, the choice is kept");
+        let held = || {
+            for other in [crate::dlss::OWN, crate::dlss::FSR, crate::dlss::XESS] {
+                crate::dlss::ask_upscaler(Some(other));
+                assert!(crate::dlss::dlss_chosen(), "DLSS stays on");
+            }
+            for scale in [None, Some(1.0 / 3.0), Some(0.5), Some(1.0)] {
+                crate::dlss::ask_scale(scale);
+                assert!(crate::dlss::dlss_chosen() && crate::rr::asked(), "a quality change keeps both");
+            }
+            assert!(running() && stood_down().is_none());
+        };
+        held();
+        assert!(!reset_wanted() && !crate::rrraw::frame_reset(), "none of these ends it, nor does a reset for them");
+        assert_eq!(TURNS.load(Relaxed), 0);
+
+        let old = boot_frame().unwrap();
+        crate::rr::eval_failed(0xBAD0_0001);
+        assert!(reset_wanted() && boot_mode(), "one refused frame ends it, at the next frame reset");
+        assert!(!isolating());
+        crate::rr::creation_failed();
         note_host_pso(HostPass::Energy, false);
-        note_host_pso(HostPass::Water, false);
-        let why = stand_down_asked().expect("a pass that cannot be made ends it");
-        assert_eq!(stand_down_asked(), None);
-        leave_boot_mode(why);
-        restore_title(why);
-        assert_eq!((RESTORED.load(Relaxed), stood_down()), (1, Some(why)));
+        assert_eq!(ending().why, "Ray Reconstruction refused a frame", "the first reason stays");
+        held();
+        assert!(!finish());
+
+        let epoch = history_epoch();
+        assert!(crate::rrraw::frame_reset() && !crate::rrraw::frame_reset());
+        assert_eq!(TURNS.load(Relaxed), 1);
         assert!(!armed() && !boot_mode() && !preparing() && requested(), "what was made for this run stays valid");
-        assert!(take_reset_owed() && !take_reset_owed());
         assert_eq!((boot_frame(), role_of(OPAQUE)), (None, None));
+        assert!(history_epoch() > epoch, "the unfiltered history is dropped");
+        boot_evaluated(old, true, true);
+        assert!(beer().frames.is_empty(), "a list of before that comes late counts for nothing");
+
+        // The title was not seen to filter yet: nothing is let go, and the state is told as it is.
+        for _ in 0..2 * OVERDUE_AFTER {
+            assert!(!finish());
+        }
+        held();
+        assert!(status().contains("could not be switched off"), "{}", status());
+
+        let epoch = history_epoch();
+        TURNED.store(true, Relaxed);
+        assert!(finish() && !finish());
+        assert!(!running() && history_epoch() > epoch);
+        assert_eq!(stood_down(), Some("Ray Reconstruction refused a frame"));
+        assert!(status().contains("filters are back"), "{}", status());
         assert!(!crate::rr::asked(), "the player's own choice counts again");
+        crate::dlss::ask_upscaler(Some(crate::dlss::FSR));
+        assert!(!crate::dlss::dlss_chosen());
         stand_down("again");
-        assert_eq!(stand_down_asked(), None);
+        assert!(!reset_wanted());
+    }
+
+    #[test]
+    fn beer_reads_nothing_once_its_textures_may_share_memory() {
+        if !alone("LARP_TEST_RR_RAW_READS", &[]) {
+            return;
+        }
+        arm_beer();
+        assert!(reads() && isolating());
+        refuse_reads("no memory");
+        assert!(!reads() && !isolating() && reset_wanted());
     }
 
     #[test]
     fn beer_present_row_takes_word_counts_when_enabled() {
-        const CASE: &str = "LARP_TEST_RR_RAW_BOOT_WORDS";
-        if std::env::var_os(CASE).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
-                .env(CASE, "1")
-                .env("LARP_RR_RAW", "1")
-                .env("LARP_RR_RAW_TITLE", "beer")
-                .env("LARP_RR_RAW_WORDS", "1")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(output.status.success() && stdout.contains("1 passed;"),
-                "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+        if !alone("LARP_TEST_RR_RAW_BOOT_WORDS", &[("LARP_RR_RAW_WORDS", "1")]) {
             return;
         }
 
@@ -2984,13 +3324,17 @@ mod tests {
 
     #[test]
     fn own_layer_outputs_record_water_and_alpha_successes() {
-        use super::super::{Bound, LAYER_OUTPUTS, Layered, boot_layer, energy, layer_outputs, layers, output_view};
+        use super::super::{Binding, Bound, LAYER_OUTPUTS, Layered, boot_layer, energy, layer_outputs, layers, output_view};
         use crate::descriptor::View;
         use crate::resource::HostTexture;
         use std::sync::Arc;
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::*;
 
+        if !alone("LARP_TEST_RR_RAW_LAYER_OUTPUTS", &[]) {
+            return;
+        }
+        arm_beer();
         let host = crate::host::host().unwrap();
         let list = host.new_list().unwrap();
         let mut fixture = energy::tests::Fixture::on_device(host.device.clone());
@@ -3005,6 +3349,7 @@ mod tests {
             Bound {
                 copy: Arc::new(HostTexture::new_for_test(texture, layout.0 as u32)),
                 words: None, title: std::ptr::null(),
+                binding: if write { Binding::Write } else { Binding::Read },
             }
         };
         let samples = bind(DXGI_FORMAT_R11G11B10_FLOAT, false);
@@ -3141,14 +3486,12 @@ mod tests {
     }
 
     #[test]
-    fn rr_raw_flag_parses_only_its_three_values() {
-        for off in [None, Some(""), Some("0"), Some("on"), Some("true"), Some("2"), Some("raw")] {
+    fn rr_raw_flag_is_on_with_one_and_nothing_else() {
+        for off in [None, Some(""), Some("0"), Some("on"), Some("true"), Some("2"), Some("raw"), Some("arm")] {
             assert_eq!(parse_mode(off), Mode::Off, "{off:?}");
         }
         assert_eq!(parse_mode(Some("1")), Mode::Wanted);
         assert_eq!(parse_mode(Some(" 1 ")), Mode::Wanted);
-        assert_eq!(parse_mode(Some("arm")), Mode::Arm);
-        assert_eq!(parse_mode(Some("ARM")), Mode::Arm);
     }
 
     #[test]
@@ -3166,23 +3509,18 @@ mod tests {
         }
         assert_eq!(KeepError::AllZero.to_string(), "all_zero");
         assert_eq!(KeepError::NotHex12.to_string(), "not_12_bit_hex");
-        assert_eq!(KeepError::NeedsDiagnostics.to_string(), "needs_diagnostics_build");
-        assert_eq!(parse_guides("surfaces"), Some(true));
-        assert_eq!(parse_guides("none"), Some(false));
-        assert_eq!(parse_guides("on"), None);
         assert_eq!(parse_switch("1"), Some(true));
         assert_eq!(parse_switch("0"), Some(false));
         assert_eq!(parse_switch("yes"), None);
-        let knobs = Knobs::from_env(true, Some("0x244"), Some("surfaces"), Some("1"));
+        let knobs = Knobs::asked(Some("0x244"), Some("1"));
         assert_eq!(knobs, (Knobs { keep: 0x244, guides: true, specmv: true }, None));
-        assert_eq!(Knobs::from_env(true, Some("zz"), Some("?"), None), (Knobs::BOOT, Some(KeepError::NotHex12)));
-        assert_eq!(Knobs::from_env(true, None, None, None), (Knobs::BOOT, None));
+        assert_eq!(Knobs::asked(Some("zz"), None), (Knobs::BOOT, Some(KeepError::NotHex12)));
+        assert_eq!(Knobs::asked(None, None), (Knobs::BOOT, None));
     }
 
     #[test]
     fn rr_raw_keep_mask_that_can_make_no_sibling_is_refused_by_name() {
-        assert_eq!(Knobs::from_env(true, Some("0x000"), None, None), (Knobs::BOOT, Some(KeepError::AllZero)));
-        assert_eq!(Knobs::from_env(false, Some("000"), None, None), (Knobs::BOOT, Some(KeepError::AllZero)));
+        assert_eq!(Knobs::asked(Some("0x000"), None), (Knobs::BOOT, Some(KeepError::AllZero)));
         assert_eq!(
             keep_refused_line("0x000 \n", KeepError::AllZero, DEFAULT_KEEP),
             "LARP_RR_RAW_KEEP_REFUSED asked=0x000 reason=all_zero keep=444"
@@ -3195,17 +3533,10 @@ mod tests {
 
     #[test]
     fn rr_raw_build_without_diagnostics_selects_only_the_boot_settings() {
-        assert_eq!(Knobs::from_env(false, Some("0x244"), Some("surfaces"), Some("1")), (Knobs::BOOT, Some(KeepError::NeedsDiagnostics)));
-        assert_eq!(Knobs::from_env(false, Some("444"), Some("surfaces"), Some("1")), (Knobs::BOOT, None));
-        assert_eq!(Knobs::from_env(true, Some("0x244"), None, None).0.keep, 0x244, "the same value is taken by a diagnostics build");
-        for setting in ["off", "none", "0", "false", " OFF "] {
-            let (knobs, refused) = Knobs::from_env(false, None, Some(setting), None);
-            assert_eq!(knobs, Knobs { guides: false, ..Knobs::BOOT });
-            assert_eq!(refused, None);
-            assert!(knobs.selectable(false, Request { guides: Some(false), ..Request::default() }));
-            assert!(!knobs.selectable(false, Request { guides: Some(true), ..Request::default() }));
+        if !cfg!(feature = "diagnostics") {
+            assert_eq!(boot_knobs(), Knobs::BOOT);
         }
-        let boot = Knobs::from_env(false, None, None, None).0;
+        let boot = Knobs::BOOT;
         assert!(boot.guides);
         assert!(boot.selectable(false, Request::default()));
         assert!(boot.selectable(false, Request { keep: Some(DEFAULT_KEEP), guides: Some(true), specmv: Some(false), ..Request::default() }));
@@ -3729,18 +4060,6 @@ mod tests {
         assert_eq!(role_in(ALPHA_RESOLVE, &STOCK_ONLY), Some(Role::Alpha));
         assert_eq!(role_in(WATER, &STOCK_ONLY), Some(Role::Sibling));
         assert_eq!(role_in(0x5701_473f_4641_b30f, &STOCK_ONLY), None);
-        let amended = amend_stock_only(&STOCK_ONLY, "+63381c3250b287fa, ff6fdf23ce0b9048,-71883e40620a567a").unwrap();
-        assert_eq!(role_in(COMPUTE_TRACE, &amended), Some(Role::StockOnly));
-        assert_eq!(role_in(SPATIAL_FILTER, &amended), Some(Role::StockOnly));
-        assert_eq!(role_in(0x7188_3e40_620a_567a, &amended), None);
-        assert_eq!(amended.len(), STOCK_ONLY.len() + 1);
-        assert_eq!(amend_stock_only(&STOCK_ONLY, "").unwrap(), STOCK_ONLY);
-        assert_eq!(amend_stock_only(&STOCK_ONLY, "+63381c32"), Err("63381c32".to_owned()));
-        assert!(amend_stock_only(&STOCK_ONLY, "zz381c3250b287fa").is_err());
-        assert_eq!(
-            stock_only_line(&[COMPUTE_TRACE, SPATIAL_FILTER]),
-            "LARP_RR_RAW_STOCK_ONLY n=2 list=63381c3250b287fa,ff6fdf23ce0b9048"
-        );
     }
 
     #[test]
@@ -4789,7 +5108,7 @@ mod tests {
 
     #[test]
     fn rr_raw_request_at_boot_follows_the_title_mode() {
-        for mode in [Mode::Off, Mode::Arm, Mode::Wanted] {
+        for mode in [Mode::Off, Mode::Wanted] {
             assert_eq!(wanted_at_boot(mode, TitleMode::Hooks), mode == Mode::Wanted, "{mode:?}");
             assert!(!wanted_at_boot(mode, TitleMode::Full), "{mode:?}: a full title replacement is never asked");
             assert_eq!(wanted_at_boot(mode, TitleMode::Beer), mode != Mode::Off, "{mode:?}: a held title is asked on every armed boot");
@@ -4816,7 +5135,7 @@ mod tests {
 
     #[test]
     fn rr_raw_held_title_issues_its_own_token_on_first_sight_and_engages_after_the_confirmation_run() {
-        let mut chain = title_chain(TitleMode::Beer, Mode::Arm);
+        let mut chain = title_chain(TitleMode::Beer, Mode::Wanted);
         assert!(chain.wanted);
         assert_eq!(chain.set_wanted(false), Err("title_beer"));
         assert_eq!(chain.stage(Request { wanted: Some(false), ..Request::default() }), Err(StageRefusal::TitleBeer));

@@ -44,7 +44,7 @@ export const settingCopy: Record<string, SettingCopy> = {
   raw_reflections: {
     label: 'Raw reflections',
     description:
-      'Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on until you quit. Restart required.',
+      'Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on while raw reflections run. Restart required.',
     impact: { GPU: 2, VRAM: 1 },
     tag: 'Beta',
   },

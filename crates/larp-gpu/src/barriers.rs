@@ -132,7 +132,7 @@ const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // to the display.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
 pub(crate) const LAYOUT_COMMON: u32 = 0;
-const LAYOUT_GENERIC_READ: u32 = 1;
+pub(crate) const LAYOUT_GENERIC_READ: u32 = 1;
 const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
@@ -2965,6 +2965,22 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_title_texture_a_program_reads_may_be_copied_from() {
+        // Every layout the title's own barriers can name (`larp_shader` has no other).
+        for title in [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 19, 31, LAYOUT_UNDEFINED] {
+            for access in [ACCESS_COMMON, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS] {
+                let (layout, ..) = side(title, access, SYNC_ALL, false);
+                let common = layout == LAYOUT_COMMON;
+                if common || holds(layout, ACCESS_SHADER_RESOURCE) {
+                    assert!(common || holds(layout, ACCESS_COPY_SOURCE), "{title}");
+                    assert!(!holds(layout, ACCESS_UNORDERED_ACCESS), "{title}");
+                }
+                assert_eq!(holds(layout, ACCESS_UNORDERED_ACCESS), title == LAYOUT_UNORDERED_ACCESS, "{title}");
+            }
+        }
+    }
 
     #[test]
     fn a_barrier_goes_before_the_dispatch_past_each_full_run() {

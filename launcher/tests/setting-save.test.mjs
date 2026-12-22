@@ -213,7 +213,10 @@ test('Auto preserves the multiplier on NVIDIA and unknown GPUs, and valid choice
 })
 
 test('Raw reflections can be changed only on NVIDIA with DLSS and Ray Reconstruction on', () => {
-  const dim = (gpu, values) => launcher(gpu, values).getFieldDimState('raw_reflections')
+  const dim = (gpu, values) =>
+    Object.assign(launcher(gpu, values), {
+      config: { launch: {} }, t: (text, ...args) => text.replace(/\{(\d)\}/g, (_, i) => args[i]),
+    }).getFieldDimState('raw_reflections')
   for (const upscaler of ['default', 'dlss']) {
     assert.ok(!dim(nvidia, { upscaler, ray_reconstruction: 'on' })?.disabled, upscaler)
   }

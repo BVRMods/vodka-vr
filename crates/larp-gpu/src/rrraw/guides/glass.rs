@@ -15,10 +15,8 @@ use super::super::hit::Camera;
 use super::{SURFACE, Target, Targets, ray_views, view_words};
 
 pub(super) const REFLECTOR_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
-const ROOT: &str = "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=4), UAV(u0, numDescriptors=4))";
-const ROOT_ALBEDO: &str = "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=4), UAV(u0, numDescriptors=5))";
+const ROOT: &str = "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=4), UAV(u0, numDescriptors=5))";
 static PASS: OnceLock<Result<ComputePass, &'static str>> = OnceLock::new();
-static PASS_ALBEDO: OnceLock<Result<ComputePass, &'static str>> = OnceLock::new();
 static REFLECTOR: Target = Target::new();
 
 pub(crate) struct Inputs<'a> {
@@ -30,36 +28,19 @@ pub(crate) struct Inputs<'a> {
     pub diffuse_albedo: &'a ID3D12Resource,
 }
 
-fn albedo_enabled(value: Option<&str>) -> bool {
-    !matches!(value.map(str::trim), Some("0" | "off" | "false"))
-}
-
-fn darken_albedo() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED
-        .get_or_init(|| albedo_enabled(std::env::var("LARP_RR_RAW_GLASS_ALBEDO").ok().as_deref()))
-}
-
-fn pass(darken: bool) -> Result<&'static ComputePass, &'static str> {
-    if !darken {
-        return cached_pass(&PASS, ROOT, SURFACE, SOURCE);
-    }
-    if let Some(pass) = PASS_ALBEDO.get() {
-        return pass.as_ref().map_err(|&why| why);
-    }
-    let helpers = format!("#define GLASS_ALBEDO\n{SURFACE}");
-    cached_pass(&PASS_ALBEDO, ROOT_ALBEDO, &helpers, SOURCE)
+fn pass() -> Result<&'static ComputePass, &'static str> {
+    cached_pass(&PASS, ROOT, SURFACE, SOURCE)
 }
 
 pub(crate) fn prepare() -> Result<(), &'static str> {
-    pass(darken_albedo()).map(|_| ())
+    pass().map(|_| ())
 }
 
 pub(super) fn clear() {
     REFLECTOR.clear();
 }
 
-/// Writes the glass guides in place and returns reflector depth. The enabled RGBA16_FLOAT diffuse albedo enters and leaves in NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE.
+/// Writes the glass guides in place and returns reflector depth. The RGBA16_FLOAT diffuse albedo enters and leaves in NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE.
 pub(crate) fn record(
     list: &HostList,
     inputs: Inputs<'_>,
@@ -67,7 +48,7 @@ pub(crate) fn record(
     render: [u32; 2],
     camera: &Camera,
 ) -> Result<ID3D12Resource, &'static str> {
-    let bindings = bindings(inputs, targets, render, camera, darken_albedo())?;
+    let bindings = bindings(inputs, targets, render, camera)?;
     let reflector = output(render)?;
     bindings.plan_into(&reflector)?.record(list);
     Ok(reflector)
@@ -77,19 +58,7 @@ pub(crate) fn output(render: [u32; 2]) -> Result<ID3D12Resource, &'static str> {
     REFLECTOR.acquire(render, REFLECTOR_FORMAT)
 }
 
-pub(crate) enum Plan<'a> {
-    Plain(Prepared<'a, 4, 4, 20>),
-    Albedo(Prepared<'a, 4, 5, 20>),
-}
-
-impl Plan<'_> {
-    pub(crate) fn record(self, list: &HostList) {
-        match self {
-            Self::Plain(pass) => pass.record(list),
-            Self::Albedo(pass) => pass.record(list),
-        }
-    }
-}
+pub(crate) type Plan<'a> = Prepared<'a, 4, 5, 20>;
 
 pub(crate) fn plan_into<'a>(
     inputs: Inputs<'a>,
@@ -98,13 +67,13 @@ pub(crate) fn plan_into<'a>(
     camera: &Camera,
     reflector: &'a ID3D12Resource,
 ) -> Result<Plan<'a>, &'static str> {
-    bindings(inputs, targets, render, camera, darken_albedo())?.plan_into(reflector)
+    bindings(inputs, targets, render, camera)?.plan_into(reflector)
 }
 
 struct Bindings<'a> {
     reads: [ReadView<'a>; 4],
     guides: [WriteView<'a>; 3],
-    albedo: Option<WriteView<'a>>,
+    albedo: WriteView<'a>,
     words: [u32; 20],
     render: [u32; 2],
 }
@@ -113,19 +82,8 @@ impl<'a> Bindings<'a> {
     fn plan_into(self, reflector: &'a ID3D12Resource) -> Result<Plan<'a>, &'static str> {
         let reflector = WriteView::texture(reflector, self.render, REFLECTOR_FORMAT)?;
         let [specular, normals, hit] = self.guides;
-        let groups = groups(self.render, 8);
-        let state = OutputState::Read;
-        if let Some(albedo) = self.albedo {
-            let writes = [specular, normals, hit, reflector, albedo];
-            pass(true)?
-                .plan(self.reads, writes, self.words, groups, state)
-                .map(Plan::Albedo)
-        } else {
-            let writes = [specular, normals, hit, reflector];
-            pass(false)?
-                .plan(self.reads, writes, self.words, groups, state)
-                .map(Plan::Plain)
-        }
+        let writes = [specular, normals, hit, reflector, self.albedo];
+        pass()?.plan(self.reads, writes, self.words, groups(self.render, 8), OutputState::Read)
     }
 }
 
@@ -134,7 +92,6 @@ fn bindings<'a>(
     targets: Targets<'a>,
     render: [u32; 2],
     camera: &Camera,
-    darken: bool,
 ) -> Result<Bindings<'a>, &'static str> {
     check_extent(render)?;
     let layer = texture_desc(inputs.layer, render)?;
@@ -147,15 +104,7 @@ fn bindings<'a>(
     let [distance, owners] = ray_views(inputs.distance, inputs.owners, render, inputs.grid)?;
     let depth = depth_view(inputs.scene_depth, render)?;
     let guides = targets.views(render)?;
-    let albedo = darken
-        .then(|| {
-            WriteView::texture(
-                inputs.diffuse_albedo,
-                render,
-                DXGI_FORMAT_R16G16B16A16_FLOAT,
-            )
-        })
-        .transpose()?;
+    let albedo = WriteView::texture(inputs.diffuse_albedo, render, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
     let reads = [
         ReadView::texture(inputs.layer, DXGI_FORMAT_R32G32_UINT),
         depth,
@@ -200,9 +149,7 @@ RWTexture2D<float4> specular_out : register(u0);
 RWTexture2D<float4> normals_out : register(u1);
 RWTexture2D<float> hit_out : register(u2);
 RWTexture2D<float> reflector_out : register(u3);
-#ifdef GLASS_ALBEDO
 RWTexture2D<float4> albedo_out : register(u4);
-#endif
 
 bool glass_surface(uint2 word) {
     return (word.x & 0xffffffu) != 0u && asfloat(word.y) > 0.0;
@@ -258,12 +205,10 @@ void main(uint3 id : SV_DispatchThreadID) {
     normals_out[id.xy] = float4(n, roughness);
     hit_out[id.xy] = guide_distance(distance);
     reflector_out[id.xy] = glass_depth;
-#ifdef GLASS_ALBEDO
     float fresnel = saturate(max(spec.r, max(spec.g, spec.b)));
     float keep = saturate(1.0 - saturate(fresnel * 2.5 + 0.35 * (1.0 - roughness)));
     float4 a = albedo_out[id.xy];
     albedo_out[id.xy] = float4(a.rgb * keep, a.a);
-#endif
 }
 "#;
 
@@ -327,7 +272,7 @@ mod tests {
                 true,
             )
         };
-        let (specular, normals) = (guide(&mut f), guide(&mut f));
+        let (specular, normals, albedo) = (guide(&mut f), guide(&mut f), guide(&mut f));
         let hit = f.texture(
             size,
             DXGI_FORMAT_R16_FLOAT,
@@ -363,6 +308,7 @@ mod tests {
             norm,
             hit_view,
             WriteView::texture(&reflector, size, REFLECTOR_FORMAT).unwrap(),
+            WriteView::texture(&albedo, size, DXGI_FORMAT_R16G16B16A16_FLOAT).unwrap(),
         ];
         let constants = words(&camera(), size, size, true);
         f.dispatch(
@@ -395,15 +341,7 @@ mod tests {
 
     const ROOM: [u16; 4] = [0x3c00, 0x3800, 0x3400, 0x3555];
 
-    fn read_albedo(panes: &[[u32; 2]], setting: Option<&str>, expect_albedo: bool) -> Vec<u16> {
-        read_panes(panes, setting, expect_albedo).0
-    }
-
-    fn read_panes(
-        panes: &[[u32; 2]],
-        setting: Option<&str>,
-        expect_albedo: bool,
-    ) -> (Vec<u16>, Vec<u16>, Vec<u32>) {
+    fn read_panes(panes: &[[u32; 2]]) -> (Vec<u16>, Vec<u16>, Vec<u32>) {
         let host = crate::host::host().unwrap();
         let list = host.new_list().unwrap();
         let mut f = Fixture::on_device(host.device.clone());
@@ -474,12 +412,7 @@ mod tests {
             normals: &normals,
             hit: &hit,
         };
-        let plan = bindings(inputs, targets, size, &camera(), albedo_enabled(setting))
-            .unwrap()
-            .plan_into(&reflector)
-            .unwrap();
-        assert_eq!(matches!(plan, Plan::Albedo(_)), expect_albedo);
-        plan.record(&list);
+        plan_into(inputs, targets, size, &camera(), &reflector).unwrap().record(&list);
         let upload = std::mem::replace(&mut f.list, list.list.clone());
         let got = f.read(&diffuse_albedo, 8, GUIDES_READ);
         let decoded = f.read(&normals, 8, GUIDES_READ);
@@ -495,7 +428,7 @@ mod tests {
             [0x1a7ff7ff, 0.8f32.to_bits()],
         ];
         assert_eq!(
-            read_albedo(&panes, None, true),
+            read_panes(&panes).0,
             [
                 0x3906, 0x3506, 0x3106, ROOM[3], 0x3b1f, 0x371f, 0x331f, ROOM[3]
             ],
@@ -504,22 +437,14 @@ mod tests {
 
     #[test]
     fn rrraw_glass_preserves_room_albedo_without_a_pane() {
-        assert_eq!(read_albedo(&[[0, 0]], None, true), ROOM);
-    }
-
-    #[test]
-    fn rrraw_glass_off_keeps_albedo_out_of_the_descriptor_table() {
-        assert!(!albedo_enabled(Some(" 0 ")));
-        assert!(!albedo_enabled(Some("false")));
-        let pane = [[0x037ff7ff, 0.8f32.to_bits()]];
-        assert_eq!(read_albedo(&pane, Some("off"), false), ROOM);
+        assert_eq!(read_panes(&[[0, 0]]).0, ROOM);
     }
 
     #[test]
     fn rrraw_glass_roughness_reads_five_bits_above_the_low_x_normal() {
         let pane = |high: u32| [high << 24 | 0x7f_fbff, 0.8f32.to_bits()];
         let panes = [pane(0xff), pane(0xe0), pane(0x0f), [0, 0]];
-        let (_, normals, reflector) = read_panes(&panes, None, true);
+        let (_, normals, reflector) = read_panes(&panes);
         assert_eq!(normals[3], 0x3c00);
         assert_eq!(normals[7], 0);
         assert!((0x37bd..=0x37be).contains(&normals[11]), "{normals:x?}");

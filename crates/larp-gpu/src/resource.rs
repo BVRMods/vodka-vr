@@ -1343,8 +1343,6 @@ pub(crate) struct HostTexture {
     /// layer records of its own on the texture at a submission brackets
     /// from it (`crate::barriers::bracket`).
     layouts: std::sync::Mutex<Layouts>,
-    /// The layout the latest recorded barrier leaves subresource 0 in ([`NO_LAYOUT`]: none yet).
-    recorded0: std::sync::atomic::AtomicU32,
     /// Its mips, array slices (one for a volume) and planes.
     shape: [u32; 3],
     /// The bytes the host gives it.
@@ -1384,8 +1382,6 @@ pub(crate) struct HostTexture {
     /// for a title texture's host copy.
     rest: Option<u32>,
 }
-
-const NO_LAYOUT: u32 = u32::MAX - 1;
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
 /// one for all, or one each (by subresource index: mip, then slice, then
@@ -2272,7 +2268,6 @@ impl HostTexture {
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
             layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
-            recorded0: std::sync::atomic::AtomicU32::new(NO_LAYOUT),
             shape: shape_of(&texture, &desc),
             texture,
             bytes,
@@ -2353,18 +2348,6 @@ impl HostTexture {
     /// Its mips, array slices and planes.
     pub(crate) fn shape(&self) -> [u32; 3] {
         self.shape
-    }
-
-    #[inline]
-    pub(crate) fn note_recorded(&self, sub: [u32; 6], layout: u32) {
-        if crate::barriers::subresource_in_range(self.shape, sub, 0) {
-            self.recorded0.store(layout, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    pub(crate) fn recorded_layout0(&self) -> Option<u32> {
-        let layout = self.recorded0.load(std::sync::atomic::Ordering::Relaxed);
-        (layout != NO_LAYOUT).then_some(layout)
     }
 
     #[cfg(test)]

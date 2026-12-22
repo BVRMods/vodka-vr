@@ -688,27 +688,29 @@ fn color_target(device: &ID3D12Device, size: [u32; 2], color: &ID3D12Resource) -
     let mut held = COLOR.lock().unwrap_or_else(|e| e.into_inner());
     if held.as_ref().is_none_or(|(_, made, of)| (*made, *of) != (size, format)) {
         *held = None;
-        match create_texture(device, size, format) {
-            Ok(texture) => {
-                tracing::info!(?size, format = format.0, "Beer RR: the cleaned picture's texture made");
-                *held = Some((texture, size, format));
-            }
-            Err(e) => {
-                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    tracing::warn!(error = %e, ?size, "Beer RR: the cleaned picture's texture could not be made (said once)");
-                }
-            }
+        let made = crate::rrraw::made_once("picture", size, format, || {
+            create_texture(device, size, format).map_err(|error| {
+                tracing::warn!(%error, ?size, "Beer RR: the cleaned picture's texture could not be made");
+                "creating the cleaned picture's texture failed"
+            })
+        });
+        if let Ok(texture) = made {
+            tracing::info!(?size, format = format.0, "Beer RR: the cleaned picture's texture made");
+            *held = Some((texture, size, format));
         }
     }
     held.as_ref().map(|(texture, ..)| texture.clone())
 }
 
+pub(super) fn release_color() {
+    let color = COLOR.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(color);
+}
+
 pub(super) fn release_targets() {
     let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).0.take();
     drop(targets);
-    let color = COLOR.lock().unwrap_or_else(|e| e.into_inner()).take();
-    drop(color);
+    release_color();
     // Lists that still name the ring's heap keep it.
     let ring = RING.lock().unwrap_or_else(|e| e.into_inner()).0.take();
     drop(ring);

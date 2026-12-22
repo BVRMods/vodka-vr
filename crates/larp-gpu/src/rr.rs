@@ -125,7 +125,7 @@ pub fn ask(on: Option<bool>) {
 
 pub fn asked() -> bool {
     // Nothing else cleans the title's reflections in a run with raw reflections.
-    crate::rrraw::state::boot_mode() || own_choice()
+    crate::rrraw::running() || own_choice()
 }
 
 /// The player's choice, whatever the run needs.
@@ -165,7 +165,7 @@ pub fn status() -> String {
     let used = USED.load(Relaxed);
     let fell = FELL_BACK.load(Relaxed);
     if used > 0 {
-        let held = if crate::rrraw::running() { " Raw reflections keep it on for this run." } else { "" };
+        let held = if crate::rrraw::running() { " Raw reflections keep it on while they run." } else { "" };
         format!("Active ({used} upscalings, {fell} SR fallbacks).{held}")
     } else {
         "On (waiting for G-buffer pass).".to_owned()
@@ -619,6 +619,11 @@ pub(crate) fn reset_guides(keep_frame: Option<u64>) {
     water::forget(|frame| Some(frame) != keep_frame);
 }
 
+/// The picture raw reflections clean ahead of Ray Reconstruction.
+pub(crate) fn release_raw_picture() {
+    convert::release_color();
+}
+
 pub(crate) fn release_guides() {
     reset_guides(None);
     convert::release_targets();
@@ -627,9 +632,10 @@ pub(crate) fn release_guides() {
 
 pub(crate) fn eval_failed(code: u32) {
     let _ = fallback(&format!("NGX EvaluateFeature refused Ray Reconstruction ({code:#x})"));
+    // The picture was unfiltered: no second try with reflections nothing else cleans.
+    crate::rrraw::state::stand_down("Ray Reconstruction refused a frame");
     if FAILED_IN_A_ROW.fetch_add(1, Relaxed) + 1 >= GIVE_UP_AFTER && !GIVEN_UP.swap(true, Relaxed) {
         tracing::warn!("Ray Reconstruction: {GIVE_UP_AFTER} consecutive NGX refusals; falling back to DLSS SR for this run");
-        crate::rrraw::state::stand_down("Ray Reconstruction keeps failing");
     }
 }
 

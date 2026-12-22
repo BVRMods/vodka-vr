@@ -316,42 +316,6 @@ pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourE
     Ok(())
 }
 
-/// [`patch`] while the title runs. A thread that executes the bytes meanwhile
-/// runs the old instruction or the new one, never a mix: they change in one
-/// store. On an error the code is as it was.
-///
-/// # Safety
-/// `target` is mapped code whose bytes `old` are one instruction, and `new` is
-/// one instruction that may stand there from any moment on. Nothing else
-/// writes to the 16 bytes around them.
-pub unsafe fn patch_live(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourError> {
-    use std::arch::x86_64::cmpxchg16b;
-    let len = old.len();
-    let block = target & !15;
-    let at = target - block;
-    if len == 0 || new.len() != len || at + len > 16 || !std::arch::is_x86_feature_detected!("cmpxchg16b") {
-        return Err(DetourError::Length(new.len()));
-    }
-    // SAFETY: mapped code, by contract; one aligned block of it, which stays executable while it
-    // is writable and gets its protection back.
-    unsafe {
-        let mut before = 0u32;
-        if VirtualProtect(block as *const _, 16, PAGE_EXECUTE_READWRITE, &mut before) == 0 {
-            return Err(DetourError::Protect(target));
-        }
-        let was = (block as *const u128).read_volatile();
-        let mut bytes = was.to_le_bytes();
-        let there = &mut bytes[at..at + len];
-        let known = there == old;
-        there.copy_from_slice(new);
-        let written = known
-            && cmpxchg16b(block as *mut u128, was, u128::from_le_bytes(bytes), Ordering::SeqCst, Ordering::SeqCst) == was;
-        VirtualProtect(block as *const _, 16, before, &mut before);
-        FlushInstructionCache(GetCurrentProcess(), block as *const _, 16);
-        written.then_some(()).ok_or(DetourError::OtherCode(target))
-    }
-}
-
 /// Puts `stub` (position-independent code that ends in `ret` and leaves
 /// every register the title's code at `target` still needs) in a page of
 /// ours near `target` and writes a call to it over the instructions `old`
@@ -367,12 +331,14 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
     if !(5..=MAX_DISPLACED).contains(&old.len()) {
         return Err(DetourError::Length(old.len()));
     }
-    if stub.len() > SLOT {
+    // As many rooms in a row as it needs.
+    let room = stub.len().next_multiple_of(SLOT);
+    if room > PAGE {
         return Err(DetourError::Length(stub.len()));
     }
     let at = {
         let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-        let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + SLOT <= PAGE;
+        let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + room <= PAGE;
         let index = match pages.iter().position(serves) {
             Some(index) => index,
             None => {
@@ -392,7 +358,7 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
             VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut was);
             FlushInstructionCache(GetCurrentProcess(), (page + used) as *const _, stub.len());
         }
-        pages[index].1 = used + SLOT;
+        pages[index].1 = used + room;
         page + used
     };
     let to = i32::try_from(at as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(at))?;
@@ -406,25 +372,29 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, VirtualAlloc};
 
     #[test]
-    fn a_live_patch_changes_whole_bytes_of_one_block_or_nothing() {
-        #[repr(align(16))]
-        struct Code([u8; 32]);
-        let code = Box::leak(Box::new(Code(std::array::from_fn(|i| i as u8))));
-        let base = code.0.as_ptr() as usize;
-        let read = || (0..32).map(|i| unsafe { ((base + i) as *const u8).read_volatile() }).collect::<Vec<_>>();
-        let start = read();
-        // SAFETY: our own bytes, which nothing runs.
+    fn stubs_of_any_length_get_room_of_their_own() {
+        const NOPS: [u8; 5] = [0x90; 5];
+        // SAFETY: a fresh page of ours: `nop` five times and `ret`, for each stub.
         unsafe {
-            assert!(patch_live(base + 14, &[14, 15, 16], &[0; 3]).is_err(), "across two blocks");
-            assert!(patch_live(base + 4, &[4, 9], &[0; 2]).is_err(), "other bytes than expected");
-            assert!(patch_live(base + 4, &[4, 5], &[0; 3]).is_err());
-            assert_eq!(read(), start);
-            patch_live(base + 13, &[13, 14, 15], &[0xa, 0xb, 0xc]).unwrap();
+            let page = VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(page, 0);
+            let lengths = [6, SLOT, SLOT + 1, 3 * SLOT, 6];
+            for (n, length) in lengths.into_iter().enumerate() {
+                let site = page + 16 * n;
+                std::ptr::copy_nonoverlapping([0x90u8, 0x90, 0x90, 0x90, 0x90, 0xc3].as_ptr(), site as *mut u8, 6);
+                // `nop` as often as needed; mov eax, n; ret
+                let mut stub = vec![0x90u8; length - 6];
+                stub.extend_from_slice(&[0xb8, n as u8, 0, 0, 0, 0xc3]);
+                call_stub(site, &NOPS, &stub).unwrap();
+            }
+            for n in 0..lengths.len() {
+                let run: extern "C" fn() -> u32 = std::mem::transmute(page + 16 * n);
+                assert_eq!(run(), n as u32, "none is written over by the next");
+            }
+            assert!(matches!(call_stub(page, &NOPS, &[0x90; PAGE + 1]), Err(DetourError::Length(_))));
         }
-        let mut now = start;
-        now[13..16].copy_from_slice(&[0xa, 0xb, 0xc]);
-        assert_eq!(read(), now);
     }
 }

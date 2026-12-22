@@ -174,7 +174,7 @@ export default {
   "Full-detail reflections": "Reflexos com detalhe total",
   "Reflections in water and glass look sharper. Costs some FPS.": "Os reflexos na água e no vidro ficam mais nítidos. Custa alguns FPS.",
   "Raw reflections": "Reflexos sem filtro",
-  "Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on until you quit. Restart required.": "Reflexos mais nítidos e completos, principalmente na água. Custa alguns FPS. Precisa do DLSS com Reconstrução de raios, e os dois ficam ligados até você sair. É preciso reiniciar.",
+  "Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on while raw reflections run. Restart required.": "Reflexos mais nítidos e completos, principalmente na água. Custa alguns FPS. Precisa do DLSS com Reconstrução de raios, e os dois ficam ligados enquanto os reflexos sem filtro funcionam. É preciso reiniciar.",
   "How far away the game draws detailed objects. Lowering it raises the frame rate, most in the city.": "Reduza este valor para exibir menos objetos distantes e melhorar o FPS.",
   "Fewer pedestrians reduce CPU load in busy areas.": "Menos pedestres podem melhorar o FPS em áreas movimentadas.",
   "Fewer vehicles reduce CPU load in busy areas.": "Menos veículos podem melhorar o FPS em áreas movimentadas.",
