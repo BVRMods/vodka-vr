@@ -76,44 +76,45 @@ fn report(host: &Host, awaited: Awaited, id: u64, s: u64, own: &[&HostList]) {
     let [graphics, compute] = &host.signalled;
     let sent = [graphics, compute, &host.copy_sent].map(|v| v.load(Relaxed));
     let waited = super::try_snapshot(&host.waited, |w| *w);
-    tracing::warn!(
-        "{}",
-        describe(awaited, id, s, reached, sent, waited)
-    );
+    let mut lines = vec![describe(awaited, id, s, reached, sent, waited)];
     if !own.is_empty() {
         for (n, list) in own.iter().take(LISTS).enumerate() {
             let pipelines = names(list.record.try_pipelines().as_deref());
-            tracing::warn!(
+            lines.push(format!(
                 "card wait: the submission waited for, list {} of {}: pipelines {pipelines}",
                 n + 1,
                 own.len()
-            );
+            ));
         }
-        return;
-    }
-    let Some(flights) = super::line_snapshot(0) else {
-        tracing::warn!(
+    } else if let Some(flights) = super::line_snapshot(0) {
+        let oldest = oldest_unfinished(&flights, [reached[0], reached[1]]);
+        if oldest.is_empty() {
+            lines.push("card wait: no unfinished submission in the line".into());
+        }
+        for f in oldest {
+            for list in f.lists.iter().take(LISTS) {
+                lines.push(format!(
+                    "card wait: oldest unfinished on the {} queue: submission {} (fence {}), list {} of {}: pipelines {}",
+                    crate::queues::name(f.queue),
+                    f.number,
+                    f.fence,
+                    list.order + 1,
+                    f.total,
+                    names(list.pipelines.as_deref()),
+                ));
+            }
+        }
+    } else {
+        lines.push(
             "card wait: the unfinished submissions cannot be read (another thread holds their line)"
+                .into(),
         );
-        return;
-    };
-    let oldest = oldest_unfinished(&flights, [reached[0], reached[1]]);
-    if oldest.is_empty() {
-        tracing::warn!("card wait: no unfinished submission in the line");
     }
-    for f in oldest {
-        for list in f.lists.iter().take(LISTS) {
-            tracing::warn!(
-                "card wait: oldest unfinished on the {} queue: submission {} (fence {}), list {} of {}: pipelines {}",
-                crate::queues::name(f.queue),
-                f.number,
-                f.fence,
-                list.order + 1,
-                f.total,
-                names(list.pipelines.as_deref()),
-            );
+    crate::stall::later(move || {
+        for line in lines {
+            tracing::warn!("{line}");
         }
-    }
+    });
 }
 
 /// Lists of a submission, and pipelines of a list, named at most.
@@ -187,13 +188,13 @@ fn describe(
     text
 }
 
-/// What a wait does after a slice that did not end it.
+/// What the last look at a wait finds, its bound being reached.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Next {
-    Wait,
-    /// The bound is reached: say so, then look once more without waiting.
-    LastLook,
-    End,
+enum Look {
+    /// The time was not only waited, or the card went on: more of it is due.
+    Moved,
+    Finished,
+    Stands,
 }
 
 /// The time a wait has stood, counted in slices waited in full: a PC that
@@ -204,27 +205,60 @@ struct Stood {
     all: u64,
     still: u64,
     reached: Option<[u64; 2]>,
-    last_look: bool,
 }
 
 impl Stood {
-    /// A slice of a second that took longer than this was not only waited.
+    /// A slice of a second that took longer than this, with what was asked
+    /// and said after it, was not only waited.
     const GAP: Duration = Duration::from_secs(3);
 
-    fn slice(&mut self, took: Duration, reached: [u64; 2], bound: Option<u64>) -> Next {
-        let looked = std::mem::take(&mut self.last_look);
-        let moved = self.reached.replace(reached).is_some_and(|before| before != reached);
-        if moved || took >= Self::GAP {
-            self.still = 0;
-            return Next::Wait;
-        }
-        if looked {
-            return Next::End;
+    /// Notes a slice: whether `bound` slices have passed with nothing done.
+    fn slice(&mut self, took: Duration, reached: [u64; 2], bound: Option<u64>) -> bool {
+        if self.moved(took, reached) {
+            return false;
         }
         self.all += 1;
         self.still += 1;
-        self.last_look = bound.is_some_and(|bound| self.still >= bound);
-        if self.last_look { Next::LastLook } else { Next::Wait }
+        bound.is_some_and(|bound| self.still >= bound)
+    }
+
+    /// `finished` asks for the wait itself, and is asked last. A fence of the
+    /// wait's own shows in no other.
+    fn last_look(
+        &mut self,
+        took: Duration,
+        reached: [u64; 2],
+        finished: impl FnOnce() -> bool,
+    ) -> Look {
+        if self.moved(took, reached) {
+            Look::Moved
+        } else if finished() {
+            Look::Finished
+        } else {
+            Look::Stands
+        }
+    }
+
+    fn moved(&mut self, took: Duration, reached: [u64; 2]) -> bool {
+        let went_on = self
+            .reached
+            .replace(reached)
+            .is_some_and(|before| before != reached);
+        let moved = went_on || took >= Self::GAP;
+        if moved {
+            self.still = 0;
+        }
+        moved
+    }
+}
+
+/// Whether `event` is set, or is within `ms`.
+fn signalled(event: HANDLE, ms: u32, what: &str) -> bool {
+    // SAFETY: the caller of [`wait`] owns this event for the duration of it.
+    match unsafe { WaitForSingleObject(event, ms) } {
+        WAIT_OBJECT_0 => true,
+        WAIT_TIMEOUT => false,
+        other => super::fail(format_args!("card wait for {what} failed ({:#x})", other.0)),
     }
 }
 
@@ -233,76 +267,75 @@ impl Stood {
 /// where the caller has them (else the line of flights does).
 ///
 /// The run ends here only after [`bound`] seconds in which neither host queue
-/// finished anything, and only if a last look, after everything that is said
-/// about it, still finds the wait unfinished.
+/// finished anything, and only if `event` is still not set when all else is
+/// asked and said: from that look to the claim of the end there is no call to
+/// the driver, no lock and no log, only the instructions between. A wait that
+/// finishes in them, or after, is still ended.
 pub(super) fn wait(event: HANDLE, awaited: Awaited, own: &[&HostList], on_slow: impl FnOnce()) {
     // Tells the launcher which wait has ended (0: this one was not said).
     static SAID: AtomicU64 = AtomicU64::new(0);
     let what = awaited.what;
     let (mut id, mut said) = (0, 0);
-    let mode = mode();
+    let slice = match mode() {
+        Mode::Watchdog => 1000,
+        _ => INFINITE,
+    };
     let start = Instant::now();
     let bound = bound();
     let mut on_slow = Some(on_slow);
     let mut stood = Stood::default();
-    loop {
-        let slice = match mode {
-            Mode::Watchdog if stood.last_look => 0,
-            Mode::Watchdog => 1000,
-            _ => INFINITE,
-        };
-        let began = Instant::now();
-        // SAFETY: the caller owns this event for the duration of the wait.
-        let result = unsafe { WaitForSingleObject(event, slice) };
-        let took = began.elapsed();
-        if result == WAIT_OBJECT_0 {
-            let elapsed = start.elapsed();
-            if elapsed >= Duration::from_secs(1) {
-                tracing::warn!(what, wait = id, ms = elapsed.as_millis() as u64, "card wait ended");
-            }
-            return;
-        }
-        if result != WAIT_TIMEOUT {
-            super::fail(format_args!(
-                "card wait for {what} failed ({:#x})",
-                result.0
-            ));
-        }
-        let Some(host) = super::host() else { continue };
+    // All the time since the last look at the clock, so no gap goes unseen.
+    let mut seen = start;
+    let mut took = || {
+        let now = Instant::now();
+        now - std::mem::replace(&mut seen, now)
+    };
+    let look = |host: &Host| {
         super::fail_if_removed(host, own, || {
             format!("host GPU device removed while waiting for {what}")
         });
         // SAFETY: plain queries of our fences.
-        let reached = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-        let next = stood.slice(took, reached, bound);
-        let context = || {
-            format!(
-                "card wait for {what} exceeded LARP_CARD_WAIT_BOUND_S after {} s, submissions started {}, finished {}",
-                stood.all,
-                super::started(),
-                super::finished(),
-            )
-        };
-        if next == Next::End {
-            let context = context();
-            super::fail_in_flight(super::ending::claim(&context), host, context, None, own);
-        }
+        host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() })
+    };
+    while !signalled(event, slice, what) {
+        let Some(host) = super::host() else { continue };
+        let reached = look(host);
+        let stands = stood.slice(took(), reached, bound);
         let due = reports_due(stood.all);
-        if due > said || next == Next::LastLook {
+        if due > said || stands {
             said = due;
             if id == 0 {
                 id = SAID.fetch_add(1, Relaxed) + 1;
             }
             report(host, awaited, id, stood.all, own);
         }
-        if next == Next::LastLook {
-            crate::stall::say(&context());
-        }
         if stood.all >= 5
             && let Some(on_slow) = on_slow.take()
         {
             on_slow();
         }
+        if !stands {
+            continue;
+        }
+        let text = format!(
+            "card wait for {what} exceeded LARP_CARD_WAIT_BOUND_S after {} s, submissions started {}, finished {}",
+            stood.all,
+            super::started(),
+            super::finished(),
+        );
+        crate::stall::say(&text);
+        let reached = look(host);
+        match stood.last_look(took(), reached, || signalled(event, 0, what)) {
+            Look::Moved => {}
+            Look::Finished => break,
+            Look::Stands => super::fail_in_flight(super::ending::claim(&text), host, text, None, own),
+        }
+    }
+    let elapsed = start.elapsed();
+    if elapsed >= Duration::from_secs(1) {
+        // (Behind the lines that said this wait, by the same way.)
+        let ms = elapsed.as_millis() as u64;
+        crate::stall::later(move || tracing::warn!(what, wait = id, ms, "card wait ended"));
     }
 }
 
@@ -326,47 +359,60 @@ mod tests {
 
     const SECOND: Duration = Duration::from_millis(1005);
 
-    /// Slices until something other than waiting on is asked for.
-    fn stand(stood: &mut Stood, reached: [u64; 2]) -> (u64, Next) {
+    /// Slices until the bound is reached.
+    fn stand(stood: &mut Stood, reached: [u64; 2]) -> usize {
         (1..=100)
-            .map(|n| (n, stood.slice(SECOND, reached, Some(30))))
-            .find(|(_, next)| *next != Next::Wait)
+            .find(|_| stood.slice(SECOND, reached, Some(30)))
             .unwrap()
     }
 
     #[test]
     fn a_wait_ends_the_run_only_after_a_last_look() {
+        let now = Duration::from_millis(2);
         let mut stood = Stood::default();
-        assert_eq!(stand(&mut stood, [7, 3]), (30, Next::LastLook));
-        assert!(stood.last_look);
-        assert_eq!(stood.slice(Duration::ZERO, [7, 3], Some(30)), Next::End);
-        // The card finished something while the lines were written.
-        let mut stood = Stood::default();
-        stand(&mut stood, [7, 3]);
-        assert_eq!(stood.slice(Duration::ZERO, [8, 3], Some(30)), Next::Wait);
-        assert!(!stood.last_look);
-        assert_eq!(stand(&mut stood, [8, 3]), (30, Next::LastLook));
+        assert_eq!(stand(&mut stood, [7, 3]), 30);
+        assert_eq!(stood.last_look(now, [7, 3], || false), Look::Stands);
+        // A fence of the wait's own, that neither queue's shows.
+        assert_eq!(stood.last_look(now, [7, 3], || true), Look::Finished);
+        // The card finished something else, or the PC slept, while the lines
+        // were made: the whole time again.
+        for (took, reached) in [(now, [8, 3]), (Duration::from_secs(60), [7, 3])] {
+            let mut stood = Stood::default();
+            stand(&mut stood, [7, 3]);
+            assert_eq!(stood.last_look(took, reached, || panic!("asked")), Look::Moved);
+            assert_eq!(stand(&mut stood, reached), 30);
+        }
         // No bound: waits for ever.
         let mut stood = Stood::default();
-        assert!((0..100).all(|_| stood.slice(SECOND, [7, 3], None) == Next::Wait));
+        assert!((0..100).all(|_| !stood.slice(SECOND, [7, 3], None)));
         assert_eq!(stood.all, 100);
     }
 
     #[test]
     fn sleep_and_progress_give_a_wait_its_whole_time_again() {
-        for (took, reached) in [(Duration::from_secs(8 * 3600), [7, 3]), (SECOND, [7, 4])] {
+        for (took, reached) in [
+            (Duration::from_secs(8 * 3600), [7, 3]),
+            (SECOND, [7, 4]),
+        ] {
             let mut stood = Stood::default();
-            for _ in 0..29 {
-                assert_eq!(stood.slice(SECOND, [7, 3], Some(30)), Next::Wait);
-            }
-            assert_eq!(stood.slice(took, reached, Some(30)), Next::Wait);
-            assert_eq!(stand(&mut stood, reached), (30, Next::LastLook));
+            assert!((0..29).all(|_| !stood.slice(SECOND, [7, 3], Some(30))));
+            assert!(!stood.slice(took, reached, Some(30)));
+            assert_eq!(stand(&mut stood, reached), 30);
         }
-        // Slept through the last look.
-        let mut stood = Stood::default();
-        stand(&mut stood, [7, 3]);
-        assert_eq!(stood.slice(Duration::from_secs(60), [7, 3], Some(30)), Next::Wait);
-        assert!(!stood.last_look);
+    }
+
+    #[test]
+    fn an_event_is_asked_for_without_waiting() {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+        // SAFETY: an event of the test's own, closed at its end.
+        unsafe {
+            let event = CreateEventW(None, false, false, None).unwrap();
+            assert!(!signalled(event, 0, "a test"));
+            SetEvent(event).unwrap();
+            assert!(signalled(event, 0, "a test"));
+            CloseHandle(event).unwrap();
+        }
     }
 
     #[test]

@@ -91,7 +91,8 @@ impl Freeze {
         if ms >= LATE_MS {
             let seen = std::mem::take(self);
             if ms >= FROZEN_MS && !seen.startup {
-                tracing::warn!("{}", seen.line(&format!("frame {frame} took {ms} ms"), crate::host::card_memory_seen()));
+                let line = seen.line(&format!("frame {frame} took {ms} ms"), crate::host::card_memory_seen());
+                super::later(move || tracing::warn!("{line}"));
             }
         }
     }
@@ -100,7 +101,8 @@ impl Freeze {
     pub(super) fn lasts(&self, frame: u64, ms: u64) {
         if !self.startup {
             let what = format!("frame {frame} has not ended after {ms} ms");
-            tracing::warn!("{}", self.line(&what, crate::host::card_memory_seen()));
+            let line = self.line(&what, crate::host::card_memory_seen());
+            super::later(move || tracing::warn!("{line}"));
         }
     }
 

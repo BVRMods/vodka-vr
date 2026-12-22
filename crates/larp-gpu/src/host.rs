@@ -17739,21 +17739,22 @@ impl Host {
                         let on_slow = || {
                             #[cfg(feature = "diagnostics")]
                             {
-                                tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
+                                let mut lines = vec![format!("host submission: {this_submission} not finished after 5 s; its {} lists follow", held.len())];
                                 for (n, run) in held.iter().enumerate() {
                                     let pipelines = describe_pipelines(run.record.try_pipelines().as_deref());
                                     let Some(notes) = try_snapshot(&run.notes, |notes| notes.iter().map(|n| n.0.clone()).collect::<Vec<_>>())
                                     else {
-                                        tracing::warn!("  unfinished list {n}: notes unavailable, pipelines {pipelines}");
+                                        lines.push(format!("  unfinished list {n}: notes unavailable, pipelines {pipelines}"));
                                         continue;
                                     };
-                                    tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines}", notes.len());
+                                    lines.push(format!("  unfinished list {n}: {} commands, pipelines {pipelines}", notes.len()));
                                     // (all of them: the one the card stopped in may be the
                                     // list's first, as vkd3d-proton's breadcrumbs showed)
                                     for note in notes.iter().take(400) {
-                                        tracing::warn!("  unfinished list {n} command: {}", note.chars().take(6000).collect::<String>());
+                                        lines.push(format!("  unfinished list {n} command: {}", note.chars().take(6000).collect::<String>()));
                                     }
                                 }
+                                crate::stall::later(move || lines.iter().for_each(|line| tracing::warn!("{line}")));
                             }
                         };
                         if cardwait::mode() != cardwait::Mode::Off {
@@ -21245,14 +21246,14 @@ fn say_flights(flights: &[FlightReport], what: &str, error: bool) {
 #[cfg(feature = "diagnostics")]
 fn unfinished_flights() {
     let Some(flights) = line_snapshot(1) else {
-        tracing::warn!("unfinished: line of flights unavailable");
+        crate::stall::later(|| tracing::warn!("unfinished: line of flights unavailable"));
         return;
     };
     if flights.is_empty() {
-        tracing::warn!("unfinished: no flight in the line");
+        crate::stall::later(|| tracing::warn!("unfinished: no flight in the line"));
         return;
     }
-    say_flights(&flights, "unfinished", false);
+    crate::stall::later(move || say_flights(&flights, "unfinished", false));
 }
 
 /// Diagnostics: the rest of a wait for the card that already took long, in

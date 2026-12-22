@@ -275,6 +275,7 @@ pub(crate) fn start() {
     }
     ONCE.call_once(|| {
         COARSE.store(now_ms(), Relaxed);
+        writer();
         let _ = std::thread::Builder::new().name("larp-stall".into()).spawn(|| {
             let mut frame = crate::frame::current();
             let mut since = std::time::Instant::now();
@@ -352,14 +353,50 @@ pub(crate) fn stacks_with(dump: fn()) {
 /// builds) prints them at set times instead. On a thread of its own: it
 /// writes to stderr, and a pipe nobody reads must not stop the one that
 /// watches.
-fn stacks(why: &str) {
+fn stacks(why: &'static str) {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let Some(dump) = STACKS.get() else { return };
     if DONE.swap(true, Relaxed) {
         return;
     }
-    tracing::warn!("stall: {why}; every thread's stack follows (said once)");
-    let _ = std::thread::Builder::new().name("larp-stacks".into()).spawn(move || dump());
+    let _ = std::thread::Builder::new().name("larp-stacks".into()).spawn(move || {
+        tracing::warn!("stall: {why}; every thread's stack follows (said once)");
+        dump();
+    });
+}
+
+type Write = Box<dyn FnOnce() + Send>;
+
+/// Runs `write`, which logs what a thread that watches or waits has to say,
+/// on a thread of its own. The caller goes on at once: a disk or a reader of
+/// the log that stands must not keep it from seeing that the card has gone on
+/// or that the device is lost. Kept in order. With [`WRITES`] waiting the
+/// writer stands itself, and more are dropped.
+pub(crate) fn later(write: impl FnOnce() + Send + 'static) {
+    if let Some(writer) = writer() {
+        hand(writer, Box::new(write));
+    }
+}
+
+const WRITES: usize = 64;
+
+fn writer() -> Option<&'static std::sync::mpsc::SyncSender<Write>> {
+    static WRITER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<Write>>> = std::sync::OnceLock::new();
+    WRITER.get_or_init(|| start_writer(WRITES)).as_ref()
+}
+
+fn start_writer(most: usize) -> Option<std::sync::mpsc::SyncSender<Write>> {
+    let (send, writes) = std::sync::mpsc::sync_channel::<Write>(most);
+    std::thread::Builder::new()
+        .name("larp-stall-log".into())
+        .spawn(move || writes.into_iter().for_each(|write| write()))
+        .ok()
+        .map(|_| send)
+}
+
+/// Whether there was room.
+fn hand(writer: &std::sync::mpsc::SyncSender<Write>, write: Write) -> bool {
+    writer.try_send(write).is_ok()
 }
 
 /// The name a thread was given (`SetThreadDescription`), if any.
@@ -436,9 +473,13 @@ fn report(why: &str, probing_driver_cache: bool) -> (String, Vec<String>) {
 }
 
 /// Says what every thread with a slot is waiting for, and the locks'
-/// state, under `why`.
+/// state, under `why`: looked at now, written [`later`].
 pub(crate) fn say(why: &str) {
     let (head, lines) = report(why, crate::drivercache::is_probing());
+    later(move || write(&head, &lines));
+}
+
+fn write(head: &str, lines: &[String]) {
     // Into a file of its own first (`stalls.log` in `LARP_DATA_DIR`):
     // if what stopped the title is the log itself (a writer that no
     // longer reads the output), the lines below never come out.
@@ -448,15 +489,44 @@ pub(crate) fn say(why: &str) {
             std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&dir).join("stalls.log"))
         {
             let _ = writeln!(file, "{head}");
-            for line in &lines {
+            for line in lines {
                 let _ = writeln!(file, "  {line}");
             }
         }
     }
     tracing::warn!("{head}");
-    for line in &lines {
+    for line in lines {
         tracing::warn!("  stall: {line}");
     }
+}
+
+#[test]
+fn a_log_that_stands_never_holds_the_thread_that_watches() {
+    use std::sync::mpsc::{channel, sync_channel};
+    let writer = start_writer(2).unwrap();
+    let (began, begun) = channel();
+    let (release, held) = channel::<()>();
+    let (done, ended) = channel();
+    let (send, taken) = sync_channel(1);
+    std::thread::spawn(move || {
+        assert!(hand(&writer, Box::new(move || {
+            began.send(()).unwrap();
+            let _ = held.recv();
+        })));
+        begun.recv().unwrap();
+        // The writer stands. What finds room waits, the rest is dropped.
+        let room: Vec<bool> = (0..5)
+            .map(|n| {
+                let done = done.clone();
+                hand(&writer, Box::new(move || done.send(n).unwrap()))
+            })
+            .collect();
+        send.send(room).unwrap();
+    });
+    let room = taken.recv_timeout(std::time::Duration::from_secs(5)).expect("the caller stood");
+    assert_eq!(room, [true, true, false, false, false]);
+    release.send(()).unwrap();
+    assert_eq!(ended.iter().collect::<Vec<_>>(), [0, 1]);
 }
 
 #[test]
