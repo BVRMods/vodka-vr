@@ -1019,6 +1019,8 @@ impl Shader {
             && self.mesh.is_none()
             && super::host_is_amd()
             && super::lower::place_values()
+            // Otherwise sibling masks can move to the same block and merge there.
+            && !super::by_hash::local_lane_masks()
     }
 
     /// The finished container.
@@ -1761,6 +1763,12 @@ mod tests {
                 assert_eq!(compute.should_place_shared(), amd && mode == "default");
                 assert!(!Shader::new(true).should_place_shared());
                 assert!(!Shader::new(false).should_place_shared());
+                crate::emit::set_host_rdna2(true);
+                for hash in [0xa53a7977fe762268, 0x5a51983c7d66607b] {
+                    let _hash = crate::emit::by_hash::enter_hash(hash);
+                    assert!(!compute.should_place_shared());
+                }
+                crate::emit::set_host_rdna2(false);
             }
             return;
         }
