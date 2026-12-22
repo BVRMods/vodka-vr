@@ -174,6 +174,7 @@ impl Settings {
                     | Target::StickCurve(_)
                     | Target::PanelKey(_)
                     | Target::PanelScale
+                    | Target::PerfOverlay
                     | Target::PerfAlerts
                     | Target::RainFix
             ) {

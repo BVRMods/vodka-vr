@@ -1,4 +1,5 @@
 export default {
+  "Simple": "Basit",
   "Settings menu key": "Ayarlar menüsü tuşu",
   "First-person key": "Birinci şahıs tuşu",
   "Open or close settings. Reset to restore F10.": "Ayarları açar veya kapatır. Sıfırlama F10 tuşunu geri getirir.",

@@ -95,7 +95,9 @@ pub struct LaunchOptions {
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
     pub prepare_mode: String,
-    pub perf_overlay: bool,
+    // Migration input only. Drop it once imported into the active or saved profile.
+    #[serde(rename = "perfOverlay", skip_serializing_if = "Option::is_none")]
+    pub legacy_perf_overlay: Option<bool>,
     pub hide_pipeline_banner: bool,
     pub auto_minimize: bool,
     pub auto_runtimes: bool,
@@ -177,7 +179,7 @@ impl Default for LaunchOptions {
             subrender_workers: 0,
             lazy_pipelines: false,
             prepare_mode: "full".into(),
-            perf_overlay: false,
+            legacy_perf_overlay: None,
             hide_pipeline_banner: false,
             auto_minimize: true,
             auto_runtimes: true,
@@ -323,6 +325,28 @@ impl Config {
         self.launch.rain_fix = true;
         self.rain_fix_default_v090 = true;
         true
+    }
+
+    pub(crate) fn migrate_overlay(&mut self) -> bool {
+        let mut dirty = false;
+        for profile in self.profiles.values_mut() {
+            if let Some(on) = profile.launch.legacy_perf_overlay.take() {
+                if on {
+                    profile.settings.entry("perf_overlay".into()).or_insert_with(|| "full".into());
+                }
+                dirty = true;
+            }
+        }
+        if let Some(on) = self.launch.legacy_perf_overlay {
+            if on && let Err(error) = data_dir(&self.paths.data_dir).and_then(|dir| settings::migrate_overlay(&dir)) {
+                // Keep the old input for retry if the data folder is unavailable.
+                eprintln!("Could not migrate the performance overlay: {error:#}");
+                return dirty;
+            }
+            self.launch.legacy_perf_overlay = None;
+            dirty = true;
+        }
+        dirty
     }
 
     pub(crate) fn migrate_profiles(&mut self) -> bool {
@@ -513,6 +537,7 @@ impl Config {
                 }
                 dirty |= config.normalize_memory_budgets();
                 dirty |= config.migrate_rain_fix();
+                dirty |= config.migrate_overlay();
                 dirty |= Self::repair_launch_options(&mut config.launch, "active");
                 for (name, profile) in &mut config.profiles {
                     dirty |= Self::repair_launch_options(&mut profile.launch, name);
@@ -1087,6 +1112,30 @@ mod tests {
             assert_eq!(config.launch.game_language, "auto");
             config.validate().unwrap();
         }
+    }
+
+    #[test]
+    fn overlay_migrates_once_and_respects_active_and_inactive_ini_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.data_dir = dir.path().join("data");
+        config.launch.legacy_perf_overlay = Some(true);
+        let mut old = SettingsProfile::default();
+        old.launch.legacy_perf_overlay = Some(true);
+        config.profiles.insert("Old".into(), old.clone());
+        old.settings.insert("perf_overlay".into(), "simple".into());
+        config.profiles.insert("New".into(), old);
+        assert!(config.migrate_overlay());
+        assert_eq!(settings::load(&config.paths.data_dir).unwrap()["perf_overlay"], "full");
+        assert_eq!(config.profiles["Old"].settings["perf_overlay"], "full");
+        assert_eq!(config.profiles["New"].settings["perf_overlay"], "simple");
+        assert!(!serde_json::to_string(&config).unwrap().contains("perfOverlay"));
+        assert!(!config.migrate_overlay());
+        config.launch.legacy_perf_overlay = Some(true);
+        let path = settings::path(&config.paths.data_dir);
+        fs::write(&path, "perf_overlay = off ; manual\n").unwrap();
+        assert!(config.migrate_overlay());
+        assert_eq!(fs::read_to_string(path).unwrap(), "perf_overlay = off ; manual\n");
     }
 
     #[test]

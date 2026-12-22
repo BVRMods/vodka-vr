@@ -1,4 +1,5 @@
 export default {
+  "Simple": "Einfach",
   "Settings menu key": "Taste für Einstellungen",
   "First-person key": "Taste für Ego-Perspektive",
   "Open or close settings. Reset to restore F10.": "Öffnet oder schließt die Einstellungen. Zurücksetzen stellt F10 wieder her.",

@@ -305,6 +305,8 @@ options! {
     OVERLAYS("Overlays") {
         "menu_key" => row("Settings menu key", "Open or close settings. Reset to restore F10."),
         "first_person_key" => row("First-person key", "Choose Off to free F7 for another action."),
+        "perf_overlay" => row("Performance overlay",
+            "Show a compact frame rate display or detailed performance statistics."),
         "panel_scale" => row("Performance overlay size",
             "Size of the performance overlay. Large sizes shrink to fit your screen.").slider(),
         "panel_key" => row("Performance overlay key",
@@ -525,6 +527,7 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
         (_, "off") => "Off",
         (_, "on") => "On",
         (_, "boost") => "Boost",
+        (_, "simple") => "Simple",
         (_, "full") => "Full",
         ("texture_sharpness", "sharp") => "Sharp",
         ("texture_sharpness", "soft") => "Soft",

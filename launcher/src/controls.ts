@@ -99,12 +99,6 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
-    key: 'perfOverlay',
-    label: 'Performance overlay',
-    description: 'Show the performance overlay when the game starts.',
-    control: 'toggle',
-  },
-  {
     key: 'hidePipelineBanner',
     label: 'Hide shader progress',
     description: 'Hides the on-screen shader loading bar.',
@@ -496,7 +490,7 @@ export const graphicsTabFields: string[] = [
   'frame_rate',
   'frame_pacing',
   'gamma',
-  'perfOverlay',
+  'perf_overlay',
   'panel_scale',
   'panel_key',
   'menu_key',
@@ -593,6 +587,7 @@ export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition
 
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {
+  perf_overlay: 'Show the performance overlay when the game starts.',
   perf_alerts: 'Auto warns when memory or shader compilation slows the game. Always shows what limits FPS. F11 dismisses a warning.',
   first_person: 'First-person camera on foot and in vehicles. Press F7 to toggle.',
   first_person_fov: 'Wider or narrower camera view in first person.',
@@ -711,6 +706,11 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '40', label: '40' },
     { value: '60', label: '60' },
     { value: '120', label: '120' },
+  ],
+  perf_overlay: [
+    { value: 'off', label: 'Off', matches: ['default', 'off'] },
+    { value: 'simple', label: 'Simple' },
+    { value: 'full', label: 'Full' },
   ],
   perf_alerts: [
     { value: 'auto', label: 'Auto', matches: ['default', 'auto'] },

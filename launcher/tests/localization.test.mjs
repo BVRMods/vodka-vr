@@ -431,14 +431,14 @@ test('PlayStation input uses one localized select and preserves effects while SD
   }
 })
 
-test('Display groups the overlay shortcut with its launch switch and localizes the controls', async () => {
-  const overlay = groups.display.find(([, keys]) => keys.includes('perfOverlay'))[1]
-  assert.deepEqual(overlay.slice(0, 4), ['perfOverlay', 'panel_scale', 'panel_key', 'perf_alerts'])
+test('Display groups the overlay shortcut with its saved mode and localizes the controls', async () => {
+  const overlay = groups.display.find(([, keys]) => keys.includes('perf_overlay'))[1]
+  assert.deepEqual(overlay.slice(0, 4), ['perf_overlay', 'panel_scale', 'panel_key', 'perf_alerts'])
   for (const code of languages) {
     const catalog = (await import('../src/locales/' + code + '.ts')).default
     assert.ok(catalog[settingCopy.panel_scale.label], code)
     for (const text of [
-      launchFields.find(field => field.key === 'perfOverlay').description, friendlyDescriptions.panel_scale,
+      friendlyDescriptions.perf_overlay, friendlyDescriptions.panel_scale,
       settingCopy.panel_key.label, friendlyDescriptions.panel_key, 'Off',
     ]) assert.ok(catalog[text] && catalog[text] !== text, code + ' ' + text)
   }

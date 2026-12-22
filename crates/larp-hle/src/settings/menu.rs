@@ -202,6 +202,25 @@ fn act(s: &mut State, action: Action, now: Instant) -> bool {
     true
 }
 
+/// The shortcut commits through the same writer as a menu selection.
+pub(crate) fn cycle_overlay() {
+    use larp_gpu::overlay::perf::{self, Size};
+    let mut guard = super::state();
+    let Some(s) = guard.as_mut() else {
+        perf::set_size(Size::of(perf::size() as u32 + 1));
+        return;
+    };
+    let Some(index) = s.opts.iter().position(|o| o.def.key == "perf_overlay") else { return };
+    if s.opts[index].env.is_some() || !change::flush(s) {
+        return;
+    }
+    let next = Size::of(perf::size() as u32 + 1);
+    change::change(s, index, Some(next as usize));
+    if s.menu.open {
+        view::refresh(s, Instant::now(), true);
+    }
+}
+
 fn output() -> (u32, u32) {
     super::RUN_OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).size
 }

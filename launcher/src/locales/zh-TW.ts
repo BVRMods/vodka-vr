@@ -1,6 +1,7 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "Simple": "簡潔",
   "Settings menu key": "設定選單按鍵",
   "First-person key": "第一人稱按鍵",
   "Open or close settings. Reset to restore F10.": "開啟或關閉設定。重設後恢復為 F10。",

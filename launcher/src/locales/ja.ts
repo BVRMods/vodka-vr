@@ -1,6 +1,7 @@
 // Full Japanese (ja) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Simple": "シンプル",
   "Settings menu key": "設定メニューのキー",
   "First-person key": "一人称視点のキー",
   "Open or close settings. Reset to restore F10.": "設定を開閉します。リセットすると F10 に戻ります。",

@@ -176,7 +176,7 @@ export const settingCopy: Record<string, SettingCopy> = {
     description: 'Lower for deeper blacks. Raise if dark areas lose detail.',
   },
   hdr_brightness: { label: 'Picture brightness', description: 'Overall picture brightness in HDR.' },
-  perfOverlay: { label: 'Performance overlay' },
+  perf_overlay: { label: 'Performance overlay' },
   panel_scale: { label: 'Performance overlay size' },
   menu_key: { label: 'Settings menu key' },
   first_person_key: { label: 'First-person key' },

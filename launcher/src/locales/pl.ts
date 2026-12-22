@@ -1,4 +1,5 @@
 export default {
+  "Simple": "Prosty",
   "Settings menu key": "Klawisz ustawień",
   "First-person key": "Klawisz widoku FPP",
   "Open or close settings. Reset to restore F10.": "Otwiera lub zamyka ustawienia. Reset przywraca F10.",

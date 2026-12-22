@@ -1,6 +1,7 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Simple": "Simple",
   "Settings menu key": "Touche des paramètres",
   "First-person key": "Touche de vue subjective",
   "Open or close settings. Reset to restore F10.": "Ouvre ou ferme les paramètres. Réinitialisez pour rétablir F10.",

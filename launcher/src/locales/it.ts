@@ -1,4 +1,5 @@
 export default {
+  "Simple": "Semplice",
   "Settings menu key": "Tasto impostazioni",
   "First-person key": "Tasto prima persona",
   "Open or close settings. Reset to restore F10.": "Apre o chiude le impostazioni. Ripristina per tornare a F10.",

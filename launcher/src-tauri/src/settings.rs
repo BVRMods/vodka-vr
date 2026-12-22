@@ -360,6 +360,20 @@ pub(crate) fn apply_profile(text: &str, values: &Values) -> Result<String> {
     rewrite(text, &changes)
 }
 
+/// A manually supplied mode, including explicit default, wins over the old switch.
+pub(crate) fn migrate_overlay(data_dir: &Path) -> Result<()> {
+    let path = path(data_dir);
+    let before = read_optional(&path)?;
+    if before.trim_start_matches('\u{feff}').lines().filter_map(entry).any(|(k, _)| k == "perf_overlay") {
+        return Ok(());
+    }
+    let after = rewrite(&before, &Values::from([("perf_overlay".into(), "full".into())]))?;
+    persist_staged(stage_write(&path, after.as_bytes())?, &path, || {
+        ensure!(read_optional(&path)? == before, "Settings changed during migration");
+        Ok(())
+    })
+}
+
 pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
     let path = path(data_dir);
     save_with(&path, changes, |file| file.persist(&path))

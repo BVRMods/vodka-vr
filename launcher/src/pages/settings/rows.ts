@@ -98,7 +98,7 @@ function fields(keys: string[], filtering = false): string {
     if (key === 'rain_fix' && settingValue(key) === 'default') return ''
     if (!filtering) {
       if (hdrSliderFields.includes(key) && settingValue('hdr') !== 'on') return ''
-      if (key === 'panel_scale' && !state.config.launch.perfOverlay) return ''
+      if (key === 'panel_scale' && ['default', 'off'].includes(settingValue('perf_overlay'))) return ''
       if (key === 'useMfgUnlocker' && !unlockerRelevant()) return ''
     }
     switch (key) {

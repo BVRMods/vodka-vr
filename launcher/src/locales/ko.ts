@@ -1,6 +1,7 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Simple": "간단히",
   "Settings menu key": "설정 메뉴 키",
   "First-person key": "1인칭 시점 키",
   "Open or close settings. Reset to restore F10.": "설정을 열거나 닫습니다. 초기화하면 F10으로 돌아갑니다.",

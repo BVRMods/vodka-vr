@@ -526,7 +526,7 @@ test('the overlay shortcut stays editable when the launch overlay is off', () =>
   const { state } = resetFixture()
   state.renderFieldByKey = key => key
   state.hdrSliderFields = []
-  state.config.launch.perfOverlay = false
+  state.values.perf_overlay = 'off'
   const html = state.fields(['panel_scale', 'panel_key'])
   assert.match(html, /panel_key/)
   assert.doesNotMatch(html, /panel_scale/)

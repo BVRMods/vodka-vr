@@ -28,6 +28,7 @@
 
 mod file;
 mod menu;
+pub(crate) use menu::cycle_overlay;
 mod panels;
 
 use std::path::{Path, PathBuf};
@@ -403,6 +404,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::PerfAlerts => None,
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
+        Target::PerfOverlay => larp_gpu::overlay::perf::Size::from_env(&text).map(|s| s as u32 as f64),
         Target::PanelKey(_) => {
             let trimmed = text.trim();
             match parse(s, trimmed) {
@@ -517,6 +519,10 @@ fn ours(def: &Setting, value: Option<f64>) {
         Target::PanelKey(_) | Target::PanelScale => panels::apply(def, value),
         Target::StickSensitivity(stick) => sticks::set_sensitivity(stick, value.unwrap_or(1.0)),
         Target::StickCurve(stick) => sticks::set_quadratic(stick, value == Some(1.0)),
+        Target::PerfOverlay => {
+            use larp_gpu::overlay::perf::{self, Size};
+            perf::set_size(Size::of(value.unwrap_or_default() as u32));
+        }
         Target::PerfAlerts => {
             use larp_gpu::overlay::advisor;
             advisor::set_mode(advisor::Mode::from_setting(value));
@@ -583,6 +589,7 @@ fn ours_status(def: &Setting) -> String {
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
+        | Target::PerfOverlay
         | Target::PanelKey(_)
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
@@ -1036,6 +1043,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TrafficDensity
             | Target::ColorFilter
             | Target::PanelScale
+            | Target::PerfOverlay
             | Target::PanelKey(_)
             | Target::RainFix
             | Target::StickSensitivity(_)
@@ -1096,6 +1104,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TrafficDensity
             | Target::ColorFilter
             | Target::PanelScale
+            | Target::PerfOverlay
             | Target::PanelKey(_)
             | Target::RainFix
             | Target::StickSensitivity(_)

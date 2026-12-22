@@ -153,7 +153,8 @@ fn portable_launch(json: &str) -> Result<LaunchOptions> {
     ] {
         fields.remove(local_key);
     }
-    let schema = serde_json::to_value(LaunchOptions::default())?;
+    let mut schema = serde_json::to_value(LaunchOptions::default())?;
+    schema["perfOverlay"] = Value::Bool(false);
     let mut launch = serde_json::Map::new();
     for (key, &raw) in &fields {
         let path = format!("launch.{key}");
@@ -224,7 +225,7 @@ fn read_profile(path: &Path) -> Result<ProfileFile> {
     if let Some((key, value)) = root.first_key_value() {
         bail!(field_error("unknown", key, value, ""));
     }
-    let launch = portable_launch(launch)?;
+    let mut launch = portable_launch(launch)?;
     let mut values = Values::new();
     for (key, raw) in fields(settings, "settings")? {
         let path = format!("settings.{key}");
@@ -246,6 +247,9 @@ fn read_profile(path: &Path) -> Result<ProfileFile> {
                 )
             })?;
         values.insert(key, value);
+    }
+    if launch.legacy_perf_overlay.take() == Some(true) {
+        values.entry("perf_overlay".into()).or_insert_with(|| "full".into());
     }
     Ok(ProfileFile {
         name,

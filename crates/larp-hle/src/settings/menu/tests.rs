@@ -976,6 +976,37 @@ fn choosing_xess_frame_generation_waits_for_the_next_start() {
 }
 
 #[test]
+fn overlay_key_persists_the_same_mode_as_the_menu() {
+    if !isolated(&[("LARP_PERF_OVERLAY", "")]) { return }
+    use larp_gpu::overlay::perf::{self, Size};
+    let path = std::env::temp_dir().join(format!("larp-overlay-{}.ini", std::process::id()));
+    let text = "[picture]\r\nperf_overlay = simple ; keep\r\n";
+    std::fs::write(&path, text).unwrap();
+    crate::settings::load(path.clone());
+    for (mode, name) in [(Size::Full, "full"), (Size::Off, "off"), (Size::Simple, "simple")] {
+        cycle_overlay();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text.replace("simple", name));
+        crate::settings::load(path.clone());
+        assert_eq!(perf::size(), mode);
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn overlay_environment_does_not_replace_the_saved_mode() {
+    if !isolated(&[("LARP_PERF_OVERLAY", "1")]) { return }
+    use larp_gpu::overlay::perf::{self, Size};
+    let path = std::env::temp_dir().join(format!("larp-overlay-env-{}.ini", std::process::id()));
+    let text = "perf_overlay = simple\n";
+    std::fs::write(&path, text).unwrap();
+    crate::settings::load(path.clone());
+    cycle_overlay();
+    assert_eq!(perf::size(), Size::Full);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn panel_key_previews_saves_and_resets_without_a_frame_reset() {
     if !isolated(&[]) { return }
     use crate::modules::gameinput::is_perf_key;

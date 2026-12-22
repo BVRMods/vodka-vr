@@ -1,5 +1,6 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "Simple": "Простая",
   "Settings menu key": "Клавиша меню настроек",
   "First-person key": "Клавиша вида от первого лица",
   "Open or close settings. Reset to restore F10.": "Открывает или закрывает настройки. Сброс возвращает F10.",

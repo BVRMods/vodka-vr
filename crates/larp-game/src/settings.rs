@@ -137,6 +137,7 @@ pub enum Target {
     /// (`larp_gpu::overlay::advisor::Mode`): 0 off, 1 auto (problems only,
     /// default), 2 always.
     PerfAlerts,
+    PerfOverlay,
     /// How strong one of the pad's sticks is (`larp_hle` `gameinput::sticks`).
     StickSensitivity(Stick),
     /// How one of the pad's sticks answers small moves: 0 linear, 1 quadratic.
@@ -191,6 +192,7 @@ impl Target {
             Target::RainFix => Some("launcher"),
             Target::PanelKey(default) => Some(default),
             Target::PerfAlerts => Some("auto"),
+            Target::PerfOverlay => Some("off"),
             Target::ColorFilter => Some("0%"),
             Target::StickCurve(_) => Some("linear"),
             Target::DrawScale
@@ -244,6 +246,7 @@ impl Target {
             | Target::RainFix
             | Target::PanelKey(_)
             | Target::PerfAlerts
+            | Target::PerfOverlay
             | Target::StickSensitivity(_)
             | Target::StickCurve(_) => false,
         }
@@ -1271,6 +1274,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("f7", 118.0), c("off", 0.0)],
         when: When::Now,
         env: None,
+    },
+    Setting {
+        key: "perf_overlay",
+        page: Page::Picture,
+        label: "Performance overlay",
+        about: "Show a compact frame rate display or detailed performance statistics.",
+        target: Target::PerfOverlay,
+        choices: &[c("off", 0.0), c("simple", 1.0), c("full", 2.0)],
+        when: When::Now,
+        env: Some("LARP_PERF_OVERLAY"),
     },
     Setting {
         key: "panel_scale",

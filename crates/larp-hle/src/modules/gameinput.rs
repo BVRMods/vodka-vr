@@ -464,7 +464,7 @@ fn hotkeys_and_menu(
     back: crate::settings::BackPads,
     chord: bool,
 ) -> (Option<PadState>, Vec<KeyState>, u32) {
-    let keys = perf_key(keys, larp_gpu::overlay::perf::toggle);
+    let keys = perf_key(keys, crate::settings::cycle_overlay);
     let (pad, keys, menu_block) = menu_input(pad, keys, back, chord);
     (pad, alert_key(keys), menu_block)
 }
