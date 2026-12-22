@@ -139,6 +139,13 @@ static DECOMMIT_WAIT: Mutex<()> = Mutex::new(());
 static DECOMMIT_CV: Condvar = Condvar::new();
 static WARM_CAP_CACHE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 static LAST_WARM_CAP: AtomicU64 = AtomicU64::new(WARM_CAP_NORMAL);
+/// A falling cap gives back at most this much, or a quarter of the cap, a
+/// refresh: the threads that stream pay for the decommits, and the whole
+/// pool at once was up to 512 MiB of them in one call.
+const CAP_FALL: u64 = 64 << 20;
+/// Headroom past a threshold before the cap rises over it again, so pages
+/// just given back are not collected anew at the same threshold.
+const CAP_RISE: u64 = 512 << 20;
 const MAX_RECLAIM_RETRIES: usize = 2;
 
 /// Test-only `(commit, physical)` headroom override. Both `u64::MAX` (or
@@ -210,7 +217,7 @@ fn warm_cap_for_headroom(headroom: Option<(u64, u64)>, installed: Option<u64>) -
     let Some((commit, physical)) = headroom else {
         return WARM_CAP_NORMAL;
     };
-    let h = if installed.is_none_or(|bytes| bytes <= KEEP_INSTALLED) {
+    let h = if small_host(installed) {
         commit.min(physical)
     } else {
         commit
@@ -239,11 +246,16 @@ pub(crate) fn installed_memory() -> Option<u64> {
     })
 }
 
+/// At most 16 GiB of memory, or not known.
+fn small_host(installed: Option<u64>) -> bool {
+    installed.is_none_or(|bytes| bytes <= KEEP_INSTALLED)
+}
+
 /// The warm pool's cap for the host's installed memory and its commit and
 /// physical headroom.
 fn warm_cap_for(keep: bool, installed: Option<u64>, headroom: Option<(u64, u64)>) -> u64 {
     let cap = warm_cap_for_headroom(headroom, installed);
-    if !keep || cap < WARM_CAP_NORMAL || installed.is_none_or(|bytes| bytes <= KEEP_INSTALLED) {
+    if !keep || cap < WARM_CAP_NORMAL || small_host(installed) {
         return cap;
     }
     // Both, as kept pages are resident: a large page file is no spare RAM.
@@ -278,15 +290,39 @@ fn cap_warm_pool(cap: u64, limit: Option<u64>) -> u64 {
     limit.map_or(cap, |limit| cap.min(limit))
 }
 
+/// The cap after `last` for a host short of memory: down to `target` in
+/// steps, up only as far as `risen`, the cap with [`CAP_RISE`] less headroom.
+fn settle_cap(last: u64, target: u64, risen: u64) -> u64 {
+    if target < last {
+        let step = last.saturating_sub((last / 4).max(CAP_FALL)) & !(PAGE as u64 - 1);
+        target.max(step)
+    } else {
+        last.max(risen)
+    }
+}
+
+/// The next cap for the host's memory now. `giving`: the layer gives back its
+/// reserves (`crate::ram`), whatever the installed memory. Other hosts with
+/// more than [`KEEP_INSTALLED`] follow their headroom at once, as ever.
+fn next_warm_cap(last: u64, giving: bool, keep: bool, installed: Option<u64>, headroom: Option<(u64, u64)>) -> u64 {
+    let cap = |headroom| if giving { 0 } else { warm_cap_for(keep, installed, headroom) };
+    let target = cap(headroom);
+    if !giving && !small_host(installed) {
+        return target;
+    }
+    let less = |(commit, physical): (u64, u64)| (commit.saturating_sub(CAP_RISE), physical.saturating_sub(CAP_RISE));
+    settle_cap(last, target, cap(headroom.map(less)))
+}
+
 /// Samples the host's cap, reusing the last sample between refreshes.
 fn sample_warm_cap() -> u64 {
-    if crate::ram::giving() {
-        return 0;
-    }
     if let Ok(mut checked) = WARM_CAP_CACHE.try_lock() {
         let now = std::time::Instant::now();
         if checked.is_none_or(|last| now.saturating_duration_since(last) >= HEADROOM_REFRESH) {
-            let cap = warm_cap_for(keep_commit(), installed_memory(), crate::pipeline::avail_memory_headroom());
+            let cap = next_warm_cap(
+                LAST_WARM_CAP.load(Relaxed), crate::ram::giving(), keep_commit(), installed_memory(),
+                crate::pipeline::avail_memory_headroom(),
+            );
             LAST_WARM_CAP.store(cap, Relaxed);
             *checked = Some(now);
         }
@@ -3160,6 +3196,48 @@ mod tests {
         assert_eq!(warm_cap_for_headroom(Some((40 * GB, 2 * GB)), large), WARM_CAP_NORMAL);
         assert_eq!(warm_cap_for_headroom(Some((5 * GB, 30 * GB)), large), WARM_CAP_LOW);
         assert_eq!(warm_cap_for_headroom(Some((2 * GB, 30 * GB)), large), WARM_CAP_CRITICAL);
+    }
+
+    #[test]
+    fn a_falling_cap_gives_back_in_steps_and_rises_only_past_the_margin() {
+        const GB: u64 = 1 << 30;
+        const MB: u64 = 1 << 20;
+        let small = Some(16 * GB);
+        let next = |last, physical| next_warm_cap(last, false, true, small, Some((40 * GB, physical)));
+        // 512 MiB kept as RAM falls under 3 GiB: never all of it in one call.
+        let mut cap = WARM_CAP_NORMAL;
+        let mut steps = 0;
+        while cap != 0 {
+            let to = next(cap, 2 * GB);
+            assert!(to < cap && cap - to <= 128 * MB, "{cap} {to}");
+            assert_eq!(to % PAGE as u64, 0);
+            (cap, steps) = (to, steps + 1);
+        }
+        assert!(steps <= 8, "at most two seconds: {steps}");
+        // Hovering at a threshold neither refills nor drains the pool.
+        assert_eq!(next(0, HEADROOM_CRITICAL + CAP_RISE - 1), 0);
+        assert_eq!(next(0, HEADROOM_CRITICAL + CAP_RISE), WARM_CAP_LOW);
+        assert_eq!(next(WARM_CAP_LOW, HEADROOM_CRITICAL), WARM_CAP_LOW);
+        assert_eq!(next(WARM_CAP_LOW, HEADROOM_LOW), WARM_CAP_LOW);
+        assert_eq!(next(WARM_CAP_LOW, HEADROOM_LOW + CAP_RISE), WARM_CAP_NORMAL);
+        assert_eq!(next_warm_cap(0, false, true, small, None), WARM_CAP_NORMAL);
+    }
+
+    #[test]
+    fn large_hosts_follow_their_headroom_at_once_unless_the_layer_gives_back() {
+        const GB: u64 = 1 << 30;
+        for installed in [Some(16 * GB + 1), Some(32 * GB), Some(64 * GB)] {
+            for (commit, physical) in [(2, 1), (5, 20), (10, 10), (40, 10), (90, 80)] {
+                let headroom = Some((commit * GB, physical * GB));
+                let before = warm_cap_for(true, installed, headroom);
+                for last in [0, WARM_CAP_LOW, WARM_CAP_KEEP] {
+                    assert_eq!(next_warm_cap(last, false, true, installed, headroom), before);
+                }
+            }
+            let falling = next_warm_cap(WARM_CAP_KEEP, true, true, installed, Some((40 * GB, GB)));
+            assert_eq!(falling, WARM_CAP_KEEP / 4 * 3);
+            assert_eq!(next_warm_cap(CAP_FALL, true, true, installed, Some((40 * GB, GB))), 0);
+        }
     }
 
     #[test]
