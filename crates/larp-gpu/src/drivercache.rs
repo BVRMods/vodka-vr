@@ -616,7 +616,9 @@ impl TrimState {
                 Some(_) => {
                     if fits() { WarmAction::ProbeMapped } else { WarmAction::ClampOnWorkers }
                 }
-                None => WarmAction::ProbeMapped,
+                // No size to hold against the free RAM: the read could be of
+                // any length, so new compiles stay with the workers.
+                None => WarmAction::ClampOnWorkers,
             },
         }
     }
@@ -1417,7 +1419,7 @@ mod tests {
         assert_eq!(state.begin_warm(WarmMode::Off, &[], None, no_check), WarmAction::Skip);
         assert_eq!(state.begin_warm(WarmMode::On, &views, large, no_check), WarmAction::Probe);
         assert_eq!(state.begin_warm(WarmMode::On, &[], None, no_check), WarmAction::Probe);
-        assert_eq!(state.begin_warm(WarmMode::Auto, &views, None, no_check), WarmAction::ProbeMapped);
+        assert_eq!(state.begin_warm(WarmMode::Auto, &views, None, no_check), WarmAction::ClampOnWorkers);
         for fits in [false, true] {
             let action = state.begin_warm(WarmMode::Auto, &[], empty, || fits);
             assert_eq!(action, if fits { WarmAction::Clamp } else { WarmAction::ClampOnWorkers });
