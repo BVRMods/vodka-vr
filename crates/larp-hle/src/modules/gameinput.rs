@@ -525,7 +525,10 @@ fn isolated_hotkeys() -> bool {
 fn performance_key_loads_from_picture_and_falls_back_to_f9() {
     if !isolated_hotkeys() { return }
     let path = std::env::temp_dir().join(format!("larp-panel-boot-{}.ini", std::process::id()));
-    for (value, key) in [("F12", 0x7b), ("disabled", 0), ("f10", 0x78), ("PgUp", 0x21), ("default", 0x78)] {
+    for (value, key) in [
+        ("F5", 0x74), ("F6", 0x75), ("F7", 0x76), ("F8", 0x77), ("F12", 0x7b),
+        ("disabled", 0), ("f10", 0x78), ("PgUp", 0x21), ("default", 0x78),
+    ] {
         std::fs::write(&path, format!("[picture]\npanel_key = {value}\n")).unwrap();
         crate::settings::load(path.clone());
         assert_eq!(PERF_KEY.load(Ordering::Relaxed), key, "{value}");

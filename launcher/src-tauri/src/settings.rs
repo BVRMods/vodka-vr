@@ -522,7 +522,6 @@ mod tests {
             ("menu_key", "f1", "panel_key = F1"),
             ("panel_key", "f1", "menu_key = F1"),
             ("menu_key", "off", ""),
-            ("panel_key", "f7", ""),
         ] {
             assert!(rewrite(before, &Values::from([(key.into(), value.into())])).is_err());
         }
@@ -538,7 +537,7 @@ mod tests {
         let def = definitions().into_iter().find(|d| d.key == "panel_key").unwrap();
         assert_eq!(def.default_detail, Some("f9"));
         assert!(!def.launch_only && !def.advanced);
-        assert_eq!(def.choices.len(), 16);
+        assert_eq!(def.choices.len(), 20);
         for choice in def.choices {
             let changes = Values::from([("panel_key".into(), choice.into())]);
             let saved = rewrite("", &changes).unwrap();

@@ -48,6 +48,16 @@ function launcher(hardware, saved) {
   return state
 }
 
+test('the overlay can still take F5 through F8, including the default first-person key', () => {
+  for (const key of ['f5', 'f6', 'f7', 'f8']) {
+    const app = launcher(undefined, {})
+    app.saveTitleSetting('panel_key', key)
+    assert.deepEqual(app.batch, { panel_key: key })
+    assert.equal(shortcutConflict(app.values, key), true)
+  }
+  assert.equal(shortcutConflict({ panel_key: 'f7' }, 'f7', 'first_person_key'), false)
+})
+
 const intel = { vendorId: 0x8086 }, amd = { vendorId: 0x1002 }, nvidia = { vendorId: 0x10de }
 
 function detecting(tab, saved) {

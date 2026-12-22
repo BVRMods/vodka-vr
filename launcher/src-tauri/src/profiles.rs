@@ -536,6 +536,26 @@ mod tests {
     }
 
     #[test]
+    fn legacy_overlay_keys_survive_import_and_profile_switches() {
+        for key in ["f5", "f6", "f7", "f8"] {
+            let root = tempfile::tempdir().unwrap();
+            let base = root.path();
+            let mut config = Config::default();
+            config.paths.data_dir = base.join("data");
+            let path = base.join("Legacy.json");
+            fs::write(&path, serde_json::json!({
+                "launch": {}, "settings": {"panel_key": key}
+            }).to_string()).unwrap();
+            let (config, values) = edit(base, config, Action::Import(path)).unwrap();
+            assert_eq!(values["panel_key"], key);
+            let (config, _) = edit(base, config, Action::Select("Default".into())).unwrap();
+            assert_eq!(config.profiles["Legacy"].settings["panel_key"], key);
+            let (_, values) = edit(base, config, Action::Select("Legacy".into())).unwrap();
+            assert_eq!(values["panel_key"], key);
+        }
+    }
+
+    #[test]
     fn switches_and_saves_profiles_without_touching_unmanaged_settings() {
         let root = tempfile::tempdir().unwrap();
         let base = root.path();

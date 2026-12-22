@@ -522,12 +522,16 @@ const DRAW_SCALE: &[Choice] = &[
     c("125%", 1.25),
     c("150%", 1.50),
 ];
-// F5 through F8 have dedicated actions. F10 is always available for menu recovery.
+// The overlay takes precedence over F5 through F8. Reserve F10 for menu recovery.
 const PANEL_KEYS: &[Choice] = &[
     c("f1", 0x70 as f64),
     c("f2", 0x71 as f64),
     c("f3", 0x72 as f64),
     c("f4", 0x73 as f64),
+    c("f5", 0x74 as f64),
+    c("f6", 0x75 as f64),
+    c("f7", 0x76 as f64),
+    c("f8", 0x77 as f64),
     c("f9", 0x78 as f64),
     c("f11", 0x7A as f64),
     c("f12", 0x7B as f64),

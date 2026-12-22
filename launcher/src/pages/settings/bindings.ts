@@ -74,6 +74,8 @@ export function bindingKeyId(token: string): number | string {
 export function shortcutConflict(values: Record<string, string>, token: string, except?: string): boolean {
   const key = bindingKeyId(token)
   if (key === 'OFF') return false
+  // The overlay takes F7 before first person, even in older profiles. Keep it reserved for actions.
+  if (key === 0x76 && (except === 'panel_key' || except === 'first_person_key')) return false
   return Object.entries({ menu_key: 'f10', panel_key: 'f9', first_person_key: 'f7' })
     .some(([id, fallback]) => id !== except && key === bindingKeyId(values[id] || fallback))
 }

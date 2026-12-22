@@ -664,7 +664,7 @@ mod tests {
         assert_eq!(steps("neural_rendering_skin_detail"), ["Auto", "0%", "25%", "50%", "75%", "100%"]);
         assert_eq!(steps("neural_rendering_auto_mask"), ["Off", "On"]);
         assert_eq!(steps("panel_key"), [
-            "F1", "F2", "F3", "F4", "F9", "F11", "F12", "Insert",
+            "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F11", "F12", "Insert",
             "Home", "End", "Page Up", "Page Down", "Pause", "Scroll Lock", "Print Screen", "Off",
         ]);
         assert_eq!(steps("perf_alerts"), ["Off", "Auto", "Always"]);
