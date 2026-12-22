@@ -212,7 +212,9 @@ pub(crate) fn cycle_overlay() {
     perf::set_size(next);
     let Some(s) = guard.as_mut() else { return };
     if flushed && let Some(index) = s.opts.iter().position(|o| o.def.key == "perf_overlay" && o.env.is_none()) {
-        change::change(s, index, Some(next as usize));
+        // Off is the default. Saved as no choice, it leaves a profile that
+        // versions without this setting can still select.
+        change::change(s, index, (next != Size::Off).then_some(next as usize));
     }
     if s.menu.open {
         view::refresh(s, Instant::now(), true);

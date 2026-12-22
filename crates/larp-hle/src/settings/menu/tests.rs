@@ -983,7 +983,7 @@ fn overlay_key_persists_the_same_mode_as_the_menu() {
     let text = "[picture]\r\nperf_overlay = simple ; keep\r\n";
     std::fs::write(&path, text).unwrap();
     crate::settings::load(path.clone());
-    for (mode, name) in [(Size::Full, "full"), (Size::Off, "off"), (Size::Simple, "simple")] {
+    for (mode, name) in [(Size::Full, "full"), (Size::Off, "default"), (Size::Simple, "simple")] {
         cycle_overlay();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text.replace("simple", name));
         crate::settings::load(path.clone());

@@ -266,8 +266,13 @@ pub struct SettingsProfile {
 
 impl SettingsProfile {
     // Keep one representation per snapshot. Full fits the old launcher flag
-    // exactly. Other explicit choices stay in the settings map.
+    // exactly and Off is the default. Other choices stay in the settings map.
     pub(crate) fn store_overlay(&mut self) -> bool {
+        if self.settings.get("perf_overlay").is_some_and(|v| v == "off") {
+            self.settings.remove("perf_overlay");
+            self.launch.legacy_perf_overlay = None;
+            return true;
+        }
         if self.settings.get("perf_overlay").is_some_and(|v| v == "full") {
             self.settings.remove("perf_overlay");
             self.launch.legacy_perf_overlay = Some(true);
