@@ -592,6 +592,7 @@ fn probe(
     warm: impl FnOnce() -> bool + Send + 'static,
 ) -> Result<(), &'static str> {
     use std::sync::mpsc::RecvTimeoutError;
+    let _planned = crate::stall::planned_wait();
     let (send, recv) = std::sync::mpsc::channel();
     let worker = std::thread::Builder::new().name("larp-cache-probe".into()).spawn(move || {
         // @fromthemoonx (#4984, f2a1943e): keep both driver calls under

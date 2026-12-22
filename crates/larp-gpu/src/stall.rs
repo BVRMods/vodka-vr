@@ -267,6 +267,33 @@ fn after_s() -> u64 {
     *S.get_or_init(|| std::env::var("LARP_STALL_S").ok().and_then(|v| v.parse().ok()).unwrap_or(20))
 }
 
+/// How many planned waits are under way ([`planned_wait`]).
+static PLANNED: AtomicU32 = AtomicU32::new(0);
+
+/// A wait of ours under way that is meant to take long.
+#[must_use = "the wait is planned while this lives"]
+pub(crate) struct PlannedWait(&'static AtomicU32);
+
+impl Drop for PlannedWait {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Marks a wait that holds the frames for long on purpose (a check of the
+/// driver's cache) while what this returns lives: the frame's time stands
+/// still meanwhile, so it is no stall and no freeze, and the one dump of the
+/// stacks is kept for a real one. It must have an end of its own. It does not
+/// feed the title's watchdog, and a wait for the card keeps its own bound.
+pub(crate) fn planned_wait() -> PlannedWait {
+    planned_in(&PLANNED)
+}
+
+fn planned_in(count: &'static AtomicU32) -> PlannedWait {
+    count.fetch_add(1, Relaxed);
+    PlannedWait(count)
+}
+
 /// Starts the thread that watches for stalls, once.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -293,6 +320,12 @@ pub(crate) fn start() {
                 let now = crate::frame::current();
                 #[cfg(feature = "diagnostics")]
                 ticks::report(&mut last_tick_report, now);
+                if PLANNED.load(Relaxed) != 0 {
+                    // As if the frame began anew when the wait is over.
+                    freeze = Default::default();
+                    (frame, since, said, checked_s) = (now, std::time::Instant::now(), 0, 0);
+                    continue;
+                }
                 let ms = since.elapsed().as_millis() as u64;
                 if now != frame {
                     freeze.ended(frame, ms);
@@ -505,6 +538,20 @@ fn write(head: &str, lines: &[String]) {
     for line in lines {
         tracing::warn!("  stall: {line}");
     }
+}
+
+#[test]
+fn a_wait_is_planned_until_the_last_mark_is_dropped() {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let one = planned_in(&COUNT);
+    let two = planned_in(&COUNT);
+    drop(one);
+    assert_eq!(COUNT.load(Relaxed), 1);
+    let _ = std::panic::catch_unwind(move || {
+        let _two = two;
+        panic!("a planned wait that failed");
+    });
+    assert_eq!(COUNT.load(Relaxed), 0);
 }
 
 #[test]
