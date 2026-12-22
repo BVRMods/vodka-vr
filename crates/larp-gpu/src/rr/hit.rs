@@ -24,9 +24,21 @@ pub(super) static REFUSED: AtomicU64 = AtomicU64::new(0);
 pub(super) static NO_SIZE: AtomicU64 = AtomicU64::new(0);
 pub(super) static BUSY: AtomicU64 = AtomicU64::new(0);
 
-struct Slot {
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Key {
     size: [u32; 2],
     format: DXGI_FORMAT,
+    heap: D3D12_HEAP_PROPERTIES,
+}
+
+impl Key {
+    fn new(size: [u32; 2], format: DXGI_FORMAT) -> Self {
+        Self { size, format, heap: convert::DEFAULT_HEAP }
+    }
+}
+
+struct Slot {
+    key: Key,
     texture: ID3D12Resource,
 }
 // SAFETY: immutable metadata and a free-threaded D3D resource. Both
@@ -44,8 +56,10 @@ fn idle<T>(slots: &mut [Arc<T>]) -> Option<usize> {
 // Never shrink the working set just because the pressure level changed.
 // Keep three warm slots for the normal frames in flight. Only an unused
 // fourth slot may be trimmed, and never the one reserved for this frame.
-fn reuse<T>(slots: &mut Vec<Arc<T>>, pressure: u32) -> Option<Arc<T>> {
-    let index = idle(slots)?;
+fn reuse<T>(slots: &mut Vec<Arc<T>>, pressure: u32, matches: impl Fn(&T) -> bool) -> Option<Arc<T>> {
+    // A busy old allocation can retire after retain. Check compatibility
+    // at selection as well, before handing it to a copy or UAV write.
+    let index = slots.iter_mut().position(|s| matches(s) && Arc::get_mut(s).is_some())?;
     let slot = slots[index].clone();
     if pressure >= 3 && slots.len() > 3 && let Some(i) = idle(slots) {
         slots.swap_remove(i);
@@ -55,18 +69,18 @@ fn reuse<T>(slots: &mut Vec<Arc<T>>, pressure: u32) -> Option<Arc<T>> {
 
 impl Pool {
     pub(super) fn output(&mut self, list: &HostList, size: [u32; 2]) -> Option<ID3D12Resource> {
-        let slot = self.reserve(size, DXGI_FORMAT_R16G16_FLOAT)?;
+        let slot = self.reserve(Key::new(size, DXGI_FORMAT_R16G16_FLOAT))?;
         let texture = slot.texture.clone();
         list.hold(Box::new(slot));
         Some(texture)
     }
 
-    fn reserve(&mut self, size: [u32; 2], format: DXGI_FORMAT) -> Option<Arc<Slot>> {
+    fn reserve(&mut self, key: Key) -> Option<Arc<Slot>> {
         // Keep busy slots charged even across resizes. Do not grow past
         // four live allocations or wait for a list to retire.
-        self.0.retain(|s| (s.size == size && s.format == format) || Arc::strong_count(s) > 1);
+        self.0.retain(|s| s.key == key || Arc::strong_count(s) > 1);
         let pressure = crate::cardmem::pressure_level();
-        if let Some(slot) = reuse(&mut self.0, pressure) {
+        if let Some(slot) = reuse(&mut self.0, pressure, |s| s.key == key) {
             return Some(slot);
         }
         if pressure != 0 {
@@ -76,6 +90,7 @@ impl Pool {
             BUSY.fetch_add(1, Relaxed);
             return None;
         }
+        let Key { size, format, .. } = key;
         let bytes = u64::from(size[0]) * u64::from(size[1]) * 8;
         if crate::cardmem::pressure_figures(crate::cardmem::figures())
             .is_some_and(|m| m.used.saturating_add(bytes) > m.target())
@@ -83,7 +98,7 @@ impl Pool {
             return None;
         }
         let texture = convert::create_texture(&crate::host::host()?.device, size, format).ok()?;
-        let slot = Arc::new(Slot { size, format, texture });
+        let slot = Arc::new(Slot { key, texture });
         self.0.push(slot.clone());
         Some(slot)
     }
@@ -204,13 +219,14 @@ fn record(list: &HostList, copies: &mut Copies, i: usize, frame: u64, resource: 
     // All fallible source checks are complete. If only the pool and
     // ready entry own the matching slot, it can become this frame's
     // copy directly, even with a one-slot pool under pressure.
+    let key = Key::new(size, format);
     let slot = if let Some((_, _, cached)) = copies.ready[i].take_if(|(_, _, s)| {
-        s.size == size && s.format == format && Arc::strong_count(s) == 2
+        s.key == key && Arc::strong_count(s) == 2
     }) {
         std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
         cached
     } else {
-        copies.pools[i].reserve(size, format)?
+        copies.pools[i].reserve(key)?
     };
     let copy = &slot.texture;
     list.note_gpu_work();
@@ -263,7 +279,7 @@ pub(super) fn latest(list: &HostList, frame: u64, render: [u32; 2]) -> [Option<(
     let Some(copies) = guard.as_ref() else { return [None, None] };
     copies.ready.each_ref().map(|entry| {
         let (at, slot) = recent(entry, frame, super::fresh_frames())?;
-        if list.compute || !fits(slot.size, render) {
+        if list.compute || !fits(slot.key.size, render) {
             return None;
         }
         list.hold(Box::new(Arc::clone(slot)));
@@ -305,21 +321,39 @@ mod tests {
     }
 
     #[test]
+    fn retirement_between_pruning_and_reuse_cannot_change_the_requested_texture() {
+        let key = Key::new([1712, 960], DXGI_FORMAT_R16G16_FLOAT);
+        for old in [
+            Key { size: [1280, 720], ..key },
+            Key { format: DXGI_FORMAT_R32_FLOAT, ..key },
+            Key { heap: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..key.heap }, ..key },
+        ] {
+            let mut slots = vec![Arc::new(old)];
+            let list = slots[0].clone();
+            slots.retain(|s| **s == key || Arc::strong_count(s) > 1);
+            drop(list);
+            assert!(reuse(&mut slots, 0, |s| *s == key).is_none());
+            slots.push(Arc::new(key));
+            assert_eq!(*reuse(&mut slots, 3, |s| *s == key).unwrap(), key);
+        }
+    }
+
+    #[test]
     fn pressure_only_trims_a_spare_and_never_revokes_an_idle_slot() {
         let mut slots: Vec<_> = (0..4).map(Arc::new).collect();
         let busy = slots[0].clone();
         for level in [0, 1, 2, 1, 2] {
-            let slot = reuse(&mut slots, level).unwrap();
+            let slot = reuse(&mut slots, level, |_| true).unwrap();
             assert_ne!(slot, busy);
             assert_eq!(slots.len(), 4);
         }
         for level in [3, 4, 1, 3, 0] {
-            let slot = reuse(&mut slots, level).unwrap();
+            let slot = reuse(&mut slots, level, |_| true).unwrap();
             assert_ne!(slot, busy);
             assert_eq!(slots.len(), 3);
         }
         let _in_flight = slots.clone();
-        assert!(reuse(&mut slots, 3).is_none());
+        assert!(reuse(&mut slots, 3, |_| true).is_none());
         assert_eq!(slots.len(), 3);
     }
 

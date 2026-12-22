@@ -653,7 +653,7 @@ pub(super) fn release_targets() {
     drop(ring);
 }
 
-const DEFAULT_HEAP: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {
+pub(super) const DEFAULT_HEAP: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {
     Type: D3D12_HEAP_TYPE_DEFAULT,
     CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
     MemoryPoolPreference: D3D12_MEMORY_POOL_UNKNOWN,
