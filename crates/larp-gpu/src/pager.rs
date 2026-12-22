@@ -280,7 +280,7 @@ fn cap_warm_pool(cap: u64, limit: Option<u64>) -> u64 {
 
 /// Samples the host's cap, reusing the last sample between refreshes.
 fn sample_warm_cap() -> u64 {
-    if crate::heaps::low_ram() {
+    if crate::ram::giving() {
         return 0;
     }
     if let Ok(mut checked) = WARM_CAP_CACHE.try_lock() {
@@ -462,7 +462,10 @@ fn finish_decommits(batch: Option<PendingBatch>) {
     };
     // Record the remaining committed prefix in place. Only a successful
     // whole-block decommit can transfer ownership back to the buddy.
+    let committed = |items: &[PendingDecommit]| items.iter().map(|i| u64::from(i.committed)).sum::<u64>();
+    let before = committed(&batch.items);
     decommit_items(batch.base, &mut batch.items);
+    crate::ram::gave(crate::ram::Source::KeptPages, (before - committed(&batch.items)) * PAGE as u64);
     let mut g = state();
     let Some(st) = g.as_mut().filter(|s| s.arena_gen == batch.arena_gen && s.base == batch.base) else {
         drop(g);
@@ -1060,6 +1063,12 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Bytes kept for reuse, None while the pager is busy (for the log).
+pub(crate) fn kept_bytes() -> Option<u64> {
+    let guard = STATE.try_lock().ok()?;
+    Some(guard.as_ref().map_or(0, |st| st.warm.bytes + st.tail_bytes))
 }
 
 /// Skip a busy pager on the host's low-RAM sweep and stage at most 16 calls.

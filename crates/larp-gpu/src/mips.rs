@@ -568,12 +568,22 @@ static POOL: Mutex<Pool> = Mutex::new(Pool::new());
 /// 16 MiB per tick, or one block if that block alone exceeds 16 MiB.
 pub(crate) fn trim_read_pool() {
     trim_read_pool_in(&POOL, |at, cap| {
+        crate::ram::gave(crate::ram::Source::ReadBuffers, cap as u64);
         let layout =
             std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
         // SAFETY: for_read allocated this class with exactly this layout.
         // Only the last Memory owner returns it, and it is out of POOL now.
         unsafe { std::alloc::dealloc(at as *mut u8, layout) };
     });
+}
+
+/// Bytes kept for later reads, None while the pool is busy (for the log).
+pub(crate) fn read_pool_bytes() -> Option<u64> {
+    match POOL.try_lock() {
+        Ok(pool) => Some(pool.bytes as u64),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner().bytes as u64),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }
 
 fn trim_read_pool_in(pool: &Mutex<Pool>, mut release: impl FnMut(usize, usize)) {

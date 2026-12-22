@@ -448,26 +448,28 @@ pub(crate) fn second() {
     let headroom = crate::pipeline::avail_memory_headroom();
     let ram = ram_pressure(low_ram(), headroom);
     LOW_RAM.store(ram, Ordering::Relaxed);
+    // The order in which memory goes back is `crate::ram`'s. Storage's cache
+    // of unpacked reads goes with the layer's own reserves.
+    let give = crate::ram::second(ram, headroom);
     if let Some(report) = ON_RAM_PRESSURE.get() {
-        report(ram);
+        report(give);
     }
-    if ram {
+    if give {
         crate::pager::reclaim_kept();
         crate::mips::trim_read_pool();
-        crate::drivercache::on_low_ram(headroom);
+        offer_idle_spares(&IDLE_PC_KINDS, UPLOAD_IDLE_MS);
     }
     let video = crate::host::host().and_then(|h| h.video_memory());
-    let limit = upload_spares(ram, headroom, video, UPLOAD_SPARES.load(Ordering::Relaxed));
+    let limit = upload_spares(give, headroom, video, UPLOAD_SPARES.load(Ordering::Relaxed));
     UPLOAD_SPARES.store(limit, Ordering::Relaxed);
     crate::detile_gpu::trim_idle();
     let pressure = limit < UPLOAD_LIMIT;
-    let trim_upload_pool = pressure || crate::perf_flags::upload_heap_retain();
-    if !trim_upload_pool && !ram {
+    if !pressure && !crate::perf_flags::upload_heap_retain() {
         return;
     }
     let now = crate::host::now_ms();
     let mut retired = Vec::new();
-    if trim_upload_pool {
+    {
         let mut pool = pool(Kind::Upload);
         let empties = pool.heaps.iter().enumerate().filter_map(|(i, h)| {
             h.as_ref().filter(|h| h.empty()).map(|h| (i, h.empty_since))
@@ -481,19 +483,6 @@ pub(crate) fn second() {
                 }
                 if !pressure {
                     break;
-                }
-            }
-        }
-    }
-    if ram {
-        for kind in IDLE_PC_KINDS {
-            let mut pool = pool(kind);
-            let growth = pool.growth;
-            for slot in &mut pool.heaps {
-                if slot.as_ref().is_some_and(|h| trim_idle_spare(growth, h.empty(), h.empty_since, now, UPLOAD_IDLE_MS))
-                    && let Some(heap) = slot.take()
-                {
-                    retired.push((kind, heap));
                 }
             }
         }
@@ -559,6 +548,13 @@ fn retire_heaps(heaps: Vec<(Kind, Heap)>) {
     let reservation = reserve_release(&PENDING, bytes, UPLOAD_SPARES.load(Ordering::Relaxed), crate::cardmem::figures());
     let batch = ReleaseBatch { heaps, reservation };
     if batch.reservation.is_none() {
+        // Short of RAM the spares go in quick succession, often from a thread
+        // a frame waits for. The release thread takes one batch at a time and
+        // `crate::hostmem` counts it until it is destroyed. What it refuses
+        // goes here, as does everything on a card short of its own memory.
+        if low_ram() && let Some(queue) = crate::host::release_queue() {
+            drop(queue.offer(batch, bytes));
+        }
         return;
     }
     let worker = REAPER.get_or_init(|| {
@@ -782,6 +778,9 @@ fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
 fn release(kind: Kind, released: Option<Heap>) {
     if let Some(h) = released {
         crate::hostmem::heap_of_pieces_gone(kind.place(), h.size);
+        if !kind.on_card() {
+            crate::ram::gave(crate::ram::Source::Heaps, h.size);
+        }
         COUNT[2].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -809,14 +808,19 @@ fn trim_idle_spare(growth: Growth, empty: bool, empty_since: Option<u64>, now: u
 pub(crate) fn trim_idle_card_spare() {
     let Some(f) = crate::cardmem::figures() else { return };
     let Some(idle_ms) = card_spare_idle_ms(f, crate::cardmem::tight_budget()) else { return };
+    offer_idle_spares(&CARD_KINDS, idle_ms);
+}
+
+/// Hands one spare of each kind, empty for `idle_ms`, to the release thread.
+fn offer_idle_spares(kinds: &[Kind], idle_ms: u64) {
     let now = crate::host::now_ms();
     // Start the worker outside the pool lock. Only a nonblocking offer
     // happens under it, so a refused spare never disappears from the pool.
     let Some(queue) = crate::host::release_queue() else { return };
-    for kind in CARD_KINDS {
+    for &kind in kinds {
         let mut pool = pool(kind);
         let growth = pool.growth;
-        offer_idle_card_spare(&mut pool.heaps, growth, now, idle_ms, |heap| {
+        offer_idle_spare(&mut pool.heaps, growth, now, idle_ms, |heap| {
             let bytes = heap.size;
             // Keep hostmem charged through destruction. On refusal remove
             // the heap before ReleaseBatch::drop can uncharge or destroy it.
@@ -826,7 +830,7 @@ pub(crate) fn trim_idle_card_spare() {
     }
 }
 
-fn offer_idle_card_spare<H>(
+fn offer_idle_spare<H>(
     heaps: &mut [Option<Heap<H>>],
     growth: Growth,
     now: u64,
@@ -1067,10 +1071,10 @@ mod tests {
         let mut heaps = [Some(Heap {
             heap: (), size, free: BTreeMap::from([(0, size)]), free_bytes: size, empty_since: Some(0),
         })];
-        offer_idle_card_spare(&mut heaps, Growth::Ready, 100, 100, Some);
+        offer_idle_spare(&mut heaps, Growth::Ready, 100, 100, Some);
         assert_eq!(fullest_fit(&heaps, size), Some((0, 0, size)));
         assert_eq!(heaps[0].as_ref().unwrap().empty_since, Some(0));
-        offer_idle_card_spare(&mut heaps, Growth::Ready, 101, 100, |_| None);
+        offer_idle_spare(&mut heaps, Growth::Ready, 101, 100, |_| None);
         assert!(heaps[0].is_none());
     }
 
