@@ -859,7 +859,10 @@ impl ReclaimState {
 
         // Stay parked while a foreign window that took raw input is still alive,
         // even if `window_message` registered `game_window` once in the meantime.
+        // An overlay that unregistered the mouse is done with it, window or not:
+        // nobody else would register it again.
         if let Some(foreign) = self.parked_foreign
+            && *owner != MouseOwner::Unregistered
             && is_window(foreign)
         {
             self.healthy_ticks = 0;
@@ -2260,6 +2263,13 @@ mod tests {
         );
         assert_eq!(state.parked_foreign, Some(other_foreign));
         assert_eq!(state.streak, 0);
+
+        // An overlay that lets the mouse go but keeps its window open: reclaim once focused.
+        let mut kept_open = ReclaimState::default();
+        assert_eq!(kept_open.step(&MouseOwner::Other(ephemeral), game, true, |_| true), OwnerAction::Wait);
+        assert_eq!(kept_open.step(&MouseOwner::Unregistered, game, false, |_| true), OwnerAction::Wait);
+        assert_eq!(kept_open.step(&MouseOwner::Unregistered, game, true, |_| true), OwnerAction::Reclaim);
+        assert_eq!(kept_open.streak, 1);
 
         // Persistent contention on the game window yields once the streak cap is reached.
         let mut contend = ReclaimState::default();

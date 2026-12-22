@@ -1234,6 +1234,36 @@ fn resolve_walk(b: &mut Bindings) {
     }
 }
 
+/// Startup has no earlier map to keep, so one unreadable line must not turn
+/// keyboard and mouse off. Leave those lines out, but keep the readable keys of
+/// a list. An unreadable `Enabled` still counts as off.
+fn parse_at_startup(file: &str) -> Result<Bindings, String> {
+    let error = match parse(file) {
+        Ok(b) => return Ok(b),
+        Err(error) => error,
+    };
+    let mut kept = String::new();
+    for (i, line) in file.trim_start_matches('\u{FEFF}').lines().enumerate() {
+        if decode_bindings(line).is_ok() {
+            kept.push_str(line);
+        } else {
+            let (out, input) = line.split('#').next().and_then(|l| l.split_once('=')).unwrap_or((line, ""));
+            if out.trim().eq_ignore_ascii_case("Enabled") {
+                return Err(error);
+            }
+            let keys: Vec<_> = input.split(',').filter(|k| key(k).is_some()).collect();
+            let readable = format!("{out}={}", keys.join(","));
+            // Only actions take key lists. Never shorten another setting's value.
+            if !keys.is_empty() && matches!(decode_bindings(&readable), Ok((_, true, _))) {
+                kept.push_str(&readable);
+            }
+            tracing::warn!(line = i + 1, text = line.trim(), "bindings.ini: ignoring what does not read on this line");
+        }
+        kept.push('\n');
+    }
+    parse(&kept)
+}
+
 impl Bindings {
     fn active_axis_count(&self) -> usize {
         if self.native_actions.aircraft_bumper_yaw { AXES.len() } else { 12 }
@@ -1706,7 +1736,7 @@ fn store() -> Option<&'static LiveStore> {
                 }
                 DEFAULT_BINDINGS_INI.to_owned()
             };
-            match parse(&raw_text) {
+            match parse_at_startup(&raw_text) {
                 Ok(b) if !b.enabled => {
                     tracing::info!(file = %path.display(), "mouse and keyboard: off (Enabled = 0 in bindings.ini)");
                     None
@@ -3822,6 +3852,27 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_line_does_not_turn_input_off_at_startup() {
+        let file = "\u{feff}NativeAim = 0\nMoveUp = I, F13 # forward\nA = F13\nB = C\nSensitivity = fast, 2\nnoise\n";
+        assert!(parse(file).is_err());
+        let b = parse_at_startup(file).unwrap();
+        assert!(b.enabled && !b.aim.native);
+        assert_eq!(b.axes[5], [b'I']);
+        assert_eq!(b.buttons, [(b'C', B)]);
+        assert_eq!(b.sensitivity, 0.045);
+        // A live edit still keeps the previous map.
+        assert!(parse_bindings(file, true).is_err());
+
+        // Nothing usable left: the default keys, as for a file without actions.
+        assert_eq!(parse_at_startup("A = F13").unwrap().axes[5], [b'W']);
+        // Never turn input on against a file that says, or may say, off.
+        assert!(!parse_at_startup("A = F13\nEnabled = 0").unwrap().enabled);
+        assert!(parse_at_startup("Enabled = nope").is_err());
+        // A readable file is read as before.
+        assert!(parse_at_startup(DEFAULT_BINDINGS_INI).unwrap().same_keys(&parse(DEFAULT_BINDINGS_INI).unwrap()));
+    }
+
+    #[test]
     fn auto_pad_layout_is_a_live_setting_not_an_action_binding() {
         assert!(parse(DEFAULT_BINDINGS_INI).unwrap().auto_pad_layout);
         let b = parse("auto_pad_layout = off").unwrap();
@@ -3886,7 +3937,8 @@ mod tests {
     fn watch_external_saves() {
         if std::env::var_os("VODKA_TEST_BINDINGS_CHILD").is_none() {
             let path = std::env::temp_dir().join(format!("vodka-bindings-{}.ini", std::process::id()));
-            save_atomic(&path, "MoveUp = W\n").unwrap();
+            // Older versions turned keyboard and mouse off over the second line.
+            save_atomic(&path, "MoveUp = W\nA = F13\n").unwrap();
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "modules::gameinput::mnk::tests::watch_external_saves"])
                 .env("VODKA_TEST_BINDINGS_CHILD", &path)
