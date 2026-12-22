@@ -19,6 +19,8 @@
 //! vanya890; GPL-3.0-or-later), to this optimiser's merge walk.
 //! Adapted from soothad's eldavier888/vodka@13e6cae via Neutralepflaume (#3586).
 
+mod audit;
+
 use super::{
     Bin, Cast, Const, CseScope, Effect, FIXED, Module, Op, OptConfig, REUSE, Term, V,
     for_each_operand,
@@ -192,15 +194,24 @@ impl Module {
         self.merge(passes & (REUSE | FIXED), cfg);
         let merged = before.saturating_sub(self.live_count());
         if merged >= least_merged && merged * 100 >= before * least_share {
-            // Include the final folds in the comparison. A select under
-            // the branch testing its condition can now fold away.
+            // Compare exactly the placement and reuse pass. Only report it
+            // if it also survives the pressure check after final folding.
+            let audit = crate::emit::PLACEMENT_AUDIT.with_borrow(|sink| {
+                sink.as_ref().map(|_| self.check_placement(&saved.0, &saved.1))
+            });
             self.merge(passes, cfg);
-            let Some(before) = peak else { return true };
-            let after = self.peak_live_scalars();
-            if after <= before {
+            let pressure = peak.map(|before| (before, self.peak_live_scalars()));
+            if let Some((before, after)) = pressure.filter(|(before, after)| after > before) {
+                crate::emit::PLACEMENT_SKIP.set(Some((
+                    hash,
+                    crate::emit::PlacementSkip::Pressure { before, after },
+                )));
+            } else {
+                if let Some(result) = audit {
+                    crate::emit::PLACEMENT_AUDIT.with_borrow_mut(|sink| sink.as_mut().unwrap().push(result));
+                }
                 return true;
             }
-            crate::emit::PLACEMENT_SKIP.set(Some((hash, crate::emit::PlacementSkip::Pressure { before, after })));
         }
         (self.insts, self.blocks) = saved;
         for made in self.consts.drain(constants..) {
@@ -889,6 +900,59 @@ mod tests {
             assert_ne!(plain.write(), placed.write(), "no placement for seed {seed}");
             assert_eq!(run_group(&placed), expected, "seed {seed}");
         }
+    }
+
+    #[test]
+    fn symbolic_placement_checks_loop_edges_reads_and_lane_availability() {
+        let mut m = random_group(7);
+        let (insts, blocks) = (m.insts.clone(), m.blocks.clone());
+        let cfg = config(&m);
+        assert!(m.place_values(REUSE | FIXED, cfg));
+        m.merge(REUSE | FIXED, cfg);
+        m.check_placement(&insts, &blocks).unwrap();
+
+        let mut moved = random_group(7);
+        sink_group_source(&mut moved);
+        let err = moved.check_placement(&insts, &blocks).unwrap_err();
+        assert!(err.contains("waveReadLaneAt"), "{err}");
+
+        let mut bad = random_group(7);
+        let zero = bad.i32(0);
+        let phi = bad.blocks[1].phis[1];
+        let Op::Phi(edges) = &mut bad.insts[phi as usize].op else { unreachable!() };
+        edges[1].0 = zero;
+        assert!(bad.check_placement(&insts, &blocks).is_err());
+
+        let mut bad = random_group(7);
+        let load = bad.insts.iter_mut().find(|i| matches!(i.op, Op::Load(_))).unwrap();
+        load.op = Op::Load(zero);
+        assert!(bad.check_placement(&insts, &blocks).is_err());
+
+        let mut bad = random_group(7);
+        let store = bad.insts.iter_mut().find(|i| matches!(i.op, Op::Store(..))).unwrap();
+        let Op::Store(_, value) = &mut store.op else { unreachable!() };
+        *value = zero;
+        assert!(bad.check_placement(&insts, &blocks).is_err());
+
+        let mut bad = random_group(7);
+        bad.blocks[4].body.swap(0, 1); // read before the barrier
+        assert!(bad.check_placement(&insts, &blocks).is_err());
+
+        let mut bad = random_group(7);
+        let Some(Term::CondBr(c, _, _)) = &mut bad.blocks[1].term else { unreachable!() };
+        *c = zero;
+        assert!(bad.check_placement(&insts, &blocks).is_err());
+    }
+
+    #[test]
+    fn offline_audit_reports_only_retained_placements() {
+        let mut m = shared_sum();
+        let cfg = config(&m);
+        let (_, checks) = crate::emit::audit_placement(|| {
+            assert!(!m.place_shared_values(MODULE, cfg, 2, 0));
+            assert!(m.place_shared_values(MODULE, cfg, 1, 0));
+        });
+        assert_eq!(checks, [Ok(())]);
     }
 
     fn shared_sum() -> Module {
