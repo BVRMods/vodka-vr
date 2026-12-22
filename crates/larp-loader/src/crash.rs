@@ -1060,6 +1060,28 @@ fn report_details(
     walk_frames(*context, low, high, |i, pc| {
         line(fixed!(850, "  #{i:<2} {}", location(pc as usize)).as_str());
     });
+    if let Some(read) = crate::script_report::empty_read(record, context) {
+        let mut text: Text<256> = "  script".into();
+        let _ = match read.script {
+            Some((id, at)) => write!(text, " {id:#010x} at {at:#x}, stack"),
+            None => write!(text, " unknown, stack"),
+        };
+        for slot in read.stack {
+            let _ = match slot {
+                Some(value) => write!(text, " {value:#x}"),
+                None => write!(text, " unreadable"),
+            };
+        }
+        line(text.as_str());
+        // The published count stops at 16. The whole title's queue, not this script's.
+        match read.backlog {
+            Some((waiting, ms)) => {
+                let more = if waiting >= 16 { " or more" } else { "" };
+                line(fixed!(128, "  storage reads queued in the title: {waiting}{more}, oldest for {ms} ms").as_str());
+            }
+            None => line("  storage reads queued in the title: unknown"),
+        }
+    }
     if code == EXCEPTION_BREAKPOINT
         && let Some(index) = crate::tls::title_tls_index()
     {
