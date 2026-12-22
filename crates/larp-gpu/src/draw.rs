@@ -960,6 +960,9 @@ pub(crate) struct State {
     /// 1-entry MRU host command signature for `execute_indirect`, avoiding
     /// 3x thread-local `RefCell` scans per indirect draw.
     last_sig: (u32, u32, Option<CachedSig>),
+    /// `LARP_MESH_DRAIN`: the host list and its dispatches since the last
+    /// drain (`crate::meshdrain`).
+    mesh_drained: (u64, u32),
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -7169,6 +7172,7 @@ impl State {
             place_slab,
             last_staged_heap,
             last_sig,
+            mesh_drained,
             tables_gone,
             upload_blocks,
             part,
@@ -7289,6 +7293,7 @@ impl State {
         place_slab.clear();
         *last_staged_heap = (0, None);
         *last_sig = (0, 0, None);
+        *mesh_drained = (0, 0);
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -7445,6 +7450,7 @@ impl State {
             place_slab: _,
             last_staged_heap: _,
             last_sig: _,
+            mesh_drained: _,
             tables_gone: _,
             upload_blocks: _,
             part: _,
@@ -11271,6 +11277,18 @@ impl State {
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, true).is_some();
         if ran {
+            // `LARP_MESH_DRAIN`: a listed program's dispatches have the pipe
+            // drained between them.
+            // Before the program's marker, so that a report of a stop finds the
+            // marker right before the dispatch.
+            if crate::meshdrain::on()
+                && let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This)
+            {
+                let hashes = p.stages.iter().map(|s| s.shader.hash.as_str());
+                // Barriers kept back would otherwise land behind the marker.
+                list.flush_pending_barriers();
+                crate::meshdrain::before(list, &mut self.mesh_drained, hashes);
+            }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("mesh {x}"), false));
             #[cfg(not(feature = "diagnostics"))]
@@ -16065,6 +16083,12 @@ impl State {
             self.clamp_run = run;
         }
         list.note_gpu_work();
+        // `LARP_MESH_DRAIN`: the pipe drained between a listed program's
+        // executions too.
+        if exec_kind == MESH && parts.is_none() && crate::meshdrain::on() {
+            let hashes = p.stages.iter().map(|s| s.shader.hash.as_str());
+            crate::meshdrain::before_indirect(list, &mut self.mesh_drained, hashes, max);
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)

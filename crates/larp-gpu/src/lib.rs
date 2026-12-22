@@ -90,6 +90,8 @@ pub mod frame;
 pub mod hdr;
 mod finals;
 pub mod cardzones;
+/// The graphics pipe drained between listed mesh programs' dispatches.
+mod meshdrain;
 mod fillclose;
 mod formatviews;
 mod hairtables;
