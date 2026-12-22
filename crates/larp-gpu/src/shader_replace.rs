@@ -353,6 +353,31 @@ fn face_rig_supported(amd: bool, wine: bool, wave: u32, null: u32, heap_view: u3
     amd && wine && wave == 64 && null == 999_999 && heap_view == 606_783
 }
 
+/// The bundled pixel programs that read a road's normal maps without the
+/// title's upscaler bias (#4431, #5267), by the digest in their container.
+/// They hold the portable view heap's slots as constants (like most of the
+/// folder, see `view_heap_layout.hlsli`) and are right only where the material
+/// samplers carry that bias whole. A file of the player's own has another
+/// digest and is always used. `shipped_replacements` in
+/// `tests/v072_cache_compat.rs` fails when a built file has another digest than
+/// the one here.
+const ROADS: &[(ReplacementKey, [u8; 16])] = &[
+    ((ReplacementHash(0xd4f7_cbbb_f181_e452), "pixel"), [
+        0x36, 0xd5, 0xfa, 0x16, 0x4c, 0x68, 0xb0, 0x8f, 0x98, 0x6c, 0x51, 0xf0, 0x30, 0xb8, 0x62, 0x65,
+    ]),
+];
+
+fn packaged_road(key: ReplacementKey, bytes: &[u8]) -> bool {
+    ROADS.iter().any(|(road, digest)| *road == key && bytes.get(4..20) == Some(digest))
+}
+
+/// The slots are 0 and 1 in an offline translation told no layout: it keeps the
+/// translation. A lookup never asks the card (`larp translate` has none open).
+/// The game settles the slots before its first (`Shader::translated_slow`).
+fn road_supported(null: u32, heap_view: u32, whole_bias: bool) -> bool {
+    null == 999_999 && heap_view == 606_783 && whole_bias
+}
+
 // #939 (ly05010419, LarpCity #5603): only bypass the Blackwell workaround
 // for the known structured -O3 build (DXC 1.8.2502.11, cs_6_6, -Qstrip_reflect,
 // updated for #3916 wide lighting tiles). load() validates the container and
@@ -505,6 +530,13 @@ impl Replacements {
             larp_shader::emit::host_max_wave(),
             larp_shader::emit::view_heap_limit(),
             larp_shader::emit::heap_view_slot(),
+        ) {
+            return None;
+        }
+        if packaged_road(key, &base.bytes) && !road_supported(
+            larp_shader::emit::view_heap_limit(),
+            larp_shader::emit::heap_view_slot(),
+            crate::sampler::upscaler_bias_is_whole(),
         ) {
             return None;
         }
@@ -1788,6 +1820,167 @@ mod tests {
             (true, true, 64, 999_999, 606_782),
         ] {
             assert!(!face_rig_supported(amd, wine, wave, null, heap_view));
+        }
+    }
+
+    #[test]
+    fn packaged_road_needs_the_portable_heap_layout_and_the_whole_bias() {
+        assert!(super::road_supported(999_999, 606_783, true));
+        for (null, heap_view, whole) in [
+            (999_999, 606_783, false),
+            (2_097_151, 1_703_935, true),
+            (999_999, 606_782, true),
+            // Half published, and not told at all.
+            (999_999, 1, true),
+            (0, 1, true),
+        ] {
+            assert!(!super::road_supported(null, heap_view, whole));
+        }
+        for (key, digest) in super::ROADS {
+            let mut bytes = vec![0; 32];
+            assert!(!super::packaged_road(*key, &bytes[..8]));
+            assert!(!super::packaged_road(*key, &bytes));
+            bytes[4..20].copy_from_slice(digest);
+            assert!(super::packaged_road(*key, &bytes));
+            assert!(!super::packaged_road((key.0, "compute"), &bytes));
+        }
+    }
+
+    /// The selection and the warm manifest agree in each configuration, and a
+    /// file of the player's own is always used. The layout and the sampler
+    /// options are the process's: each case in a child of its own.
+    #[test]
+    fn packaged_road_selection_and_identity_follow_the_host() {
+        const CHILD: &str = "LARP_TEST_PACKAGED_ROAD";
+        // The null slot, texture_sharpness, manual_mip_bias, LARP_MIP_BIAS, used.
+        let cases = [
+            (999_999, 0, None, None, true),
+            (2_097_151, 0, None, None, false),
+            (999_999, 1, None, None, false),
+            (999_999, 2, None, None, false),
+            (999_999, 0, Some(0.0), Some("auto"), true),
+            (999_999, 0, Some(-0.5), None, false),
+            (999_999, 0, None, Some("-0.5"), false),
+        ];
+        let Ok(case) = std::env::var(CHILD) else {
+            for (n, case) in cases.iter().enumerate() {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.args(["--exact", std::thread::current().name().unwrap(), "--nocapture"]);
+                child.env(CHILD, n.to_string()).env_remove(crate::mip_bias::SWITCH);
+                if let Some(value) = case.3 {
+                    child.env(crate::mip_bias::SWITCH, value);
+                }
+                let output = child.output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "{case:?}: {stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+        let (null, sharpness, manual, _, used) = cases[case.parse::<usize>().unwrap()];
+        crate::descriptor::translate_as_host(null);
+        crate::sampler::ask_texture_sharpness(sharpness);
+        crate::sampler::ask_manual_mip_bias(manual);
+        for (key, digest) in super::ROADS {
+            let folder = |packaged: Option<bool>| {
+                let mut files = std::collections::HashMap::from([((ReplacementHash(42), "pixel"), test_file(4))]);
+                if let Some(packaged) = packaged {
+                    let mut file = test_file(0);
+                    file.bytes = vec![7; 32];
+                    if packaged {
+                        file.bytes[4..20].copy_from_slice(digest);
+                    }
+                    files.insert(*key, file);
+                }
+                Replacements { files, shadow_od: OnceLock::new() }
+            };
+            let without = folder(None).identity(false);
+            assert_eq!(folder(Some(true)).active(*key, false).is_some(), used);
+            assert_eq!(folder(Some(true)).identity(false) != without, used);
+            assert!(folder(Some(false)).active(*key, false).is_some());
+            assert_ne!(folder(Some(false)).identity(false), without);
+        }
+    }
+
+    /// `larp translate` without a device or a layout: looking a replacement up
+    /// opens no device and tells the translator nothing, whatever the folder
+    /// holds. The folder, the layout and the device are the process's: each
+    /// case in a child of its own.
+    #[test]
+    fn replacement_lookup_asks_no_device_and_changes_no_limit() {
+        const CHILD: &str = "LARP_TEST_REPLACEMENT_LOOKUP";
+        // The file for the road program (none, ours, the player's own), the layout told, used.
+        let cases = [
+            (None, None, false),
+            (Some(true), None, false),
+            (Some(false), None, true),
+            (Some(true), Some(999_999), true),
+            (Some(true), Some(2_097_151), false),
+        ];
+        let Ok(case) = std::env::var(CHILD) else {
+            for (n, case) in cases.iter().enumerate() {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CHILD, n.to_string())
+                    .env_remove(crate::mip_bias::SWITCH)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "{case:?}: {stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+        let (packaged, layout, used) = cases[case.parse::<usize>().unwrap()];
+        crate::sampler::ask_texture_sharpness(0);
+        if let Some(null) = layout {
+            crate::descriptor::translate_as_host(null);
+        }
+        let (key, digest) = super::ROADS[0];
+        let mut files = std::collections::HashMap::new();
+        if let Some(packaged) = packaged {
+            let mut file = test_file(0);
+            file.bytes = vec![7; 32];
+            if packaged {
+                file.bytes[4..20].copy_from_slice(&digest);
+            }
+            files.insert(key, file);
+        }
+        assert!(super::FOLDER.set(Ok(Replacements { files, shadow_od: OnceLock::new() })).is_ok());
+        let told = || {
+            use larp_shader::emit;
+            (emit::view_heap_limit(), emit::view_title_limit(), emit::settings_generation())
+        };
+        let before = told();
+        assert_eq!((before.0, before.1 != 0), (layout.unwrap_or(0), layout.is_some()));
+        let hash = key.0.to_string();
+        assert_eq!(super::has(&hash, key.1), used);
+        let mut host = larp_shader::emit::host::stub_ps();
+        super::apply(&hash, key.1, &mut host);
+        super::untranslated(&hash, key.1);
+        super::identity();
+        assert_eq!(told(), before);
+        assert!(!crate::host::hardware_host_attempted());
+        assert!(!crate::vendor::selected());
+    }
+
+    /// The game's first lookup of any program waits for the probe, before the
+    /// bindings are chosen: with it after, a thread could see one limit of the
+    /// two, choose the translation's bindings and get the replacement's code.
+    #[test]
+    fn the_game_settles_the_view_heap_before_the_first_lookup() {
+        let source = include_str!("pipeline.rs");
+        let body = source.split_once("fn translated_slow(").unwrap().1.split_once("\n    }").unwrap().0;
+        let at = |call: &str| body.find(call).unwrap_or_else(|| panic!("missing {call}"));
+        let probe = at("crate::descriptor::host::probe_view_limit();");
+        for lookup in ["replacement_abi(", "untranslated(", "replace("] {
+            assert!(probe < at(lookup), "{lookup}");
         }
     }
 

@@ -108,6 +108,8 @@ pub(super) fn shield(step: Option<(Duration, Duration, bool)>) {
 #[derive(Default)]
 struct Interval {
     shield: Shield,
+    // Indexed by whether any query returned pending before first success.
+    notices: [Vec<[u64; 2]>; 2],
     samples: [Vec<[u64; 5]>; 4],
     cached: u64,
     unmatched: u64,
@@ -223,6 +225,13 @@ pub fn swapped(key: usize) {
     }
 }
 
+pub(super) fn observed(pending: bool, sample: [u64; 2]) {
+    if let Some(score) = SCORE.get() {
+        let mut s = score.lock().unwrap_or_else(|e| e.into_inner());
+        s.interval.notices[usize::from(pending)].push(sample);
+    }
+}
+
 pub(super) struct Read {
     started: Instant,
     owner: Option<(usize, Instant)>,
@@ -271,9 +280,12 @@ pub(super) fn unpacked(request: &Request, n: usize) {
 // octave, so adding windows preserves the distribution with bounded error.
 // Emit only occupied buckets and keep the exact per-window percentiles.
 fn histogram(rows: &[[u64; 5]]) -> BTreeMap<u64, u64> {
+    buckets(rows.iter().map(|r| r[4]))
+}
+
+fn buckets(values: impl Iterator<Item = u64>) -> BTreeMap<u64, u64> {
     let mut counts = BTreeMap::new();
-    for row in rows {
-        let us = row[4];
+    for us in values {
         let width = 1u64 << us.max(1).ilog2().saturating_sub(4);
         let upper = us.div_ceil(width).saturating_mul(width);
         *counts.entry(upper).or_default() += 1;
@@ -281,16 +293,29 @@ fn histogram(rows: &[[u64; 5]]) -> BTreeMap<u64, u64> {
     counts
 }
 
-fn percentiles(rows: &mut [[u64; 5]], column: usize) -> [u64; 3] {
+fn percentiles<const N: usize>(rows: &mut [[u64; N]], column: usize) -> [u64; 3] {
     if rows.is_empty() { return [0; 3]; }
     rows.sort_unstable_by_key(|r| r[column]);
     [50, 95, 100].map(|p| rows[(rows.len() * p).div_ceil(100) - 1][column])
+}
+
+// Preserve a single stream score line per interval and the existing
+// total_us_hist/classes suffix. Both notice groups have the same shape:
+// count, done-to-publication and publication-to-observation [p50,p95,max]
+// in us, then the two disjoint histograms in that order.
+type NoticeSummary = (usize, [u64; 3], [u64; 3], [BTreeMap<u64, u64>; 2]);
+
+fn notice_summary(rows: &mut [[u64; 2]]) -> NoticeSummary {
+    let hist = [0, 1].map(|col| buckets(rows.iter().map(|r| r[col])));
+    (rows.len(), percentiles(rows, 0), percentiles(rows, 1), hist)
 }
 
 pub fn frame(driving: bool, moving: bool, position: Option<[f32; 4]>) {
     let Some(score) = SCORE.get() else { return };
     let sample = score.lock().unwrap_or_else(|e| e.into_inner()).tick(Instant::now(), driving, moving, position);
     let Some((mut i, seconds)) = sample else { return };
+    let [never_polled, recycled, errors, empty] = super::notice::counts();
+    let [first_ready, pending] = i.notices.each_mut().map(|rows| notice_summary(rows));
     let total_us_hist = i.samples.each_ref().map(|rows| histogram(rows));
     let classes = i.samples.each_mut().map(|rows| {
         (rows.len(), [0, 1, 2, 3, 4].map(|column| percentiles(rows, column)))
@@ -304,6 +329,9 @@ pub fn frame(driving: bool, moving: bool, position: Option<[f32; 4]>) {
         shield_raises = i.shield.raises, shield_charged_us = i.shield.charged.as_micros() as u64,
         shield_wall_us = i.shield.wall.as_micros() as u64, shield_expiries = i.shield.expiries,
         shield_refusals = i.shield.refusals,
+        notice_pending = ?pending, notice_first_ready = ?first_ready,
+        notice_never_polled = never_polled, notice_recycled = recycled,
+        notice_errors = errors, notice_empty = empty,
         total_us_hist = ?total_us_hist, classes = ?classes, "stream score: classes 0..3 (count, queue/read+unpack/land/swap/total us [p50,p95,max])"
     );
 }
@@ -384,9 +412,28 @@ mod tests {
     }
 
     #[test]
+    fn notice_percentiles_and_histograms_are_per_group_and_per_window() {
+        let t = Instant::now();
+        let mut s = Score::new(t);
+        s.interval.notices[0].push([0, 100]);
+        s.interval.notices[1].extend((1..=20).map(|us| [us, 42 - 2 * us]));
+        let mut first = s.tick(t + Duration::from_secs(10), false, false, None).unwrap().0;
+        let (n, done, seen, hist) = notice_summary(&mut first.notices[1]);
+        assert_eq!((n, done, seen), (20, [10, 19, 20], [20, 38, 40]));
+        assert_eq!(hist[0].values().sum::<u64>(), 20);
+        assert_eq!(hist[1].values().sum::<u64>(), 20);
+        let (n, done, seen, _) = notice_summary(&mut first.notices[0]);
+        assert_eq!((n, done, seen), (1, [0; 3], [100; 3]));
+        let mut next = s.tick(t + Duration::from_secs(20), false, false, None).unwrap().0;
+        for rows in &mut next.notices {
+            assert_eq!(notice_summary(rows), (0, [0; 3], [0; 3], Default::default()));
+        }
+    }
+
+    #[test]
     fn nearest_rank_includes_the_tail() {
         let mut samples: Vec<_> = (1..=20).rev().map(|n| [n; 5]).collect();
         assert_eq!(percentiles(&mut samples, 2), [10, 19, 20]);
-        assert_eq!(percentiles(&mut [], 0), [0; 3]);
+        assert_eq!(percentiles::<5>(&mut [], 0), [0; 3]);
     }
 }

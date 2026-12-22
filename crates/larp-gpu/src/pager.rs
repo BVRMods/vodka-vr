@@ -801,7 +801,8 @@ fn lower_categories() {
     );
 }
 
-/// LMB v0.6.3 protects small categories and keeps this much of larger ones.
+/// Category protection adapted from larp-more-better v0.6.3 (GPL-3.0-or-later)
+/// on 2026-12-18. Keep small categories and this much of larger ones.
 const CATEGORY_FLOOR: u64 = 16 << 20;
 
 /// Lowers category targets without restricting the admission of required loads.
