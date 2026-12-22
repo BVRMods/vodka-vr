@@ -6681,9 +6681,57 @@ struct FedSnapshot {
     pad_len: u32,
 }
 
+/// `LARP_SNAPSHOT_WIPE=0` pads each fed snapshot on its own, as before.
+fn snapshot_wipe_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_SNAPSHOT_WIPE").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Fewer padded snapshots than this in a batch keep their own zero copies:
+/// a wipe costs at least one copy and a barrier.
+const SNAPSHOT_WIPE_LEAST: usize = 4;
+
+/// The byte range of each slab that `copies` fill, tails included. Slots are
+/// handed out in order, so it holds this batch's slots and nothing older.
+fn snapshot_spans(copies: &[FedSnapshot]) -> smallvec::SmallVec<[(u32, u64, u64); 4]> {
+    let mut spans = smallvec::SmallVec::<[(u32, u64, u64); 4]>::new();
+    for copy in copies {
+        let from = u64::from(copy.dst_offset);
+        let to = from + u64::from(copy.copy_len) + u64::from(copy.pad_len);
+        match spans.iter_mut().rev().find(|s| s.0 == copy.slab_idx) {
+            Some(span) => {
+                span.1 = span.1.min(from);
+                span.2 = span.2.max(to);
+            }
+            None => spans.push((copy.slab_idx, from, to)),
+        }
+    }
+    spans
+}
+
 impl FedSnapshots {
     fn record(&self, list: &ID3D12GraphicsCommandList7) {
+        // Nearly every snapshot has a zero tail, thousands a frame. Zero each
+        // slab's span once and order the payloads behind it, instead of one
+        // more copy a tail. The bytes the slots end up with are the same.
+        let wipe = snapshot_wipe_on()
+            && self.copies.iter().filter(|c| c.pad_len != 0).nth(SNAPSHOT_WIPE_LEAST - 1).is_some();
         crate::barriers::fed_snapshots(list, self.sources.iter().map(|s| &s.buffer), &self.destinations, || {
+            if wipe {
+                let zeros = self.zeros.expect("validated zero source");
+                let spans = snapshot_spans(&self.copies);
+                for &(slab, from, to) in &spans {
+                    let mut at = from;
+                    while at < to {
+                        let len = (to - at).min(ZEROS_COPY_LEN);
+                        // SAFETY: the span lies in the slab, and the static
+                        // zero source holds `ZEROS_COPY_LEN` bytes.
+                        unsafe { list.CopyBufferRegion(&self.destinations[slab as usize], at, zeros, 0, len) };
+                        at += len;
+                    }
+                }
+                crate::barriers::copies_again(list, spans.iter().map(|s| &self.destinations[s.0 as usize]));
+            }
             for copy in &self.copies {
                 let dst = &self.destinations[copy.slab_idx as usize];
                 let at = u64::from(copy.dst_offset);
@@ -6696,7 +6744,7 @@ impl FedSnapshots {
                         let src = &self.sources[copy.src_idx as usize].buffer;
                         list.CopyBufferRegion(dst, at, src, copy.src_offset, len);
                     }
-                    if copy.pad_len != 0 {
+                    if copy.pad_len != 0 && !wipe {
                         let zeros = self.zeros.expect("validated zero source");
                         list.CopyBufferRegion(dst, at + len, zeros, 0, u64::from(copy.pad_len));
                     }
@@ -6751,6 +6799,9 @@ impl Recording {
     }
 }
 
+/// Bytes in [`zeros_copy_source`].
+const ZEROS_COPY_LEN: u64 = 0x1_0000;
+
 /// A shared 64 KiB zero-filled upload buffer used by `HostList::card_srv_padded`
 /// to zero-pad truncated promoted constant-offset root SRVs without touching
 /// `shadow.rs`.
@@ -6758,7 +6809,7 @@ fn zeros_copy_source(host: &Host) -> Option<&'static ID3D12Resource> {
     static ZEROS: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
     ZEROS
         .get_or_init(|| {
-            const LEN: u64 = 0x1_0000;
+            const LEN: u64 = ZEROS_COPY_LEN;
             let (buffer, data) = host.upload_buffer(Pool::Bind, LEN)?;
             name(&buffer, || "promoted root SRV zero-pad source".into());
             // SAFETY: upload buffer mapped for `LEN` bytes, zero-initialized once.
@@ -26686,8 +26737,10 @@ mod fed_prelude_tests {
         check_epochs(host, &shadow);
         check_barrier_scaling(host, &shadow);
         check_queue_order(host, &shadow);
-        check_replay(host, &shadow, false);
-        check_replay(host, &shadow, true);
+        for wipe in [false, true] {
+            check_replay(host, &shadow, false, wipe);
+            check_replay(host, &shadow, true, wipe);
+        }
 
         // Last because this installs the process-wide fed heap.
         let list = host.new_list().unwrap();
@@ -26748,6 +26801,17 @@ mod fed_prelude_tests {
         assert!(list.take_fed_snapshots(&mut noted).is_none() && noted.snapshots.is_empty());
         list.close();
         list.release();
+    }
+
+    #[test]
+    fn a_wipe_covers_each_slabs_new_slots_and_no_older_ones() {
+        let slot = |slab_idx, dst_offset, copy_len, pad_len| FedSnapshot {
+            src_offset: 0, slab_idx, dst_offset, src_idx: 0, copy_len, pad_len,
+        };
+        // Slots before 512 of the first slab belong to an earlier batch.
+        let copies = [slot(0, 512, 13, 243), slot(0, 768, 256, 0), slot(1, 0, 0, 512), slot(1, 512, 300, 212)];
+        assert_eq!(snapshot_spans(&copies).as_slice(), [(0, 512, 1024), (1, 0, 1024)]);
+        assert!(snapshot_spans(&[]).is_empty());
     }
 
     fn check_epochs(host: &Host, shadow: &Arc<crate::shadow::Shadow>) {
@@ -26835,12 +26899,18 @@ mod fed_prelude_tests {
         }
     }
 
-    fn check_replay(host: &Host, shadow: &Arc<crate::shadow::Shadow>, compute: bool) {
+    fn check_replay(host: &Host, shadow: &Arc<crate::shadow::Shadow>, compute: bool, wipe: bool) {
         let (upload, data) = host.upload_buffer(Pool::Bind, 512).unwrap();
         let readback = host.read_back_buffer(Pool::Diagnostics, 512).unwrap();
         let list = host.new_list_for(compute).unwrap();
         list.prelude_card_snapshot(shadow, 0x10003, 13, 256).unwrap();
         list.prelude_card_snapshot(shadow, 0x10041, 17, 256).unwrap();
+        if wipe {
+            // Enough padded slots behind the two checked ones for a wipe.
+            for i in 0..SNAPSHOT_WIPE_LEAST as u64 {
+                list.prelude_card_snapshot(shadow, 0x10061 + i, 9, 256).unwrap();
+            }
+        }
         let slab = list.record.session().prelude_constants(|c| c.slabs[0].0.clone());
         // SAFETY: all buffers are at least 512 bytes, held across each
         // synchronous execute. Map only after the readback copy completes.
