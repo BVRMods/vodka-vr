@@ -14461,11 +14461,19 @@ impl Host {
     /// (`crate::texevents::hold`); then the held slots whose texture's
     /// copy now runs before every list that may read them, or whose texture
     /// left the registry.
-    fn texture_send(&self, number: u64, mut coalesce: Option<&mut PreludeSends>) {
+    fn texture_send(
+        &self,
+        number: u64,
+        mut coalesce: Option<&mut PreludeSends>,
+        laps: Option<&mut hitch_detail::SendLaps>,
+    ) {
         let _zone = larp_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         self.mips_send(number, coalesce.as_deref_mut());
+        if let Some(laps) = laps {
+            laps.mark(hitch_detail::SendPart::Mips);
+        }
         if let Some(drained) = crate::texevents::take() {
             self.texture_drain(number, drained, coalesce);
         }
@@ -17451,6 +17459,7 @@ impl Host {
             settled += settling.elapsed();
         }
         let refreshed = detail.map(|_| (std::time::Instant::now(), settled));
+        let mut laps = refreshed.map(|(at, _)| hitch_detail::SendLaps::new(at));
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         // Flush alias-pool tile mappings first in case any texture target is
@@ -17460,9 +17469,18 @@ impl Host {
         if copy_batch.needs_tiles_wait && self.tiles_after_copies() {
             copy_batch.publish(self, this_submission);
         }
+        if let Some(laps) = &mut laps {
+            laps.mark(hitch_detail::SendPart::CopyQueue);
+        }
         crate::poolheap::send(self);
+        if let Some(laps) = &mut laps {
+            laps.mark(hitch_detail::SendPart::Tiles);
+        }
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
-        self.texture_send(this_submission, prelude_sends.as_mut());
+        self.texture_send(this_submission, prelude_sends.as_mut(), laps.as_mut());
+        if let Some(laps) = &mut laps {
+            laps.mark(hitch_detail::SendPart::Textures);
+        }
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -17505,12 +17523,18 @@ impl Host {
         crate::bufobj::check::sweep();
         #[cfg(feature = "diagnostics")]
         crate::shadow::object_check_sweep();
+        if let Some(laps) = &mut laps {
+            laps.mark(hitch_detail::SendPart::Objects);
+        }
         // Take the pieces and their mappings alongside the other late uploads.
         crate::submitzones::to(crate::submitzones::Place::PiecesSend);
         if crate::ownedslab::zeros_waiting() {
             self.flush_slab_zeros(this_submission, &mut copy_batch, prelude_sends.as_mut());
         }
         self.pieces_send(this_submission, prelude_sends.as_mut(), &mut copy_batch);
+        if let Some(laps) = &mut laps {
+            laps.mark(hitch_detail::SendPart::Pieces);
+        }
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
@@ -17521,6 +17545,9 @@ impl Host {
         // submission's lists run behind both the scatter and copy queues.
         if crate::heapfeed::queued() {
             self.heap_send(&mut submitted, this_submission, prelude_sends.as_mut(), &mut copy_batch, HeapDrain::Final);
+        }
+        if let Some(laps) = &mut laps {
+            laps.mark(hitch_detail::SendPart::Buffers);
         }
         copy_batch.flush(self, this_submission);
         // The last drain is taken: the uploads recorded for this call go to
@@ -17538,6 +17565,9 @@ impl Host {
         // Signal after the copy uploads so the fence can complete during
         // tile mapping and the rest of submission preparation.
         self.signal_copies();
+        if let Some(laps) = &mut laps {
+            laps.mark(hitch_detail::SendPart::CopyQueue);
+        }
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
@@ -17545,6 +17575,9 @@ impl Host {
         // Tile mappings of the alias pool's reserved copies (`crate::poolheap`),
         // likewise ahead of the lists (larpcity/larp#5693).
         crate::poolheap::send(self);
+        if let Some(laps) = &mut laps {
+            laps.mark(hitch_detail::SendPart::Tiles);
+        }
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs, &copies.writes);
         copies.reset();
@@ -17552,6 +17585,9 @@ impl Host {
         let card = self.card_before(
             &mut submitted, queue, &back, card_copies, flown, tail.as_ref(), prelude_sends.as_mut(),
         );
+        if let Some(laps) = &mut laps {
+            laps.mark(hitch_detail::SendPart::Card);
+        }
         if let Some(tail) = tail {
             tail.close(this_submission, &mut lists);
         }
@@ -17572,6 +17608,9 @@ impl Host {
         let prepared = std::time::Instant::now();
         if let (Some(t), Some(initial), Some(refreshed)) = (detail, setup_done, refreshed) {
             t.preparation(started, initial, refreshed, prepared, late);
+        }
+        if let (Some(t), Some(laps)) = (detail, laps) {
+            t.send_parts(laps.finish(prepared));
         }
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
@@ -22211,12 +22250,22 @@ impl Meter {
                 );
                 if let Some(sample) = detail {
                     let [lock, setup, refresh, send, queue] = sample.phases;
+                    let [tiles, mips, textures, objects, pieces, buffers, copy_queue, card, close] = sample.send_parts;
                     tracing::warn!(
                         dt_ms = format_args!("{:.1}", f64::from(dt_us) / 1e3),
                         submit_lock_ms = format_args!("{lock:.2}"),
                         prep_setup_ms = format_args!("{setup:.2}"),
                         prep_refresh_ms = format_args!("{refresh:.2}"),
                         prep_send_ms = format_args!("{send:.2}"),
+                        send_tiles_ms = format_args!("{tiles:.2}"),
+                        send_mips_ms = format_args!("{mips:.2}"),
+                        send_textures_ms = format_args!("{textures:.2}"),
+                        send_objects_ms = format_args!("{objects:.2}"),
+                        send_pieces_ms = format_args!("{pieces:.2}"),
+                        send_buffers_ms = format_args!("{buffers:.2}"),
+                        send_copy_queue_ms = format_args!("{copy_queue:.2}"),
+                        send_card_ms = format_args!("{card:.2}"),
+                        send_close_ms = format_args!("{close:.2}"),
                         async_submit_ms = format_args!("{queue:.2}"),
                         sync_submit_ms = format_args!("{:.2}", sample.synchronous_ms),
                         relay_wait_ms = format_args!("{:.2}", sample.relay_ms),
