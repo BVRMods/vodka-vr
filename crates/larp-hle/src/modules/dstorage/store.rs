@@ -576,7 +576,7 @@ impl Pair {
 
 pub(super) fn read_all_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> std::io::Result<()> {
     while !out.is_empty() {
-        match file.seek_read(out, at)? {
+        match super::shield::file_read(|| file.seek_read(out, at))? {
             0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
             n => {
                 out = &mut out[n..];
@@ -2168,7 +2168,7 @@ mod tests {
         let run = |mut req: Request| {
             let mut out = vec![0xa5; req.destination_size as usize];
             req.destination = out.as_mut_ptr().cast();
-            let served = execute(&req, Some(&Destination::Title), false).unwrap();
+            let served = execute(&req, Some(&Destination::Title)).unwrap();
             assert_eq!(&out[..payload.len()], payload);
             if req.destination_size == size {
                 assert_eq!(&out[payload.len()..], &[0xa5; 7]);
@@ -2227,7 +2227,7 @@ mod tests {
         let mut out = vec![0xa5; size as usize];
         req.destination = out.as_mut_ptr().cast();
         req.source_size -= 1;
-        assert!(execute(&req, Some(&Destination::Title), false).is_err());
+        assert!(execute(&req, Some(&Destination::Title)).is_err());
         assert!(store.queue.lock().unwrap().is_empty());
         LOCAL_STORE.set(None);
     }

@@ -649,7 +649,7 @@ struct Lanes {
     staging: u64,
     /// A worker waited for staging space since the last wake.
     starved: bool,
-    /// Weighted round robin: each class's virtual time (bytes Ã— cost), and
+    /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
     clock: [u64; 4],
@@ -1000,10 +1000,10 @@ impl ReadBoost {
     }
 }
 
-// The shield replaces the primary boost only. Helpers still use their
-// existing urgent-read policy and never exceed normal.
-fn adaptive_priority(auto: bool, burst: bool, shield: bool, reader: usize) -> bool {
-    auto && (burst || !shield && reader < 2)
+// Only an actually protected job replaces the legacy lift. In particular,
+// an unprotected primary still gets its normal urgent-read policy.
+fn adaptive_priority(auto: bool, burst: bool, protected: bool, reader: usize) -> bool {
+    auto && (burst || !protected && reader < 2)
 }
 
 // On shared CPUs only reader zero may match the frame threads, and only
@@ -1033,33 +1033,30 @@ fn set_worker_priority(priority: i32, burst: bool) -> bool {
     }
 }
 
-// A shared-core reader must be back at base priority before taking lanes,
-// including the early lock that returns staging. Only the first automatic
-// primary normally protects aged landing. Shielded reads always protect it.
+// A legacy shared-core boost ends before locking lanes. A protected
+// request keeps its single guard through landing unless lanes is busy.
 fn land_read(
     scheduler: &Scheduler,
     job: &mut Job,
     shared_boost: bool,
     protect_aged: bool,
-    shielded: bool,
+    protection: &mut Option<shield::Guard>,
     mut set_boost: impl FnMut(bool),
     land: impl FnOnce(Destination),
 ) {
     let mip = matches!(job.into, Some(Destination::Buffer(_)));
     let release = mip && job.staging != 0;
-    let protect = mip && (shielded || shared_boost && protect_aged && !job.burst && job.boost == ReadBoost::Urgent);
+    let protect = shared_boost && protect_aged && !job.burst && job.boost == ReadBoost::Urgent && mip;
     if shared_boost && (!protect || release) {
         set_boost(false);
     }
     // Let a queued read start while this one schedules GPU uploads.
     if release {
-        let mut lanes = scheduler.lock();
+        let mut lanes = shield::lock(&scheduler.lanes, protection);
         lanes.release_staging(job);
         scheduler.wake_staging(&mut lanes);
     }
-    // The unpack guard has already ended. A shielded landing always
-    // starts a fresh budget check, even when there was no staging.
-    if protect && (release || shielded) {
+    if protect && release {
         set_boost(true);
     }
     if let Some(into) = job.into.take() {
@@ -1088,9 +1085,8 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
     };
     let shield = scheduling().shield;
     let wake_one = scheduling().wake_one;
-    let adaptive = adaptive_priority(auto, burst, shield, reader);
     let allow_above_normal = crate::modules::placement::effective_frame_threads() > 16;
-    let protect_aged = scheduling().land_protect && guard && reader == 0 && adaptive;
+    let protect_aged = scheduling().land_protect && guard && reader == 0 && auto;
     let mut current = base;
     let _ = set_worker_priority(base, burst);
     let mut lanes = scheduler.lock();
@@ -1140,14 +1136,20 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
         drop(lanes);
         if more { scheduler.work.notify_one(); }
         let shielded = shield && shield::eligible(burst, reader, &job);
+        let adaptive = adaptive_priority(auto, burst, shielded, reader);
         let priority = active_priority(base, burst, adaptive, job.boost, allow_above_normal, reader);
-        if priority != current && set_worker_priority(priority, burst) {
+        if !shielded && priority != current && set_worker_priority(priority, burst) {
             current = priority;
         }
         stats::started(job.queued);
         let read = score::begin(job.request.destination as usize);
-        let result = execute(&job.request, job.into.as_ref(), shielded);
-        let mut protection = None;
+        let mut protection = shielded.then(|| {
+            // A large-host primary may still be at +1 from its last job.
+            // The guard owns restoration to the automatic base from here.
+            current = base;
+            shield::raise()
+        });
+        let result = execute(&job.request, job.into.as_ref());
         let timing = read.map(|r| (r, Instant::now()));
         // Larger hosts keep their existing boosts. On shared cores protect
         // only an actual promotion. Track failed OS changes for the retry
@@ -1159,12 +1161,8 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
             &mut job,
             shared_boost,
             protect_aged,
-            shielded,
+            &mut protection,
             |boost| {
-                if shielded {
-                    protection = boost.then(shield::raise);
-                    return;
-                }
                 let target = if boost { priority } else { base };
                 if target != current && set_worker_priority(target, burst) {
                     current = target;
@@ -1172,19 +1170,29 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
             },
             |into| larp_gpu::mips::landed(into, result.is_ok()),
         );
-        drop(protection);
         if let Some((read, decoded)) = timing {
-            score::landed(read, job.class, decoded);
+            score::landed(read, job.class, decoded, &mut protection);
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion (larp #5461).
         job.request.release_file();
-        lanes = scheduler.lock();
-        lanes.finish(&job, result.map(drop));
-        scheduler.wake_staging(&mut lanes);
-        if lanes.finished_waiters > 0 {
+        // Diagnostics takes a second mutex in stats::status_written.
+        #[cfg(feature = "diagnostics")]
+        drop(protection.take());
+        // Declare this guard last so even an unwind releases lanes first.
+        let mut finished = shield::lock(&scheduler.lanes, &mut protection);
+        finished.finish(&job, result.map(drop));
+        scheduler.wake_staging(&mut finished);
+        if finished.finished_waiters > 0 {
             scheduler.finished.notify_all();
+        }
+        if let Some(guard) = protection {
+            drop(finished);
+            drop(guard);
+            lanes = scheduler.lock();
+        } else {
+            lanes = finished;
         }
     }
 }
@@ -1965,7 +1973,7 @@ fn fail_with_read(request: &Request, hr: HRESULT, why: &str, read: Option<usize>
 
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
-fn execute(request: &Request, into: Option<&Destination>, shielded: bool) -> Result<Served, HRESULT> {
+fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
@@ -2054,8 +2062,8 @@ fn execute(request: &Request, into: Option<&Destination>, shielded: bool) -> Res
         let bytes = stored.bytes();
         if store::check() {
             let mut decoded = vec![0; size];
-            let n = unpacked_source(request, bc, shielded)
-                .and_then(|source| unpack(request, bc, tables, &source, &mut decoded, shielded))
+            let n = unpacked_source(request, bc)
+                .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
                 .ok();
             wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
         }
@@ -2071,9 +2079,9 @@ fn execute(request: &Request, into: Option<&Destination>, shielded: bool) -> Res
         }
         return Ok(Served::Stored);
     }
-    let source = unpacked_source(request, bc, shielded)?;
+    let source = unpacked_source(request, bc)?;
     if let Some(miss) = miss {
-        let entry = miss.serve(request, source, shielded)?;
+        let entry = miss.serve(request, source)?;
         if let inflate_cache::Entry::Decoded(bytes) = &entry {
             // The RAM cache already owns the verified prefix. Give the
             // disk writer a share only after the destination succeeded.
@@ -2093,7 +2101,7 @@ fn execute(request: &Request, into: Option<&Destination>, shielded: bool) -> Res
         });
     }
     write_decoded(request, into, wanted, |out| {
-        let n = unpack(request, bc, tables, &source, out, shielded)?;
+        let n = unpack(request, bc, tables, &source, out)?;
         score::unpacked(request, n);
         Ok(n)
     })
@@ -2159,12 +2167,12 @@ impl std::ops::Deref for SourceBytes<'_> {
 
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8, shielded: bool) -> Result<SourceBytes<'_>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes<'_>, HRESULT> {
     let source = read_source(request)?;
     if bc != 0 && request.options & ZLIB != 0 {
         let mut packed = Scratch::intermediate(request.intermediate_size as usize)
             .map_err(|_| fail(request, E_OUTOFMEMORY, "allocating zlib intermediate"))?;
-        let n = shield::during(shielded, || inflate(&source, &mut packed))
+        let n = inflate(&source, &mut packed)
             .map_err(|hr| fail_with_read(request, hr, "zlib before BCPack", Some(source.len())))?;
         packed.truncate(n);
         return Ok(SourceBytes::Buffered(packed));
@@ -2174,16 +2182,12 @@ fn unpacked_source(request: &Request, bc: u8, shielded: bool) -> Result<SourceBy
 
 /// The last stage into `out` (the destination's size): BCPack with
 /// `tables`, else zlib. Returns the bytes it produced.
-fn unpack(
-    request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8], shielded: bool,
-) -> Result<usize, HRESULT> {
+fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     match tables {
-        Some(tables) => shield::during(shielded, || {
-            stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
-        })
-        .map(|()| out.len())
-        .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
-        None => shield::during(shielded, || inflate(source, out)).or_else(|hr| {
+        Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
+            .map(|()| out.len())
+            .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
+        None => inflate(source, out).or_else(|hr| {
             // A failed recovery must not replace the original decoder HRESULT.
             inflate_cache::recover(request, source, out)
                 .map_err(|why| fail_with_read(request, hr, &format!("zlib ({why})"), Some(source.len())))
@@ -2436,9 +2440,9 @@ fn read_exact_at(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<()
     read_exact_with(
         out,
         offset,
-        |buf, at| file.seek_read(buf, at),
+        |buf, at| shield::file_read(|| file.seek_read(buf, at)),
         inflate_cache::release_decoded,
-        std::thread::sleep,
+        shield::retry_wait,
     )
 }
 
@@ -3158,18 +3162,53 @@ mod queue_tests {
     }
 
     #[test]
-    fn protected_landing_returns_staging_and_restores_priority_before_status() {
+    fn shield_covers_uncontended_staging_landing_and_status() {
+        std::thread::spawn(|| {
+            use larp_gpu::mips;
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+            // SAFETY: only inspect this isolated test thread.
+            let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
+            let mut lanes = test_lanes(STAGING);
+            lanes.lanes.insert(1, Lane::new(2, 8));
+            push_read(&mut lanes, 1, 8);
+            let status = push_status(&mut lanes, 1);
+            let mut job = lanes.start().unwrap();
+            let at = mips::read_into(mips::HANDLE, 0, 8);
+            job.into = Some(mips::destination(at as usize, 8));
+            let scheduler = test_scheduler(lanes);
+            let mut protection = Some(shield::raise());
+            let raised = priority();
+            assert!(raised >= THREAD_PRIORITY_ABOVE_NORMAL);
+            land_read(&scheduler, &mut job, false, false, &mut protection, |_| panic!(), |into| {
+                assert_eq!(scheduler.lanes.try_lock().unwrap().staged, 0);
+                assert!(!is_complete(status.array, 0));
+                assert_eq!(priority(), raised);
+                mips::landed(into, false);
+            });
+            #[cfg(feature = "diagnostics")]
+            drop(protection.take());
+            let mut finished = shield::lock(&scheduler.lanes, &mut protection);
+            finished.finish(&job, Err(END_OF_FILE));
+            assert_eq!(status_result(status.array, 0), END_OF_FILE);
+            drop(finished);
+            #[cfg(not(feature = "diagnostics"))]
+            assert_eq!(priority(), raised);
+            drop(protection);
+            assert_eq!(priority(), THREAD_PRIORITY_NORMAL);
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn legacy_landing_returns_staging_and_restores_priority_before_status() {
         use larp_gpu::mips;
         use std::cell::RefCell;
 
-        for (staged, protect, shared, boost, shielded, expected) in [
-            (true, true, true, ReadBoost::Urgent, false, &["base", "boost", "land", "base"][..]),
-            (false, true, true, ReadBoost::Urgent, false, &["land", "base"]),
-            (true, false, true, ReadBoost::Urgent, false, &["base", "land"]),
-            (false, true, true, ReadBoost::Normal, false, &["base", "land"]),
-            (true, true, false, ReadBoost::Urgent, false, &["land"]),
-            (true, false, false, ReadBoost::None, true, &["boost", "land", "base"]),
-            (false, false, false, ReadBoost::None, true, &["boost", "land", "base"]),
+        for (staged, protect, shared, boost, expected) in [
+            (true, true, true, ReadBoost::Urgent, &["base", "boost", "land", "base"][..]),
+            (false, true, true, ReadBoost::Urgent, &["land", "base"]),
+            (true, false, true, ReadBoost::Urgent, &["base", "land"]),
+            (false, true, true, ReadBoost::Normal, &["base", "land"]),
+            (true, true, false, ReadBoost::Urgent, &["land"]),
         ] {
             let mut lanes = test_lanes(STAGING);
             lanes.lanes.insert(1, Lane::new(2, 8));
@@ -3184,10 +3223,9 @@ mod queue_tests {
             job.boost = boost;
             let scheduler = test_scheduler(lanes);
             let calls = RefCell::new(Vec::new());
-            if shielded { assert!(shield::eligible(false, 1, &job)); }
-            land_read(&scheduler, &mut job, shared, protect, shielded, |up| {
+            land_read(&scheduler, &mut job, shared, protect, &mut None, |up| {
                 let lanes = scheduler.lanes.try_lock().expect("no priority change under lanes");
-                if staged && !shielded && calls.borrow().is_empty() {
+                if staged && calls.borrow().is_empty() {
                     assert_eq!(lanes.staged, 8, "restore before taking the early staging lock");
                 } else {
                     assert_eq!(lanes.staged, 0);
@@ -3219,7 +3257,7 @@ mod queue_tests {
         job.into = Some(Destination::Title);
         let scheduler = test_scheduler(lanes);
         let restored = std::cell::Cell::new(false);
-        land_read(&scheduler, &mut job, true, true, false, |up| {
+        land_read(&scheduler, &mut job, true, true, &mut None, |up| {
             assert!(!up);
             restored.set(true);
         }, |_| assert!(restored.get()));
@@ -4136,7 +4174,7 @@ mod queue_tests {
                 ..test_req(packed.len() as u32, bc << 1)
             });
             release::<File>(file.cast()); // The queue owns the remaining reference.
-            let result = execute(&request, Some(&Destination::Title), false);
+            let result = execute(&request, Some(&Destination::Title));
             drop(request);
             (result, out)
         };
@@ -4213,7 +4251,7 @@ mod queue_tests {
             };
             Scratch::read(8).unwrap().fill(0xcc);
             inflate_cache::tests::NOTIFIED.set(None);
-            let result = execute(&request, Some(&into), false);
+            let result = execute(&request, Some(&into));
             assert_eq!(result.map(drop), expected);
             assert_eq!(inflate_cache::tests::NOTIFIED.take(), None);
             assert_eq!(&*Scratch::read(8).unwrap(), &[0xcc; 8]);
@@ -4248,11 +4286,11 @@ mod queue_tests {
         };
         Scratch::read(8).unwrap().fill(0xcc);
         inflate_cache::tests::NOTIFIED.set(None);
-        assert!(matches!(execute(&request, Some(&Destination::Title), false), Err(END_OF_FILE)));
+        assert!(matches!(execute(&request, Some(&Destination::Title)), Err(END_OF_FILE)));
         assert_eq!(inflate_cache::tests::NOTIFIED.take(), None);
         assert_eq!(out, [0xa5; 8]);
         let short = Request { source_size: 3, offset: 2, ..request };
-        assert!(matches!(execute(&short, Some(&Destination::Title), false), Ok(Served::Plain)));
+        assert!(matches!(execute(&short, Some(&Destination::Title)), Ok(Served::Plain)));
         assert_eq!(inflate_cache::tests::NOTIFIED.take(), Some((out.as_ptr() as usize, 3)));
         assert_eq!(&out, b"llo\xa5\xa5\xa5\xa5\xa5");
         release::<File>(file.cast());
@@ -4389,7 +4427,7 @@ mod queue_tests {
             ..test_req(4, ZLIB)
         };
         let mut out = vec![0xa5; 65536];
-        assert_eq!(unpack(&request, 0, None, b"bad!", &mut out, false), Err(INVALID_DATA));
+        assert_eq!(unpack(&request, 0, None, b"bad!", &mut out), Err(INVALID_DATA));
         assert!(out.iter().all(|&b| b == 0xa5));
         release::<File>(file.cast());
         std::fs::remove_file(path).unwrap();
@@ -4418,13 +4456,13 @@ mod queue_tests {
             destination_size: 4,
             ..request
         };
-        assert!(matches!(execute(&overflow, Some(&Destination::Title), false), Err(END_OF_FILE)));
+        assert!(matches!(execute(&overflow, Some(&Destination::Title)), Err(END_OF_FILE)));
         assert_eq!(out, [0xa5; 4]);
         let empty = Request { source_size: 0, ..overflow };
         assert!(read_file_bytes(&empty).unwrap().is_empty());
         // A range that fits is still read, and its bytes still come back.
         let in_range = Request { offset: 1, ..overflow };
-        assert!(matches!(execute(&in_range, Some(&Destination::Title), false), Ok(Served::Plain)));
+        assert!(matches!(execute(&in_range, Some(&Destination::Title)), Ok(Served::Plain)));
         assert_eq!(&out, b"ello");
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();

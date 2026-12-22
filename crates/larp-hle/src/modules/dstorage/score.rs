@@ -79,7 +79,7 @@ impl Landing {
 #[derive(Default)]
 struct Shield {
     raises: u64,
-    cpu: Duration,
+    charged: Duration,
     wall: Duration,
     expiries: u64,
     refusals: u64,
@@ -87,9 +87,9 @@ struct Shield {
 
 impl Shield {
     fn record(&mut self, step: Option<(Duration, Duration, bool)>) {
-        if let Some((cpu, wall, expired)) = step {
+        if let Some((charged, wall, expired)) = step {
             self.raises += 1;
-            self.cpu += cpu;
+            self.charged += charged;
             self.wall += wall;
             self.expiries += u64::from(expired);
         } else {
@@ -236,10 +236,10 @@ pub(super) fn begin(at: usize) -> Option<Read> {
     Some(Read { started: Instant::now(), owner })
 }
 
-pub(super) fn landed(read: Read, class: usize, decoded: Instant) {
+pub(super) fn landed(read: Read, class: usize, decoded: Instant, protection: &mut Option<super::shield::Guard>) {
     let landed = Instant::now();
     let Some((key, since)) = read.owner else { return };
-    let mut s = SCORE.get().unwrap().lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = super::shield::lock(SCORE.get().unwrap(), protection);
     if let Some(step) = s.steps.get_mut(&key)
         && step.since == since && step.last.as_ref().is_none_or(|last| last.landed < landed)
     {
@@ -267,14 +267,14 @@ pub(super) fn unpacked(request: &Request, n: usize) {
     }
 }
 
-// Disjoint buckets, upper edge in microseconds. Four subdivisions per
+// Disjoint buckets, upper edge in microseconds. Sixteen subdivisions per
 // octave, so adding windows preserves the distribution with bounded error.
 // Emit only occupied buckets and keep the exact per-window percentiles.
 fn histogram(rows: &[[u64; 5]]) -> BTreeMap<u64, u64> {
     let mut counts = BTreeMap::new();
     for row in rows {
         let us = row[4];
-        let width = 1u64 << us.max(1).ilog2().saturating_sub(2);
+        let width = 1u64 << us.max(1).ilog2().saturating_sub(4);
         let upper = us.div_ceil(width).saturating_mul(width);
         *counts.entry(upper).or_default() += 1;
     }
@@ -301,7 +301,7 @@ pub fn frame(driving: bool, moving: bool, position: Option<[f32; 4]>) {
         late_level_s = i.late, held_band_s = i.held, pressure_band_s = i.dropped, per_km = ?per_km,
         read_Bps = (i.read as f64 / seconds) as u64, unpack_Bps = (i.unpacked as f64 / seconds) as u64,
         redecoded = i.repeated, oldest_us = i.oldest, cached = i.cached, unmatched = i.unmatched, open_steps = i.open,
-        shield_raises = i.shield.raises, shield_cpu_us = i.shield.cpu.as_micros() as u64,
+        shield_raises = i.shield.raises, shield_charged_us = i.shield.charged.as_micros() as u64,
         shield_wall_us = i.shield.wall.as_micros() as u64, shield_expiries = i.shield.expiries,
         shield_refusals = i.shield.refusals,
         total_us_hist = ?total_us_hist, classes = ?classes, "stream score: classes 0..3 (count, queue/read+unpack/land/swap/total us [p50,p95,max])"
@@ -362,7 +362,7 @@ mod tests {
         s.record(Some((ms(5), ms(12), false)));
         s.record(Some((ms(25), ms(28), true)));
         s.record(None);
-        assert_eq!((s.raises, s.cpu, s.wall), (2, ms(30), ms(40)));
+        assert_eq!((s.raises, s.charged, s.wall), (2, ms(30), ms(40)));
         assert_eq!((s.expiries, s.refusals), (1, 1));
     }
 
@@ -375,8 +375,10 @@ mod tests {
         }
         assert_eq!(merged, histogram(&rows));
         assert_eq!(merged[&1024], 2);
-        assert_eq!(merged[&1280], 3);
-        assert_eq!(merged[&1536], 1);
+        assert_eq!(merged[&1088], 1);
+        assert_eq!(merged[&1216], 1);
+        assert_eq!(merged[&1280], 1);
+        assert_eq!(merged[&1344], 1);
         assert_eq!(merged.values().sum::<u64>(), rows.len() as u64);
         assert!(merged.last_key_value().unwrap().0 >= &30_000_000);
     }
