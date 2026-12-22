@@ -1317,6 +1317,21 @@ test('key capture distinguishes numpad digits and respects layout letters', () =
   ]) assert.equal(token({ code, key }), expected, code)
 })
 
+test('key capture records the virtual key of punctuation on any layout', () => {
+  const capture = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'domKeyToToken')
+  const token = runInNewContext(launcherScript(capture.getText() + '\ndomKeyToToken'))
+  for (const [layout, code, key, keyCode, expected] of [
+    ['US', 'Semicolon', ';', 0xba, '0xBA'], ['US', 'Slash', '/', 0xbf, '0xBF'],
+    ['German', 'Semicolon', 'ö', 0xc0, '0xC0'], ['German', 'Slash', '-', 0xbd, '0xBD'],
+    ['German', 'IntlBackslash', '<', 0xe2, '0xE2'], ['German', 'Backquote', 'Dead', 0xdc, '0xDC'],
+    ['French', 'KeyM', ',', 0xbc, '0xBC'], ['French', 'Semicolon', 'm', 0x4d, 'M'],
+    ['French', 'Slash', '!', 0xdf, '0xDF'], ['Brazilian', 'IntlRo', '/', 0xc1, '0xC1'],
+    ['Russian', 'KeyW', 'ц', 0x57, 'W'],
+    // No usable virtual key (an input method, or none reported): the US position.
+    ['input method', 'Semicolon', 'Process', 0xe5, '0xBA'], ['none', 'Comma', ',', 0, '0xBC'],
+  ]) assert.equal(token({ code, key, keyCode }), expected, layout + ' ' + code)
+})
+
 // The updater's progress lines reach the update banner as English text over IPC.
 // Read them from the native source so a pattern here cannot drift from what is sent.
 function updaterProgress() {
