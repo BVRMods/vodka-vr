@@ -33,6 +33,8 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 const LOW_RAM_RETRIM_BYTES: u64 = 2 << 30;
 const PRESSURE_RETRIM_COOLDOWN_MS: u64 = 60_000;
 static LAST_PRESSURE_RETRIM_MS: AtomicU64 = AtomicU64::new(0);
+/// When the last pass that trimmed ended (0: none did).
+static LAST_PASS_MS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn adaptive() -> bool {
     WORKER.get().is_some()
@@ -126,8 +128,9 @@ fn try_request_pressure_retrim(
 /// Called by `heaps::second` under `ram_pressure` hysteresis; checking
 /// [`LOW_RAM_RETRIM_BYTES`] avoids re-trimming DXCache on commit-only pressure.
 ///
-/// Returns whether it asked for a pass: `crate::ram` gives that pass a head
-/// start over what the layer would have to make again.
+/// Returns whether it asked for a pass that starts now: `crate::ram` gives
+/// that pass a head start over what the layer would have to make again. One
+/// that has to wait for the cooldown after another gets none.
 pub(crate) fn on_low_ram(headroom: Option<(u64, u64)>) -> bool {
     if let Some(worker) = WORKER.get()
         && last_mapped_mb() != 0
@@ -140,9 +143,14 @@ pub(crate) fn on_low_ram(headroom: Option<(u64, u64)>) -> bool {
         && request_retrim(false)
     {
         worker.unpark();
-        return true;
+        return rested(LAST_PASS_MS.load(Ordering::Relaxed), crate::host::now_ms());
     }
     false
+}
+
+/// Whether [`BurstTimer`] lets a pass start at `now_ms`.
+fn rested(last_ms: u64, now_ms: u64) -> bool {
+    last_ms == 0 || now_ms.saturating_sub(last_ms) >= BurstTimer::COOLDOWN.as_millis() as u64
 }
 
 fn take_retrim(look: Option<u32>) -> bool {
@@ -950,10 +958,7 @@ fn run(schedule: Schedule, mut adaptive: bool) {
             0
         };
         let earlier = done.len();
-        let in_ram = crate::ram::process().0;
         let skipped = if trim { trim_views(done, &fresh, retrim, take_out) } else { 0 };
-        // Close enough for the log: the title goes on faulting pages in.
-        crate::ram::gave(crate::ram::Source::DriverCache, in_ram.saturating_sub(crate::ram::process().0));
         // A fresh cache may first reach full size after the startup probe.
         state.publish_warm();
         // Views mapped at startup were trimmed there and are not fresh here.
@@ -973,6 +978,7 @@ fn run(schedule: Schedule, mut adaptive: bool) {
         }
         drop(state);
         if trimmed {
+            LAST_PASS_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
             crate::pipeline::memory_freed();
         }
         if trial && (early || !fresh.is_empty()) {
@@ -2262,5 +2268,9 @@ mod tests {
         assert!(!try_request_pressure_retrim(false, Some((8 * gib, gib)), 0, &zero_last));
         assert!(!try_request_pressure_retrim(false, Some((8 * gib, gib)), 500, &zero_last));
         assert!(try_request_pressure_retrim(false, Some((8 * gib, gib)), 60_001, &zero_last));
+
+        // A pass asked for right after another waits: no head start for it.
+        assert!(rested(0, 0) && rested(10_000, 15_000));
+        assert!(!rested(10_000, 10_000) && !rested(10_000, 14_999));
     }
 }

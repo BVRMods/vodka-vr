@@ -9,16 +9,17 @@
 //! | --- | --- | --- |
 //! | below 6 GiB | freed streaming pages kept for reuse: 128 MiB at most | 16 GiB or less |
 //! | below 3 GiB | none of those pages are kept | 16 GiB or less |
-//! | below 2 GiB | pages of the driver's shader cache leave the working set (clean file pages, once a minute) | all |
-//! | still, [`HEAD_START`] later | storage's unpacked reads, read buffers and system heaps nobody used for seconds, upload spares but one, kept pages | all |
+//! | below 2 GiB | no heap is made ahead of need, and pages of the driver's shader cache leave the working set (clean file pages, once a minute) | all |
+//! | still, [`HEAD_START`] later | upload spares but one, read buffers and system heaps nobody used for seconds, kept pages, storage's unpacked reads | all |
 //! | below 1 GiB | the last upload spare | all |
 //! | below 768 MiB | no new card copies of title buffers | 16 GiB or less |
 //!
 //! A step ends only with 3 GiB free again (the card copies' at their floor).
 //! Commit counts like RAM in every step but the driver cache's and the card
-//! copies': file pages take no commit. Only memory nothing uses is given
-//! back, in small batches, and whatever enters the driver is destroyed on
-//! the release thread.
+//! copies': file pages take no commit, so with commit short nothing waits
+//! for them. Only memory nothing uses is given back. Kept pages go 64 MiB a
+//! quarter second whoever gives them back, and heaps are destroyed on the
+//! release thread, or stay while it is busy.
 //!
 //! The layer locks no memory (`VirtualLock`, large pages, a raised minimum
 //! working set). Only the heaps in the PC's memory (`crate::hostmem`,
@@ -32,11 +33,16 @@ const GIB: u64 = 1 << 30;
 /// Seconds the driver cache's pages have to bring the RAM back before
 /// anything the layer would have to make again is let go.
 const HEAD_START: u32 = 2;
+/// Commit under which it is short as well: where low memory ends
+/// (`crate::heaps::low_ram`).
+const COMMIT_SHORT: u64 = 3 * GIB;
 /// Commit or RAM under this waits for nothing.
 const CRITICAL: u64 = GIB;
 const CRITICAL_OVER: u64 = 3 * GIB / 2;
 /// The least time between two lines, for a PC that hovers at a threshold.
 const LINE_MS: u64 = 10_000;
+/// The same, for what was given back while the level stays as it is.
+const GIVEN_MS: u64 = 60_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Memory {
@@ -69,23 +75,23 @@ pub(crate) fn process() -> (u64, u64) {
     (p.WorkingSetSize as u64, p.PagefileUsage as u64)
 }
 
-/// Where memory given back under pressure came from.
+/// Where memory given back under pressure came from. The driver cache has no
+/// count: which of its pages were in RAM is not known without asking for
+/// every page, and the driver may read them again at any time.
 #[derive(Clone, Copy, Debug)]
 #[repr(usize)]
 pub(crate) enum Source {
-    DriverCache = 0,
-    KeptPages = 1,
-    ReadBuffers = 2,
-    Heaps = 3,
+    KeptPages = 0,
+    ReadBuffers = 1,
+    Heaps = 2,
 }
 
-static GIVEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static GIVEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Counts `bytes` as given back, while the PC is short of memory.
+/// Counts `bytes` that went only because the PC is short of memory. Called
+/// where they go.
 pub(crate) fn gave(source: Source, bytes: u64) {
-    if crate::heaps::low_ram() {
-        GIVEN[source as usize].fetch_add(bytes, Relaxed);
-    }
+    GIVEN[source as usize].fetch_add(bytes, Relaxed);
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -131,7 +137,9 @@ impl Relief {
             self.cache_first = asked;
         }
         self.seconds = self.seconds.saturating_add(1);
-        self.level == Level::Critical || !self.cache_first || self.seconds > HEAD_START
+        // File pages are no help where commit is what is short.
+        let commit_short = headroom.is_none_or(|(commit, _)| commit < COMMIT_SHORT);
+        commit_short || self.level == Level::Critical || !self.cache_first || self.seconds > HEAD_START
     }
 }
 
@@ -143,8 +151,16 @@ struct Said {
 }
 
 impl Said {
-    fn due(&mut self, level: Level, now: u64) -> bool {
-        if level == self.level || self.at.is_some_and(|at| now.saturating_sub(at) < LINE_MS) {
+    /// `given`: something went back since the last line.
+    fn due(&mut self, level: Level, given: bool, now: u64) -> bool {
+        let wait = if level != self.level {
+            LINE_MS
+        } else if given {
+            GIVEN_MS
+        } else {
+            return false;
+        };
+        if self.at.is_some_and(|at| now.saturating_sub(at) < wait) {
             return false;
         }
         (self.level, self.at) = (level, Some(now));
@@ -171,11 +187,11 @@ pub(crate) fn second(low: bool, headroom: Option<(u64, u64)>) -> bool {
         let (relief, said) = &mut *state;
         let own = relief.step(low, headroom, || crate::drivercache::on_low_ram(headroom));
         let before = said.level;
-        (own, before, said.due(relief.level, crate::host::now_ms()).then_some(relief.level))
+        (own, before, said.due(relief.level, given(), crate::host::now_ms()).then_some(relief.level))
     };
     GIVING.store(own, Relaxed);
     if let Some(now) = now {
-        line(&format!("{before:?} to {now:?}"));
+        line(&if before == now { format!("still {now:?}") } else { format!("{before:?} to {now:?}") });
     }
     own
 }
@@ -185,12 +201,23 @@ pub(crate) fn start() {
     line("at the start");
 }
 
+/// At the title's exit: what no line has said yet.
+pub(crate) fn end() {
+    if given() {
+        line("at the end");
+    }
+}
+
+fn given() -> bool {
+    GIVEN.iter().any(|n| n.load(Relaxed) != 0)
+}
+
 fn line(when: &str) {
     let mb = |b: u64| b >> 20;
     let m = memory().unwrap_or_default();
     let (working_set, private) = process();
     let account = crate::hostmem::now();
-    let [cache, pages, reads, heaps] = GIVEN.each_ref().map(|n| mb(n.swap(0, Relaxed)));
+    let [pages, reads, heaps] = GIVEN.each_ref().map(|n| mb(n.swap(0, Relaxed)));
     tracing::info!(
         pressure = when,
         ram_mb = mb(m.total),
@@ -200,16 +227,15 @@ fn line(when: &str) {
         game_ram_mb = mb(working_set),
         game_commit_mb = mb(private),
         held_buffers_mb = mb(account.total(crate::hostmem::Place::Pc)),
-        held_spare_mb = mb(account.free[crate::hostmem::Place::Pc as usize]),
+        of_them_free_mb = mb(account.free[crate::hostmem::Place::Pc as usize]),
         held_pages_mb = ?crate::pager::kept_bytes().map(mb),
         held_reads_mb = ?crate::mips::read_pool_bytes().map(mb),
         driver_cache_mapped_mb = crate::drivercache::last_mapped_mb(),
         card_copies = crate::host::shadow_ram_ok(),
-        back_driver_cache_mb = cache,
-        back_pages_mb = pages,
-        back_reads_mb = reads,
-        back_heaps_mb = heaps,
-        "PC memory: free, held by the layer, and given back since the last line"
+        let_go_pages_mb = pages,
+        let_go_reads_mb = reads,
+        let_go_heaps_mb = heaps,
+        "PC memory: free, held by the layer, and let go for want of it since the last line (estimates)"
     );
 }
 
@@ -221,29 +247,46 @@ mod tests {
         Some((n, n))
     }
 
+    /// Short of RAM alone, with a large page file.
+    const fn ram_only(physical: u64) -> Option<(u64, u64)> {
+        Some((40 * GIB, physical))
+    }
+
     #[test]
     fn the_driver_cache_goes_first_and_the_rest_only_if_ram_stays_low() {
         let mut relief = Relief::default();
         assert!(!relief.step(false, both(8 * GIB), || panic!("RAM is not low")));
         for _ in 0..HEAD_START {
-            assert!(!relief.step(true, both(3 * GIB / 2), || true));
+            assert!(!relief.step(true, ram_only(3 * GIB / 2), || true));
         }
         // The trimmer's cooldown refuses a second pass: no new head start.
-        assert!(relief.step(true, both(3 * GIB / 2), || false));
+        assert!(relief.step(true, ram_only(3 * GIB / 2), || false));
         // Its pages were enough: nothing else is given back.
         assert!(!relief.step(false, both(4 * GIB), || panic!("RAM is not low")));
-        assert!(!relief.step(true, both(3 * GIB / 2), || true));
+        assert!(!relief.step(true, ram_only(3 * GIB / 2), || true));
     }
 
     #[test]
     fn nothing_waits_without_a_driver_cache_or_when_critical() {
         let mut relief = Relief::default();
-        assert!(relief.step(true, both(3 * GIB / 2), || false));
+        assert!(relief.step(true, ram_only(3 * GIB / 2), || false));
         let mut relief = Relief::default();
-        assert!(relief.step(true, both(CRITICAL - 1), || true));
+        assert!(relief.step(true, ram_only(CRITICAL - 1), || true));
         // Commit alone can be critical too.
         let mut relief = Relief::default();
         assert!(relief.step(true, Some((CRITICAL - 1, 8 * GIB)), || true));
+    }
+
+    #[test]
+    fn short_commit_waits_for_no_file_pages() {
+        for commit in [CRITICAL, 2 * GIB - 1, COMMIT_SHORT - 1] {
+            assert!(Relief::default().step(true, Some((commit, 3 * GIB / 2)), || true), "{commit}");
+        }
+        assert!(Relief::default().step(true, None, || true), "not known to be free");
+        // It can run short during the head start as well.
+        let mut relief = Relief::default();
+        assert!(!relief.step(true, Some((COMMIT_SHORT, 3 * GIB / 2)), || true));
+        assert!(relief.step(true, Some((COMMIT_SHORT - 1, 3 * GIB / 2)), || false));
     }
 
     #[test]
@@ -260,12 +303,15 @@ mod tests {
     #[test]
     fn a_change_is_said_once_and_a_hovering_level_not_every_second() {
         let mut said = Said::default();
-        assert!(!said.due(Level::Normal, 0));
-        assert!(said.due(Level::Low, 1_000));
-        assert!(!said.due(Level::Low, 60_000));
-        assert!(said.due(Level::Critical, 61_000));
-        assert!(!said.due(Level::Low, 62_000));
-        assert!(!said.due(Level::Critical, 71_000), "back at the level last said");
-        assert!(said.due(Level::Normal, 71_000));
+        assert!(!said.due(Level::Normal, false, 0));
+        assert!(said.due(Level::Low, false, 1_000));
+        assert!(!said.due(Level::Low, false, 600_000));
+        assert!(said.due(Level::Critical, true, 601_000));
+        assert!(!said.due(Level::Low, true, 602_000));
+        assert!(!said.due(Level::Critical, false, 611_000), "back at the level last said");
+        assert!(said.due(Level::Normal, false, 611_000));
+        // What goes while the level stays is said once a minute.
+        assert!(!said.due(Level::Normal, true, 670_999));
+        assert!(said.due(Level::Normal, true, 671_000));
     }
 }
