@@ -7,6 +7,7 @@
 //! a short menu upscale for stale guides, or DLSS Super Resolution otherwise.
 
 mod convert;
+pub(crate) mod motion;
 pub(crate) mod hit;
 pub(crate) mod gbuffer;
 pub(crate) mod water;
@@ -612,6 +613,7 @@ impl Check {
 
 pub(crate) struct Guides {
     pub check: Check,
+    water: Option<convert::Water>,
     pub albedo: ID3D12Resource,
     pub specular: ID3D12Resource,
     pub normals: ID3D12Resource,
@@ -810,6 +812,7 @@ pub(crate) fn gather(
         let convert::Outputs { albedo, specular, normals, hit, reactive } = made;
         return Some(Guides {
             check,
+            water,
             albedo,
             specular,
             normals,
@@ -850,6 +853,7 @@ pub(crate) fn gather(
     });
     Some(Guides {
         check,
+        water: None,
         albedo,
         specular,
         normals,

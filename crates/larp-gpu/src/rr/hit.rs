@@ -42,6 +42,13 @@ fn idle<T>(slots: &mut [Arc<T>]) -> Option<usize> {
 }
 
 impl Pool {
+    pub(super) fn output(&mut self, list: &HostList, size: [u32; 2]) -> Option<ID3D12Resource> {
+        let slot = self.reserve(size, DXGI_FORMAT_R16G16_FLOAT)?;
+        let texture = slot.texture.clone();
+        list.hold(Box::new(slot));
+        Some(texture)
+    }
+
     fn reserve(&mut self, size: [u32; 2], format: DXGI_FORMAT) -> Option<Arc<Slot>> {
         // Keep busy slots charged even across resizes. Do not grow past
         // four live allocations or wait for a list to retire.

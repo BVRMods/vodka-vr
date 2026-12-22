@@ -249,6 +249,7 @@ void keep_water(uint3 id : SV_DispatchThreadID) {
 
 /// The 32-bit root constants at `b0`.
 const CONSTANTS: u32 = 16;
+const ROOT_WORDS: u32 = 24;
 /// The table's shader resource views, `t0..t11`, from its start.
 const SRVS: u32 = 12;
 /// The table's unordered access views, `u0..u6`, after the SRVs: the [`GUIDES`], then the kept
@@ -273,7 +274,7 @@ fn ranges() -> [D3D12_DESCRIPTOR_RANGE; 2] {
 /// Root parameter 0: the constants; 1: the table over `ranges`.
 fn params(ranges: &[D3D12_DESCRIPTOR_RANGE; 2]) -> [D3D12_ROOT_PARAMETER; 2] {
     [
-        crate::host::root_param_constants(0, CONSTANTS),
+        crate::host::root_param_constants(0, ROOT_WORDS),
         D3D12_ROOT_PARAMETER {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
             Anonymous: D3D12_ROOT_PARAMETER_0 {
@@ -293,7 +294,8 @@ fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSign
 }
 
 pub(super) struct Made {
-    root: ID3D12RootSignature,
+    pub(super) root: ID3D12RootSignature,
+    pub(super) motion: Result<ID3D12PipelineState, String>,
     pso: ID3D12PipelineState,
     /// The shader's `keep_water`, or why there is none: the guides do without the water then.
     keep: Result<ID3D12PipelineState, String>,
@@ -306,8 +308,8 @@ impl Made {
     fn new(device: &ID3D12Device, kinds: Kinds) -> Result<Made, String> {
         let source = format!("{}{SOURCE}", kinds.defines());
         let root = root_signature(device).map_err(|e| format!("root signature: {e}"))?;
-        let pipeline = |entry| -> Result<ID3D12PipelineState, String> {
-            let code = crate::host::compile(&source, entry, windows::core::s!("cs_5_1")).map_err(|e| format!("HLSL compile: {e}"))?;
+        let pipeline = |source: &str, entry| -> Result<ID3D12PipelineState, String> {
+            let code = crate::host::compile(source, entry, windows::core::s!("cs_5_1")).map_err(|e| format!("HLSL compile: {e}"))?;
             // SAFETY: valid compiled DXBC blob; the root signature is live.
             unsafe {
                 device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -318,8 +320,14 @@ impl Made {
             }
             .map_err(|e| format!("CreateComputePipelineState: {e}"))
         };
-        let (pso, keep) = (pipeline(windows::core::s!("main"))?, pipeline(windows::core::s!("keep_water")));
-        Ok(Made { root, pso, keep })
+        let pso = pipeline(&source, windows::core::s!("main"))?;
+        let keep = pipeline(&source, windows::core::s!("keep_water"));
+        let motion = if super::motion::enabled() {
+            pipeline(super::motion::SOURCE, windows::core::s!("main"))
+        } else {
+            Err("disabled".into())
+        };
+        Ok(Made { root, pso, keep, motion })
     }
 }
 
@@ -685,7 +693,7 @@ impl Table {
     }
 
     /// `t<register>`, a null view for no texture.
-    fn srv(&self, register: u32, texture: Option<&ID3D12Resource>, format: DXGI_FORMAT) {
+    pub(super) fn srv(&self, register: u32, texture: Option<&ID3D12Resource>, format: DXGI_FORMAT) {
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: format,
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -697,7 +705,7 @@ impl Table {
     }
 
     /// `u<register>`, a null view for no texture (the shader's writes to it go nowhere).
-    fn uav(&self, register: u32, texture: Option<&ID3D12Resource>, format: DXGI_FORMAT) {
+    pub(super) fn uav(&self, register: u32, texture: Option<&ID3D12Resource>, format: DXGI_FORMAT) {
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: format,
             ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
@@ -786,11 +794,11 @@ fn constants(render: [u32; 2], view: Option<super::View>, has: Has) -> [u32; CON
 
 /// Records `pso` over `size` pixels with `table`, the textures of ours it `writes` made writable
 /// for it and readable again after.
-fn run(
+pub(super) fn run(
     list: &HostList,
     (root, pso): (&ID3D12RootSignature, &ID3D12PipelineState),
     table: &Table,
-    words: &[u32; CONSTANTS as usize],
+    words: &[u32],
     writes: &[&ID3D12Resource],
 ) {
     for texture in writes {
@@ -808,7 +816,7 @@ fn run(
         list.list.SetDescriptorHeaps(&[Some(table.heap.clone())]);
         list.list.SetComputeRootSignature(root);
         list.list.SetPipelineState(pso);
-        list.list.SetComputeRoot32BitConstants(0, CONSTANTS, words.as_ptr().cast(), 0);
+        list.list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         list.list.SetComputeRootDescriptorTable(1, table.gpu);
         list.list.Dispatch(words[0].div_ceil(GROUP), words[1].div_ceil(GROUP), 1);
     }
@@ -1071,6 +1079,82 @@ mod tests {
         }
     }
 
+    fn submit_and_wait(device: &ID3D12Device, list: &HostList) {
+        list.close();
+        // SAFETY: a queue of the test's own runs the closed list; the fence is waited for.
+        unsafe {
+            use windows::core::Interface;
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+            queue.ExecuteCommandLists(&[Some(list.list.cast().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            // No event: the call returns when the fence is there.
+            fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+            device.GetDeviceRemovedReason().unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires D3D12; reads the reflection motion shader back without NGX"]
+    fn motion_pixels_use_signed_scale_and_reject_bad_history() {
+        use super::super::{Check, Guides, View, motion};
+        let host = crate::host::host().unwrap();
+        let device = &host.device;
+        let kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
+        ready(device, kinds);
+        let size = [ROW as u32, 1];
+        let list = host.new_list().unwrap();
+        let fill = |format, pixels: Vec<u8>| {
+            let t = create_texture(device, size, format).unwrap();
+            upload(&list, device, &t, &pixels);
+            t
+        };
+        let depth = fill(DXGI_FORMAT_R32_FLOAT, 0.5f32.to_le_bytes().repeat(ROW));
+        let surface = fill(DXGI_FORMAT_R16G16_FLOAT, [0x00, 0x38, 0, 0].repeat(ROW));
+        let mut nr = [0, 0, 0, 0, 0, 0x3c, 0, 0].repeat(ROW);
+        nr[7] = 0x3c; // First pixel is fully rough.
+        let normals = fill(FORMAT, nr);
+        let mut rays = [0, 0x42].repeat(ROW); // 3 m
+        rays[2..4].copy_from_slice(&0x7bffu16.to_le_bytes()); // Second pixel is sky.
+        let hit = fill(HIT_FORMAT, rays);
+        let mut guides = Guides {
+            check: Check { hit: Some(1), ..Check::default() },
+            albedo: normals.clone(), specular: normals.clone(), normals,
+            water: None, roughness: None, hit: Some(hit), reactive: None, specular_mv: None,
+            packed: true, converted: true, view: None, _held: Vec::new(),
+        };
+        let axes = std::array::from_fn(|i| std::array::from_fn(|j| if i == j { 1. } else { 0. }));
+        let mut history = motion::History::default();
+        let mut frames = Vec::new();
+        for dispatch in 1..=3 {
+            guides.view = Some(View {
+                view_to_world: axes, world_to_view: axes, position: [dispatch as f32, 0., 0.], scale: [1., 1.],
+            });
+            let mut proj = axes;
+            proj[2][2] = 0.;
+            proj[3][2] = 1.;
+            let inputs = motion::Inputs {
+                dispatch, reset: dispatch == 3, render: size, scale: [-2., 1.],
+                projection: Some(proj), depth: &depth, vectors: &surface, glass: None,
+            };
+            let out = history.record(&list, &guides, inputs).unwrap();
+            frames.push(copied(&list, device, &out));
+        }
+        submit_and_wait(device, &list);
+        for i in [0, 2] {
+            assert_eq!(first_of(&frames[i], 4), [0.5; ROW]);
+        }
+        let mv = first_of(&frames[1], 4);
+        assert_eq!(mv[0], 0.5);
+        assert_eq!(mv[1], 0.);
+        for (x, &value) in mv.iter().enumerate().skip(2) {
+            let ndc = (x as f32 + 0.5) / 4. - 1.;
+            let z = 2. + 3. / (1. + ndc * ndc).sqrt();
+            assert!((value + 2. / z).abs() < 0.001);
+        }
+        list.release();
+    }
+
     #[test]
     #[ignore = "requires D3D12; the pass itself on a row of eight pixels, no title"]
     fn kept_water_replaces_the_guides_where_it_is_in_front_and_only_in_its_turn() {
@@ -1121,18 +1205,7 @@ mod tests {
                 seen.push((scene, wet, copied(&list, device, &made.albedo), hit));
             }
         }
-        list.close();
-        // SAFETY: a queue of the test's own runs the closed list; the fence is waited for.
-        unsafe {
-            use windows::core::Interface;
-            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
-            queue.ExecuteCommandLists(&[Some(list.list.cast().unwrap())]);
-            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-            queue.Signal(&fence, 1).unwrap();
-            // No event: the call returns when the fence is there.
-            fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
-            device.GetDeviceRemovedReason().unwrap();
-        }
+        submit_and_wait(device, &list);
         for (scene, wet, albedo, hit) in seen {
             let case = format!("scene hit {scene}, wet {wet}");
             let water: [bool; ROW] = first_of(&albedo, 8).map(|red| red == 0.0);
