@@ -162,6 +162,23 @@ pub(super) fn table(list: &HostList, copies: &[FedSnapshot]) -> Option<Table> {
     if !on() {
         return None;
     }
+    let table = make(list, copies);
+    count(table.is_some());
+    table
+}
+
+/// Says now and then how many batches took the dispatch: that the shader was
+/// made does not tell.
+fn count(dispatched: bool) {
+    static BATCHES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    BATCHES[usize::from(dispatched)].fetch_add(1, Ordering::Relaxed);
+    let [copied, dispatched] = BATCHES.each_ref().map(|n| n.load(Ordering::Relaxed));
+    if (copied + dispatched).is_power_of_two() {
+        tracing::info!(dispatched, copied, "fed snapshots: batches so far");
+    }
+}
+
+fn make(list: &HostList, copies: &[FedSnapshot]) -> Option<Table> {
     let runs = plan(copies)?;
     let shader = shader(host()?)?;
     let (gpu, data) = list.scratch(copies.len() as u64 * 16)?;

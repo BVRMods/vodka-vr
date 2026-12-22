@@ -6721,46 +6721,68 @@ impl FedSnapshots {
             crate::barriers::fed_snapshots(list, Capture::Dispatch, sources, &self.destinations, || table.record(list, self));
             return;
         }
-        // Nearly every snapshot has a zero tail, thousands a frame. Zero each
-        // slab's span once and order the payloads behind it, instead of one
-        // more copy a tail. The bytes the slots end up with are the same.
-        let wipe = snapshot_wipe_on()
-            && self.copies.iter().filter(|c| c.pad_len != 0).nth(SNAPSHOT_WIPE_LEAST - 1).is_some();
         crate::barriers::fed_snapshots(list, Capture::Copy, sources, &self.destinations, || {
-            if wipe {
-                let zeros = self.zeros.expect("validated zero source");
-                let spans = snapshot_spans(&self.copies);
-                for &(slab, from, to) in &spans {
-                    let mut at = from;
-                    while at < to {
-                        let len = (to - at).min(ZEROS_COPY_LEN);
-                        // SAFETY: the span lies in the slab, and the static
-                        // zero source holds `ZEROS_COPY_LEN` bytes.
-                        unsafe { list.CopyBufferRegion(&self.destinations[slab as usize], at, zeros, 0, len) };
-                        at += len;
-                    }
+            let zeros = || self.zeros.expect("validated zero source");
+            capture_steps(&self.copies, snapshot_wipe_on() && wipes(&self.copies), |step| match step {
+                // SAFETY: the bytes lie in slots of this batch, and the
+                // static zero source holds `ZEROS_COPY_LEN` bytes, the most
+                // a step or a checked tail has. The list retains the slabs.
+                SnapshotStep::Zero { slab, at, len } => unsafe {
+                    list.CopyBufferRegion(&self.destinations[slab as usize], at, zeros(), 0, len);
+                },
+                SnapshotStep::Order(spans) => {
+                    crate::barriers::copies_again(list, spans.iter().map(|s| &self.destinations[s.0 as usize]));
                 }
-                crate::barriers::copies_again(list, spans.iter().map(|s| &self.destinations[s.0 as usize]));
-            }
-            for copy in &self.copies {
-                let dst = &self.destinations[copy.slab_idx as usize];
-                let at = u64::from(copy.dst_offset);
-                let len = u64::from(copy.copy_len);
-                // SAFETY: prelude_card_snapshot checked both ranges and the
-                // static zero source. Slots are disjoint. The list retains
-                // both slabs and source shadows until the flight lands.
-                unsafe {
-                    if len != 0 {
-                        let src = &self.sources[copy.src_idx as usize].buffer;
-                        list.CopyBufferRegion(dst, at, src, copy.src_offset, len);
-                    }
-                    if copy.pad_len != 0 && !wipe {
-                        let zeros = self.zeros.expect("validated zero source");
-                        list.CopyBufferRegion(dst, at + len, zeros, 0, u64::from(copy.pad_len));
-                    }
-                }
-            }
+                // SAFETY: prelude_card_snapshot checked both ranges. Slots
+                // are disjoint. The list retains both slabs and source
+                // shadows until the flight lands.
+                SnapshotStep::Payload(copy) => unsafe {
+                    let src = &self.sources[copy.src_idx as usize].buffer;
+                    let dst = &self.destinations[copy.slab_idx as usize];
+                    list.CopyBufferRegion(dst, u64::from(copy.dst_offset), src, copy.src_offset, u64::from(copy.copy_len));
+                },
+            });
         });
+    }
+}
+
+/// Whether zeroing the slabs' spans once pays for `copies`. Nearly every
+/// snapshot has a zero tail, thousands a frame: it saves one more copy a tail.
+fn wipes(copies: &[FedSnapshot]) -> bool {
+    copies.iter().filter(|c| c.pad_len != 0).nth(SNAPSHOT_WIPE_LEAST - 1).is_some()
+}
+
+/// A command of a batch filled by copies.
+enum SnapshotStep<'a> {
+    Zero { slab: u32, at: u64, len: u64 },
+    /// What follows writes over the zeros of these spans.
+    Order(&'a [(u32, u64, u64)]),
+    Payload(&'a FedSnapshot),
+}
+
+/// The commands that fill the slots of `copies`, in order. The bytes the slots
+/// end up with are the same with `wipe` and without.
+fn capture_steps(copies: &[FedSnapshot], wipe: bool, mut record: impl FnMut(SnapshotStep)) {
+    if wipe {
+        let spans = snapshot_spans(copies);
+        for &(slab, from, to) in &spans {
+            let mut at = from;
+            while at < to {
+                let len = (to - at).min(ZEROS_COPY_LEN);
+                record(SnapshotStep::Zero { slab, at, len });
+                at += len;
+            }
+        }
+        record(SnapshotStep::Order(&spans));
+    }
+    for copy in copies {
+        if copy.copy_len != 0 {
+            record(SnapshotStep::Payload(copy));
+        }
+        if copy.pad_len != 0 && !wipe {
+            let at = u64::from(copy.dst_offset) + u64::from(copy.copy_len);
+            record(SnapshotStep::Zero { slab: copy.slab_idx, at, len: u64::from(copy.pad_len) });
+        }
     }
 }
 
@@ -26770,6 +26792,7 @@ mod fed_prelude_tests {
         crate::draw::check_fed_cbv_scaling(&list);
         assert_barrier_scaling(&list);
         list.close();
+        eprintln!("fed prelude test: ran on WARP");
     }
 
     fn check_lifetime(host: &Host, shadow: &Arc<crate::shadow::Shadow>) {
@@ -26835,6 +26858,48 @@ mod fed_prelude_tests {
         let copies = [slot(0, 512, 13, 243), slot(0, 768, 256, 0), slot(1, 0, 0, 512), slot(1, 512, 300, 212)];
         assert_eq!(snapshot_spans(&copies).as_slice(), [(0, 512, 1024), (1, 0, 1024)]);
         assert!(snapshot_spans(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_wipe_goes_ahead_of_every_payload_and_leaves_the_same_bytes() {
+        let slot = |slab_idx, dst_offset, copy_len, pad_len| FedSnapshot {
+            src_offset: 0, slab_idx, dst_offset, src_idx: 0, copy_len, pad_len,
+        };
+        // Over 64 KiB of the first slab, then on into the next one.
+        let copies = [
+            slot(0, 512, 13, 243), slot(0, 768, 300, 0x1_0000 - 300), slot(0, 0x1_0300, 256, 0),
+            slot(1, 0, 0, 512), slot(1, 512, 300, 212),
+        ];
+        assert!(!wipes(&copies[..4]));
+        assert!(wipes(&copies));
+        // What a slab holds: never written (1), zero or payload (2).
+        let run = |wipe| {
+            let mut slabs = [vec![1u8; 0x2_0000], vec![1u8; 0x2_0000]];
+            let (mut zeros, mut ordered, mut payloads) = (0, Vec::new(), 0);
+            capture_steps(&copies, wipe, |step| match step {
+                SnapshotStep::Zero { slab, at, len } => {
+                    assert!(ordered.is_empty() && (1..=ZEROS_COPY_LEN).contains(&len));
+                    zeros += 1;
+                    slabs[slab as usize][at as usize..(at + len) as usize].fill(0);
+                }
+                SnapshotStep::Order(spans) => {
+                    assert_eq!(payloads, 0);
+                    ordered.extend(spans.iter().map(|s| s.0));
+                }
+                SnapshotStep::Payload(copy) => {
+                    payloads += 1;
+                    slabs[copy.slab_idx as usize][copy.dst_offset as usize..][..copy.copy_len as usize].fill(2);
+                }
+            });
+            (slabs, zeros, ordered, payloads)
+        };
+        let (wiped, zeros, ordered, payloads) = run(true);
+        // Two chunks of the first slab, one of the second, both ordered.
+        assert_eq!((zeros, ordered.as_slice(), payloads), (3, &[0, 1][..], 4));
+        let (padded, zeros, ordered, payloads) = run(false);
+        assert_eq!((zeros, ordered.len(), payloads), (4, 0, 4));
+        assert!(wiped == padded);
+        assert!(wiped[0][..512].iter().all(|&b| b == 1), "an older batch's slots");
     }
 
     fn check_epochs(host: &Host, shadow: &Arc<crate::shadow::Shadow>) {
