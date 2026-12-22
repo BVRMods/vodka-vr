@@ -4089,7 +4089,7 @@ impl Batch {
         let mut tail_boosts = 0usize;
         let incomplete = pending.len();
         if !pending.is_empty() || !placed.waits.is_empty() {
-            let _noted = crate::stall::doing(crate::stall::Doing::ListWait, incomplete as u64);
+            let _noted = crate::stall::doing(crate::stall::Doing::ListsLeft, incomplete as u64);
             // Immediately elevate any worker already translating an in-flight
             // recording from this batch so it runs in parallel with our inline work.
             if demand_boost {

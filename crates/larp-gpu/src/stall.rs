@@ -19,7 +19,7 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 mod freeze;
-pub use freeze::{disk_read, setting_changed};
+pub use freeze::{disk_read, settings_applied};
 #[cfg(feature = "diagnostics")]
 pub mod ticks;
 
@@ -59,9 +59,9 @@ pub(crate) enum Doing {
     PagingWait,
     /// Reading a file for a storage request (argument: the bytes).
     DiskRead,
-    /// A submission waiting for its lists to be translated (argument: how
-    /// many were not when it came).
-    ListWait,
+    /// A submission getting its lists translated: waiting for the threads that
+    /// do, and doing some itself (argument: how many were not when it came).
+    ListsLeft,
 }
 
 impl Doing {
@@ -81,7 +81,7 @@ impl Doing {
             Doing::PipelineMake,
             Doing::PagingWait,
             Doing::DiskRead,
-            Doing::ListWait,
+            Doing::ListsLeft,
         ];
         ALL.get(n as usize).copied().unwrap_or(Doing::Nothing)
     }
@@ -196,7 +196,7 @@ fn zone(what: Doing) -> larp_tracy::Zone {
         Doing::PipelineMake => at!("pipeline: make here"),
         Doing::PagingWait => at!("wait: residency on the card"),
         Doing::DiskRead => at!("a file read for a storage request"),
-        Doing::ListWait => at!("wait: a submission's lists being translated"),
+        Doing::ListsLeft => at!("a submission's lists being translated"),
     })
 }
 
@@ -301,8 +301,17 @@ pub(crate) fn start() {
                 }
                 freeze.look(ms);
                 let s = ms / 1000;
-                if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
-                    said += 1;
+                let report = (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s());
+                said += u32::from(report);
+                if removal_check_due(said, s, checked_s) {
+                    checked_s = s;
+                    // A removal that no other thread reports (the relay
+                    // blocked in the D3D12 runtime) ends the run here, as
+                    // a GPU failure, before the title's watchdog does. Before
+                    // the report: that may stand at a log nobody reads.
+                    crate::host::fail_if_removed_in_stall(s, frame);
+                }
+                if report {
                     say(&format!("no frame begun for {s} s (frame {frame})"));
                     freeze.lasts(frame, ms);
                     if said == 1 {
@@ -311,13 +320,6 @@ pub(crate) fn start() {
                         // process (#122).
                         stacks("no frame begun");
                     }
-                }
-                if removal_check_due(said, s, checked_s) {
-                    checked_s = s;
-                    // A removal that no other thread reports (the relay
-                    // blocked in the D3D12 runtime) ends the run here, as
-                    // a GPU failure, before the title's watchdog does.
-                    crate::host::fail_if_removed_in_stall(s, frame);
                 }
             }
         });
@@ -347,7 +349,9 @@ pub(crate) fn stacks_with(dump: fn()) {
 /// report of a stall, three times `LARP_STALL_S` without a frame: a
 /// title that has stopped for good says nothing else, and no debugger
 /// attaches from outside under Proton. `LARP_STACKS` (diagnostics
-/// builds) prints them at set times instead.
+/// builds) prints them at set times instead. On a thread of its own: it
+/// writes to stderr, and a pipe nobody reads must not stop the one that
+/// watches.
 fn stacks(why: &str) {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let Some(dump) = STACKS.get() else { return };
@@ -355,7 +359,7 @@ fn stacks(why: &str) {
         return;
     }
     tracing::warn!("stall: {why}; every thread's stack follows (said once)");
-    dump();
+    let _ = std::thread::Builder::new().name("larp-stacks".into()).spawn(move || dump());
 }
 
 /// The name a thread was given (`SetThreadDescription`), if any.

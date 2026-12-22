@@ -3369,6 +3369,16 @@ pub(crate) fn private_resident() -> u64 {
     c.pagefile as u64
 }
 
+/// What [`Host::video_memory`] last had: the budget and the use of the card's
+/// own memory, and the use of the PC's shared with it (0: not looked yet).
+static CARD_MEMORY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The first two of [`CARD_MEMORY`], with nothing asked of the driver.
+pub(crate) fn card_memory_seen() -> Option<[u64; 2]> {
+    let [budget, used, _] = CARD_MEMORY.each_ref().map(|v| v.load(Ordering::Relaxed));
+    (budget != 0).then_some([budget, used])
+}
+
 /// What the runtime does when the host GPU fails for good: report it like a
 /// crash and end the run. The console has no such state, and carrying on
 /// draws nothing at seconds per frame.
@@ -23459,9 +23469,8 @@ impl Host {
         // the first world frame in seven runs, and the memory line,
         // seconds later, was the first to show it. We reserve nothing
         // and make the swap chain once, at the start.)
-        static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
-        let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
+        let last = [0, 1, 2].map(|i| CARD_MEMORY[i].swap(now[i], Ordering::Relaxed));
         if last[0] != 0 && last[0].abs_diff(own.Budget) >= (256u64 << 20) {
             tracing::debug!(
                 "card memory: the system changed its budget from {} MB to {} MB (frame {}); at the last look {} MB of \

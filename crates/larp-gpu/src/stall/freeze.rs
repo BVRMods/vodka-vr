@@ -19,11 +19,12 @@ const FROZEN_MS: u64 = 2000;
 /// Waits named in the line at most, longest first.
 const NAMED: usize = 8;
 
-/// When a setting last changed ([`now_ms`] + 1; 0: never).
+/// When settings were last applied ([`now_ms`] + 1; 0: never).
 static SETTING: AtomicU64 = AtomicU64::new(0);
 
-/// A setting was changed by the player, in our menu or the title's.
-pub fn setting_changed() {
+/// The title applied its settings (it may do so with none changed), or one
+/// was changed in our menu.
+pub fn settings_applied() {
     SETTING.store(now_ms() + 1, Relaxed);
 }
 
@@ -53,7 +54,7 @@ impl Freeze {
         if ms < LATE_MS {
             return;
         }
-        self.slots(&SLOT[..(TAKEN.load(Relaxed) as usize).min(SLOTS)], now_ms());
+        self.slots(&SLOT[..(TAKEN.load(Relaxed) as usize).min(SLOTS)], now_ms(), ms);
         if let Some((waiting, age)) = crate::list::storage_waiting() {
             let (most, oldest) = self.reads.get_or_insert_default();
             *most = waiting.max(*most);
@@ -67,10 +68,11 @@ impl Freeze {
         self.startup |= crate::pipeline::startup_active();
     }
 
-    fn slots(&mut self, slots: &[Slot], now: u64) {
+    /// A wait counts from the frame's beginning at the earliest, `frame` ms ago.
+    fn slots(&mut self, slots: &[Slot], now: u64, frame: u64) {
         for s in slots {
             let (thread, noted) = (s.thread.load(Relaxed), s.what.load(Relaxed));
-            let ms = now.saturating_sub(s.since.load(Relaxed));
+            let ms = now.saturating_sub(s.since.load(Relaxed)).min(frame);
             let what = Doing::from(noted);
             // (Noted anew in between: the time may be another wait's.)
             if matches!(what, Doing::Nothing | Doing::Idle) || s.what.load(Relaxed) != noted {
@@ -89,8 +91,7 @@ impl Freeze {
         if ms >= LATE_MS {
             let seen = std::mem::take(self);
             if ms >= FROZEN_MS && !seen.startup {
-                let card = crate::host::host().and_then(|h| h.video_memory_groups()).map(|[own, _]| own);
-                tracing::warn!("{}", seen.line(&format!("frame {frame} took {ms} ms"), card));
+                tracing::warn!("{}", seen.line(&format!("frame {frame} took {ms} ms"), crate::host::card_memory_seen()));
             }
         }
     }
@@ -98,12 +99,14 @@ impl Freeze {
     /// The frame has not ended after `ms`, and the run may not outlive it.
     pub(super) fn lasts(&self, frame: u64, ms: u64) {
         if !self.startup {
-            // The driver may be what is stuck: its memory is not asked.
-            tracing::warn!("{}", self.line(&format!("frame {frame} has not ended after {ms} ms"), None));
+            let what = format!("frame {frame} has not ended after {ms} ms");
+            tracing::warn!("{}", self.line(&what, crate::host::card_memory_seen()));
         }
     }
 
-    fn line(&self, what: &str, card: Option<[u64; 4]>) -> String {
+    /// `card`: the budget and the use at the layer's last look, as the driver
+    /// may be what is stuck.
+    fn line(&self, what: &str, card: Option<[u64; 2]>) -> String {
         let mut waits = self.waits.clone();
         waits.sort_by_key(|w| std::cmp::Reverse(w.2));
         let mut out = format!("freeze: {what}; longest waits:");
@@ -123,11 +126,11 @@ impl Freeze {
         let mb = |bytes: Option<u64>| bytes.map_or("unknown".into(), |b| format!("{} MB", b >> 20));
         let _ = write!(out, "; free RAM at the least {}", mb(self.ram_free));
         match card {
-            Some([budget, used, ..]) => _ = write!(out, "; card memory {} used of {}", mb(Some(used)), mb(Some(budget))),
-            None => out.push_str("; card memory not asked"),
+            Some([budget, used]) => _ = write!(out, "; card memory {} used of {}", mb(Some(used)), mb(Some(budget))),
+            None => out.push_str("; card memory unknown"),
         }
         let yes = |on| if on { "yes" } else { "no" };
-        let _ = write!(out, "; menu open: {}, loading pipelines: {}, last setting change: ", yes(self.menu), yes(self.building));
+        let _ = write!(out, "; menu open: {}, loading pipelines: {}, settings last applied: ", yes(self.menu), yes(self.building));
         match SETTING.load(Relaxed) {
             0 => out.push_str("none"),
             at => _ = write!(out, "{} ms ago", (now_ms() + 1).saturating_sub(at)),
@@ -151,14 +154,19 @@ mod tests {
         let mut seen = Freeze::default();
         note(0, Doing::DiskRead, 1000);
         note(1, Doing::Idle, 0);
-        seen.slots(&slots, 1700);
+        seen.slots(&slots, 1700, 5000);
         // Another read of the same thread, shorter, and a wait of the other's.
         note(0, Doing::DiskRead, 1600);
         note(1, Doing::PagingWait, 1100);
-        seen.slots(&slots, 2000);
+        seen.slots(&slots, 2000, 5000);
         note(0, Doing::Nothing, 0);
-        seen.slots(&slots, 2100);
+        seen.slots(&slots, 2100, 5000);
         assert_eq!(seen.waits, [(1, Doing::DiskRead, 700), (2, Doing::PagingWait, 1000)]);
+        // Begun long before the frame: only the frame's part counts.
+        let mut seen = Freeze::default();
+        note(1, Doing::GuardsLock, 0);
+        seen.slots(&slots, 9000, 600);
+        assert_eq!(seen.waits, [(2, Doing::GuardsLock, 600)]);
     }
 
     #[test]
@@ -170,7 +178,7 @@ mod tests {
 
     #[test]
     fn every_state_reads_back_as_noted() {
-        for what in [Doing::PipelineMake, Doing::PagingWait, Doing::DiskRead, Doing::ListWait] {
+        for what in [Doing::PipelineMake, Doing::PagingWait, Doing::DiskRead, Doing::ListsLeft] {
             assert_eq!(Doing::from(what as u32), what);
         }
     }
@@ -186,13 +194,13 @@ mod tests {
             menu: true,
             ..Default::default()
         };
-        let line = seen.line("frame 7 took 2400 ms", Some([8000 << 20, 7900 << 20, 0, 0]));
+        let line = seen.line("frame 7 took 2400 ms", Some([8000 << 20, 7900 << 20]));
         assert!(line.starts_with("freeze: frame 7 took 2400 ms; longest waits: DiskRead 2100 ms (thread 0 \""), "{line}");
         assert!(line.contains("CardWait 1000 ms") && !line.contains("CardWait 300 ms") && line.contains(", 3 more;"), "{line}");
         assert!(line.contains("storage requests waiting: most 16 or more, oldest 1900 ms; pipelines waiting: most 3"), "{line}");
         assert!(line.contains("free RAM at the least 300 MB; card memory 7900 MB used of 8000 MB; menu open: yes"), "{line}");
         let line = Freeze::default().line("frame 7 has not ended after 20000 ms", None);
         assert!(line.contains("longest waits: none noted; storage requests waiting: not counted"), "{line}");
-        assert!(line.contains("free RAM at the least unknown; card memory not asked; menu open: no"), "{line}");
+        assert!(line.contains("free RAM at the least unknown; card memory unknown; menu open: no"), "{line}");
     }
 }

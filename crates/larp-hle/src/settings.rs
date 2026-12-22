@@ -1156,7 +1156,7 @@ pub unsafe fn applying(block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     if !first {
-        larp_gpu::setting_changed();
+        larp_gpu::settings_applied();
     }
     let draw_scale = draw_scale_value(&s.opts);
     let protect = protect_jitter();
