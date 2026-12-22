@@ -113,6 +113,10 @@ impl Opt {
     // A live block may already contain our zero from native TAAU. Use
     // the original positive title choice or its documented default (1).
     fn block_value(&self, protect: bool, title: Option<f64>) -> Option<f64> {
+        // The title traces unfiltered reflections at that level only.
+        if self.def.key == "reflection_quality" && crate::beer::armed() {
+            return Some(3.0);
+        }
         let value = self.written();
         if protect && self.def.key == "taa" && value == Some(0.0) {
             static NOTE: std::sync::Once = std::sync::Once::new();

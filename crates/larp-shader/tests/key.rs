@@ -149,7 +149,8 @@ fn sources_digest_covers_every_file() {
     let mut h = blake3::Hasher::new();
     h.update(b"vodka translator sources\0");
     for (p, s) in entries {
-        for item in [p, s.replace("\r\n", "\n")] {
+        let Some(stock) = stock_source(&p, s.replace("\r\n", "\n").as_bytes()) else { continue };
+        for item in [p, String::from_utf8(stock).unwrap()] {
             h.update(&(item.len() as u64).to_le_bytes());
             h.update(item.as_bytes());
         }
@@ -592,6 +593,7 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
         "SET",
         EnvCache("LARP_F16_NATIVE"),
     ),
+    ("emit/by_hash/rr_raw.rs", "tls", "RR_RAW_SCOPE", ThreadScope),
     ("emit/f16native.rs", "tls", "ATTEMPTS", ThreadScope),
     ("emit/f16native.rs", "module", "TALLY", Diagnostics),
     (

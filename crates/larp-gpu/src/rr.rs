@@ -122,6 +122,10 @@ pub fn ask(on: Option<bool>) {
 }
 
 pub fn asked() -> bool {
+    // Nothing else cleans the title's reflections in a run with raw reflections.
+    if crate::rrraw::state::boot_mode() {
+        return true;
+    }
     match ASKED_OVERRIDE.load(Relaxed) {
         1 => false,
         2 => true,
@@ -130,6 +134,14 @@ pub fn asked() -> bool {
             *ENV.get_or_init(|| env_flag("LARP_RR").or_else(|| env_flag("DARNER_RR")).unwrap_or(false))
         }
     }
+}
+
+pub(crate) fn hit_target(render: [u32; 2]) -> Option<ID3D12Resource> {
+    convert::hit_target(render)
+}
+
+pub(crate) fn given_up() -> bool {
+    GIVEN_UP.load(Relaxed)
 }
 
 pub(crate) fn ready() -> bool {
@@ -428,6 +440,24 @@ pub(crate) fn note_view(words: &[u32]) {
     }
 }
 
+/// Raw reflections: the program [`note_view`] reads the camera of does not run then, so the evaluate
+/// gives the frame's camera itself. The map is kilometres wide: products summed as `f32` leave the
+/// eye about a millimetre off, another way each frame.
+pub(crate) fn note_raw_view(camera: &crate::rrraw::hit::Camera) {
+    let mut world_to_view = camera.world_to_view;
+    for j in 0..3 {
+        world_to_view[3][j] =
+            -(0..3).map(|i| f64::from(camera.position[i]) * f64::from(world_to_view[i][j])).sum::<f64>() as f32;
+    }
+    let view = View {
+        world_to_view,
+        view_to_world: camera.view_to_world,
+        position: camera.position,
+        scale: [camera.projection[0][0], camera.projection[1][1]],
+    };
+    *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some((view, crate::queue::presented() + 1));
+}
+
 pub(crate) fn note_hit_distance(resource: usize) {
     if let Some(noted) = Noted::of(resource) {
         *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((noted, crate::queue::presented() + 1));
@@ -450,10 +480,11 @@ fn translation_off() -> bool {
     turned_off(&OFF, "LARP_RR_TRANSLATION", None)
 }
 
-/// Whether the guides are to have the title's water ([`water`]).
+/// Whether the guides are to have the title's water ([`water`]). Raw reflections put in their own, with the
+/// distance of the water's reflections, from the same programs.
 pub(crate) fn wants_water() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
-    ready() && !turned_off(&OFF, "LARP_RR_WATER", None) && crate::queues::told_by_list()
+    ready() && !crate::rrraw::state::boot_surfaces() && !turned_off(&OFF, "LARP_RR_WATER", None) && crate::queues::told_by_list()
 }
 
 fn hit_off() -> bool {
@@ -536,6 +567,8 @@ pub(crate) struct Guides {
     pub roughness: Option<ID3D12Resource>,
     pub hit: Option<ID3D12Resource>,
     pub reactive: Option<ID3D12Resource>,
+    /// Raw reflections: the picture without invalid values, in place of the title's.
+    pub color: Option<ID3D12Resource>,
     pub specular_mv: Option<ID3D12Resource>,
     pub packed: bool,
     pub converted: bool,
@@ -651,9 +684,11 @@ pub(crate) fn gather(
         STALE_GAP.set(now.checked_sub(bound.frame));
         return fallback(&format!("G-buffer {} not bound in the last {limit} frames", gbuffer::pass_key(&map.pass)));
     }
+    let raw = crate::rrraw::state::boot_mode();
     let mut held = Vec::new();
     let mut hit_tex = None;
-    if !hit_off() {
+    // (The raw reflections write their own over the whole frame.)
+    if !hit_off() && !raw {
         let noted = HIT.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((noted, frame)) = noted
             && fresh.contains(&frame)
@@ -708,12 +743,12 @@ pub(crate) fn gather(
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
         let water = water_inputs(list, taken_water, bound.frame, render, flags, depth);
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, view, water.as_ref()) {
+        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, view, water.as_ref(), raw) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
         // The hit distance and reactive mask are made only where their input is.
-        let convert::Outputs { albedo, specular, normals, hit, reactive } = made;
+        let convert::Outputs { albedo, specular, normals, hit, reactive, color } = made;
         return Some(Guides {
             albedo,
             specular,
@@ -721,6 +756,7 @@ pub(crate) fn gather(
             roughness: None,
             hit,
             reactive,
+            color,
             specular_mv,
             packed: true,
             converted: true,
@@ -760,12 +796,24 @@ pub(crate) fn gather(
         roughness,
         hit,
         reactive: None,
+        color: None,
         specular_mv,
         packed: map.roughness == Roughness::Packed,
         converted: false,
         view,
         _held: held,
     })
+}
+
+/// The conversion of four empty surfaces and `color`: the mask it makes, and the cleaned picture.
+#[cfg(test)]
+pub(crate) fn test_convert(
+    list: &HostList, size: [u32; 2], surface: &ID3D12Resource, color: &ID3D12Resource, raw: bool,
+) -> Result<(ID3D12Resource, Option<ID3D12Resource>), String> {
+    let kinds = convert::Kinds::of(&Map::parse(BUILT_IN)?);
+    let inputs = std::array::from_fn(|_| convert::Input { texture: surface, view_format: 28 });
+    let made = convert::record(list, size, kinds, &inputs, None, Some(color), None, None, raw)?;
+    Ok((made.reactive.ok_or("no mask")?, made.color))
 }
 
 #[cfg(test)]

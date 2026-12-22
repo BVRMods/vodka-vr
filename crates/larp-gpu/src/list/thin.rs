@@ -492,6 +492,9 @@ pub(super) struct Front {
     has_work: bool,
     /// Even a state-only prefix can have external work recorded on its back.
     handed_any: bool,
+    /// The words not handed over yet begin with an evaluate that waits for
+    /// the submission ([`defer_rr_evaluate`]), and are kept until then.
+    deferred_rr: bool,
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -548,9 +551,13 @@ impl Front {
             } else if op == COPY_TEXTURE_SNAPSHOT {
                 // SAFETY: copy_texture_region records each owned snapshot once.
                 unsafe { drop(Box::from_raw(args[0] as *mut HairCopySnapshot)) };
+            } else if op == RR_EVALUATE {
+                // SAFETY: defer_rr_evaluate records each owned call once.
+                unsafe { drop(Box::from_raw(args[0] as *mut RrEvaluate)) };
             }
         }
         self.words.clear();
+        self.deferred_rr = false;
         self.clear_refs();
     }
 
@@ -617,7 +624,7 @@ impl Front {
 
     fn hand_over(&mut self) {
         let Some(recording) = &self.recording else { return };
-        if self.words.is_empty() {
+        if self.words.is_empty() || self.deferred_rr {
             return;
         }
         // Closed fronts will not record again until `begin()`; leave them empty
@@ -701,7 +708,20 @@ impl Front {
         } else {
             self.hand_over();
         }
-        self.clear_refs();
+        // (What waits for the submission still names them.)
+        if !self.deferred_rr {
+            self.clear_refs();
+        }
+    }
+
+    /// Hands over what [`defer_rr_evaluate`] kept.
+    fn release_rr(&mut self) {
+        if std::mem::take(&mut self.deferred_rr) {
+            self.hand_over();
+            if self.closed {
+                self.clear_refs();
+            }
+        }
     }
 }
 
@@ -3343,6 +3363,10 @@ pub(crate) fn for_external(this: This) -> This {
     }
     let recording = {
         let mut front = locked_front(this);
+        if front.deferred_rr {
+            RR_EARLY.fetch_add(1, Relaxed);
+            front.release_rr();
+        }
         front.hand_over();
         front.recording.clone()
     };
@@ -3353,6 +3377,45 @@ pub(crate) fn for_external(this: This) -> This {
     recording.solo.store(true, Relaxed);
     recording.wait(false);
     recording.back()
+}
+
+/// A call to make on the list of ours once its submission has come
+/// ([`defer_rr_evaluate`]).
+type RrEvaluate = Box<dyn FnOnce(This) + Send>;
+
+/// Evaluates made before their submission all the same: a call from outside
+/// the stream came behind them ([`for_external`]).
+static RR_EARLY: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn rr_early() -> u64 {
+    RR_EARLY.load(Relaxed)
+}
+
+/// Writes `run` down on title list `this`. It and all calls after it are
+/// kept until the list is submitted, and translated once every list before
+/// it in the submission is ([`Batch::close`]): Ray Reconstruction then finds
+/// what this frame's reflections and surfaces left, not the frame's before.
+/// After larp-more-better's. `resources` are kept alive until it ran. False:
+/// not taken, and `run` is to be made now.
+pub(crate) fn defer_rr_evaluate(this: This, resources: &[This], run: impl FnOnce(This) + Send + 'static) -> bool {
+    // (A submission places recordings that are whole.)
+    if !is_front(this) || carriers::on() {
+        return false;
+    }
+    let mut front = locked_front(this);
+    if front.closed || front.deferred_rr {
+        return false;
+    }
+    let Some(recording) = front.recording.clone() else { return false };
+    recording.solo.store(true, Relaxed);
+    front.hand_over();
+    front.deferred_rr = true;
+    for &resource in resources {
+        front.retain(resource);
+    }
+    let run: RrEvaluate = Box::new(run);
+    front.put([RR_EVALUATE, Box::into_raw(Box::new(run)) as u64]);
+    true
 }
 
 /// The list a submission of `this` will name in its place ([`submitted`]):
@@ -3587,7 +3650,7 @@ impl crate::queue::ThinBatch<'_> {
 }
 
 fn deferrable(lists: &[This]) -> bool {
-    !lists.is_empty() && lists.iter().all(|&l| l.is_null() || is_front(l))
+    !lists.is_empty() && lists.iter().all(|&l| l.is_null() || is_front(l) && !locked_front(l).deferred_rr)
 }
 
 impl crate::queue::Translation for Batch {
@@ -3829,6 +3892,7 @@ impl Batch {
         let mut out = Vec::with_capacity(lists.len());
         let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
         let mut pending: Vec<Arc<Recording>> = Vec::new();
+        let mut evaluates: smallvec::SmallVec<[(usize, This); 1]> = smallvec::SmallVec::new();
         // Pre-mark every incomplete recording in this batch before closing any list
         // so workers waking or hitting a chunk boundary immediately see the full
         // batch (including large recordings near the end of `lists`).
@@ -3866,6 +3930,9 @@ impl Batch {
             }
             front.close();
             front.submitted = true;
+            if front.deferred_rr {
+                evaluates.push((slots.len(), l));
+            }
             if let Some(recording) = front.recording.clone() {
                 if !recording.done() {
                     pending.push(recording.clone());
@@ -3880,6 +3947,13 @@ impl Batch {
             && (background_phase().is_some() || adaptive_shed().is_some_and(|s| s.slots() != 0))
         {
             wake_takers(&READY, &WORK, || Reserve::ours().room_now());
+        }
+        // [`defer_rr_evaluate`]: behind all that comes before it here.
+        for (slot, l) in evaluates {
+            for before in slots[..slot].iter().flatten() {
+                before.wait(true);
+            }
+            locked_front(l).release_rr();
         }
         // Its order is known from here: which of its recordings share lists.
         let (placer, placed) = if carriers::on() {
@@ -4540,6 +4614,8 @@ const ROOT_VIEW: u64 = after(18);
 // its list table leaves those methods unimplemented, so they are not written down).
 /// Hair colour-table copy with source bytes snapshotted on the recording thread (#4932).
 const COPY_TEXTURE_SNAPSHOT: u64 = after(22);
+/// An evaluate that waited for the submission ([`defer_rr_evaluate`]).
+const RR_EVALUATE: u64 = after(23);
 
 struct HairCopySnapshot(Box<[u8]>);
 
@@ -5072,6 +5148,9 @@ fn translate_run<'a>(
             if op == COPY_TEXTURE_SNAPSHOT {
                 // SAFETY: copy_texture_region records each owned snapshot once.
                 unsafe { drop(Box::from_raw(w[0] as *mut HairCopySnapshot)) };
+            } else if op == RR_EVALUATE {
+                // SAFETY: defer_rr_evaluate records each owned call once.
+                unsafe { drop(Box::from_raw(w[0] as *mut RrEvaluate)) };
             }
             continue;
         }
@@ -5302,6 +5381,11 @@ fn translate_call(list: This, op: u64, w: &[u64], recording: &Recording) -> bool
                 Close::Tail => super::close_tail(list),
             }
             return true;
+        }
+        RR_EVALUATE => {
+            // SAFETY: defer_rr_evaluate records each owned call once.
+            let run = unsafe { Box::from_raw(w[0] as *mut RrEvaluate) };
+            run(list);
         }
         BARRIER => {
             super::barrier(list, n as u32, at_or(w, 1));

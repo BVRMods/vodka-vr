@@ -203,6 +203,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_HITCH_MS",
     "LARP_RR_PREWARM_SR",
     "LARP_RR_FRESH_FRAMES",
+    // The raw forms are pipelines of their own, made beside the title's.
+    "LARP_RR_RAW",
+    "LARP_RR_IN_ORDER",
     "LARP_PREPARE_FORCE_PIPELINES",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",

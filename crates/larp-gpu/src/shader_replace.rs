@@ -400,6 +400,9 @@ fn legacy_tile_dxil(bytes: &[u8]) -> bool {
 
 const SHADOW_OD_PATH: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
 
+/// `CS_GenerateMaterialMasks`, one of the five programs with a raw form (`crate::rrraw`).
+const RAW_MATERIAL: ReplacementKey = (ReplacementHash(0xf0c9_1b4d_2578_f5bf), "compute");
+
 struct Replacements {
     files: HashMap<ReplacementKey, File>,
     // The folder opens before adapter selection. Only the affected host activates this file.
@@ -450,7 +453,12 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 pub fn open() -> Result<(), String> {
     FOLDER.get_or_init(|| {
         let dir = folder()?;
-        read(&dir, bundled_dir(&dir))
+        let mut usable = read(&dir, bundled_dir(&dir))?;
+        // The raw reflections run their own form of this program, made from the title's.
+        if crate::rrraw::requested() {
+            usable.files.remove(&RAW_MATERIAL);
+        }
+        Ok(usable)
     }).as_ref().map(|_| ()).map_err(Clone::clone)
 }
 

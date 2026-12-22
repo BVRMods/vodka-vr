@@ -657,8 +657,11 @@ impl AliasPolicy {
 
     fn current() -> &'static Self {
         static POLICY: std::sync::LazyLock<AliasPolicy> = std::sync::LazyLock::new(|| {
+            // Beer RR reads what the trace made after the title is done with it: no other
+            // texture may lie over those formats' memory.
+            let raw = || crate::rrraw::state::requested().then(|| "26,34,42".to_owned());
             AliasPolicy::new(
-                std::env::var("LARP_ALIAS_OWN").ok().as_deref(),
+                std::env::var("LARP_ALIAS_OWN").ok().or_else(raw).as_deref(),
                 std::env::var("LARP_ALIAS_WHOLE").ok().as_deref(),
                 std::env::var("LARP_ALIAS_SHARE_MIN").ok().as_deref(),
             )

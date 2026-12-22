@@ -252,10 +252,35 @@ fn native_fallback(taken: u64) -> bool {
         && f32::from_bits(taken as u32) == QUALITY
 }
 
+/// The size the title renders at, as its last upscaler context or dispatch named it (packed; 0: none yet).
+static RENDER: AtomicU64 = AtomicU64::new(0);
+
+fn note_render(size: [u32; 2]) {
+    if size.contains(&0) {
+        return;
+    }
+    let packed = u64::from(size[0]) << 32 | u64::from(size[1]);
+    let before = RENDER.swap(packed, Relaxed);
+    if before != 0 && before != packed {
+        crate::rrraw::state::reset_boot_generation();
+    }
+}
+
+pub(crate) fn raw_render() -> Option<[u32; 2]> {
+    let packed = RENDER.load(Relaxed);
+    (packed != 0).then(|| [(packed >> 32) as u32, packed as u32])
+}
+
 /// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
 /// number) for the default. From any thread, taken at the title's frame
 /// reset (module comment).
 pub fn ask_upscaler(which: Option<u32>) {
+    // The title's reflections come unfiltered for this whole run: only Ray Reconstruction cleans them.
+    if crate::rrraw::state::boot_mode() && which.is_some_and(|w| w != DLSS) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!("Beer RR is on: another upscaler needs a restart with LARP_RR_RAW=0"));
+        return;
+    }
     let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | XESS)).unwrap_or(DEFAULT);
     ASKED_UPSCALER.store(which, Relaxed);
 }
@@ -1274,7 +1299,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         "upscaler: the title made its FidelityFX context"
     );
     // SAFETY: the title's slot for the context.
-    unsafe { context.write(Box::into_raw(Box::new(ctx)).cast()) };
+    unsafe { context.write(Arc::into_raw(Arc::new(ctx)).cast_mut().cast()) };
     code
 }
 
@@ -1289,7 +1314,7 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
         return FFX_PARAMETER;
     }
     // SAFETY: made by `create_context`; the title destroys it once.
-    drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
+    drop(unsafe { Arc::from_raw(ctx.cast::<Context>().cast_const()) });
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
@@ -1869,6 +1894,44 @@ impl<T> FeatureSlot<T> {
     }
 }
 
+/// A camera's `[world to view, view to clip]` with view space's Z turned to run forward, as
+/// larp-more-better gives the two to Ray Reconstruction; their product stays the same.
+fn forward_z([mut to_view, mut to_clip]: [[[f32; 4]; 4]; 2]) -> [[[f32; 4]; 4]; 2] {
+    for row in &mut to_view {
+        row[2] = -row[2];
+    }
+    to_clip[2] = to_clip[2].map(|v| -v);
+    [to_view, to_clip]
+}
+
+/// Beer RR: the guides of what the raw reflections show, written over the title's own (the
+/// specular reflectance, the normals and the hit distance of glass and water, and the hit distance
+/// of everything else), and the hit distance guide to give. Nothing is recorded where it fails.
+fn raw_guides(
+    list: &crate::host::HostList,
+    frame: crate::rrraw::state::BootFrame,
+    guides: &crate::rr::Guides,
+    title_depth: This,
+    render: [u32; 2],
+    jitter: [f32; 2],
+    camera: Option<crate::rrraw::hit::Camera>,
+) -> Result<ID3D12Resource, &'static str> {
+    use crate::rrraw;
+    if !guides.converted {
+        return Err("the guides of this frame are the title's own textures");
+    }
+    let depth = crate::resource::host_resource(title_depth).ok_or("the raw evaluate has no scene depth")?;
+    let hit = guides.hit.clone().or_else(|| crate::rr::hit_target(render)).ok_or("no hit distance guide")?;
+    let camera = camera.ok_or("no camera for the raw reflections")?;
+    let trace = rrraw::boot_hit_trace(frame, depth, render, camera)?;
+    let targets = rrraw::guides::Targets { specular: &guides.specular, normals: &guides.normals, hit: &hit };
+    let key = rrraw::guides::surfaces::capture_key().filter(|_| frame.token.knobs.guides);
+    list.flush_pending_barriers();
+    rrraw::record_surface_chain(list, &trace, depth, &guides.albedo, targets, jitter, frame.token, key)?;
+    list.keep(&hit);
+    Ok(hit)
+}
+
 // Adapted from vaststudios #672 (e52c97c1). Return the reset NGX actually
 // used only on success. A failed RR attempt leaves SR's history independent.
 fn evaluate_with_history(
@@ -2114,7 +2177,6 @@ fn reactive_input<T, F: Fn(u32, u32)>(
 /// dispatch ([`crate::fsr::dispatch`]), else DLSS evaluated where the
 /// title's list stands.
 pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u32 {
-    let _zone = larp_tracy::zone!("upscaler: evaluate");
     if context.is_null() || desc.is_null() {
         return FFX_PARAMETER;
     }
@@ -2127,9 +2189,85 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     if ctx.is_null() {
         return FFX_PARAMETER;
     }
+    let shared = ctx.cast::<Context>().cast_const();
     // SAFETY: made by `create_context`, alive until the title destroys it.
-    let ctx = unsafe { &*ctx.cast::<Context>() };
+    let ctx = unsafe { &*shared };
     let title_list = read::<usize>(desc, 0x10) as This;
+    if beer_in_order(ctx) && crate::list::is_front(title_list) {
+        // SAFETY: the title's own share lives through this call; this is one more.
+        let owned = unsafe {
+            Arc::increment_strong_count(shared);
+            Arc::from_raw(shared)
+        };
+        // SAFETY: the description's last field is at 0x1AC.
+        let kept = unsafe { desc.cast::<[u8; 0x1B0]>().read_unaligned() };
+        let resources = [0x18, 0x48, 0x78, 0xA8, 0x138, MASK_OFFSET, TRANSPARENCY_OFFSET].map(|offset| {
+            let resource = read::<usize>(desc, offset) as This;
+            if crate::resource::host_side(resource).is_some() { resource } else { std::ptr::null() }
+        });
+        let inputs = crate::dlssfg::TitleFrameInputs::capture();
+        if crate::list::defer_rr_evaluate(title_list, &resources, move |back| {
+            inputs.replay(|| dispatch_recorded(&owned, kept.as_ptr(), back));
+        }) {
+            return FFX_OK;
+        }
+    }
+    dispatch_recorded(ctx, desc, title_list)
+}
+
+/// Whether a dispatch is recorded where its list is submitted, behind the reflections of its own
+/// frame, as larp-more-better does for its raw reflections (`LARP_RR_IN_ORDER=0`: at the title's
+/// call, ahead of what the frame's lists still being translated leave).
+fn beer_in_order(ctx: &Context) -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    ctx.fsr.is_none()
+        && ctx.xess.is_none()
+        && crate::rrraw::state::boot_surfaces()
+        && crate::rr::ready()
+        && *ASKED.get_or_init(|| crate::enabled_by_default("LARP_RR_IN_ORDER"))
+}
+
+/// What the raw reflections' evaluates had of their own frame, for the log.
+#[derive(Default)]
+struct BeerOrder {
+    evaluates: u32,
+    /// Those with the reflections' own camera, and with this frame's normals and roughness.
+    own_camera: u32,
+    own_surfaces: u32,
+    /// How far the title's camera at its call was from the reflections' at most: metres, degrees.
+    off: [f32; 2],
+}
+
+fn note_beer_order(own: Option<&crate::rrraw::hit::Camera>, title: Option<crate::rrraw::hit::Camera>, render: [u32; 2]) {
+    static ORDER: Mutex<Option<BeerOrder>> = Mutex::new(None);
+    let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let o = order.get_or_insert_with(BeerOrder::default);
+    o.evaluates += 1;
+    o.own_camera += u32::from(own.is_some());
+    o.own_surfaces +=
+        u32::from(crate::rr::gbuffer::latest_for(render).is_some_and(|b| b.frame == crate::queue::presented() + 1));
+    if let (Some(own), Some(title)) = (own, title) {
+        let far = (0..3).map(|i| (own.position[i] - title.position[i]).powi(2)).sum::<f32>().sqrt();
+        let facing = (0..3).map(|i| own.view_to_world[2][i] * title.view_to_world[2][i]).sum::<f32>();
+        o.off = [o.off[0].max(far), o.off[1].max(facing.clamp(-1.0, 1.0).acos().to_degrees())];
+    }
+    if o.evaluates == 600 {
+        tracing::info!(
+            evaluates = o.evaluates,
+            own_camera = o.own_camera,
+            own_surfaces = o.own_surfaces,
+            title_camera_off_m = o.off[0],
+            title_camera_off_deg = o.off[1],
+            early = crate::list::rr_early(),
+            "raw reflections: what Ray Reconstruction had of its own frame"
+        );
+        *o = BeerOrder::default();
+    }
+}
+
+/// [`dispatch`] on `title_list`, or on the list of ours its calls are made on.
+fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
+    let _zone = larp_tracy::zone!("upscaler: evaluate");
     // `FfxApiResource`: the resource first, 0x30 bytes each.
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
     let (color, depth, vectors, exposure, out) =
@@ -2141,6 +2279,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     );
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
     let render: [u32; 2] = [read(desc, 0x178), read(desc, 0x17C)];
+    note_render(render);
     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
     let frame_ms: f32 = read(desc, 0x190);
     let pre_exposure: f32 = read(desc, 0x194);
@@ -2332,6 +2471,22 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             Some((texture.clone(), format))
         });
         let combining = masks.is_some();
+        let raw_frame = crate::rr::ready().then(crate::rrraw::state::boot_frame).flatten();
+        let title_jitter = [read(desc, 0x168), read(desc, 0x16C)];
+        // The trace's own camera, or the title's where this is recorded ahead of the trace.
+        let raw_camera = raw_frame.and_then(|frame| {
+            let own = crate::resource::host_resource(title_depth)
+                .and_then(|depth| crate::rrraw::boot_trace_camera(frame, depth, render, title_jitter));
+            let title = crate::dlssfg::title_camera().and_then(|camera| {
+                let aspect = render[0] as f32 / render[1].max(1) as f32;
+                crate::rrraw::hit::Camera::from_world(camera.matrix, view_to_clip(planes, fov, aspect, depth_inverted)?)
+            });
+            note_beer_order(own.as_ref(), title, render);
+            own.or(title)
+        });
+        if let Some(camera) = &raw_camera {
+            crate::rr::note_raw_view(camera);
+        }
         let guides = with_rr_masks(masks.unwrap_or_default(), || {
             crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), depth_res.as_ref())
         });
@@ -2339,14 +2494,30 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // the original reactive input even if RR creation or evaluation fails.
         drop(restore_glass);
         if let Some(guides) = guides {
-            let request = FeatureRequest { packed: Some(guides.packed), ..request };
+            // Beer RR: no exposure of its own over the title's picture, as larp-more-better's.
+            let request = FeatureRequest {
+                packed: Some(guides.packed),
+                auto_exposure: auto_exposure && raw_frame.is_none(),
+                ..request
+            };
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
             if let Some(feature) = feature {
                 crate::cardzones::own(list, "layer: DLSS Ray Reconstruction");
                 let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
-                let wtv = guides.view.map(|v| v.world_to_view);
-                let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
-                let rr_reset = reset || crate::rr::switching(true);
+                let mut wtv = guides.view.map(|v| v.world_to_view);
+                let mut vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
+                if raw_camera.is_some() && let (Some(to_view), Some(to_clip)) = (wtv, vtc) {
+                    [wtv, vtc] = forward_z([to_view, to_clip]).map(Some);
+                }
+                let color = guides.color.as_ref().map_or(color, Interface::as_raw);
+                let raw_reset = raw_frame.is_some() && crate::rrraw::state::boot_eval_reset();
+                let rr_reset = reset || crate::rr::switching(true) || raw_reset;
+                let raw_hit = raw_frame.and_then(|frame| {
+                    raw_guides(list, frame, &guides, title_depth, render, title_jitter, raw_camera)
+                        .inspect_err(|why| crate::rrraw::state::boot_refused(frame, why))
+                        .ok()
+                });
+                let hit_guide = raw_hit.as_ref().or(guides.hit.as_ref()).map(Interface::as_raw);
                 let generated = guides.reactive.as_ref().map(Interface::as_raw);
                 let title = if combining { generated.or(reactive) } else { reactive };
                 let rr_reactive = bias_mask::for_dispatch(true, title, generated);
@@ -2358,7 +2529,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
                         map.set_resource(c"GBuffer.Normals", guides.normals.as_raw());
                         map.set_resource(c"GBuffer.Roughness", guides.roughness.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
-                        map.set_resource(c"DLSSD.SpecularHitDistance", guides.hit.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
+                        map.set_resource(c"DLSSD.SpecularHitDistance", hit_guide.unwrap_or(std::ptr::null_mut()));
                         map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", rr_reactive.unwrap_or(std::ptr::null_mut()));
                         map.set_resource(c"GBuffer.SpecularMvec", guides.specular_mv.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
                         map.set_pointer(c"WorldToViewMatrix", wtv.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
@@ -2371,6 +2542,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 state.after_foreign(list);
                 list.hold(Box::new(feature));
                 evaluated_reset = result.map_err(crate::rr::eval_failed).ok();
+                if let Some(frame) = raw_frame {
+                    let (hit, reconstructed) = (raw_hit.is_some(), evaluated_reset.is_some());
+                    list.after_signal(move |fence| {
+                        let sent = fence.queue == crate::queues::GRAPHICS && fence.value != u64::MAX;
+                        crate::rrraw::state::boot_evaluated(frame, hit && sent, reconstructed && sent, sent);
+                    });
+                }
                 if evaluated_reset.is_some() {
                     *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner()) = Some(RrPicture {
                         dispatch,
@@ -2384,7 +2562,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         tracing::info!("DLSS: released idle SR while RR is active");
                     } else if keep != Some(false) && made && crate::enabled_by_default("LARP_RR_PREWARM_SR") {
                         let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(sr) = standby_request(request, slot.feature.is_some(), slot.refused)
+                        if let Some(sr) = standby_request(FeatureRequest { auto_exposure, ..request }, slot.feature.is_some(), slot.refused)
                             && should_prewarm_sr(SrMemory::fresh(), Instant::now(), &SR_BACKOFF)
                         {
                             let standby = {
@@ -2964,6 +3142,20 @@ mod tests {
             assert_eq!(super::dlss_mip_scale(selected(backend), None), None);
             assert_eq!(super::dlss_mip_scale(selected(backend), Some(measured)), None);
         }
+    }
+
+    #[test]
+    fn a_camera_turned_to_run_forward_puts_every_point_where_it_was() {
+        let (s, c) = 0.7f32.sin_cos();
+        let to_view = [[c, 0.0, s, 0.0], [0.0, 1.0, 0.0, 0.0], [-s, 0.0, c, 0.0], [3.0, -2.0, -40.0, 1.0]];
+        let to_clip = super::view_to_clip([0.1, 5000.0], 1.0, 16.0 / 9.0, true).unwrap();
+        let product = |[a, b]: [[[f32; 4]; 4]; 2]| -> [[f32; 4]; 4] {
+            std::array::from_fn(|r| std::array::from_fn(|k| (0..4).map(|i| a[r][i] * b[i][k]).sum()))
+        };
+        let turned = super::forward_z([to_view, to_clip]);
+        assert_eq!(product(turned), product([to_view, to_clip]));
+        assert_eq!((to_clip[2][3], turned[1][2][3]), (-1.0, 1.0));
+        assert_eq!(turned[0][3][2], 40.0, "what is ahead has a positive depth");
     }
 
     #[test]

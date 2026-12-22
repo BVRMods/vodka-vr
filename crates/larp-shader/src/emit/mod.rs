@@ -108,6 +108,9 @@ mod partial_wave_tests;
 mod buffer_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{classifier_uint, code_key, rules_for};
+// rr-raw:begin
+pub use by_hash::{RR_RAW, RrRaw, rr_raw};
+// rr-raw:end
 pub mod sites;
 mod container;
 mod counted;
@@ -636,6 +639,17 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
     first
 }
+// rr-raw:begin
+
+/// `f`, with the five raw reflection programs translated as their raw siblings.
+pub fn with_raw_reflections<R>(raw: RrRaw, f: impl FnOnce() -> R) -> R {
+    by_hash::with_rr_raw(raw, f)
+}
+
+pub fn translate_rr_raw(container: &[u8], raw: RrRaw) -> Result<HostShader, ShaderError> {
+    with_raw_reflections(raw, || translate(container))
+}
+// rr-raw:end
 
 /// [`translate`] with the forms of the host's wave size (or those [`lower::with_forced_wave32`]
 /// asks for).
