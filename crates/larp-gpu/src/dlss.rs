@@ -437,11 +437,6 @@ pub fn resetting() {
     let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
     crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
     let was = TAKEN.swap(asked, Relaxed);
-    // The low word is the resolved scale. A backend change at the same
-    // scale can reuse the existing depth and motion targets.
-    if was != NOT_TAKEN && was as u32 != asked as u32 {
-        crate::dlssfg::scale_changed();
-    }
     if upscaler_of(asked) != DLSS {
         // Only a DLSS dispatch would let them go, and none comes now.
         crate::rr::release_guides();
