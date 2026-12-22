@@ -829,7 +829,11 @@ fn boot_dispatched(list: &HostList, frame: BootFrame, role: Role, lookup: Lookup
             boot_layer(list, frame, layer, layer_bindings(list, lookup))
         }
         Role::ComputeTrace => {
-            boot_trace(list, frame, lookup, COMPUTE_TRACE, None);
+            // Behind a dispatch the card may have found empty, its targets may still hold an older
+            // frame's. The stamp is written immediately, which no predicate holds back.
+            if indirect::condition().is_none() {
+                boot_trace(list, frame, lookup, COMPUTE_TRACE, None);
+            }
             return false;
         }
         Role::Sibling | Role::ComputeForm => return false,

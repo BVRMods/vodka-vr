@@ -1425,13 +1425,25 @@ pub(crate) fn reset_wanted() -> bool {
 /// pass of the title's is its own from here on. Not with one that was under way, or asked for by
 /// something else, when their end was asked for: the title may be updating the next frame meanwhile
 /// ([`frame_begins`]). Then the next frame asks again.
+///
+/// One that comes behind that applies the title's settings once more: whatever was seen of them and
+/// of its filter before says nothing about what it leaves, and all of it is to be seen again.
 pub(crate) fn frame_reset() -> bool {
-    if phase() != Phase::Asked {
+    if !matches!(phase(), Phase::Asked | Phase::Turned) {
         return false;
     }
-    let ending = ending();
-    if !ending.raised {
-        return false;
+    let mut ending = ending();
+    // (Looked at once more: the present may just have ended them.)
+    match phase() {
+        Phase::Asked if ending.raised => {}
+        Phase::Turned => {
+            WATCHING.store(false, Relaxed);
+            ending.reset = None;
+            ending.settle(false, 0);
+            ending.sent.clear();
+            return false;
+        }
+        _ => return false,
     }
     if let Some(switch) = SWITCH.get() {
         (switch.turn)();
@@ -3605,6 +3617,46 @@ pub(crate) mod tests {
         assert!(!crate::dlss::dlss_chosen());
         stand_down("again");
         assert!(!reset_wanted() && !frame_begins(true));
+    }
+
+    /// Its settings stay in force all the while, as this run sees them, and the filter it ran
+    /// before the second one was a good one.
+    #[test]
+    fn beer_takes_no_filter_of_before_another_frame_reset() {
+        if !alone("LARP_TEST_RR_RAW_SECOND_RESET", &[]) {
+            return;
+        }
+        switch();
+        arm_beer();
+        stand_down("a pass");
+        assert!(frame_begins(true) && frame_reset() && !frame_begins(true));
+        TURNED.store(true, Relaxed);
+        assert!(!finish_with(|_| 0));
+        crate::queue::present_for_test(REPORTED_BACK);
+        dispatched(SPATIAL_FILTER, 1, Some(true));
+        // Written down now, and sent behind the reset.
+        let before = filter_era(SPATIAL_FILTER);
+        assert!(before.is_some() && ending().sent.len() == 1);
+
+        assert!(!frame_reset(), "they ended with the first one");
+        assert_eq!(TURNS.load(Relaxed), 1);
+        assert!(!watching() && ending().sent.is_empty());
+        assert!(!finish_with(|_| 1), "the filter of before is done");
+        assert_eq!(filter_era(SPATIAL_FILTER), None);
+        crate::queue::present_for_test(REPORTED_BACK);
+        assert!(!finish_with(|_| 1), "the reset is not over");
+        assert!(!frame_begins(true) && watching());
+        assert!(!finish_with(|_| 1));
+        crate::queue::present_for_test(REPORTED_BACK);
+        let late = crate::host::QueueFence { queue: crate::queues::GRAPHICS, value: 2 };
+        filter_sent(SPATIAL_FILTER, before, late, None);
+        assert_eq!(ending().sent.len(), 1);
+        assert!(!finish_with(|_| 2), "nor does one count that was written down before it");
+        held();
+        dispatched(SPATIAL_FILTER, 3, Some(true));
+        assert!(!finish_with(|_| 2));
+        assert!(finish_with(|_| 3) && !running());
+        assert!(!frame_reset() && !frame_begins(true) && stood_down().is_some(), "and later ones change nothing");
     }
 
     /// The run is to be restarted, for good.

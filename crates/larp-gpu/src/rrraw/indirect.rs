@@ -1,7 +1,6 @@
 // Ported from larp-more-better v0.8.1 (GPL-3.0-or-later); the raw reflections are Beer by Foxhound's.
 use std::cell::RefCell;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -14,36 +13,69 @@ use crate::host::{HostList, host, root_param_constants, root_param_descriptor};
 use super::{hit, state};
 
 /// What the card found of one indirect dispatch: how many records it was to run, 0 where none of
-/// them had groups in all three dimensions, and the number of the [`Gate`] that asked.
+/// them had groups in all three dimensions.
 #[derive(Clone)]
 pub(crate) struct Count {
     read: ID3D12Resource,
-    at: u64,
-    serial: u32,
+    slot: Arc<Slot>,
 }
 
 impl Count {
     // The caller waits for the submission's fence before reading the allocated words.
     pub(super) fn nonempty(&self) -> Option<bool> {
-        let range = D3D12_RANGE { Begin: self.at as usize, End: (self.at + SLOT) as usize };
+        let at = self.slot.at();
+        let range = D3D12_RANGE { Begin: at as usize, End: (at + SLOT) as usize };
         let mut mapped = std::ptr::null_mut();
         // SAFETY: a readback buffer that holds the slot. Unmapped with nothing written.
         unsafe {
             self.read.Map(0, Some(&range), Some(&mut mapped)).ok()?;
-            let words = (!mapped.is_null())
-                .then(|| mapped.cast::<u8>().add(self.at as usize).cast::<[u32; 4]>().read_unaligned());
+            let count = (!mapped.is_null())
+                .then(|| mapped.cast::<u8>().add(at as usize).cast::<u32>().read_unaligned());
             self.read.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
-            words.filter(|words| words[2] == self.serial).map(|words| words[0] != 0)
+            count.map(|count| count != 0)
         }
     }
 }
 
-/// Bytes of one [`Count`]: the count, the zero above it that makes a predicate of both, the
-/// serial, and nothing.
-const SLOT: u64 = 16;
-/// Counts under way at a time. A frame has some ten; one overtaken all the same is told by its
-/// serial and says nothing.
+/// Bytes of one [`Slot`]: the count, and the zero above it that makes a predicate of both.
+const SLOT: u64 = 8;
+/// Dispatches under way at a time. A frame has some ten.
 const SLOTS: u32 = 4096;
+
+/// The slots nothing uses.
+struct Slots(Mutex<Vec<u32>>);
+
+/// One of [`Pass::found`] and [`Pass::read`], for one dispatch alone: until its list has run or was
+/// thrown away, and whoever asked for the count has read it. The card reads it for the dispatch and
+/// the predicate, on whichever queue the list goes to.
+struct Slot {
+    index: u32,
+    of: Arc<Slots>,
+}
+
+impl Slots {
+    fn new(slots: u32) -> Arc<Self> {
+        Arc::new(Self(Mutex::new((0..slots).collect())))
+    }
+
+    /// None where all are in use: then nothing can be told of the dispatch.
+    fn take(self: &Arc<Self>) -> Option<Arc<Slot>> {
+        let index = self.0.lock().unwrap_or_else(|e| e.into_inner()).pop()?;
+        Some(Arc::new(Slot { index, of: self.clone() }))
+    }
+}
+
+impl Slot {
+    fn at(&self) -> u64 {
+        u64::from(self.index) * SLOT
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.of.0.lock().unwrap_or_else(|e| e.into_inner()).push(self.index);
+    }
+}
 
 /// Whether any of the records an ExecuteIndirect is about to run has work, from the very words it
 /// reads. For both compilers [`crate::indirect::make_pass`] may find.
@@ -53,7 +85,6 @@ cbuffer Ask : register(b0) {
     uint stride_words;
     uint has_count;
     uint slot;
-    uint serial;
 };
 StructuredBuffer<uint> args : register(t0);
 StructuredBuffer<uint> count : register(t1);
@@ -71,10 +102,8 @@ void main() {
             ran = n;
         }
     }
-    found[slot * 4u] = ran;
-    found[slot * 4u + 1u] = 0u;
-    found[slot * 4u + 2u] = serial;
-    found[slot * 4u + 3u] = 0u;
+    found[slot * 2u] = ran;
+    found[slot * 2u + 1u] = 0u;
 }
 "#;
 
@@ -84,7 +113,7 @@ struct Pass {
     /// [`SLOTS`] of [`SLOT`] bytes on the card. Always in the common state: a list promotes it.
     found: ID3D12Resource,
     read: ID3D12Resource,
-    next: AtomicU32,
+    slots: Arc<Slots>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -97,7 +126,7 @@ fn pass() -> Result<&'static Pass, &'static str> {
     PASS.get_or_init(|| {
         let device = &host().ok_or("no device for the raw indirect predicate")?.device;
         let root = crate::host::root_signature_from_params(device, &[
-            root_param_constants(0, 5),
+            root_param_constants(0, 4),
             root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
             root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
             root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
@@ -111,7 +140,7 @@ fn pass() -> Result<&'static Pass, &'static str> {
         let read = hit::make_buffer(
             device, bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
         )?;
-        Ok(Pass { root, pso, found, read, next: AtomicU32::new(0) })
+        Ok(Pass { root, pso, found, read, slots: Slots::new(SLOTS) })
     }).as_ref().map_err(|why| *why)
 }
 
@@ -169,7 +198,6 @@ pub(crate) struct Asked<'a> {
 
 pub(crate) struct Gate {
     found: ID3D12Resource,
-    at: u64,
     count: Count,
     predicated: bool,
 }
@@ -177,18 +205,19 @@ pub(crate) struct Gate {
 impl Gate {
     /// The count for the dispatch itself: the one the passes behind it are told of.
     pub(crate) fn count(&self) -> (&ID3D12Resource, u64) {
-        (&self.found, self.at)
+        (&self.found, self.count.slot.at())
     }
 
     /// Records `run`, which the card skips where the dispatch had nothing to do. Where it cannot
     /// skip a copy ([`supported`]) all of it runs, and only [`condition`] tells.
     pub(crate) fn run(self, list: &HostList, run: impl FnOnce()) {
+        let at = self.count.slot.at();
         let prior = CONDITION.replace(Some(self.count));
         if self.predicated {
             // D3D12 suppresses dispatches and copies when this comparison is true.
             // SAFETY: an open list; the buffer lives for good.
-            unsafe { list.list.SetPredication(&self.found, self.at, D3D12_PREDICATION_OP_EQUAL_ZERO) };
-            let outer = PREDICATE.replace(Some((self.found, self.at)));
+            unsafe { list.list.SetPredication(&self.found, at, D3D12_PREDICATION_OP_EQUAL_ZERO) };
+            let outer = PREDICATE.replace(Some((self.found, at)));
             run();
             PREDICATE.replace(outer);
             // SAFETY: as above.
@@ -197,6 +226,23 @@ impl Gate {
             run();
         }
         CONDITION.replace(prior);
+    }
+}
+
+/// What tells the raw passes behind an indirect dispatch of `program` whether it had anything to do;
+/// None where they have no use for it. (A dispatch they do have a use for says nothing without one.)
+pub(crate) fn gate(list: &HostList, program: u64, asked: &Asked<'_>) -> Option<Result<Gate, &'static str>> {
+    if super::armed() {
+        // (The trace in its compute form: not [`super::dispatched`] behind a dispatch of the card's.)
+        state::role_of(program).filter(|&role| role != state::Role::ComputeTrace)?;
+        let predicated = supported(program);
+        Some(if predicated || asked.count.is_none() {
+            prepare(list, asked, predicated)
+        } else {
+            Err("the raw indirect program requires a known dispatch count")
+        })
+    } else {
+        state::watched(program).then(|| prepare(list, asked, false))
     }
 }
 
@@ -211,11 +257,10 @@ pub(crate) fn prepare(list: &HostList, asked: &Asked<'_>, predicated: bool) -> R
         return Err("the raw indirect count range is invalid");
     }
     let pass = pass()?;
-    let serial = pass.next.fetch_add(1, Relaxed).wrapping_add(1);
-    let slot = serial % SLOTS;
-    let at = u64::from(slot) * SLOT;
+    let slot = pass.slots.take().ok_or("every raw indirect predicate is in use")?;
+    let at = slot.at();
     let count = asked.count.unwrap_or(asked.args);
-    let constants = [asked.records, asked.stride / 4, u32::from(asked.count.is_some()), slot, serial];
+    let constants = [asked.records, asked.stride / 4, u32::from(asked.count.is_some()), slot.index];
     let sources = |sync, access, found: Buffer| {
         let one = |source| Buffer::whole(sync, access, source);
         let all = [found, one(asked.args.0), one(count.0)];
@@ -227,7 +272,7 @@ pub(crate) fn prepare(list: &HostList, asked: &Asked<'_>, predicated: bool) -> R
     list.mark_work();
     sources(
         [SYNC_EXECUTE_INDIRECT, SYNC_COMPUTE_SHADING], [ACCESS_INDIRECT_ARGUMENT, ACCESS_SHADER_RESOURCE],
-        // Behind another gate of this list, whose slot is not this one's.
+        // Behind another gate of this list, or the one that had the slot before.
         Buffer::whole([used[0], SYNC_COMPUTE_SHADING], [used[1], ACCESS_UNORDERED_ACCESS], &pass.found),
     );
     // SAFETY: an open list, a root signature and pipeline of ours, ranges checked above, and
@@ -251,8 +296,8 @@ pub(crate) fn prepare(list: &HostList, asked: &Asked<'_>, predicated: bool) -> R
     unsafe { list.list.CopyBufferRegion(&pass.read, at, &pass.found, at, SLOT) };
     list.keep(asked.args.0);
     list.keep(count.0);
-    let count = Count { read: pass.read.clone(), at, serial };
-    Ok(Gate { found: pass.found.clone(), at, count, predicated })
+    list.hold(Box::new(slot.clone()));
+    Ok(Gate { found: pass.found.clone(), count: Count { read: pass.read.clone(), slot }, predicated })
 }
 
 fn holds((buffer, at): (&ID3D12Resource, u64), bytes: u64) -> bool {
@@ -328,6 +373,8 @@ pub(super) mod tests {
             let read = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             list.list.ResourceBarrier(&[crate::host::transition(&buffer, copy_dest, read)]);
         }
+        // Else a list with nothing but this is not sent.
+        list.mark_work();
         list.keep(&upload);
         buffer
     }
@@ -374,13 +421,92 @@ pub(super) mod tests {
         f.run_lists(&[&list.list]);
         let found: Vec<_> = found.iter().map(|(what, count)| (*what, count.nonempty())).collect();
         assert_eq!(found, expected);
-        // A slot another gate took meanwhile says nothing.
-        let list = host.new_list().unwrap();
-        let taken = {
-            let gate = prepare(&list, &Asked { args: (&short, 0), stride: 12, records: 1, count: None }, false).unwrap();
-            Count { serial: gate.count.serial.wrapping_add(SLOTS), ..gate.count }
+    }
+
+    /// A gate waits on its list while as many others are recorded and thrown away as there are
+    /// slots, twice over. None may get its slot: the card may read both at a time, on two queues.
+    #[test]
+    fn a_slot_is_one_dispatchs_until_its_list_has_run_or_was_thrown_away() {
+        if !state::tests::alone("LARP_TEST_RR_RAW_INDIRECT_SLOTS", &[]) {
+            return;
+        }
+        let host = host().unwrap();
+        let slots = &pass().unwrap().slots;
+        let free = || slots.0.lock().unwrap().len();
+        let setup = host.new_list().unwrap();
+        let (work, nothing) = (words(&setup, &[1, 1, 1]), words(&setup, &[0, 1, 1]));
+        let gate = |list: &HostList, args| {
+            prepare(list, &Asked { args: (args, 0), stride: 12, records: 1, count: None }, true)
         };
-        f.run_lists(&[&list.list]);
-        assert_eq!(taken.nonempty(), None);
+        assert_eq!(free(), SLOTS as usize);
+        let live = host.new_list().unwrap();
+        let held = gate(&live, &work).unwrap().count;
+        for _ in 0..2 {
+            let mut left = SLOTS - 1;
+            while left != 0 {
+                let thrown = host.new_list().unwrap();
+                for _ in 0..left.min(273) {
+                    assert_ne!(gate(&thrown, &nothing).unwrap().count().1, held.slot.at());
+                    left -= 1;
+                }
+                thrown.close();
+            }
+        }
+        assert_eq!(free(), SLOTS as usize - 1, "all but the one that waits");
+
+        let other = host.new_list().unwrap();
+        let empty = gate(&other, &nothing).unwrap().count;
+        let rest: Vec<_> = std::iter::from_fn(|| slots.take()).collect();
+        assert_eq!(rest.len(), SLOTS as usize - 2);
+        assert_eq!(gate(&other, &work).err(), Some("every raw indirect predicate is in use"));
+        drop(rest);
+        assert!(gate(&other, &work).is_ok());
+        for list in [&setup, &live, &other] {
+            list.close();
+        }
+        host.wait_for_test(&[&setup, &live, &other]);
+        assert_eq!([held.nonempty(), empty.nonempty()], [Some(true), Some(false)]);
+        // Its count is still to be read when the list is gone, and only then may another have it.
+        drop((live, other));
+        assert_eq!(free(), SLOTS as usize - 2);
+        drop((held, empty));
+        assert_eq!(free(), SLOTS as usize);
+    }
+
+    /// The trace in its compute form, sent by the card with no groups: what it was to write is an
+    /// older frame's, and must not be stamped as this one's.
+    #[test]
+    fn a_compute_trace_of_the_cards_own_count_is_neither_copied_nor_stamped() {
+        use std::cell::Cell;
+        if !state::tests::alone("LARP_TEST_RR_RAW_INDIRECT_TRACE", &[]) {
+            return;
+        }
+        state::tests::arm_beer();
+        crate::dlss::raw_render_for_test([4, 4]);
+        let host = host().unwrap();
+        let list = host.new_list().unwrap();
+        let args = words(&list, &[0, 1, 1]);
+        let asked = |count| Asked { args: (&args, 0), stride: 12, records: 1, count };
+        let frame = state::boot_frame();
+        assert!(frame.is_some());
+        let looked = Cell::new(0);
+        let traced = || {
+            looked.set(0);
+            // Nothing is copied or stamped without a look at what the title has bound.
+            super::super::dispatched(&list, state::COMPUTE_TRACE, &|_, _| {
+                looked.set(looked.get() + 1);
+                None
+            }, frame);
+            looked.get()
+        };
+        assert_ne!(traced(), 0, "one the title sent itself is taken");
+        for predicated in [false, true] {
+            prepare(&list, &asked(None), predicated).unwrap().run(&list, || assert_eq!(traced(), 0));
+        }
+        for count in [None, Some((&args, 4))] {
+            assert!(gate(&list, state::COMPUTE_TRACE, &asked(count)).is_none());
+            assert!(gate(&list, state::WATER, &asked(count)).unwrap().is_ok());
+        }
+        list.close();
     }
 }

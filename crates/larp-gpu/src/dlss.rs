@@ -276,6 +276,11 @@ pub(crate) fn raw_render() -> Option<[u32; 2]> {
     (packed != 0).then(|| [(packed >> 32) as u32, packed as u32])
 }
 
+#[cfg(test)]
+pub(crate) fn raw_render_for_test([width, height]: [u32; 2]) {
+    RENDER.store(u64::from(width) << 32 | u64::from(height), Relaxed);
+}
+
 /// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
 /// number) for the default. From any thread, taken at the title's frame
 /// reset (module comment).
@@ -1136,10 +1141,7 @@ struct Context {
     feature: Mutex<FeatureSlot>,
     rr_feature: Mutex<FeatureSlot>,
     dispatches: AtomicU64,
-    // Publish the output and both clocks as a single snapshot.
-    /// The last picture Ray Reconstruction made that was sent to the card.
-    last_rr: Arc<Mutex<Option<RrPicture>>>,
-    unsent: Arc<Unsent>,
+    output: Arc<Output>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
     /// Made for XeSS: the runtime's side ([`crate::xess`]).
@@ -1301,8 +1303,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         feature: Mutex::default(),
         rr_feature: Mutex::default(),
         dispatches: AtomicU64::new(0),
-        last_rr: Arc::default(),
-        unsent: Arc::default(),
+        output: Arc::default(),
         fsr,
         xess,
     };
@@ -1746,36 +1747,55 @@ enum Writer {
     Other,
 }
 
-/// What is recorded to write a context's output, and was neither sent nor thrown away yet. Any of it
-/// may still reach the card ahead of a list that is recorded now.
+/// What lies in a context's output, and what is about to. Under one lock: a list that is sent goes
+/// from the one to the other.
 #[derive(Default)]
-struct Unsent(Mutex<(u64, Vec<(u64, Writer)>)>);
+struct Output(Mutex<Shown>);
 
-/// One of them, until it is dropped: with the list it is on, or once that was sent and what it
-/// leaves is noted.
+#[derive(Default)]
+struct Shown {
+    /// The last picture Ray Reconstruction made that was sent to the card.
+    last: Option<RrPicture>,
+    /// What is recorded to write the output, and was neither sent nor thrown away yet, by number.
+    /// Any of it may still reach the card ahead of a list that is recorded now.
+    unsent: Vec<(u64, Writer)>,
+    entered: u64,
+}
+
+impl Shown {
+    fn any(&self, is: impl Fn(u64, Writer) -> bool) -> bool {
+        self.unsent.iter().any(|&(id, writer)| is(id, writer))
+    }
+}
+
+/// One of [`Shown::unsent`], until it is dropped: with the list it is on, or once that was sent and
+/// what it leaves is noted.
 struct UnsentWrite {
-    all: Arc<Unsent>,
+    output: Arc<Output>,
     id: u64,
 }
 
-impl Unsent {
+impl Output {
+    fn shown(&self) -> std::sync::MutexGuard<'_, Shown> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Before the epoch is looked at for the last time ([`of_now`]): either whoever records a
     /// picture of the next one finds this write here, or this one finds that it is of the last.
     fn enter(self: &Arc<Self>, writer: Writer) -> UnsentWrite {
-        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        all.0 += 1;
-        let id = all.0;
-        all.1.push((id, writer));
-        UnsentWrite { all: self.clone(), id }
+        let mut shown = self.shown();
+        shown.entered += 1;
+        let id = shown.entered;
+        shown.unsent.push((id, writer));
+        UnsentWrite { output: self.clone(), id }
     }
 
-    fn any(&self, is: impl Fn(u64, Writer) -> bool) -> bool {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).1.iter().any(|&(id, writer)| is(id, writer))
-    }
-
-    /// Whether anything may still come to lie in the output that is no whole picture of `epoch`.
-    fn covers(&self, epoch: u64) -> bool {
-        self.any(|_, writer| writer != Writer::Rr { epoch, clean: true })
+    /// The last picture, for a list of `epoch` that is recorded now: not a whole one where
+    /// anything else may still come to lie in the output ahead of that list.
+    fn last(&self, epoch: u64) -> Option<RrPicture> {
+        let shown = self.shown();
+        let covers = shown.any(|_, writer| writer != Writer::Rr { epoch, clean: true });
+        shown.last.map(|last| RrPicture { whole: last.whole && !covers, ..last })
     }
 }
 
@@ -1783,22 +1803,28 @@ impl UnsentWrite {
     /// Whether an evaluate of `epoch` other than this one may find a history of another kind when
     /// the card comes to it, whatever was sent so far.
     fn mixed(&self, epoch: u64) -> bool {
-        self.all.any(|id, writer| {
+        self.output.shown().any(|id, writer| {
             id != self.id && writer != Writer::Other && writer != Writer::Rr { epoch, clean: true }
         })
     }
 
     fn becomes(&self, writer: Writer) {
-        let mut all = self.all.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(own) = all.1.iter_mut().find(|own| own.0 == self.id) {
+        if let Some(own) = self.output.shown().unsent.iter_mut().find(|own| own.0 == self.id) {
             own.1 = writer;
+        }
+    }
+
+    /// It was sent, and is no picture of Ray Reconstruction's: none lies in the output any more.
+    fn cover(&self) {
+        if let Some(last) = self.output.shown().last.as_mut() {
+            last.whole = false;
         }
     }
 }
 
 impl Drop for UnsentWrite {
     fn drop(&mut self) {
-        self.all.0.lock().unwrap_or_else(|e| e.into_inner()).1.retain(|own| own.0 != self.id);
+        self.output.shown().unsent.retain(|own| own.0 != self.id);
     }
 }
 
@@ -1808,19 +1834,13 @@ fn covered(ctx: &Context, list: &crate::host::HostList) {
     if !crate::rrraw::ever_armed() {
         return;
     }
-    let (last, write) = (ctx.last_rr.clone(), ctx.unsent.enter(Writer::Other));
+    let write = ctx.output.enter(Writer::Other);
     list.after_signal(move |fence| {
         if fence.value != u64::MAX {
-            cover(&last);
+            write.cover();
         }
         drop(write);
     });
-}
-
-fn cover(last: &Mutex<Option<RrPicture>>) {
-    if let Some(last) = last.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        last.whole = false;
-    }
 }
 
 /// Whether Ray Reconstruction must drop its history for a picture of `epoch`: raw reflections
@@ -1844,14 +1864,13 @@ fn history_sent(history: &AtomicU64, epoch: u64, clean: bool, reset: bool) {
 /// What an evaluate of Ray Reconstruction leaves for the ones behind it, once its list was sent.
 struct RrSent {
     history: Arc<AtomicU64>,
-    last: Arc<Mutex<Option<RrPicture>>>,
     /// What it left in its output, if it worked.
     picture: Option<RrPicture>,
     epoch: u64,
     clean: bool,
     reset: bool,
     /// Under way until all of this is noted.
-    _write: UnsentWrite,
+    write: UnsentWrite,
 }
 
 impl RrSent {
@@ -1860,7 +1879,8 @@ impl RrSent {
     fn note(self, now: u64) {
         let current = self.epoch == now;
         history_sent(&self.history, self.epoch, self.clean && current, self.reset);
-        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let mut shown = self.write.output.shown();
+        let last = &mut shown.last;
         if let Some(picture) = self.picture {
             let in_order = last.is_none_or(|last| last.epoch != picture.epoch || last.dispatch < picture.dispatch);
             let whole = current && in_order && !history_reset(&self.history, self.epoch);
@@ -2723,7 +2743,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
                 }
                 let color = guides.color.as_ref().map_or(color, Interface::as_raw);
                 let write = crate::rrraw::ever_armed()
-                    .then(|| ctx.unsent.enter(Writer::Rr { epoch, clean: false }));
+                    .then(|| ctx.output.enter(Writer::Rr { epoch, clean: false }));
                 if write.is_some() && !of_now(epoch) {
                     // Whoever records the first picture of now did not count on this one.
                     state.after_foreign(list);
@@ -2805,12 +2825,11 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
                     write.becomes(Writer::Rr { epoch, clean });
                     let sent = RrSent {
                         history,
-                        last: ctx.last_rr.clone(),
                         picture,
                         epoch,
                         clean,
                         reset: evaluated_reset == Some(true),
-                        _write: write,
+                        write,
                     };
                     list.after_signal(move |fence| {
                         if fence.queue != crate::queues::GRAPHICS || fence.value == u64::MAX {
@@ -2826,7 +2845,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
                 }
                 if let Some(picture) = picture {
                     if !crate::rrraw::ever_armed() {
-                        *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner()) = Some(picture);
+                        ctx.output.shown().last = Some(picture);
                     }
                     let keep = keep_sr_with_rr();
                     if keep != Some(true) && release_idle(&ctx.feature, |idle| {
@@ -2865,13 +2884,11 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This, epoch: u6
         // Creation and gather failures also end the optional glass read before SR.
         drop(restore_glass);
         if evaluated_reset.is_none() {
-            let last_rr = *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner());
+            let last_rr = ctx.output.last(epoch);
             if let Some(last) = last_rr {
                 let sr_resident = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).feature.is_some();
                 let present = crate::queue::presented();
-                if last.can_hold(u64::from(rr_hold_frames()), dispatch, present, out as usize, epoch, crate::rr::ready(), sr_resident)
-                    && !ctx.unsent.covers(epoch)
-                {
+                if last.can_hold(u64::from(rr_hold_frames()), dispatch, present, out as usize, epoch, crate::rr::ready(), sr_resident) {
                     crate::rrraw::state::boot_shown(list, upscale, crate::rrraw::state::Outcome::Held);
                     let held = RR_HELD.fetch_add(1, Relaxed) + 1;
                     if held <= 5 || held.is_multiple_of(100) {
@@ -3825,26 +3842,26 @@ mod tests {
     }
 
     /// An evaluate of `dispatch` in `epoch`, into output 1.
-    fn sent(history: &Arc<AtomicU64>, last: &Arc<Mutex<Option<super::RrPicture>>>, dispatch: u64, epoch: u64, reset: bool)
-        -> super::RrSent
-    {
+    fn sent(history: &Arc<AtomicU64>, output: &Arc<super::Output>, dispatch: u64, epoch: u64, reset: bool) -> super::RrSent {
         super::RrSent {
             history: history.clone(),
-            last: last.clone(),
             picture: Some(super::RrPicture { dispatch, last_rr_present: dispatch, output: 1, epoch, whole: true }),
             epoch,
             clean: true,
             reset,
-            _write: Arc::<super::Unsent>::default().enter(super::Writer::Rr { epoch, clean: true }),
+            write: output.enter(super::Writer::Rr { epoch, clean: true }),
         }
+    }
+
+    /// Whether a list of `epoch` that is recorded now may show the last picture again.
+    fn holds(output: &super::Output, dispatch: u64, epoch: u64) -> bool {
+        output.last(epoch).is_some_and(|last| last.can_hold(8, dispatch, dispatch, 1, epoch, true, false))
     }
 
     #[test]
     fn a_picture_may_be_held_only_once_its_list_was_sent_and_nothing_older_lies_over_it() {
-        let (history, last) = (Arc::new(AtomicU64::new(1)), Arc::new(Mutex::new(None::<super::RrPicture>)));
-        let held = |dispatch: u64, epoch| {
-            last.lock().unwrap().is_some_and(|last| last.can_hold(8, dispatch, dispatch, 1, epoch, true, false))
-        };
+        let (history, last) = (Arc::new(AtomicU64::new(1)), Arc::<super::Output>::default());
+        let held = |dispatch, epoch| holds(&last, dispatch, epoch);
         sent(&history, &last, 10, 1, false).note(1);
         assert!(held(11, 1));
         // The run ends (epoch 2). The first evaluate of the title's own frames is recorded, and its
@@ -3873,21 +3890,23 @@ mod tests {
         assert!(!held(19, 2) && super::history_reset(&history, 2));
         sent(&history, &last, 19, 2, true).note(2);
         assert!(held(20, 2));
-        super::cover(&last);
-        assert!(!held(20, 2), "a menu's picture lies over it");
+        let menu = last.enter(super::Writer::Other);
+        assert!(!held(20, 2), "a menu's picture may come to lie over it");
+        menu.cover();
+        drop(menu);
+        assert!(!held(20, 2), "and does");
     }
 
     /// The title's own frames begin (epoch 2) with a raw list of before still unsent. A drops the
     /// history and is sent; B is recorded next, and the raw list reaches the card ahead of it.
     #[test]
     fn a_late_raw_evaluate_between_two_of_the_titles_own_leaves_nothing_to_hold() {
-        let (history, last) = (Arc::new(AtomicU64::new(1)), Arc::new(Mutex::new(None::<super::RrPicture>)));
-        let held = |dispatch: u64| {
-            last.lock().unwrap().is_some_and(|last| last.can_hold(8, dispatch, dispatch, 1, 2, true, false))
-        };
+        let (history, last) = (Arc::new(AtomicU64::new(1)), Arc::<super::Output>::default());
+        let held = |dispatch| holds(&last, dispatch, 2);
         let raw = sent(&history, &last, 10, 1, false);
         sent(&history, &last, 11, 2, true).note(2);
-        assert!(held(12) && !super::history_reset(&history, 2));
+        assert!(last.shown().last.unwrap().whole && !super::history_reset(&history, 2));
+        assert!(!held(12), "the raw one may still come to lie over it");
         let b = sent(&history, &last, 12, 2, false);
         raw.note(2);
         assert!(!held(12) && super::history_reset(&history, 2));
@@ -3901,23 +3920,61 @@ mod tests {
     #[test]
     fn an_evaluate_starts_over_while_one_of_another_kind_may_still_go_ahead_of_it() {
         use super::Writer::{Other, Rr};
-        let unsent = Arc::<super::Unsent>::default();
-        assert!(!unsent.covers(2));
+        let unsent = Arc::<super::Output>::default();
+        let picture = super::RrPicture { dispatch: 1, last_rr_present: 1, output: 1, epoch: 2, whole: true };
+        unsent.shown().last = Some(picture);
+        let covers = || !unsent.last(2).unwrap().whole;
+        assert!(!covers());
         let raw = unsent.enter(Rr { epoch: 1, clean: true });
         let own = |clean| unsent.enter(Rr { epoch: 2, clean });
         let (a, b) = (own(true), own(false));
-        assert!(a.mixed(2) && b.mixed(2) && unsent.covers(2), "so B drops the history the raw list leaves");
+        assert!(a.mixed(2) && b.mixed(2) && covers(), "so B drops the history the raw list leaves");
         // The raw list is sent, or thrown away.
         drop(raw);
         assert!(!b.mixed(2), "itself is not in its way");
-        assert!(a.mixed(2) && unsent.covers(2), "what B leaves is not known");
+        assert!(a.mixed(2) && covers(), "what B leaves is not known");
         b.becomes(Rr { epoch: 2, clean: true });
-        assert!(!a.mixed(2) && !unsent.covers(2));
+        assert!(!a.mixed(2) && !covers());
         // What a menu writes lies over the picture, and leaves the history alone.
         let menu = unsent.enter(Other);
-        assert!(!a.mixed(2) && unsent.covers(2));
+        assert!(!a.mixed(2) && covers());
         drop((menu, a, b));
-        assert!(!unsent.covers(2) && unsent.0.lock().unwrap().1.is_empty());
+        assert!(!covers() && unsent.shown().unsent.is_empty());
+    }
+
+    /// A lies in the output, and what covers it is recorded. It is sent while a hold of A is looked
+    /// into: whichever of the two comes first, A is not to be shown.
+    #[test]
+    fn a_picture_that_is_being_covered_is_never_found_whole() {
+        let (history, output) = (Arc::new(AtomicU64::new(2)), Arc::<super::Output>::default());
+        for round in 0..4000u64 {
+            let dispatch = 2 * round + 1;
+            sent(&history, &output, dispatch, 2, true).note(2);
+            assert!(holds(&output, dispatch + 1, 2));
+            // By turns a menu's picture and a late one of raw reflections.
+            let (menu, raw) = if round % 2 == 0 {
+                (Some(output.enter(super::Writer::Other)), None)
+            } else {
+                (None, Some(sent(&history, &output, dispatch, 1, false)))
+            };
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    if let Some(menu) = menu {
+                        menu.cover();
+                    }
+                    if let Some(raw) = raw {
+                        raw.note(2);
+                    }
+                });
+                start.wait();
+                while !output.shown().unsent.is_empty() {
+                    assert!(!holds(&output, dispatch + 1, 2), "{round}");
+                }
+            });
+            assert!(!holds(&output, dispatch + 1, 2), "{round}");
+        }
     }
 
     #[test]

@@ -16168,20 +16168,20 @@ impl State {
         }
         // Whether the card will find anything to do in it, from what it runs. A pipeline of its
         // own, so ahead of the title's.
-        let raw_gate = if kind == DISPATCH {
+        let raw_program = (kind == DISPATCH && (crate::rrraw::armed() || crate::rrraw::state::watching()))
+            .then(|| p.raw_program()).flatten();
+        let raw_gate = raw_program.and_then(|program| {
             let (stride, records) = match parts {
                 Some(_) => (crate::indirect::PART_BYTES as u32, active_parts),
                 None => (exec_stride, max),
             };
-            raw_gate(list, p, &crate::rrraw::indirect::Asked {
+            crate::rrraw::indirect::gate(list, program, &crate::rrraw::indirect::Asked {
                 args: (bounded, at),
                 stride,
                 records,
                 count: counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at))),
             })
-        } else {
-            None
-        };
+        });
         if matches!(raw_gate, Some(Ok(_))) {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
@@ -16324,7 +16324,7 @@ impl State {
                             crate::rrraw::state::boot_refused(list, frame, why);
                         }
                     }
-                    None => {}
+                    None => self.raw_binding = None,
                 }
             } else if crate::rrraw::state::watching()
                 // Without it nothing says that it had anything to do.
@@ -16337,30 +16337,6 @@ impl State {
             inc_drawn();
         }
         true
-    }
-}
-
-/// What tells the raw reflection passes behind an indirect dispatch of `p` whether it had anything
-/// to do; None where they have no use for it.
-fn raw_gate(
-    list: &HostList,
-    p: &HostPipeline,
-    asked: &crate::rrraw::indirect::Asked<'_>,
-) -> Option<Result<crate::rrraw::indirect::Gate, &'static str>> {
-    use crate::rrraw::{indirect, state};
-    if crate::rrraw::armed() {
-        let program = p.raw_program().filter(|&program| state::role_of(program).is_some())?;
-        let predicated = indirect::supported(program);
-        Some(if predicated || asked.count.is_none() {
-            indirect::prepare(list, asked, predicated)
-        } else {
-            Err("the raw indirect program requires a known dispatch count")
-        })
-    } else if state::watching() {
-        p.raw_program().filter(|&program| state::watched(program))
-            .map(|_| indirect::prepare(list, asked, false))
-    } else {
-        None
     }
 }
 
