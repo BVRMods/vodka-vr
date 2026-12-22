@@ -23,7 +23,7 @@ function reportSaveFailure(error: unknown, retry?: () => Promise<void>): void {
   if (!hasStatus || !retry) setNotice(error, true)
 }
 
-type ConfigEdit = { key: 'cacheDir' | 'larpExe' | 'gameDir', value: string, gameFile?: string } | { key: 'linux', value: LinuxOptions } | { key: 'rememberWindowState', value: boolean }
+type ConfigEdit = { key: 'dataDir' | 'cacheDir' | 'larpExe' | 'gameDir' | 'shaderReplace', value: string, gameFile?: string } | { key: 'linux', value: LinuxOptions } | { key: 'rememberWindowState', value: boolean }
 
 function forkDefaultProfile(): void {
   const names = Object.keys(state.config.profiles).map(name => name.toLowerCase())
@@ -60,9 +60,11 @@ function saveConfig(flashLabel?: string, edit?: ConfigEdit, retryEdit?: () => Pr
       snapshot.profiles = structuredClone(state.config.profiles)
       snapshot.launch = structuredClone(state.config.launch)
     }
+    snapshot.paths.dataDir = state.config.paths.dataDir
     snapshot.paths.cacheDir = state.config.paths.cacheDir
     snapshot.paths.larpExe = state.config.paths.larpExe
     snapshot.paths.gameDir = state.config.paths.gameDir
+    snapshot.paths.shaderReplace = state.config.paths.shaderReplace
     if (state.config.linux) snapshot.linux = structuredClone(state.config.linux)
     snapshot.rememberWindowState = state.config.rememberWindowState
     if (edit?.key === 'rememberWindowState') snapshot.rememberWindowState = edit.value

@@ -317,6 +317,12 @@ export interface SetupOutcome {
 export interface SaveSource {
   dataDir: string
   label: string
+  /** Only those the game shows. */
   slots: number
+  otherProfiles: number
   newest: number
+  /** The folder in use has no saves that an import would replace. */
+  importable: boolean
+  /** False for a folder used before on a network or removable drive. */
+  checked: boolean
 }

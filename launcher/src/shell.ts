@@ -910,6 +910,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'setup-review':
     case 'setup-restore':
     case 'setup-fix':
+    case 'setup-shader-folder':
     case 'setup-apply-all':
       await runSetupAction(name, triggerBtn)
       updateSystemBadge()
@@ -929,6 +930,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'saves-open':
     case 'saves-browse':
     case 'saves-import':
+    case 'saves-use':
       await runSaveAction(name, triggerBtn)
       break
     case 'previous-versions':

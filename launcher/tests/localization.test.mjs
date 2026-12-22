@@ -7,7 +7,7 @@ import ts from 'typescript'
 import { launcherScript, modules, statements } from './launcher-source.mjs'
 import {
   upscalingTabFields, titleSwitchOff, decorationResolution,
-  launchFields, dualsenseFields, advancedEngineFields, friendlyDescriptions, allowsNative, defaultUpscalerMode, renderDimensions, segmentedTitleControls,
+  launchFields, pathFields, dualsenseFields, advancedEngineFields, friendlyDescriptions, allowsNative, defaultUpscalerMode, renderDimensions, segmentedTitleControls,
   advancedGroups, runtimeHighlights, keybindGroups, sprintModeOptions, promptStyleOptions, autoCenterOptions, hdrSliderFields, autoPadLayoutControl, pathsReady,
 } from '../src/controls.ts'
 import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, systemLocale, t } from '../src/i18n.ts'
@@ -94,6 +94,59 @@ test('lighting tile warnings preserve the release IDs and the repair in every lo
     assert.ok(backendText(error).includes('shader-replace/'), lang)
   }
   await setLanguage('en', null)
+})
+
+test('an old shader folder keeps its path, its reason and its next step in every locale', async () => {
+  const start = 'The selected shader folder F:/old (backup)/shader-replace holds files from an older VODKA release. This version cannot start with them, and reinstalling does not change the setting. '
+  for (const lang of languages) {
+    await setLanguage(lang, null)
+    for (const next of ['Switch to the bundled shaders to play. The old folder is kept.',
+      'Extract the complete VODKA release again to restore the bundled shaders, then switch to them.',
+      'The environment variable LARP_SHADER_REPLACE selects it. Remove the variable and restart VODKA to use the bundled shaders.',
+      'The setting selects it, and the environment variable LARP_SHADER_REPLACE selects another folder. Clear the setting, remove the variable and restart VODKA to use the bundled shaders.']) {
+      const message = backendText(start + next)
+      assert.ok(message.includes('F:/old (backup)/shader-replace') && message.endsWith(t(next)), lang)
+      assert.doesNotMatch(message, /reinstalling does not/, lang)
+      assert.equal(backendText('Warning: ' + start + next), message, lang)
+    }
+    for (const key of ['Use bundled shaders', 'Shader folder in use: {0}', 'VODKA now uses its bundled shaders. The old folder was kept.']) {
+      assert.notEqual(t(key), key, lang)
+    }
+  }
+  await setLanguage('en', null)
+})
+
+test('an update stopped by a full drive names it in every locale', async () => {
+  const source = 'Backing up saves before installing the update: The drive that holds F:/data is full. Free up space there and try the update again.'
+  for (const lang of languages) {
+    await setLanguage(lang, null)
+    assert.equal(backendText(source), t('The drive that holds {0} is full. Free up space there and try the update again.', 'F:/data'), lang)
+  }
+  await setLanguage('en', null)
+})
+
+test('a start stopped by old shader files names the folder in use and the way back', () => {
+  const refine = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'refineFailureNotice')
+  const state = {
+    t, backendText, config: { paths: { shaderReplace: 'F:/old/shader-replace' } }, setupChecks: [], isBulkSetupFix: () => false,
+    larpRootDir: () => 'F:\\new', shaderFolderIssue: () => state.issue, issue: { fix: 'Use bundled shaders' },
+  }
+  runInNewContext(launcherScript(refine.getText()), state)
+  const message = 'Incompatible lighting-tile shaders: pre-v0.9.0 shaders use an 8-bit tile layout.'
+  const show = () => state.refineFailureNotice({ kind: 'play', message, startupError: null })
+  assert.ok(show().text.endsWith('Shader folder in use: F:/old/shader-replace'))
+  assert.equal(show().actions[0].action, 'setup-shader-folder')
+  // Without a verified bundled pack the button would lead to the same error.
+  state.issue = undefined
+  assert.equal(show().actions[0].action, 'notice-open-setup')
+  state.config.paths.shaderReplace = ''
+  assert.ok(show().text.endsWith('Shader folder in use: F:\\new\\shader-replace'))
+  assert.deepEqual(show().actions.map(a => a.action).join(), 'open-logs')
+  // On Linux the folder can come from the environment. Never invent one.
+  state.config.linux = {}
+  assert.equal(show().text, message)
+  state.issue = { detail: 'The selected shader folder /mods/old holds files.' }
+  assert.ok(show().text.endsWith('/mods/old holds files.'))
 })
 
 test('native shader warnings keep the affected paths and point to the localized controls', async () => {
@@ -546,6 +599,19 @@ test('the shared shell keeps preparation results and cancellation available duri
   assert.match(read('../src/pages/settings.ts'), /renderProfileControls\(\)/)
 })
 
+test('shader replacements folder help and bundled-folder notice are translated in all 13 locales', async () => {
+  const field = pathFields.find(field => field.key === 'shaderReplace')
+  const keys = [field.help, 'This is VODKA’s bundled shader folder, already used when the setting is blank. The setting stays blank.']
+  assert.ok(read('../src/paths.ts').includes(keys[1]))
+  for (const code of languages) {
+    const catalog = (await import('../src/locales/' + code + '.ts')).default
+    for (const key of keys) {
+      assert.ok(catalog[key]?.trim(), code + ' missing ' + key)
+      assert.notEqual(catalog[key], key, code + ' untranslated ' + key)
+    }
+  }
+})
+
 test('shader progress toggle and drawer messages are translated in all 13 locales', async () => {
   const field = launchFields.find(field => field.key === 'hidePipelineBanner')
   assert.equal(field.control, 'toggle')
@@ -724,6 +790,7 @@ function requiredMessages() {
     "Installing verified files",
     "Another launcher operation is in progress",
     "Stop the current operation before importing saves.",
+    "The data folder in use already has saves. Nothing was imported.",
     "Choose a save folder separate from the current VODKA saves.",
     "Backup already exists. Please retry the import.",
     "AMD shader compiler crashed (0xC0000005). Update your Radeon driver. If it happens again, share launcher.log.",
