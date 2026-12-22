@@ -1836,6 +1836,12 @@ impl Module {
             && args.get(2).is_some_and(|&idx| self.int_k(idx).is_some())
     }
 
+    fn is_lane_mask(&self, i: u32) -> bool {
+        let inst = &self.insts[i as usize];
+        matches!(inst.op, Op::Bin(Bin::And | Bin::Or | Bin::Xor, ..))
+            && matches!(self.types[inst.ty.0 as usize], TypeDef::Int(1))
+    }
+
     fn is_pressure_local_op(&self, i: u32) -> bool {
         match &self.insts[i as usize].op {
             Op::Call(f, args) => {
@@ -7151,6 +7157,7 @@ impl Module {
         if self.blocks.is_empty() {
             return false;
         }
+        let local_lane_masks = crate::emit::by_hash::local_lane_masks();
         let mut index_kinds = self.heap_index_kinds();
         let kinds_apart = |kinds: &[u8], i: u32, first: V| {
             let V::Inst(f) = first else { return false };
@@ -7381,6 +7388,7 @@ impl Module {
                         }
                         CseScope::AllBlockLocal => true,
                     };
+                    let keep_local = keep_local || (local_lane_masks && self.is_lane_mask(i));
                     if keep_local {
                         if let Lookup::Hit(first) = local_known.get_or_insert(&ctx, i)
                             && !kinds_apart(&index_kinds, i, first)
@@ -16212,6 +16220,23 @@ mod pr3145_tests {
             then,
             other,
             join,
+        }
+    }
+
+    #[test]
+    fn lane_masks_are_only_boolean_logic() {
+        let Diamond { mut k, x, y, c, .. } = diamond();
+        let d = k.m.cmp(k.b, pred::IULT, y, x);
+        let is_mask = |m: &Module, v| {
+            let V::Inst(i) = v else { unreachable!() };
+            m.is_lane_mask(i)
+        };
+        assert!(!is_mask(&k.m, d));
+        for op in [Bin::And, Bin::Or, Bin::Xor] {
+            let mask = k.m.bin(k.b, op, c, d);
+            let word = k.m.bin(k.b, op, x, y);
+            assert!(is_mask(&k.m, mask));
+            assert!(!is_mask(&k.m, word));
         }
     }
 

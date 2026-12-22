@@ -1455,6 +1455,10 @@ mod tests {
                 ".unwrap_or_else(|| (wave_uniform_opt(), crate::emit::lower::host_nvidia()))",
             ),
             ("shader/emit/bitcode/opt.rs", "crate::emit::host_is_amd(),"),
+            (
+                "shader/emit/by_hash.rs",
+                "local_lane_masks_for(current_hash(), super::host_is_amd(), super::host_is_rdna2())",
+            ),
             ("shader/emit/by_hash.rs", "asked.unwrap_or_else(super::host_is_amd)"),
             (
                 "shader/emit/key.rs",
