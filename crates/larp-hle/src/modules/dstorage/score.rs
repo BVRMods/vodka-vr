@@ -75,7 +75,37 @@ impl Landing {
 }
 
 #[derive(Default)]
+struct Shield {
+    raises: u64,
+    cpu: Duration,
+    wall: Duration,
+    expiries: u64,
+    refusals: u64,
+}
+
+impl Shield {
+    fn record(&mut self, step: Option<(Duration, Duration, bool)>) {
+        if let Some((cpu, wall, expired)) = step {
+            self.raises += 1;
+            self.cpu += cpu;
+            self.wall += wall;
+            self.expiries += u64::from(expired);
+        } else {
+            self.refusals += 1;
+        }
+    }
+}
+
+// Only after restoration. None means admission at +2 was refused for budget.
+pub(super) fn shield(step: Option<(Duration, Duration, bool)>) {
+    if let Some(score) = SCORE.get() {
+        score.lock().unwrap_or_else(|e| e.into_inner()).interval.shield.record(step);
+    }
+}
+
+#[derive(Default)]
 struct Interval {
+    shield: Shield,
     samples: [Vec<[u64; 5]>; 4],
     cached: u64,
     unmatched: u64,
@@ -241,6 +271,9 @@ pub fn frame(driving: bool, moving: bool, position: Option<[f32; 4]>) {
         late_level_s = i.late, held_band_s = i.held, pressure_band_s = i.dropped, per_km = ?per_km,
         read_Bps = (i.read as f64 / seconds) as u64, unpack_Bps = (i.unpacked as f64 / seconds) as u64,
         redecoded = i.repeated, oldest_us = i.oldest, cached = i.cached, unmatched = i.unmatched,
+        shield_raises = i.shield.raises, shield_cpu_us = i.shield.cpu.as_micros() as u64,
+        shield_wall_us = i.shield.wall.as_micros() as u64, shield_expiries = i.shield.expiries,
+        shield_refusals = i.shield.refusals,
         classes = ?classes, "stream score: classes 0..3 (count, queue/read+unpack/land/swap/total us [p50,p95,max])"
     );
 }
@@ -262,6 +295,17 @@ mod tests {
         assert_eq!(s.interval.late, 10.);
         assert_eq!(s.interval.samples[3][0], [1, 2, 1, 3, 7].map(|n| n * 1_000_000u64));
         assert_eq!(s.ranges[&12], (16, 2));
+    }
+
+    #[test]
+    fn shield_reports_only_high_time_and_separates_expiry_from_refusal() {
+        let ms = Duration::from_millis;
+        let mut s = Shield::default();
+        s.record(Some((ms(5), ms(12), false)));
+        s.record(Some((ms(25), ms(28), true)));
+        s.record(None);
+        assert_eq!((s.raises, s.cpu, s.wall), (2, ms(30), ms(40)));
+        assert_eq!((s.expiries, s.refusals), (1, 1));
     }
 
     #[test]

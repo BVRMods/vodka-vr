@@ -77,6 +77,7 @@ fn restore() {
 pub(super) struct Guard {
     high: Option<(Instant, Option<Duration>)>,
     raised: bool,
+    refused: bool,
     // Restoration and accounting must run on this same worker.
     _local: std::marker::PhantomData<*mut ()>,
 }
@@ -91,6 +92,7 @@ pub(super) fn raise() -> Guard {
     };
     Guard {
         high,
+        refused: !available,
         raised: high.is_some() || set_worker_priority(THREAD_PRIORITY_ABOVE_NORMAL, false),
         _local: std::marker::PhantomData,
     }
@@ -103,7 +105,13 @@ impl Drop for Guard {
             let end = Instant::now();
             let wall = end - start;
             let cpu = before.zip(processor_time()).and_then(|(a, b)| b.checked_sub(a)).unwrap_or(wall);
-            BUDGET.with_borrow_mut(|budget| budget.charge(end, cpu, wall));
+            let expired = BUDGET.with_borrow_mut(|budget| {
+                budget.charge(end, cpu, wall);
+                budget.cpu >= CPU_LIMIT || budget.wall >= WALL_LIMIT
+            });
+            super::score::shield(Some((cpu, wall, expired)));
+        } else if self.refused {
+            super::score::shield(None);
         }
     }
 }

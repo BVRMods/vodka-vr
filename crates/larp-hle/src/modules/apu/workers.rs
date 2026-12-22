@@ -137,13 +137,7 @@ where
     J: Send + 'static,
     F: FnMut(J) + Send + 'static,
 {
-    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL};
-    // Keep the audio producers ahead of protected storage, as for XMA.
-    let priority = if crate::modules::dstorage::shield_enabled() {
-        THREAD_PRIORITY_TIME_CRITICAL
-    } else {
-        THREAD_PRIORITY_HIGHEST
-    };
+    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST;
     (0..count)
         .map(|i| {
             let (tx, rx) = channel();
@@ -151,7 +145,7 @@ where
             std::thread::Builder::new()
                 .name(format!("larp-{name}-{i}"))
                 .spawn(move || {
-                    let _audio = placement::audio_thread(Some(priority), name, placement::audio_mmcss());
+                    let _audio = placement::audio_thread(Some(THREAD_PRIORITY_HIGHEST), name, placement::audio_mmcss());
                     while let Ok(job) = rx.recv() {
                         run(job);
                     }
