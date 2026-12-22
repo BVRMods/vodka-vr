@@ -121,6 +121,7 @@ pub(crate) enum Kind {
 const KINDS: usize = 6;
 const CARD_KINDS: [Kind; 3] = [Kind::Card, Kind::CardTilesFixed, Kind::CardGeometryTiles];
 const IDLE_PC_KINDS: [Kind; 2] = [Kind::ReadBack, Kind::Shared];
+const PC_KINDS: [Kind; 3] = [Kind::Upload, Kind::ReadBack, Kind::Shared];
 
 /// A heap's size on a card with under [`SMALL_CARD`] of its own memory. A
 /// heap goes back only when every piece of it is free, and the buffers a
@@ -458,8 +459,9 @@ fn trim_upload(empty: usize, since: Option<u64>, now: u64, limit: usize, newest:
 /// newest warm spare survives, and under critical pressure none do.
 /// This is the present thread. Short of RAM it destroys no heap: each spare
 /// is offered to the release thread on its own, uploads first, and one that
-/// is refused stays usable and is offered again a second later. On a card
-/// short of its own memory a heap is released here, after unlocking the table.
+/// is refused stays usable and is offered again a second later, also once
+/// there is memory again ([`offer_refused`]). On a card short of its own
+/// memory a heap is released here, after unlocking the table.
 pub(crate) fn second() {
     let headroom = crate::pipeline::avail_memory_headroom();
     let ram = ram_pressure(low_ram(), headroom);
@@ -480,10 +482,10 @@ pub(crate) fn second() {
     CARD_SHORT.store(card_short(video), Ordering::Relaxed);
     crate::detile_gpu::trim_idle();
     let pressure = limit < UPLOAD_LIMIT;
-    // A spare the release thread refused may be past the usual number.
-    if pressure || ram || crate::perf_flags::upload_heap_retain() {
+    if pressure || crate::perf_flags::upload_heap_retain() {
         trim_upload_spares(ram, limit);
     }
+    offer_refused(limit);
     // After the uploads, which are the larger and are wanted back first.
     if give && reaper().is_some() {
         offer_idle_pc_spares();
@@ -500,11 +502,14 @@ fn trim_upload_spares(ram: bool, limit: usize) {
             h.as_ref().filter(|h| h.empty()).map(|h| (i, h.empty_since))
         });
         let empty = empties.clone().count();
+        let mut left = empty;
         let newest = empties.max_by_key(|&(_, since)| since).map(|(i, _)| i);
         for (i, slot) in pool.heaps.iter_mut().enumerate() {
             if slot.as_ref().is_some_and(|h| h.empty() && trim_upload(empty, h.empty_since, now, limit, newest == Some(i))) {
                 if defer {
-                    *slot = slot.take().and_then(|heap| defer_heap(Kind::Upload, heap, true));
+                    let relief = let_go_for_ram(Kind::Upload, left);
+                    *slot = slot.take().and_then(|heap| defer_heap(Kind::Upload, heap, relief));
+                    left -= usize::from(slot.is_none());
                 } else if let Some(heap) = slot.take() {
                     retired.push((Kind::Upload, heap));
                 }
@@ -610,19 +615,85 @@ fn retire_heaps(heaps: Vec<(Kind, Heap)>) {
     }
 }
 
+/// By kind: the release thread refused a heap, so the pool may hold more
+/// empty ones than [`spares_kept`]. Written under the pool's lock only.
+static REFUSED: [AtomicBool; KINDS] = [const { AtomicBool::new(false) }; KINDS];
+
 /// Offers a heap in the PC's memory to the release thread without waiting,
-/// and gives it back where that has no room. Fit for a pool's lock once
-/// [`reaper`] has started: nothing is destroyed here. The card's state does
-/// not matter to such a heap.
+/// and gives it back where that has no room. Called with the pool's lock
+/// held, once [`reaper`] has started: nothing is destroyed here. The card's
+/// state does not matter to such a heap.
 fn defer_heap(kind: Kind, heap: Heap, relief: bool) -> Option<Heap> {
     debug_assert!(!kind.on_card());
     let Some(tx) = reaper() else { return Some(heap) };
-    let Some(reservation) = reserve_release(&PENDING_RELEASE, heap.size, false, None) else { return Some(heap) };
+    let refused = |heap| {
+        REFUSED[kind as usize].store(true, Ordering::Relaxed);
+        Some(heap)
+    };
+    let Some(reservation) = reserve_release(&PENDING_RELEASE, heap.size, false, None) else { return refused(heap) };
     let batch = ReleaseBatch { heaps: vec![(kind, heap)], reservation: Some(reservation), relief };
     use std::sync::mpsc::TrySendError::{Disconnected, Full};
     match tx.try_send(batch) {
         Ok(()) => None,
-        Err(Full(mut back) | Disconnected(mut back)) => back.heaps.pop().map(|(_, heap)| heap),
+        Err(Full(mut back) | Disconnected(mut back)) => back.heaps.pop().and_then(|(_, heap)| refused(heap)),
+    }
+}
+
+/// How many empty heaps of `kind` stay when one is given back: uploads have
+/// `limit` of them with the reserve on (`retain`) or under pressure, every
+/// other pool one.
+fn spares_kept(kind: Kind, limit: usize, retain: bool) -> usize {
+    if kind == Kind::Upload && (retain || limit < UPLOAD_LIMIT) { limit } else { 1 }
+}
+
+/// Whether one of `empties` empty heaps goes only because the PC is short of
+/// memory: with enough of it that many would stay.
+fn let_go_for_ram(kind: Kind, empties: usize) -> bool {
+    crate::ram::giving()
+        && !CARD_SHORT.load(Ordering::Relaxed)
+        && empties <= spares_kept(kind, UPLOAD_LIMIT, crate::perf_flags::upload_heap_retain())
+}
+
+/// Offers what the release thread refused again, until each pool is back at
+/// its number of spares, whether the PC is still short of memory or not. A
+/// pool that was refused nothing is not looked at.
+fn offer_refused(limit: usize) {
+    for kind in PC_KINDS {
+        let refused = &REFUSED[kind as usize];
+        if !refused.load(Ordering::Relaxed) {
+            continue;
+        }
+        let Ok(mut pool) = POOLS[kind as usize].try_lock() else { continue };
+        let keep = spares_kept(kind, limit, kind == Kind::Upload && crate::perf_flags::upload_heap_retain());
+        let done = offer_excess(&mut pool.heaps, keep, |heap, empties| {
+            defer_heap(kind, heap, let_go_for_ram(kind, empties))
+        });
+        if done {
+            refused.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Offers the empty heaps past `keep`, the longest empty first, each with how
+/// many there are, up to the first that comes back. Whether none is left over.
+fn offer_excess<H>(
+    heaps: &mut [Option<Heap<H>>],
+    keep: usize,
+    mut offer: impl FnMut(Heap<H>, usize) -> Option<Heap<H>>,
+) -> bool {
+    loop {
+        let empties = heaps.iter().enumerate().filter_map(|(i, h)| {
+            h.as_ref().filter(|h| h.empty()).map(|h| (i, h.empty_since))
+        });
+        let count = empties.clone().count();
+        if count <= keep {
+            return true;
+        }
+        let Some((i, _)) = empties.min_by_key(|&(_, since)| since) else { return true };
+        heaps[i] = heaps[i].take().and_then(|heap| offer(heap, count));
+        if heaps[i].is_some() {
+            return false;
+        }
     }
 }
 
@@ -803,6 +874,7 @@ fn return_piece<H>(
     let mut others = heaps.iter().enumerate().filter_map(|(i, h)| {
         (i != heap && h.as_ref().is_some_and(Heap::empty)).then_some(i)
     });
+    // As many stay as [`spares_kept`] says.
     if kind == Kind::Upload && (retain || limit < UPLOAD_LIMIT) {
         retire_on_return(limit, heap, others)
     } else {
@@ -823,11 +895,12 @@ fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
         let mut pool = pool(kind);
         let extra = return_piece(&mut pool.heaps, kind, heap, at, len, (limit, retain), crate::host::now_ms);
         extra.and_then(|i| {
-            let slot = &mut pool.heaps[i];
             if !defer {
-                return slot.take();
+                return pool.heaps[i].take();
             }
-            *slot = slot.take().and_then(|heap| defer_heap(kind, heap, false));
+            let relief = let_go_for_ram(kind, pool.heaps.iter().flatten().filter(|h| h.empty()).count());
+            let slot = &mut pool.heaps[i];
+            *slot = slot.take().and_then(|heap| defer_heap(kind, heap, relief));
             None
         })
     };
@@ -1149,6 +1222,54 @@ mod tests {
         assert_eq!(heaps[0].as_ref().unwrap().empty_since, Some(0));
         offer_idle_spare(&mut heaps, Growth::Ready, 101, 100, |_| None);
         assert!(heaps[0].is_none());
+    }
+
+    #[test]
+    fn heaps_the_release_thread_refused_are_offered_until_the_usual_spares_are_left() {
+        let heap = |since: Option<u64>| {
+            let free_bytes = if since.is_some() { 64 } else { 16 };
+            Some(Heap { heap: (), size: 64, free: BTreeMap::from([(0, free_bytes)]), free_bytes, empty_since: since })
+        };
+        let empty = |heaps: &[Option<Heap<()>>]| -> Vec<u64> {
+            heaps.iter().flatten().filter_map(|h| h.empty_since).collect()
+        };
+        let mut heaps = [heap(Some(30)), heap(None), heap(Some(10)), None, heap(Some(40)), heap(Some(20))];
+        // Room for two at first, then for none, then for all.
+        let mut room = 2;
+        assert!(!offer_excess(&mut heaps, 1, |heap, _| {
+            room -= 1;
+            (room < 0).then_some(heap)
+        }));
+        assert_eq!(empty(&heaps), [30, 40], "the longest empty go first");
+        assert!(!offer_excess(&mut heaps, 1, |heap, _| Some(heap)));
+        assert_eq!(empty(&heaps), [30, 40], "a refused heap stays usable");
+        assert!(offer_excess(&mut heaps, 1, |_, empties| {
+            assert_eq!(empties, 2);
+            None
+        }));
+        assert_eq!(empty(&heaps), [40]);
+        assert!(heaps[1].is_some(), "a heap in use is never offered");
+        assert!(offer_excess(&mut heaps, 1, |_, _| panic!("within its spares")));
+        assert!(offer_excess(&mut heaps, 0, |_, _| None));
+        assert!(empty(&heaps).is_empty());
+    }
+
+    #[test]
+    fn the_spares_a_pool_keeps_are_the_same_on_return_and_on_a_retry() {
+        for kind in PC_KINDS {
+            for (limit, retain) in [0, 1, UPLOAD_LIMIT].into_iter().flat_map(|n| [(n, false), (n, true)]) {
+                let mut heaps: Vec<_> = (0..UPLOAD_LIMIT + 2).map(|_| {
+                    Some(Heap { heap: (), size: 64, free: BTreeMap::new(), free_bytes: 0, empty_since: None })
+                }).collect();
+                for i in 0..heaps.len() {
+                    if let Some(extra) = return_piece(&mut heaps, kind, i, 0, 64, (limit, retain), || i as u64) {
+                        heaps[extra] = None;
+                    }
+                }
+                let kept = heaps.iter().flatten().count();
+                assert_eq!(kept, spares_kept(kind, limit, retain), "{kind:?} {limit} {retain}");
+            }
+        }
     }
 
     #[test]
