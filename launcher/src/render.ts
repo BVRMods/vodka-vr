@@ -193,9 +193,10 @@ function settingValue(key: string, source: 'effective' | 'saved' = 'effective'):
 function isTitleModified(key: string): boolean {
   if (state.config?.linux?.pins && Object.hasOwn(state.config.linux.pins, key)) return false
   const saved = settingValue(key, 'saved')
-  // F10 writes the default's own name (sharp, on), and the first-person switch an explicit off.
+  // These switches save an explicit Off at their default position.
+  if (saved === 'off' && ['first_person', 'ray_reconstruction', 'neural_rendering', 'frame_warp'].includes(key)) return false
   const same = segmentedTitleControls[key]?.find(option => option.value === 'default')?.matches
-  return saved !== 'default' && !same?.includes(saved) && !(key === 'first_person' && saved === 'off')
+  return saved !== 'default' && !same?.includes(saved)
 }
 
 function isLaunchModified(key: keyof LaunchOptions): boolean {

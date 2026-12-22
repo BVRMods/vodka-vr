@@ -7,7 +7,8 @@ import ts from 'typescript'
 import * as controls from '../src/controls.ts'
 import { launcherScript, statements } from './launcher-source.mjs'
 import {
-  autoPadLayoutControl, dualsenseFields, friendlyDescriptions, launchFields, pathFields, percentageKeys, percentageSlider, segmentedTitleControls, sprintModeOptions,
+  autoPadLayoutControl, dualsenseFields, friendlyDescriptions, launchFields, pathFields, percentageKeys,
+  percentageSlider, segmentedTitleControls, sprintModeOptions, titleSwitchOff,
 } from '../src/controls.ts'
 import { LAUNCHER_LANGUAGES, setLanguage, t } from '../src/i18n.ts'
 import {
@@ -413,6 +414,28 @@ test('Changed combines live edits, optional paths, bindings and raw settings wit
   state.config.rememberWindowState = false
   assert.deepEqual(changed(), ['bvh_quality', 'console', 'draw_scale', 'language', 'rememberWindowState', 'theme', 'uiScale'])
 })
+
+for (const key of ['ray_reconstruction', 'neural_rendering', 'frame_warp']) {
+  test(`Graphics: switching ${key} back off clears the dot and Show changed count`, () => {
+    const { state, changed } = resetFixture()
+    state.values.motion_blur = 'off' // An explicit Off differs from Auto here.
+    const initial = changed()
+    assert.ok(initial.includes('motion_blur'))
+    assert.ok(!initial.includes(key))
+
+    state.values[key] = 'on'
+    assert.equal(state.isTitleModified(key), true)
+    assert.deepEqual(changed(), [...initial, key].sort())
+
+    state.pendingSettingWrites[key] = titleSwitchOff[key]
+    assert.equal(state.isTitleModified(key), false)
+    assert.deepEqual(changed(), initial)
+    state.values[key] = state.pendingSettingWrites[key]
+    delete state.pendingSettingWrites[key]
+    assert.deepEqual(changed(), initial)
+    assert.equal(state.values[key], 'off')
+  })
+}
 
 test('Graphics reset clears Pro detail with the tier and preserves Display edits', async () => {
   const { state, calls } = resetFixture()
