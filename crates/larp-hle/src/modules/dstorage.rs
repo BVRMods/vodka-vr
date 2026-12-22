@@ -37,6 +37,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 mod inflate_cache;
+mod notice;
 mod scratch;
 pub mod score;
 mod shield;
@@ -383,6 +384,7 @@ struct StatusArray {
     entries: Box<[AtomicI32]>,
     // Scheduling hints only. No allocation or clock reads when disabled.
     first_poll: Box<[AtomicU64]>,
+    notices: Box<[notice::Slot]>,
 }
 
 impl StatusArray {
@@ -391,11 +393,12 @@ impl StatusArray {
         Self {
             entries: (0..capacity).map(|_| AtomicI32::new(S_OK)).collect(),
             first_poll: (0..count).map(|_| AtomicU64::new(0)).collect(),
+            notices: notice::slots(capacity),
         }
     }
 
-    fn begin(&self, index: usize) -> bool {
-        let Some(entry) = self.entries.get(index) else { return false };
+    fn begin(&self, index: usize) -> Option<u64> {
+        let entry = self.entries.get(index)?;
         if let Some(first) = self.first_poll.get(index) {
             // Unique odd tokens distinguish unpolled generations. A poll
             // delayed across completion and reuse must lose its CAS.
@@ -403,16 +406,23 @@ impl StatusArray {
             first.store(NEXT.fetch_add(2, Ordering::Relaxed), Ordering::Release);
         }
         entry.store(E_PENDING, Ordering::Release);
-        true
+        Some(self.notices.get(index).map_or(0, notice::Slot::begin))
     }
 
     fn result(&self, index: usize, now: impl FnOnce() -> u64) -> HRESULT {
         let Some(entry) = self.entries.get(index) else { return E_INVALIDARG };
-        let Some(first) = self.first_poll.get(index) else { return entry.load(Ordering::Acquire) };
-        let token = first.load(Ordering::Acquire);
+        let slot = self.notices.get(index);
+        let generation = slot.map_or(0, notice::Slot::generation);
+        let first = self.first_poll.get(index);
+        let token = first.map_or(0, |first| first.load(Ordering::Acquire));
         let result = entry.load(Ordering::Acquire);
-        if result == E_PENDING && token & 1 != 0 {
+        if result == E_PENDING && token & 1 != 0 && let Some(first) = first {
             let _ = first.compare_exchange(token, now() << 1, Ordering::Relaxed, Ordering::Relaxed);
+        }
+        if let Some(slot) = slot
+            && let Some((pending, sample)) = slot.poll(generation, result, poll_clock_us)
+        {
+            score::observed(pending, sample);
         }
         result
     }
@@ -678,6 +688,8 @@ struct Lane {
     reads: VecDeque<(u64, QueuedRequest, Submission, Option<Destination>)>,
     destinations: Destinations,
     statuses: VecDeque<(u64, Status)>,
+    // Reads can finish before the status closing their batch is submitted.
+    unmarked_done_us: u64,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
     running: BTreeMap<u64, Option<(usize, usize)>>,
@@ -1162,19 +1174,21 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
             },
             |into| larp_gpu::mips::landed(into, result.is_ok()),
         );
+        // Capture completion before bookkeeping, file release and the lanes lock.
+        let done_us = if timing.is_some() { poll_clock_us() } else { 0 };
         if let Some((read, decoded)) = timing {
             score::landed(read, job.class, decoded, &mut protection);
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         // Release the file handle before taking the scheduler lock and before
-        // `Lanes::finish` publishes status completion (larp #5461).
+        // `Lanes::finish_at` publishes status completion (larp #5461).
         job.request.release_file();
         // Diagnostics takes a second mutex in stats::status_written.
         #[cfg(feature = "diagnostics")]
         drop(protection.take());
         // Declare this guard last so even an unwind releases lanes first.
         let mut finished = shield::lock(&scheduler.lanes, &mut protection);
-        finished.finish(&job, result.map(drop));
+        finished.finish_at(&job, result.map(drop), done_us);
         scheduler.wake_staging(&mut finished);
         if finished.finished_waiters > 0 {
             scheduler.finished.notify_all();
@@ -1368,12 +1382,27 @@ impl Lanes {
         self.staged -= std::mem::take(&mut job.staging);
     }
 
+    #[cfg(test)]
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+        self.finish_at(job, result, 0);
+    }
+
+    fn finish_at(&mut self, job: &Job, result: Result<(), HRESULT>, done_us: u64) {
         if !job.burst {
             self.busy_primaries -= 1;
         }
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
+            if done_us != 0 {
+                // Completions can arrive out of order, even across status
+                // boundaries. Charge only the reads since the prior marker.
+                let next = lane.statuses.partition_point(|(seq, _)| *seq < job.seq);
+                let last = match lane.statuses.get_mut(next) {
+                    Some((_, status)) => &mut status.done_us,
+                    None => &mut lane.unmarked_done_us,
+                };
+                *last = (*last).max(done_us);
+            }
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
@@ -1423,6 +1452,7 @@ impl Lanes {
                 }
                 Command::Status(mut status) => {
                     status.submitted = submitted.stamp;
+                    status.done_us = std::mem::take(&mut lane.unmarked_done_us);
                     lane.statuses.push_back((seq, status));
                 }
             }
@@ -1489,6 +1519,7 @@ impl Lane {
             reads: VecDeque::new(),
             destinations: Destinations::default(),
             statuses: VecDeque::new(),
+            unmarked_done_us: 0,
             running: BTreeMap::new(),
             failures: BTreeMap::new(),
         }
@@ -1514,9 +1545,11 @@ impl Lane {
             let first = std::mem::replace(&mut self.failures, later)
                 .into_values()
                 .next();
-            status
-                .entry()
-                .store(first.unwrap_or(S_OK), Ordering::Release);
+            let result = first.unwrap_or(S_OK);
+            if let Some(slot) = status.state().notices.get(status.index as usize) {
+                slot.publish(status.generation, status.done_us, result, poll_clock_us);
+            }
+            status.entry().store(result, Ordering::Release);
             stats::status_written(status.submitted);
         }
     }
@@ -1751,6 +1784,8 @@ struct Status {
     index: u32,
     /// When the title submitted it.
     submitted: Stamp,
+    generation: u64,
+    done_us: u64,
 }
 
 impl Drop for Status {
@@ -1791,10 +1826,10 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     let Some(state) = (unsafe { array.as_ref() }).map(|a| &a.state) else {
         return;
     };
-    if !state.begin(index as usize) {
+    let Some(generation) = state.begin(index as usize) else {
         tracing::warn!(index, "dstorage: status entry out of range");
         return;
-    }
+    };
     add_ref_instance(array);
     queue(
         this,
@@ -1802,6 +1837,8 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
             array,
             index,
             submitted: Stamp::now(),
+            generation,
+            done_us: 0,
         }),
     );
 }
@@ -2880,14 +2917,66 @@ mod queue_tests {
 
     fn push_status(lanes: &mut Lanes, id: u64) -> Status {
         let state = StatusArray::new(1, lanes.barrier_prio);
-        assert!(state.begin(0));
+        push_array(lanes, id, state)
+    }
+
+    fn push_array(lanes: &mut Lanes, id: u64, state: StatusArray) -> Status {
+        let generation = state.begin(0).unwrap();
         let array: Array = Instance::create(Object::new("dstorage status array", &STATUS_VTABLE), state).cast();
-        let status = || Status { array, index: 0, submitted: Stamp::now() };
+        let status = || Status { array, index: 0, submitted: Stamp::now(), generation, done_us: 0 };
         let observer = status();
         add_ref_instance(array);
         lanes.lanes[&id].unsubmitted.lock().unwrap().push(Command::Status(status()));
         lanes.submit(id);
         observer
+    }
+
+    #[test]
+    fn notice_tracks_each_batch_even_when_later_reads_finish_first() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(2, 32));
+        push_read(&mut lanes, 1, 16);
+        let first = push_status(&mut lanes, 1);
+        for _ in 0..2 { push_read(&mut lanes, 1, 16); }
+        let second = push_status(&mut lanes, 1);
+        push_read(&mut lanes, 1, 16);
+        let [a, b, c, d] = std::array::from_fn(|_| lanes.start().unwrap());
+        lanes.finish_at(&d, Ok(()), 90);
+        lanes.finish_at(&c, Ok(()), 60);
+        lanes.finish_at(&b, Ok(()), 40);
+        let third = push_status(&mut lanes, 1);
+        let lane = &lanes.lanes[&1];
+        assert_eq!(lane.statuses.iter().map(|(_, s)| s.done_us).collect::<Vec<_>>(), [0, 60, 90]);
+        assert_eq!(lane.unmarked_done_us, 0);
+        assert_eq!(status_result(second.array, 0), E_PENDING);
+        lanes.finish_at(&a, Ok(()), 100);
+        for status in [first, second, third] {
+            assert_eq!(status_result(status.array, 0), S_OK);
+        }
+    }
+
+    #[test]
+    fn measuring_a_status_does_not_require_or_change_scheduling_hints() {
+        for hints in [false, true] {
+            let mut state = StatusArray::new(1, hints);
+            state.notices = Box::new([notice::Slot::default()]);
+            let mut lanes = test_lanes(STAGING);
+            lanes.lanes.insert(1, Lane::new(2, 32));
+            push_read(&mut lanes, 1, 16);
+            let observer = push_array(&mut lanes, 1, state);
+            let state = observer.state();
+            let job = lanes.start().unwrap();
+            assert_eq!(state.result(0, || 12), E_PENDING);
+            lanes.finish_at(&job, Ok(()), poll_clock_us());
+            assert!(is_complete(observer.array, 0));
+            assert_eq!(state.result(0, || unreachable!()), S_OK);
+            assert_eq!(state.notices[0].generation(), 0);
+            if hints {
+                assert_eq!(state.first_poll[0].load(Ordering::Relaxed), 24);
+            } else {
+                assert!(state.first_poll.is_empty());
+            }
+        }
     }
 
     fn realtime_barrier(reads: usize, enabled: bool) -> (Lanes, Status) {
@@ -2966,12 +3055,12 @@ mod queue_tests {
         let state = StatusArray::new(1, true);
         assert_eq!(state.result(0, || unreachable!()), S_OK);
         assert_eq!(state.result(1, || unreachable!()), E_INVALIDARG);
-        assert!(!state.begin(1));
-        assert!(state.begin(0));
+        assert!(state.begin(1).is_none());
+        assert!(state.begin(0).is_some());
         // Pause exactly between sampling pending and stamping its age.
         assert_eq!(state.result(0, || {
             state.entries[0].store(S_OK, Ordering::Release);
-            assert!(state.begin(0));
+            assert!(state.begin(0).is_some());
             10
         }), E_PENDING);
         assert_eq!(state.first_poll[0].load(Ordering::Relaxed) & 1, 1);
@@ -2982,7 +3071,7 @@ mod queue_tests {
         assert_eq!(state.result(0, || unreachable!()), END_OF_FILE);
         let off = StatusArray::new(1, false);
         assert!(off.first_poll.is_empty());
-        assert!(off.begin(0));
+        assert!(off.begin(0).is_some());
         assert_eq!(off.result(0, || unreachable!()), E_PENDING);
     }
 
@@ -3516,7 +3605,8 @@ mod queue_tests {
         };
         // The leading status frees a slot when enqueue auto-submits the full batch.
         let array = test_status_array();
-        scheduler.enqueue(1, &pending, Command::Status(Status { array, index: 0, submitted: Stamp::now() }));
+        let status = Status { array, index: 0, submitted: Stamp::now(), generation: 0, done_us: 0 };
+        scheduler.enqueue(1, &pending, Command::Status(status));
         compare_destination_scans(&scheduler.lock());
         for i in 0..65 {
             scheduler.enqueue(1, &pending, read(i));
@@ -3608,6 +3698,8 @@ mod queue_tests {
             array,
             index: 0,
             submitted: Stamp::now(),
+            generation: 0,
+            done_us: 0,
         };
         let observer = status();
         add_ref_instance(array);
@@ -3838,7 +3930,7 @@ mod queue_tests {
         }
         push_read(&mut lanes, HIGH_A, 6 << 20);
         let array = test_status_array();
-        let status = || Status { array, index: 0, submitted: Stamp::now() };
+        let status = || Status { array, index: 0, submitted: Stamp::now(), generation: 0, done_us: 0 };
         // The observer and queued status each own a reference, including on panic.
         let observer = status();
         add_ref_instance(array);
@@ -4457,7 +4549,7 @@ mod queue_tests {
 
     fn test_status_array() -> Array {
         let state = StatusArray::new(1, false);
-        assert!(state.begin(0));
+        assert!(state.begin(0).is_some());
         Instance::create(Object::new("dstorage status array", &STATUS_VTABLE), state).cast()
     }
 
@@ -4507,7 +4599,7 @@ mod queue_tests {
         lanes.lanes.insert(2, Lane::new(1, 8));
         let s = test_scheduler(lanes);
         let array = test_status_array();
-        let status = || Status { array, index: 0, submitted: Stamp::now() };
+        let status = || Status { array, index: 0, submitted: Stamp::now(), generation: 0, done_us: 0 };
         let observer = status();
         // Status alone with nothing before it: written by the flush in Submit.
         add_ref_instance(array);
