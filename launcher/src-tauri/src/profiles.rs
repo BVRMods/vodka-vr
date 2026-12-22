@@ -148,6 +148,7 @@ fn portable_launch(json: &str) -> Result<LaunchOptions> {
         "gameLanguage",
         "disableNativeMods",
         "autoMinimize",
+        "steadierSound",
         "autoRuntimes",
         "gpuCrashDiagnostics",
         "gpuCrashAuto",
@@ -885,6 +886,7 @@ mod tests {
         config.launch.game_language = "fr-FR".into();
         config.launch.disable_native_mods = true;
         config.launch.auto_minimize = false;
+        config.launch.steadier_sound = true;
         config.launch.auto_runtimes = false;
         config.launch.gpu_crash_diagnostics = true;
         config.launch.gpu_crash_auto = false;
@@ -901,6 +903,8 @@ mod tests {
         assert_eq!(shared["launch"]["gameLanguage"], "auto");
         assert_eq!(shared["launch"]["disableNativeMods"], false);
         assert_eq!(shared["launch"]["autoMinimize"], true);
+        assert_eq!(shared["launch"]["steadierSound"], false);
+        shared["launch"]["steadierSound"] = "ignored local value".into();
         assert_eq!(shared["launch"]["autoRuntimes"], true);
         assert_eq!(shared["launch"]["gpuCrashDiagnostics"], false);
         assert_eq!(shared["launch"]["gpuCrashAuto"], true);
@@ -918,6 +922,7 @@ mod tests {
         assert_eq!(config.launch.mfg_unlocker, local);
         assert!(config.launch.ultimate_edition && config.launch.vice_city_pack);
         assert_eq!(config.launch.game_language, "fr-FR");
+        assert!(config.launch.steadier_sound);
         assert!(!config.launch.auto_runtimes && !config.launch.gpu_crash_auto);
         assert!(config.launch.disable_native_mods && !config.launch.auto_minimize && config.launch.gpu_crash_diagnostics);
         assert!(
@@ -938,6 +943,7 @@ mod tests {
         assert_eq!(config.launch.mfg_unlocker, local);
         assert!(config.launch.ultimate_edition && config.launch.vice_city_pack);
         assert_eq!(config.launch.game_language, "fr-FR");
+        assert!(config.launch.steadier_sound);
         assert!(!config.launch.auto_runtimes && !config.launch.gpu_crash_auto);
         assert!(config.launch.disable_native_mods && !config.launch.auto_minimize && config.launch.gpu_crash_diagnostics);
         assert_eq!(Config::load(base).unwrap().active_profile, "Default");

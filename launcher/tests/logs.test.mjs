@@ -137,6 +137,15 @@ const crash = {
   likelyCause: 'A <fault> & a warning.', nextSteps: ['Try <one>.', 'Try two.'],
 }
 
+test('both mission cards link to Saves without offering a switch or starting a backup', () => {
+  for (const id of ['mission-call', 'mission-read']) {
+    const html = renderCrashCard({ ...crash, id })
+    assert.match(html, /data-tab="Saves"/)
+    assert.doesNotMatch(html, /data-action="mission-|saves-backup/)
+  }
+  assert.doesNotMatch(renderCrashCard(crash), /data-tab="Saves"/)
+})
+
 test('crash copy is escaped, conditional on confidence, ordered and honest about missing evidence', () => {
   const html = renderCrashCard(crash)
   assert.match(html, /A &lt;fault&gt; &amp; a warning\./)

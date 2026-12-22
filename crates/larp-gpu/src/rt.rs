@@ -99,7 +99,7 @@
 mod prebuild;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -202,6 +202,56 @@ unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
+// Slab usage can be zero for successful in-place builds. Remember actual
+// title builds instead, excluding our own empty top level and idle menus.
+static RECORDED_BUILD: AtomicBool = AtomicBool::new(false);
+
+// Diagnostic counter reports reset C_CALL_BUILDS and C_CALL_REHYDRATES.
+// A first request is durable evidence even if every job was refused.
+static FIRST_REQUEST: OnceLock<std::time::Instant> = OnceLock::new();
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Lighting {
+    Pending,
+    Healthy,
+    Warning(&'static str),
+}
+
+pub(crate) fn lighting() -> Lighting {
+    lighting_status(
+        off(),
+        matches!(READY.get(), Some(None)),
+        FIRST_REQUEST.get().map(std::time::Instant::elapsed),
+        RECORDED_BUILD.load(Ordering::Relaxed),
+    )
+}
+
+fn lighting_status(off: bool, failed: bool, requested: Option<std::time::Duration>, recorded: bool) -> Lighting {
+    if off {
+        Lighting::Warning("Ray tracing is turned off")
+    } else if recorded {
+        Lighting::Healthy
+    } else if failed || requested.is_some_and(|age| age >= std::time::Duration::from_secs(5)) {
+        Lighting::Warning("Ray tracing has not started")
+    } else {
+        Lighting::Pending
+    }
+}
+
+#[test]
+fn lighting_needs_setup_failure_or_unanswered_work() {
+    use std::time::Duration;
+    let early = Some(Duration::from_secs(4));
+    let late = Some(Duration::from_secs(5));
+    assert_eq!(lighting_status(false, false, None, false), Lighting::Pending);
+    assert_eq!(lighting_status(false, false, early, false), Lighting::Pending);
+    assert_eq!(lighting_status(false, false, late, true), Lighting::Healthy);
+    assert_eq!(lighting_status(true, false, None, false), Lighting::Warning("Ray tracing is turned off"));
+    for (failed, request) in [(true, None), (false, late)] {
+        assert_eq!(lighting_status(false, failed, request, false), Lighting::Warning("Ray tracing has not started"));
+    }
+}
+
 /// `LARP_RT=off` keeps the DXR bindings valid with an empty TLAS.
 fn off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
@@ -209,7 +259,7 @@ fn off() -> bool {
         let value = std::env::var("LARP_RT").unwrap_or_default();
         match value.trim().to_ascii_lowercase().as_str() {
             "off" => {
-                tracing::info!("host ray tracing: LARP_RT=off, rays trace against an empty TLAS");
+                tracing::warn!("LARP_RT=off: ray tracing is off. Rooms may look blue or white.");
                 true
             }
             "" | "hardware" => false,
@@ -3981,6 +4031,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         return;
     }
     let Some(ready) = ready() else { return };
+    if count != 0 {
+        FIRST_REQUEST.get_or_init(std::time::Instant::now);
+    }
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
@@ -4190,6 +4243,9 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         return;
     }
     let Some(ready) = ready() else { return };
+    if count != 0 {
+        FIRST_REQUEST.get_or_init(std::time::Instant::now);
+    }
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
     #[cfg(not(feature = "diagnostics"))]
     let _ = cpu;
@@ -6456,6 +6512,7 @@ fn record_jobs(
             }
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
+        RECORDED_BUILD.store(true, Ordering::Relaxed);
         // Also order the shared position/instance pool, counters, title scratch
         // and later title writes to inputs read here, including on rehydrate.
         let mut after = rt_barriers(scoped, destinations.chain(inputs)

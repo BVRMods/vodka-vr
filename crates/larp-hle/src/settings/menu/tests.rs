@@ -1232,7 +1232,9 @@ fn f10_never_shows_unloaded_dlss_frame_generation_as_active() {
     assert!(act(&mut s, Action::Release, now));
     select(&mut s, Tab::Graphics, kind);
     let (value, tag, notice, applies, ..) = shown(&s);
-    assert_eq!((value.as_str(), tag, notice, applies.as_str()), ("Auto (FSR)", None, None, "Now"));
+    assert_eq!((value.as_str(), tag, applies.as_str()), ("Auto (FSR)", None, "Now"));
+    let notice = notice.unwrap();
+    assert!(notice.contains("Auto uses FSR") && notice.contains("DLSS") && notice.contains("restart"));
 
     // DLSS warns as soon as it shows, before and after it is saved.
     assert!(act(&mut s, Action::Step(-1), now));

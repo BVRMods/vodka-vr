@@ -219,6 +219,9 @@ function frameGeneratorNotes(key: string): { info: string[]; warn: string[] } {
   const warn: string[] = []
   if (key !== 'frame_generator' && key !== 'frame_generation') return { info, warn }
   const fg = settingValue('frame_generation')
+  if (selectedFrameGenProvider('2x', 'dlss') === 'unlocker') {
+    info.push(t('On RTX 20/30, switching to DLSS Frame Generation later requires a game restart to load the unlocker.'))
+  }
   if (fg === 'default' || fg === 'off') return { info, warn }
   const gen = settingValue('frame_generator')
   const nonDlss = gen === 'fsr' || gen === 'xess' || (!isNvidiaGpu() && gen === 'default')

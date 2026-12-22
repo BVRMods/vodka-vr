@@ -109,7 +109,7 @@ export function presetOverrides() {
 }
 
 export function smartFrameGeneration(enabled = true): GraphicsPreset {
-  // Keep the unlocker choice: RTX 20/30 load it at launch to switch DLSS on in F10.
+  // Keep the saved unlocker preference for the next DLSS launch.
   if (!enabled) return { launch: {}, settings: { frame_generation: 'default' } }
   const multiplier = state.config.linux?.pins.frame_generation ?? '2x'
   const { provider, streamlineReady, mfgReady } = dlssFgStackState(multiplier, 'dlss')

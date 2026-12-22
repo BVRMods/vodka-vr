@@ -569,6 +569,9 @@ test('picker labels reflect controller events and TAA flags, and preset help des
   assert.deepEqual(segmentedTitleControls.taa.map(({ value, label }) => [value, label]),
     [['default', 'Auto'], ['0', 'Off'], ['1', 'On'], ['2', 'On (alternate)']])
   assert.match(settingCopy.preset.description, /upscaling.*frame generation.*texture quality.*draw distance.*crowd and traffic density.*LOD.*except frame generation shows Custom/i)
+  const weather = launchFields.find(f => f.key === 'weatherFix')
+  assert.equal(weather.description, settingCopy.weatherFix.description)
+  assert.match(weather.description, /turn it off for the hurricane mission.*stop progressing/i)
   assert.equal(settingCopy.rain_fix.label, 'Rain fix override (F10)')
   assert.match(settingCopy.sync_interval.description, /limit is off/)
   assert.match(settingCopy.sprintMode.description, /controller layout/)
@@ -800,6 +803,11 @@ test('frame generation disclaimers render in the right inspector instead of inli
   s.selectedFrameGenProvider = () => 'int8'
   s.showRow(makeRow())
   assert.match(info.innerHTML, /INT8 note\./)
+  values.frame_generation = 'off'
+  s.selectedFrameGenProvider = (rate, gen) => rate === '2x' && gen === 'dlss' ? 'unlocker' : 'none'
+  assert.match(s.frameGeneratorNotes('frame_generation').info.join(' '), /game restart/)
+  s.selectedFrameGenProvider = () => 'native'
+  assert.deepEqual([...s.frameGeneratorNotes('frame_generation').info], [])
 })
 
 test('renderInspectorNotes shows frame generation warnings and runtime callouts on the right panel', () => {
