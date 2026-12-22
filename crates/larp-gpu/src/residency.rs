@@ -86,9 +86,15 @@ fn priority(
     }
 }
 
-pub(crate) fn active_heap(device: &ID3D12Device, heap: &ID3D12Heap) {
-    static FIRST: std::sync::Once = std::sync::Once::new();
-    priority(device, heap, "AliasPool", D3D12_RESIDENCY_PRIORITY_HIGH, &FIRST);
+fn heap_class(active: bool) -> D3D12_RESIDENCY_PRIORITY {
+    if active { D3D12_RESIDENCY_PRIORITY_HIGH } else { D3D12_RESIDENCY_PRIORITY_NORMAL }
+}
+
+pub(crate) fn heap_priority(device: &ID3D12Device, heap: &ID3D12Heap, active: bool) {
+    static ACTIVE: std::sync::Once = std::sync::Once::new();
+    static RETIRED: std::sync::Once = std::sync::Once::new();
+    let (name, first) = if active { ("AliasPool", &ACTIVE) } else { ("AliasPool/retired", &RETIRED) };
+    priority(device, heap, name, heap_class(active), first);
 }
 
 fn large_budget(budget: Option<u64>) -> bool {
@@ -333,6 +339,12 @@ pub(crate) fn timing_counts() -> [u64; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_heaps_stop_outranking_live_data() {
+        assert_eq!(heap_class(true), D3D12_RESIDENCY_PRIORITY_HIGH);
+        assert_eq!(heap_class(false), D3D12_RESIDENCY_PRIORITY_NORMAL);
+    }
 
     #[test]
     fn committed_priority_requires_a_confirmed_large_budget() {

@@ -149,6 +149,13 @@ struct Layout {
 
 impl Drop for Layout {
     fn drop(&mut self) {
+        // Retired layouts drop outside STATE, with a live heap reference.
+        // Lists can still name them even after the last title object goes.
+        if !self.heaps.is_empty() && let Some(host) = crate::host::host() {
+            for heap in &self.heaps {
+                crate::residency::heap_priority(&host.device, heap, false);
+            }
+        }
         crate::hostmem::alias_layout_gone(&self.heaps);
     }
 }
@@ -1229,7 +1236,7 @@ fn try_layout(
         // 25.9 -> 7.7 fps without it, 26.5 -> 18-20 fps with it). Keep it at HIGH, as
         // LarpCity does since v1.3.1-rc.2 (`LARP_RESIDENCY_ALIAS_POOL`, default on, `0`
         // turns it off).
-        crate::residency::active_heap(&host.device, &heap);
+        crate::residency::heap_priority(&host.device, &heap, true);
         held += desc.SizeInBytes;
         heaps.push(heap);
     }
