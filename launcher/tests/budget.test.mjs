@@ -234,6 +234,21 @@ test('a partial trim leaves the warning in the meter and the confirmation with U
   assert.doesNotMatch(app.renderFitHint(), /Likely too much/)
 })
 
+test('a trim turns Ray Reconstruction off before it lowers the preset', () => {
+  const app = fixture()
+  app.config = config({ resolution: '3840x2160' })
+  app.values = {}
+  app.applyGraphicsPreset('quality')
+  Object.assign(app.values, { ray_reconstruction: 'on', frame_generation: 'off' })
+  assert.equal(app.currentFit().verdict, 'over')
+  const before = structuredClone(app.values)
+  app.handleFitAction('trim-fit')
+  assert.notEqual(app.currentFit().verdict, 'over')
+  assert.deepEqual(app.values, { ...before, ray_reconstruction: 'off' })
+  app.handleFitAction('undo-fit')
+  assert.deepEqual(app.values, before)
+})
+
 test('an untouched partial tier trim keeps Undo even with more granular trims available', () => {
   const app = fixture()
   app.config = config({ resolution: '3840x2160', cardBudget: 5000 })
