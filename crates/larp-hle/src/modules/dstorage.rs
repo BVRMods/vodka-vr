@@ -39,6 +39,7 @@ use windows_sys::Win32::System::Threading::{
 mod inflate_cache;
 mod scratch;
 pub mod score;
+mod shield;
 mod stats;
 mod store;
 
@@ -589,6 +590,7 @@ const BARRIER_TAIL: usize = 32;
 const MAX_BARRIER_OVERRIDES: u8 = 3;
 
 struct Scheduling {
+    shield: bool,
     barrier_prio: bool,
     land_protect: bool,
     topology_v2: bool,
@@ -614,12 +616,20 @@ impl Scheduling {
 
     fn from_env(get: impl Fn(&str) -> Option<String>) -> Self {
         Self {
+            // Explicit worker priority and the audio priority opt-out win.
+            shield: storage_opt_in(get("LARP_DSTORAGE_SHIELD").as_deref())
+                && get("LARP_DSTORAGE_PRIORITY").is_none()
+                && !matches!(get("LARP_AUDIO_PRIORITY").as_deref().map(str::trim), Some("0" | "off")),
             barrier_prio: storage_default_on(get("LARP_DSTORAGE_BARRIER_PRIO").as_deref()),
             land_protect: storage_default_on(get("LARP_DSTORAGE_LAND_PROTECT").as_deref()),
             topology_v2: storage_opt_in(get("LARP_DSTORAGE_TOPOLOGY_V2").as_deref()),
             zlib_reclaim: storage_opt_in(get("LARP_DSTORAGE_ZLIB_RECLAIM").as_deref()),
         }
     }
+}
+
+pub(crate) fn shield_enabled() -> bool {
+    scheduling().shield
 }
 
 fn scheduling() -> &'static Scheduling {
@@ -693,6 +703,7 @@ struct Submission {
 
 /// A read a worker runs.
 struct Job {
+    aged: bool,
     class: usize,
     lane: u64,
     seq: u64,
@@ -885,6 +896,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             topology_v2 = policy.topology_v2,
             barrier_prio = policy.barrier_prio,
             land_protect = policy.land_protect,
+            shield = policy.shield,
             "dstorage: workers"
         );
         #[cfg(feature = "diagnostics")]
@@ -1018,18 +1030,19 @@ fn set_worker_priority(priority: i32, burst: bool) -> bool {
 
 // A shared-core reader must be back at base priority before taking lanes,
 // including the early lock that returns staging. Only the first automatic
-// primary may carry (or regain) its aged-read boost for synchronous landing.
+// primary normally protects aged landing. Shielded reads always protect it.
 fn land_read(
     scheduler: &Scheduler,
     job: &mut Job,
     shared_boost: bool,
     protect_aged: bool,
+    shielded: bool,
     mut set_boost: impl FnMut(bool),
     land: impl FnOnce(Destination),
 ) {
     let mip = matches!(job.into, Some(Destination::Buffer(_)));
     let release = mip && job.staging != 0;
-    let protect = shared_boost && protect_aged && !job.burst && job.boost == ReadBoost::Urgent && mip;
+    let protect = shielded || shared_boost && protect_aged && !job.burst && job.boost == ReadBoost::Urgent && mip;
     if shared_boost && (!protect || release) {
         set_boost(false);
     }
@@ -1066,7 +1079,8 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
     } else {
         primary
     };
-    let adaptive = auto && (burst || reader < 2);
+    let shield = shield_enabled();
+    let adaptive = !shield && auto && (burst || reader < 2);
     let allow_above_normal = crate::modules::placement::effective_frame_threads() > 16;
     let protect_aged = scheduling().land_protect && guard && reader == 0 && adaptive;
     let mut current = base;
@@ -1112,13 +1126,19 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
                 }
             }
         };
+        // A helper can decline the only wake, so hand off only in a
+        // primary-only pool. A staging refusal has its own broadcast.
+        let more = lanes.chain_wakes(shield) && lanes.reads_waiting();
         drop(lanes);
+        if more { scheduler.work.notify_one(); }
+        let shielded = shield && shield::eligible(burst, reader, &job);
         let priority = active_priority(base, burst, adaptive, job.boost, allow_above_normal, reader);
         if priority != current && set_worker_priority(priority, burst) {
             current = priority;
         }
         stats::started(job.queued);
         let read = score::begin(job.request.destination as usize);
+        let mut protection = shielded.then(shield::raise);
         let result = execute(&job.request, job.into.as_ref());
         let timing = read.map(|r| (r, Instant::now()));
         // Larger hosts keep their existing boosts. On shared cores protect
@@ -1129,9 +1149,14 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
         land_read(
             scheduler,
             &mut job,
-            shared_boost,
+            shared_boost || shielded,
             protect_aged,
+            shielded,
             |boost| {
+                if shielded {
+                    protection = boost.then(shield::raise);
+                    return;
+                }
                 let target = if boost { priority } else { base };
                 if target != current && set_worker_priority(target, burst) {
                     current = target;
@@ -1139,6 +1164,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
             },
             |into| larp_gpu::mips::landed(into, result.is_ok()),
         );
+        drop(protection);
         if let Some((read, decoded)) = timing {
             score::landed(read, job.class, decoded);
         }
@@ -1315,7 +1341,9 @@ impl Lanes {
         // No other lane can change under the scheduler lock. The queue
         // depth before this pop is exactly one above the published depth.
         let (remaining, stream_yield) = self.publish_pressure();
+        let age = submitted.at.elapsed();
         Some(Job {
+            aged: age >= Duration::from_millis(8),
             class,
             lane: id,
             seq,
@@ -1324,7 +1352,7 @@ impl Lanes {
             into,
             staging,
             queued: submitted.stamp,
-            boost: ReadBoost::for_read(burst, remaining + 1, class, submitted.at.elapsed(), stream_yield, guard),
+            boost: ReadBoost::for_read(burst, remaining + 1, class, age, stream_yield, guard),
         })
     }
 
@@ -1404,6 +1432,10 @@ impl Lanes {
     /// woken worker could take (or, short of staging, record as starved).
     fn reads_waiting(&self) -> bool {
         self.lanes.values().any(|l| !l.reads.is_empty())
+    }
+
+    fn chain_wakes(&self, shield: bool) -> bool {
+        shield && self.burst_threshold.is_none()
     }
 
     // The scheduler lock already serializes lane fronts. Publish only scalars,
@@ -1867,15 +1899,18 @@ impl Scheduler {
     /// ([`Scheduler::enqueue`]) always wakes. A status-only batch has
     /// nothing for a worker to start: its entries are written by
     /// [`Lane::flush`] here or by the finish of an earlier read, which has
-    /// its own wakes. A backlog keeps the broadcast.
+    /// its own wakes. With the shield, use the wake chain from
+    /// @disc0veryHL (#5032) only when every waiter is a primary.
     fn submit_explicit(&self, id: u64) -> bool {
+        let shield = shield_enabled();
         let mut lanes = self.lock();
         let wake = lanes.submit(id);
+        let single = lanes.chain_wakes(shield);
         // Workers recheck the lane predicate under this lock. Release it first
         // so a woken worker can start a read without contending with Submit.
         drop(lanes);
         if wake {
-            self.work.notify_all();
+            if single { self.work.notify_one(); } else { self.work.notify_all(); }
         }
         wake
     }
@@ -2391,7 +2426,7 @@ fn read_exact_at(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<()
         offset,
         |buf, at| file.seek_read(buf, at),
         inflate_cache::release_decoded,
-        std::thread::sleep,
+        shield::retry_wait,
     )
 }
 
@@ -3063,16 +3098,54 @@ mod queue_tests {
     }
 
     #[test]
+    fn shield_is_opt_in_and_respects_audio_and_priority_overrides() {
+        assert!(!Scheduling::from_env(|_| None).shield);
+        let policy = |other| Scheduling::from_env(|key| match key {
+            "LARP_DSTORAGE_SHIELD" => Some("1".to_owned()),
+            _ if key == other => Some("off".to_owned()),
+            _ => None,
+        });
+        assert!(policy("").shield);
+        assert!(!policy("LARP_AUDIO_PRIORITY").shield);
+        assert!(!policy("LARP_DSTORAGE_PRIORITY").shield);
+    }
+
+    #[test]
+    fn shield_selects_two_primaries_and_chains_wakes_only_without_helpers() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.burst_threshold = None;
+        assert!(lanes.chain_wakes(true));
+        assert!(!lanes.chain_wakes(false));
+        lanes.burst_threshold = Some(4);
+        assert!(!lanes.chain_wakes(true));
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        push_read(&mut lanes, 1, 8);
+        let mut job = lanes.start().unwrap();
+        job.aged = false;
+        assert!(!shield::eligible(false, 0, &job));
+        job.aged = true;
+        assert!(shield::eligible(false, 1, &job));
+        job.aged = false;
+        job.class = 2;
+        assert!(shield::eligible(false, 0, &job));
+        assert!(shield::eligible(false, 1, &job));
+        assert!(!shield::eligible(false, 2, &job));
+        assert!(!shield::eligible(true, 1, &job));
+    }
+
+    #[test]
     fn protected_landing_returns_staging_and_restores_priority_before_status() {
         use larp_gpu::mips;
         use std::cell::RefCell;
 
-        for (staged, protect, shared, boost, expected) in [
-            (true, true, true, ReadBoost::Urgent, &["base", "boost", "land", "base"][..]),
-            (false, true, true, ReadBoost::Urgent, &["land", "base"]),
-            (true, false, true, ReadBoost::Urgent, &["base", "land"]),
-            (false, true, true, ReadBoost::Normal, &["base", "land"]),
-            (true, true, false, ReadBoost::Urgent, &["land"]),
+        for (staged, protect, shared, boost, shielded, expected) in [
+            (true, true, true, ReadBoost::Urgent, false, &["base", "boost", "land", "base"][..]),
+            (false, true, true, ReadBoost::Urgent, false, &["land", "base"]),
+            (true, false, true, ReadBoost::Urgent, false, &["base", "land"]),
+            (false, true, true, ReadBoost::Normal, false, &["base", "land"]),
+            (true, true, false, ReadBoost::Urgent, false, &["land"]),
+            (true, false, true, ReadBoost::None, true, &["base", "boost", "land", "base"]),
+            (false, false, true, ReadBoost::None, true, &["land", "base"]),
         ] {
             let mut lanes = test_lanes(STAGING);
             lanes.lanes.insert(1, Lane::new(2, 8));
@@ -3087,7 +3160,8 @@ mod queue_tests {
             job.boost = boost;
             let scheduler = test_scheduler(lanes);
             let calls = RefCell::new(Vec::new());
-            land_read(&scheduler, &mut job, shared, protect, |up| {
+            if shielded { assert!(shield::eligible(false, 1, &job)); }
+            land_read(&scheduler, &mut job, shared, protect, shielded, |up| {
                 let lanes = scheduler.lanes.try_lock().expect("no priority change under lanes");
                 if staged && calls.borrow().is_empty() {
                     assert_eq!(lanes.staged, 8, "restore before taking the early staging lock");
@@ -3121,7 +3195,7 @@ mod queue_tests {
         job.into = Some(Destination::Title);
         let scheduler = test_scheduler(lanes);
         let restored = std::cell::Cell::new(false);
-        land_read(&scheduler, &mut job, true, true, |up| {
+        land_read(&scheduler, &mut job, true, true, false, |up| {
             assert!(!up);
             restored.set(true);
         }, |_| assert!(restored.get()));
