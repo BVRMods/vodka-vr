@@ -90,6 +90,8 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::Interface;
 
+pub(crate) mod sharers;
+
 const PAGE: usize = 64 << 10;
 
 /// A title object at an address of the pool.
@@ -119,6 +121,8 @@ impl Member {
 struct Place {
     heap: usize,
     offset: u64,
+    /// The bytes laid out for it.
+    bytes: u64,
     desc: D3D12_RESOURCE_DESC,
     /// In a layout of tiles: the heap tile of each of its tiles.
     tiles: Option<Arc<[u32]>>,
@@ -143,6 +147,9 @@ struct Layout {
     /// Object-view keys (index AND generation), never host pointers or COM
     /// references. The layout and its heaps can still drop immediately.
     released: HashSet<u64>,
+    /// Of the members asked for, the textures over their memory
+    /// ([`sharers`]).
+    sharers: HashMap<usize, Arc<[usize]>>,
 }
 
 #[derive(Default)]
@@ -1137,11 +1144,11 @@ fn try_layout(
         .iter()
         .zip(tile_maps)
         .enumerate()
-        .map(|(i, (o, tiles))| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc, tiles }))
+        .map(|(i, (o, tiles))| (o.address, Place { heap: o.heap, offset: offsets[i], bytes: o.size, desc: o.desc, tiles }))
         .collect();
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let id = NEXT_ID.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).expect("layout IDs exhausted");
-    Ok(Layout { id, range, placement, heaps, places, released: HashSet::new() })
+    Ok(Layout { id, range, placement, heaps, places, released: HashSet::new(), sharers: HashMap::new() })
 }
 
 /// The layout of a heap of tiles for members of `sizes` (bytes, alignment),
@@ -1757,10 +1764,10 @@ mod reset_tests {
     use super::*;
 
     fn layout(id: u64, placement: u64) -> Layout {
-        let place = Place { heap: 0, offset: 0, desc: buffer_desc(PAGE as u64), tiles: None };
+        let place = Place { heap: 0, offset: 0, bytes: 0, desc: buffer_desc(PAGE as u64), tiles: None };
         Layout {
             id, placement, range: (0, PAGE), heaps: Vec::new(),
-            places: HashMap::from([(0, place)]), released: HashSet::new(),
+            places: HashMap::from([(0, place)]), released: HashSet::new(), sharers: HashMap::new(),
         }
     }
 

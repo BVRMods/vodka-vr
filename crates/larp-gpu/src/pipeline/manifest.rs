@@ -374,6 +374,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ALIAS_OWN",
     "LARP_ALIAS_WHOLE",
     "LARP_ALIAS_SHARE_MIN",
+    // What a target the title discards and then only reads holds.
+    "LARP_DISCARD_ZERO",
     // SDK discovery paths do not change the title's pipeline descriptions.
     "LARP_DLSS_PATH",
     "LARP_FSR_PATH",
@@ -1427,6 +1429,7 @@ mod tests {
             "LARP_FRAME_BATCH_POOL",
             "LARP_FRAME_BATCH_RECOVERY",
             "LARP_SNAPSHOT_WIPE", "LARP_SNAPSHOT_SCATTER",
+            "LARP_DISCARD_ZERO",
             "LARP_INSTANCE_LIST_GUARD", "LARP_WINDOW_FENCE", "LARP_RECORD_POOL", "LARP_NR_DIRECT_LEGACY",
             "LARP_LIGHTING_SPLIT", "LARP_P11_SPLIT", "LARP_FRAME_CATCH_UP", "LARP_PSO_FIRST_BIND_LOCK",
             "LARP_PANEL_POSITION", "LARP_MENU_SCALE", "LARP_OVERLAY_OPACITY",

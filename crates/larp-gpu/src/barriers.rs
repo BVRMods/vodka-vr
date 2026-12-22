@@ -93,6 +93,8 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+pub(crate) mod discard;
+
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
@@ -770,6 +772,10 @@ pub(crate) struct Read {
     twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
     /// Pure UAV dependencies on the legacy colour and optional plane twin.
     twin_waits: Vec<std::sync::Arc<crate::resource::Twin>>,
+    /// Whether to look for them, and the pool textures the title discards
+    /// and hands to no writer ([`discard`]).
+    discards: bool,
+    unwritten: Vec<discard::Pick>,
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
@@ -797,6 +803,8 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.says.clear();
     read.twins.clear();
     read.twin_waits.clear();
+    read.discards = discard::mode() != discard::Mode::Off;
+    read.unwritten.clear();
     read.refused = 0;
     #[cfg(feature = "diagnostics")]
     {
@@ -1161,6 +1169,9 @@ impl Read {
         // `crate::resource::HostTexture::rest`): its uses move it.
         if copy.rest().is_some() {
             return;
+        }
+        if self.discards && discard::unwritten(r) && copy.alias_at() != 0 {
+            self.unwritten.push((self.textures.len(), r.resource));
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let resource = copy.texture.as_raw();
@@ -2295,6 +2306,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
+        if !read.unwritten.is_empty() {
+            let (copies, says) = (&read.copies, &read.says);
+            discard::pick(list, &read.textures, &mut read.unwritten, |i| &copies[says[i].0]);
+        }
         let invalidates_twin = read.publish_layouts(|at, sub, layout, written| {
             list.stated(&read.copies[at], sub, layout, written);
         });
@@ -2321,13 +2336,15 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            if read.twins.is_empty() {
+            if read.twins.is_empty() && read.unwritten.is_empty() {
                 list.note_barriers(&read.kept, &read.textures);
             } else {
                 list.note_gpu_barrier_work();
             }
             list.bump_indirect_epoch();
-            if read.twins.is_empty() && coalesce_list_barriers() {
+            if !read.unwritten.is_empty() {
+                discard::record(list, &read.kept, &read.textures, &read.unwritten, |i| &read.copies[read.says[i].0]);
+            } else if read.twins.is_empty() && coalesce_list_barriers() {
                 list.queue_barriers(&read.kept, &read.textures);
             } else {
                 record(&list.list7, &read.kept, &read.textures);
