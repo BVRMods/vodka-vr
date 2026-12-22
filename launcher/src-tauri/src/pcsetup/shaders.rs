@@ -116,9 +116,13 @@ pub(crate) fn check_old_custom_folder(config: &Config, root: &Path) -> Option<Ch
 /// setting here, and changing the setting does not help while it is set.
 fn old_selected_folder(setting: &Path, variable: Option<PathBuf>, root: &Path, known: &KnownFiles) -> Option<Check> {
     if let Some(selected) = variable {
-        let dir = if setting.as_os_str().is_empty() { &selected } else { setting };
-        return has_old_tile_shaders(dir, known)
-            .then(|| old_folder(dir, "The environment variable LARP_SHADER_REPLACE selects it. Remove the variable and restart VODKA to use the bundled shaders."));
+        let dir: &Path = if setting.as_os_str().is_empty() { &selected } else { setting };
+        let next = if dir == selected {
+            "The environment variable LARP_SHADER_REPLACE selects it. Remove the variable and restart VODKA to use the bundled shaders."
+        } else {
+            "The setting selects it, and the environment variable LARP_SHADER_REPLACE selects another folder. Clear the setting, remove the variable and restart VODKA to use the bundled shaders."
+        };
+        return has_old_tile_shaders(dir, known).then(|| old_folder(dir, next));
     }
     if setting.as_os_str().is_empty() {
         return None;
@@ -457,6 +461,9 @@ mod tests {
             let check = find(setting, Some(&old)).unwrap();
             assert!(check.fix.is_none() && check.detail.contains("Remove the variable"), "{}", check.detail);
         }
+        // Both have to go when the setting names another folder.
+        let both = find(&old, Some(&temp.path().join("other"))).unwrap();
+        assert!(both.fix.is_none() && both.detail.contains("Clear the setting, remove the variable"), "{}", both.detail);
         assert!(find(Path::new(""), None).is_none());
         assert!(!find(&old, None).unwrap().detail.contains("variable"));
     }

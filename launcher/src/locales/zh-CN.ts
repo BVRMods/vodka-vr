@@ -1647,6 +1647,7 @@ export default {
   "Extract the complete VODKA release again to restore the bundled shaders, then switch to them.": "请重新解压完整的 VODKA 版本以恢复自带着色器，然后切换到它们。",
   "Use bundled shaders": "使用自带着色器",
   "The environment variable LARP_SHADER_REPLACE selects it. Remove the variable and restart VODKA to use the bundled shaders.": "该文件夹由环境变量 LARP_SHADER_REPLACE 指定。删除该变量并重启 VODKA 即可使用自带着色器。",
+  "The setting selects it, and the environment variable LARP_SHADER_REPLACE selects another folder. Clear the setting, remove the variable and restart VODKA to use the bundled shaders.": "该文件夹由设置选定，而环境变量 LARP_SHADER_REPLACE 选定了另一个文件夹。要使用自带的着色器，请清除该设置、移除该变量，然后重启 VODKA。",
   "The environment variable LARP_SHADER_REPLACE selects the shader folder {0}. Remove the variable and restart VODKA to use the bundled shaders.": "环境变量 LARP_SHADER_REPLACE 指定了着色器文件夹 {0}。删除该变量并重启 VODKA 即可使用自带着色器。",
   "The bundled shaders are not complete. Extract the complete VODKA release again.": "自带着色器不完整。请重新解压完整的 VODKA 发行包。",
   "The shader folder setting was not changed. {0}": "着色器文件夹设置未更改。{0}",

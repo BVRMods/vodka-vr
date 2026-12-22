@@ -1684,6 +1684,7 @@ export default {
   "Extract the complete VODKA release again to restore the bundled shaders, then switch to them.": "Снова распакуйте полный выпуск VODKA, чтобы восстановить встроенные шейдеры, затем переключитесь на них.",
   "Use bundled shaders": "Использовать встроенные шейдеры",
   "The environment variable LARP_SHADER_REPLACE selects it. Remove the variable and restart VODKA to use the bundled shaders.": "Её выбирает переменная среды LARP_SHADER_REPLACE. Удалите переменную и перезапустите VODKA, чтобы использовать встроенные шейдеры.",
+  "The setting selects it, and the environment variable LARP_SHADER_REPLACE selects another folder. Clear the setting, remove the variable and restart VODKA to use the bundled shaders.": "Она выбрана в настройках, а переменная среды LARP_SHADER_REPLACE выбирает другую папку. Очистите настройку, удалите переменную и перезапустите VODKA, чтобы использовать встроенные шейдеры.",
   "The environment variable LARP_SHADER_REPLACE selects the shader folder {0}. Remove the variable and restart VODKA to use the bundled shaders.": "Переменная среды LARP_SHADER_REPLACE выбирает папку шейдеров {0}. Удалите переменную и перезапустите VODKA, чтобы использовать встроенные шейдеры.",
   "The bundled shaders are not complete. Extract the complete VODKA release again.": "Встроенные шейдеры неполные. Распакуйте полный выпуск VODKA ещё раз.",
   "The shader folder setting was not changed. {0}": "Настройка папки шейдеров не изменена. {0}",

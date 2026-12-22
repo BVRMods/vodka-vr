@@ -102,7 +102,8 @@ test('an old shader folder keeps its path, its reason and its next step in every
     await setLanguage(lang, null)
     for (const next of ['Switch to the bundled shaders to play. The old folder is kept.',
       'Extract the complete VODKA release again to restore the bundled shaders, then switch to them.',
-      'The environment variable LARP_SHADER_REPLACE selects it. Remove the variable and restart VODKA to use the bundled shaders.']) {
+      'The environment variable LARP_SHADER_REPLACE selects it. Remove the variable and restart VODKA to use the bundled shaders.',
+      'The setting selects it, and the environment variable LARP_SHADER_REPLACE selects another folder. Clear the setting, remove the variable and restart VODKA to use the bundled shaders.']) {
       const message = backendText(start + next)
       assert.ok(message.includes('F:/old (backup)/shader-replace') && message.endsWith(t(next)), lang)
       assert.doesNotMatch(message, /reinstalling does not/, lang)

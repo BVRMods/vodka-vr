@@ -1515,6 +1515,7 @@ export default {
   "Extract the complete VODKA release again to restore the bundled shaders, then switch to them.": "استخرج إصدار VODKA الكامل مرة أخرى لاستعادة الشيدر المرفق، ثم انتقل إليه.",
   "Use bundled shaders": "استخدام الشيدر المرفق",
   "The environment variable LARP_SHADER_REPLACE selects it. Remove the variable and restart VODKA to use the bundled shaders.": "يحدده متغير البيئة LARP_SHADER_REPLACE. احذف المتغير وأعد تشغيل VODKA لاستخدام التظليلات المرفقة.",
+  "The setting selects it, and the environment variable LARP_SHADER_REPLACE selects another folder. Clear the setting, remove the variable and restart VODKA to use the bundled shaders.": "يحدده الإعداد، بينما يحدد متغير البيئة LARP_SHADER_REPLACE مجلدًا آخر. امسح الإعداد وأزل المتغير ثم أعد تشغيل VODKA لاستخدام التظليلات المرفقة.",
   "The environment variable LARP_SHADER_REPLACE selects the shader folder {0}. Remove the variable and restart VODKA to use the bundled shaders.": "يحدد متغير البيئة LARP_SHADER_REPLACE مجلد التظليل {0}. احذف المتغير وأعد تشغيل VODKA لاستخدام التظليلات المرفقة.",
   "The bundled shaders are not complete. Extract the complete VODKA release again.": "التظليلات المرفقة غير مكتملة. استخرج إصدار VODKA الكامل مرة أخرى.",
   "The shader folder setting was not changed. {0}": "لم يتغير إعداد مجلد التظليل. {0}",

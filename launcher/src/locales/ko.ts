@@ -1658,6 +1658,7 @@ export default {
   "Extract the complete VODKA release again to restore the bundled shaders, then switch to them.": "전체 VODKA 릴리스를 다시 압축 해제해 내장 셰이더를 복원한 다음 전환하세요.",
   "Use bundled shaders": "내장 셰이더 사용",
   "The environment variable LARP_SHADER_REPLACE selects it. Remove the variable and restart VODKA to use the bundled shaders.": "환경 변수 LARP_SHADER_REPLACE가 이 폴더를 선택합니다. 변수를 삭제하고 VODKA를 다시 시작하면 기본 제공 셰이더를 사용합니다.",
+  "The setting selects it, and the environment variable LARP_SHADER_REPLACE selects another folder. Clear the setting, remove the variable and restart VODKA to use the bundled shaders.": "이 폴더는 설정에서 선택되었고, 환경 변수 LARP_SHADER_REPLACE는 다른 폴더를 선택합니다. 기본 제공 셰이더를 사용하려면 설정을 비우고 변수를 제거한 뒤 VODKA를 다시 시작하세요.",
   "The environment variable LARP_SHADER_REPLACE selects the shader folder {0}. Remove the variable and restart VODKA to use the bundled shaders.": "환경 변수 LARP_SHADER_REPLACE가 셰이더 폴더 {0}을(를) 선택합니다. 변수를 삭제하고 VODKA를 다시 시작하면 기본 제공 셰이더를 사용합니다.",
   "The bundled shaders are not complete. Extract the complete VODKA release again.": "기본 제공 셰이더가 완전하지 않습니다. VODKA 전체 릴리스의 압축을 다시 푸세요.",
   "The shader folder setting was not changed. {0}": "셰이더 폴더 설정이 변경되지 않았습니다. {0}",

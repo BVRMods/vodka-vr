@@ -1515,6 +1515,7 @@ export default {
   "Extract the complete VODKA release again to restore the bundled shaders, then switch to them.": "Paketteki gölgelendiricileri geri yüklemek için tam VODKA sürümünü yeniden çıkarın, ardından onlara geçin.",
   "Use bundled shaders": "Paketteki gölgelendiricileri kullan",
   "The environment variable LARP_SHADER_REPLACE selects it. Remove the variable and restart VODKA to use the bundled shaders.": "Bu klasörü LARP_SHADER_REPLACE ortam değişkeni seçiyor. Birlikte gelen gölgelendiricileri kullanmak için değişkeni kaldırıp VODKA'yı yeniden başlatın.",
+  "The setting selects it, and the environment variable LARP_SHADER_REPLACE selects another folder. Clear the setting, remove the variable and restart VODKA to use the bundled shaders.": "Bu klasör ayarlarda seçili, LARP_SHADER_REPLACE ortam değişkeni ise başka bir klasörü seçiyor. Paketteki gölgelendiricileri kullanmak için ayarı temizleyin, değişkeni kaldırın ve VODKA'yı yeniden başlatın.",
   "The environment variable LARP_SHADER_REPLACE selects the shader folder {0}. Remove the variable and restart VODKA to use the bundled shaders.": "LARP_SHADER_REPLACE ortam değişkeni {0} gölgelendirici klasörünü seçiyor. Birlikte gelen gölgelendiricileri kullanmak için değişkeni kaldırıp VODKA'yı yeniden başlatın.",
   "The bundled shaders are not complete. Extract the complete VODKA release again.": "Birlikte gelen gölgelendiriciler eksik. Tam VODKA sürümünü yeniden çıkarın.",
   "The shader folder setting was not changed. {0}": "Gölgelendirici klasörü ayarı değiştirilmedi. {0}",
