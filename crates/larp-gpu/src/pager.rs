@@ -2632,11 +2632,12 @@ fn elastic_next(
 
 /// One frame's step of the elastic budget (comment above), with the card's
 /// use, the free space in the texture heaps and the target: the new budget
-/// if it moved.
-pub(crate) fn elastic_tick(card: u64, room: u64, target: u64, refused: u64) -> Option<u64> {
+/// if it moved, and whether only the PC's own shortage of memory kept it
+/// from growing for this frame's refusals.
+pub(crate) fn elastic_tick(card: u64, room: u64, target: u64, refused: u64) -> (Option<u64>, bool) {
     let base = ELASTIC_BASE.load(Relaxed);
     if base == 0 || ARENA.arena().1 == 0 {
-        return None;
+        return (None, false);
     }
     let calm = if refused > 0 {
         ELASTIC_CALM_FRAMES.store(0, Relaxed);
@@ -2645,13 +2646,16 @@ pub(crate) fn elastic_tick(card: u64, room: u64, target: u64, refused: u64) -> O
         ELASTIC_CALM_FRAMES.fetch_add(1, Relaxed) + 1
     };
     // No growth while the PC itself is short of memory. Shrinking goes on.
-    let most = if crate::heaps::low_ram() { 0 } else { ELASTIC_MOST.load(Relaxed) };
-    let next = |used, budget| elastic_next(budget, base, most, used, refused, calm, card, room, target);
+    let most = ELASTIC_MOST.load(Relaxed);
+    let low_ram = crate::heaps::low_ram();
+    let next_to = |most, used, budget| elastic_next(budget, base, most, used, refused, calm, card, room, target);
+    let next = |used, budget| next_to(if low_ram { 0 } else { most }, used, budget);
     let (used, budget) = title_use();
+    let held = low_ram && next_to(most, used, budget) > budget;
     if next(used, budget) == budget {
-        return None;
+        return (None, held);
     }
-    apply_elastic_step(&Locked::take(), next)
+    (apply_elastic_step(&Locked::take(), next), held)
 }
 
 // The unlocked sample only avoids taking the lock on steady frames.
