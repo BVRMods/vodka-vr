@@ -41,6 +41,18 @@ fn idle<T>(slots: &mut [Arc<T>]) -> Option<usize> {
     slots.iter_mut().position(|s| Arc::get_mut(s).is_some())
 }
 
+// Never shrink the working set just because the pressure level changed.
+// Keep three warm slots for the normal frames in flight. Only an unused
+// fourth slot may be trimmed, and never the one reserved for this frame.
+fn reuse<T>(slots: &mut Vec<Arc<T>>, pressure: u32) -> Option<Arc<T>> {
+    let index = idle(slots)?;
+    let slot = slots[index].clone();
+    if pressure >= 3 && slots.len() > 3 && let Some(i) = idle(slots) {
+        slots.swap_remove(i);
+    }
+    Some(slot)
+}
+
 impl Pool {
     pub(super) fn output(&mut self, list: &HostList, size: [u32; 2]) -> Option<ID3D12Resource> {
         let slot = self.reserve(size, DXGI_FORMAT_R16G16_FLOAT)?;
@@ -53,12 +65,12 @@ impl Pool {
         // Keep busy slots charged even across resizes. Do not grow past
         // four live allocations or wait for a list to retire.
         self.0.retain(|s| (s.size == size && s.format == format) || Arc::strong_count(s) > 1);
-        if crate::cardmem::pressure_level() != 0 {
-            self.0.retain(|s| Arc::strong_count(s) > 1);
-            return None;
+        let pressure = crate::cardmem::pressure_level();
+        if let Some(slot) = reuse(&mut self.0, pressure) {
+            return Some(slot);
         }
-        if let Some(i) = idle(&mut self.0) {
-            return Some(self.0[i].clone());
+        if pressure != 0 {
+            return None;
         }
         if self.0.len() >= 4 {
             BUSY.fetch_add(1, Relaxed);
@@ -176,10 +188,6 @@ fn record(list: &HostList, copies: &mut Copies, i: usize, frame: u64, resource: 
         NO_SIZE.fetch_add(1, Relaxed);
         return None;
     };
-    let slot = copies.pools[i].reserve(size, format)?;
-    let copy = &slot.texture;
-    list.note_gpu_work();
-    list.flush_pending_barriers();
     let (mut to, mut back) = (Vec::new(), Vec::new());
     if source.rest().is_none() {
         let layout = list.layout_of_now(&source, 0)?;
@@ -192,7 +200,22 @@ fn record(list: &HostList, copies: &mut Copies, i: usize, frame: u64, resource: 
             to.push(enter);
             back.push(leave);
         }
+    }
+    // All fallible source checks are complete. If only the pool and
+    // ready entry own the matching slot, it can become this frame's
+    // copy directly, even with a one-slot pool under pressure.
+    let slot = if let Some((_, _, cached)) = copies.ready[i].take_if(|(_, _, s)| {
+        s.size == size && s.format == format && Arc::strong_count(s) == 2
+    }) {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        cached
     } else {
+        copies.pools[i].reserve(size, format)?
+    };
+    let copy = &slot.texture;
+    list.note_gpu_work();
+    list.flush_pending_barriers();
+    if source.rest().is_some() {
         list.uses(this, &source, ACCESS_COPY_SOURCE);
         list.flush_pending_barriers();
     }
@@ -279,6 +302,25 @@ mod tests {
         for w in [0., -1., 1921., f32::NAN, f32::INFINITY] {
             assert_eq!(traced_size(&[w.to_bits(), 540f32.to_bits()], size), None);
         }
+    }
+
+    #[test]
+    fn pressure_only_trims_a_spare_and_never_revokes_an_idle_slot() {
+        let mut slots: Vec<_> = (0..4).map(Arc::new).collect();
+        let busy = slots[0].clone();
+        for level in [0, 1, 2, 1, 2] {
+            let slot = reuse(&mut slots, level).unwrap();
+            assert_ne!(slot, busy);
+            assert_eq!(slots.len(), 4);
+        }
+        for level in [3, 4, 1, 3, 0] {
+            let slot = reuse(&mut slots, level).unwrap();
+            assert_ne!(slot, busy);
+            assert_eq!(slots.len(), 3);
+        }
+        let _in_flight = slots.clone();
+        assert!(reuse(&mut slots, 3).is_none());
+        assert_eq!(slots.len(), 3);
     }
 
     #[test]
