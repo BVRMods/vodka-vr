@@ -1257,6 +1257,16 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires D3D12; real guide textures, no title, no DLSS"]
+    fn a_frame_reset_without_dlss_lets_the_guides_go() {
+        let host = crate::host::host().unwrap();
+        targets(&host.device, [64, 32], [true, true]).unwrap();
+        assert!(TARGETS.lock().unwrap().0.is_some());
+        crate::dlss::resetting();
+        assert!(TARGETS.lock().unwrap().0.is_none());
+    }
+
+    #[test]
     #[ignore = "requires D3D12; real guide textures and the ring's heap, no title"]
     fn conversions_on_one_list_share_the_ring_heap_until_the_list_is_released() {
         let host = crate::host::host().unwrap();

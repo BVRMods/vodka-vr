@@ -13360,6 +13360,11 @@ impl State {
         note_shape_mismatch(uav, base_shape, actual);
         // A view made just now that shows another shape (e.g. a placeholder
         // for a view the host could not make yet): resolve again next bind.
+        // Nothing names the slot of a placeholder: without this every bind would take another.
+        // A real view's slot can be found by its key, and earlier draws may already name it.
+        if made != HeldViewKind::Made {
+            self.return_single(heap_key, slot);
+        }
         self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Missed, steady_out)
     }
 
@@ -20071,6 +20076,42 @@ mod tests {
             assert_eq!(state.singles.remaining, 13..13);
         }
         assert_eq!(state.bundle_slots.run(7, 2), Some(41));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an isolated D3D12 device"]
+    fn rebinding_a_mismatched_view_takes_no_new_slot() {
+        let list = crate::host::host().expect("D3D12 host").new_list().unwrap();
+        let heap = crate::descriptor::test_view_heap();
+        let host = heap.host().expect("D3D12 view heap");
+        let record = crate::descriptor::Record { i: 1, generation: 1, carried: [0; 5] };
+        let bind = |state: &mut State| {
+            // A null 2D view where the shader declares an array.
+            state.promoted_table_view_fallback(
+                &list, host, 7, &record, 7, 7, ResourceType::Srv, false, false, false, true, false,
+                Some(Box::new(View::Shader(0, None))), &mut true,
+            ).unwrap()
+        };
+        // The slot comes from a batch of singles, then from a bundle's tail.
+        for reserved in [0, 3] {
+            let mut state = State::default();
+            assert_eq!(state.bundle_run(7, host, reserved).is_some(), reserved != 0);
+            let first = bind(&mut state);
+            assert_eq!(host.slot_shape(first.0), 7);
+            let left = [&state.singles, &state.bundle_slots].map(|s| s.remaining.clone());
+            for _ in 0..100 {
+                assert_eq!(bind(&mut state), first);
+                assert_eq!(host.slot_shape(first.0), 7);
+            }
+            assert_eq!([&state.singles, &state.bundle_slots].map(|s| s.remaining.clone()), left);
+            assert_eq!(state.dynamic.len(), 1);
+            for (_, first, n) in state.dynamic.drain(..) {
+                host.release(first, n);
+            }
+        }
+        list.close();
+        list.release();
     }
 
     #[test]

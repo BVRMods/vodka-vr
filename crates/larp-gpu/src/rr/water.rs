@@ -77,6 +77,13 @@ struct Water {
     turns: Turns,
     kept: Option<Kept>,
 }
+impl Water {
+    /// Without a view no prepass of a frame still on its way makes the textures again.
+    fn release(&mut self) -> Option<Kept> {
+        (self.turns.view, self.turns.left) = (None, None);
+        self.kept.take()
+    }
+}
 // SAFETY: D3D12 resources are free-threaded; reached under `WATER`'s lock.
 unsafe impl Send for Water {}
 static WATER: Mutex<Water> = Mutex::new(Water { turns: Turns::new(), kept: None });
@@ -85,8 +92,9 @@ fn water() -> std::sync::MutexGuard<'static, Water> {
     WATER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Lets the textures go. Water is kept again once Ray Reconstruction has another view.
 pub(super) fn release() {
-    let kept = water().kept.take();
+    let kept = water().release();
     drop(kept);
 }
 
@@ -276,6 +284,18 @@ mod tests {
         assert_eq!(prepass(&mut turns, 8), None);
         turns.take(VIEW, 8);
         assert!(prepass(&mut turns, 9).is_some());
+    }
+
+    #[test]
+    fn no_water_is_kept_after_a_release_until_the_next_view() {
+        let mut water = Water { turns: Turns::new(), kept: None };
+        water.turns.take(VIEW, 1);
+        prepass(&mut water.turns, 2).unwrap();
+        water.release();
+        assert_eq!(prepass(&mut water.turns, 2), None);
+        assert_eq!(prepass(&mut water.turns, 3), None);
+        assert_eq!(water.turns.take(VIEW, 4), None);
+        assert!(prepass(&mut water.turns, 5).is_some());
     }
 
     #[test]
