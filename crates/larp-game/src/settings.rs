@@ -89,6 +89,16 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
+    /// How much of the bias the title gives its material textures for the
+    /// upscaler is used (`larp_gpu::ask_texture_sharpness`): 0 all of it
+    /// (default), 1 one level softer, 2 none.
+    TextureSharpness,
+    /// Whether the title's anisotropic samplers filter at 16x
+    /// (`larp_gpu::ask_aniso16`): 0 at its own level, 1 at 16x (default).
+    AnisotropicFiltering,
+    /// Whether reflections are traced on the full grid at every quality level, as the
+    /// title's Ultra does (`apps/larp`, `gi_ultra`): 0 the level's own, 1 the full grid.
+    FullReflections,
     /// The title's first-person camera: 0 off, 1 on.
     FirstPerson,
     /// Horizontal field of view in whole degrees at 16:9. Default leaves the camera alone.
@@ -169,6 +179,9 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
+            Target::TextureSharpness => Some("sharp"),
+            Target::AnisotropicFiltering => Some("on"),
+            Target::FullReflections => Some("off"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
             Target::ScreenEffect(_) => Some("on"),
@@ -215,6 +228,9 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::TextureSharpness
+            | Target::AnisotropicFiltering
+            | Target::FullReflections
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -986,6 +1002,36 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
         env: Some("LARP_TEXTURE_DETAIL"),
+    },
+    Setting {
+        key: "texture_sharpness",
+        page: Page::Picture,
+        label: "Texture sharpness",
+        about: "Sharp keeps fine texture detail when upscaling, as the title asks. Soft is one level softer, for grating or fabric that shimmers. Off looks blurry.",
+        target: Target::TextureSharpness,
+        choices: &[c("sharp", 0.0), c("soft", 1.0), c("off", 2.0)],
+        when: When::Start("the title's samplers are made with it once, at start"),
+        env: Some("LARP_SECONDARY_MIP_BIAS"),
+    },
+    Setting {
+        key: "anisotropic_filtering",
+        page: Page::Picture,
+        label: "16x anisotropic filtering",
+        about: "Keeps roads, floors and walls sharp when seen at a low angle. Off uses the title's own, lower levels. A change prepares some pipelines again.",
+        target: Target::AnisotropicFiltering,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Start("the title's samplers and pipelines are made with it"),
+        env: Some("LARP_ANISO_16"),
+    },
+    Setting {
+        key: "full_reflections",
+        page: Page::Picture,
+        label: "Full-detail reflections",
+        about: "Traces ray-traced reflections at full detail at every quality level, as the title's Ultra does. Costs GPU time.",
+        target: Target::FullReflections,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Start("the title's quality table is changed at the start"),
+        env: Some("LARP_FULL_REFLECTIONS"),
     },
     Setting {
         key: "depth_of_field",

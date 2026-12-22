@@ -385,6 +385,7 @@ function resetFixture() {
   const calls = []
   const state = {
     tab: 'Settings', settingsTab: 'graphics', search: '', changedOnly: false, t, settingsSections,
+    segmentedTitleControls: controls.segmentedTitleControls,
     definitions: new Map(definitions.map(d => [d.key, { ...d, launchOnly: d.key === 'resolution' }])),
     config: { launch: { console: 'series-x', resolution: 'default' }, language: 'auto', paths: { gameDir: 'game', bindings: 'custom.ini' } },
     boot: { defaultLaunch: { console: 'series-s', resolution: 'default' } },
