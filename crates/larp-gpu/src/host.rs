@@ -3562,7 +3562,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
 /// query or reading debug messages could block the failure report.
 #[cold]
 pub(crate) fn fail_without_device(what: &str) -> ! {
-    finish_failure(None, Failure { text: what.into(), reason: None, runs: &[] })
+    finish_failure(None, Failure { text: what.into(), reason: None, runs: &[], stuck: false })
 }
 
 /// For the stall watchdog ([`crate::stall`]): if no frame has begun for `s`
@@ -3574,7 +3574,7 @@ pub(crate) fn fail_if_removed_in_stall(s: u64, frame: u64) {
     // The watchdog must not create (or block on creating) the device: with
     // no published host nothing has been submitted that could be removed.
     let Some(host) = HOST.get().and_then(|h| h.as_ref().ok()) else { return };
-    fail_if_removed(host, || stall_removal_text(s, frame));
+    fail_if_removed(host, &[], || stall_removal_text(s, frame));
 }
 
 fn stall_removal_text(s: u64, frame: u64) -> String {
@@ -3586,19 +3586,21 @@ fn stall_removal_text(s: u64, frame: u64) -> String {
 }
 
 /// Ends the run with `text` if the device is removed, with the lists of the
-/// flights in the line, so that the report names what the card stood in.
-fn fail_if_removed(host: &Host, text: impl FnOnce() -> String) {
+/// flights in the line and `own`, those of a submission the caller waits
+/// for, so that the report names what the card stood in.
+fn fail_if_removed(host: &Host, own: &[&HostList], text: impl FnOnce() -> String) {
     // SAFETY: a plain query.
     if let Err(reason) = unsafe { host.device.GetDeviceRemovedReason() } {
-        fail_in_flight(host, text(), Some(reason));
+        fail_in_flight(host, text(), Some(reason), own);
     }
 }
 
-/// Ends the run on a failure found by a thread that has no submission of
-/// its own: the flights are taken out of the line, as the relay does where
-/// it finds a removal, so that their lists outlive the report.
+/// Ends the run on a failure found by a thread that waits: the flights are
+/// taken out of the line, as the relay does where it finds a removal, so
+/// that their lists outlive the report. With no `reason` the card did not
+/// finish in time ([`Failure::stuck`]).
 #[cold]
-fn fail_in_flight(host: &Host, text: String, reason: Option<windows::core::Error>) -> ! {
+fn fail_in_flight(host: &Host, text: String, reason: Option<windows::core::Error>, own: &[&HostList]) -> ! {
     // Two threads may find the same failure. Only the first has the lists:
     // the other gives it the time to write its report and end the run.
     static REPORTING: AtomicBool = AtomicBool::new(false);
@@ -3611,8 +3613,10 @@ fn fail_in_flight(host: &Host, text: String, reason: Option<windows::core::Error
         Some(_) => say_flights(&flight_snapshot(&flights, 3), "in the line at the failure", true),
         None => tracing::error!("in the line at the failure: line of flights unavailable"),
     }
-    let runs = flight_runs(&flights);
-    finish_failure(Some(host), failure_details(text, reason, &runs))
+    let mut runs = own.to_vec();
+    runs.extend(flight_runs(&flights));
+    let stuck = reason.is_none();
+    finish_failure(Some(host), Failure { stuck, ..failure_details(text, reason, &runs) })
 }
 
 /// Everything in the line, for a run that ends: no settle goes on after it.
@@ -3635,7 +3639,7 @@ fn take_line() -> Option<Vec<Late>> {
 pub(crate) fn fail_hr(code: windows::core::HRESULT, what: std::fmt::Arguments) -> ! {
     // Never start or wait for device initialization from a failure handler.
     let Some(host) = HOST.get().and_then(|h| h.as_ref().ok()) else {
-        finish_failure(None, Failure { text: what.to_string(), reason: None, runs: &[] });
+        finish_failure(None, Failure { text: what.to_string(), reason: None, runs: &[], stuck: false });
     };
     // SAFETY: a plain query on the published device.
     let status = unsafe { host.device.GetDeviceRemovedReason() };
@@ -3714,12 +3718,14 @@ struct Failure<'a> {
     reason: Option<String>,
     // Empty when no submission is pinned.
     runs: &'a [&'a HostList],
+    /// The card did not finish in time, and the device is still there.
+    stuck: bool,
 }
 
 fn failure_details<'a>(
     text: String, reason: Option<impl std::fmt::Display>, runs: &'a [&'a HostList],
 ) -> Failure<'a> {
-    Failure { text, reason: reason.map(|r| r.to_string()), runs }
+    Failure { text, reason: reason.map(|r| r.to_string()), runs, stuck: false }
 }
 
 /// Query the device only on a failed signal. Keep the original runs alive
@@ -3747,13 +3753,33 @@ fn removal_text(mut text: String, data: &str, notes: &str, reason: &str) -> Stri
     text
 }
 
-fn finish_failure(host: Option<&Host>, Failure { text, reason, runs }: Failure<'_>) -> ! {
+/// The reason given where the device was still there and the layer removed
+/// it ([`Host::remove_for_dred`]).
+const REMOVED_HERE: &str = "by VODKA after this wait, to read what the card was doing (0x887A0005)";
+
+fn finish_failure(host: Option<&Host>, Failure { mut text, mut reason, runs, stuck }: Failure<'_>) -> ! {
     static DRED: DredGate = DredGate::new();
     // The run ends here: nothing is released into the failed device from
     // now on ([`release_later`]).
     HOST_FAILING.store(true, Ordering::Release);
+    let mut remove = None;
+    if stuck {
+        tracing::error!("card wait: {}", removal_context());
+        if dred_hw_on() && host.is_some_and(|h| h.device.cast::<ID3D12DeviceRemovedExtendedData1>().is_ok()) {
+            reason = Some(REMOVED_HERE.into());
+            remove = Some(text.clone());
+        } else {
+            text.push_str(missing_dred(dred_hw_on()));
+        }
+    }
     if let (Some(host), Some(reason)) = (host, reason) {
-        DRED.report(DRED_WAIT, || host.removal_data(runs), |data| {
+        // Removed inside the report: every other thread that finds the
+        // device gone then waits for this one.
+        let collect = || match remove {
+            Some(text) => host.remove_for_dred(text, || host.removal_data(runs)),
+            None => host.removal_data(runs),
+        };
+        DRED.report(DRED_WAIT, collect, |data| {
             let text = removal_text(text, &data, &last_notes(runs), &reason);
             log_removal_context();
             report_failure(Some(host), text, true)
@@ -12471,7 +12497,7 @@ fn relay_worker() {
                 // SAFETY: the flight's queue's fence and this thread's event.
                 let waited = unsafe {
                     host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
-                        wait_card(event, "the relay");
+                        wait_card(event, cardwait::Awaited { what: "the relay", queue, value: Some(target) });
                     })
                 };
                 if waited.is_err() {
@@ -15637,7 +15663,7 @@ impl Host {
                 self.card_mark(crate::queues::GRAPHICS, ClockMark::Private(fence.clone(), sent));
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
-                wait_card(event, "a mip level read back");
+                wait_card(event, cardwait::Awaited::own_fence("a mip level read back"));
                 Ok(())
             })
         };
@@ -15802,7 +15828,7 @@ impl Host {
                 self.card_mark(crate::queues::GRAPHICS, ClockMark::Private(fence.clone(), sent));
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
-                wait_card(event, "card copies fetched");
+                wait_card(event, cardwait::Awaited::own_fence("card copies fetched"));
                 drop(waiting);
                 Ok(after)
             })()
@@ -16225,7 +16251,8 @@ impl Host {
                     self.card_sent_at(crate::queues::GRAPHICS, value);
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
                     let was_working = working(false);
-                    wait_card(self.event, "a submission waited for at once");
+                    let what = "a submission waited for at once";
+                    wait_card(self.event, cardwait::Awaited { what, queue: crate::queues::GRAPHICS, value: Some(value) });
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -17687,7 +17714,12 @@ impl Host {
                             }
                         };
                         if cardwait::mode() != cardwait::Mode::Off {
-                            cardwait::wait(self.event, "a synchronous submission", on_slow);
+                            let awaited = cardwait::Awaited {
+                                what: "a synchronous submission",
+                                queue: crate::queues::GRAPHICS,
+                                value: Some(self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire)),
+                            };
+                            cardwait::wait(self.event, awaited, runs, on_slow);
                         } else {
                             #[cfg(feature = "diagnostics")]
                             if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
@@ -17845,6 +17877,33 @@ impl Host {
         bury(this_submission);
         working(was_working);
         None
+    }
+
+    /// `read`s the device-removed data of a device that is still there. The
+    /// runtime gives none before a removal, and a card that waits for
+    /// ever (two queues each behind the other) is never removed by the
+    /// system, so the device is removed here: the run ends either way. A
+    /// driver that stands may not come back from it, so another thread ends
+    /// the run with `text` if this takes more than 5 s.
+    fn remove_for_dred(&self, text: String, read: impl FnOnce() -> String) -> String {
+        static READ: AtomicBool = AtomicBool::new(false);
+        let guard = std::thread::Builder::new().name("larp-gpu-end".into()).spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            if !READ.load(Ordering::Acquire) {
+                report_failure(None, text + "; the driver did not give its removal data in 5 s", false);
+            }
+        });
+        if guard.is_err() {
+            return "; no thread to guard the removal, DRED not read".into();
+        }
+        if let Ok(device) = self.device.cast::<ID3D12Device5>() {
+            // SAFETY: the run ends here; every thread that uses the device
+            // sees it removed, as after a removal by the system.
+            unsafe { device.RemoveDevice() };
+        }
+        let data = read();
+        READ.store(true, Ordering::Release);
+        data
     }
 
     /// With `LARP_D3D12_DRED`: the faulting address and the allocations
@@ -21168,16 +21227,18 @@ fn wait_long(event: HANDLE, what: &str) {
     }
 }
 
-/// Waits for `event`, which the card sets at a fence value. With the
-/// debugging aids, a wait of more than 10 s is said (once per wait, and
-/// again when it ends): a title that stops making frames with no other
-/// line then shows whether the card is what it waits for (a shader that
-/// does not end, a fence nothing signals) or not; a removed device found
-/// after that ends the run ([`wait_long`]).
-fn wait_card(event: HANDLE, what: &'static str) {
+/// Waits for `event`, which the card sets at a fence value. One that takes
+/// long is said with where the queues stand ([`cardwait::wait`]). Without
+/// that watchdog (`LARP_CARD_WAIT=0`) and with the debugging aids, a wait
+/// of more than 10 s is said (once per wait, and again when it ends): a
+/// title that stops making frames with no other line then shows whether the
+/// card is what it waits for (a shader that does not end, a fence nothing
+/// signals) or not; a removed device found after that ends the run
+/// ([`wait_long`]).
+fn wait_card(event: HANDLE, awaited: cardwait::Awaited) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     if cardwait::mode() != cardwait::Mode::Off {
-        cardwait::wait(event, what, || {
+        cardwait::wait(event, awaited, &[], || {
             #[cfg(feature = "diagnostics")]
             unfinished_flights();
         });
@@ -21185,6 +21246,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
     }
     #[cfg(feature = "diagnostics")]
     {
+        let what = awaited.what;
         let started = std::time::Instant::now();
         // SAFETY: an event of ours.
         if unsafe { WaitForSingleObject(event, 10_000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
@@ -21197,7 +21259,6 @@ fn wait_card(event: HANDLE, what: &'static str) {
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = what;
         // SAFETY: an event of ours.
         unsafe { WaitForSingleObject(event, INFINITE) };
     }
