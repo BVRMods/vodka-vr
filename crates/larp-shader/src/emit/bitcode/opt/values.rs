@@ -240,6 +240,7 @@ impl Module {
                 continue;
             }
             if count == u64::BITS {
+                crate::emit::PLACEMENT_LOOP_LIMIT.set(Some(crate::emit::by_hash::current_hash()));
                 return false;
             }
             let bit = 1u64 << count;
@@ -649,6 +650,26 @@ mod tests {
                     "input {input}, wide {wide}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn only_a_sixty_fifth_loop_reports_the_skipped_program() {
+        let _hash = crate::emit::by_hash::enter_hash(123);
+        for count in [64, 65] {
+            let mut k = kit();
+            let mut at = k.b;
+            let cond = k.m.bool(true);
+            for _ in 0..count {
+                let next = k.m.new_block();
+                k.m.terminate(at, Term::CondBr(cond, at, next));
+                at = next;
+            }
+            k.m.terminate(at, Term::Ret);
+            let cfg = config(&k.m);
+            assert!(!k.m.place_values(REUSE, cfg));
+            assert_eq!(crate::emit::take_placement_loop_limit(), (count > 64).then_some(123));
+            assert_eq!(crate::emit::take_placement_loop_limit(), None);
         }
     }
 

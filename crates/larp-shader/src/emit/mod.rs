@@ -1077,6 +1077,12 @@ thread_local! {
     /// Why the last [`translate_built`] on this thread left its killed lanes leaving at the
     /// kill, if it did ([`live_quads_fell_back`]).
     static FELL_BACK: std::cell::Cell<Option<ShaderError>> = const { std::cell::Cell::new(None) };
+    static PLACEMENT_LOOP_LIMIT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Take the program hash for the offline translator's loop-limit report.
+pub fn take_placement_loop_limit() -> Option<u64> {
+    PLACEMENT_LOOP_LIMIT.take()
 }
 
 /// Whether the last translation on this thread fell back to killed lanes leaving at the kill,
