@@ -259,7 +259,7 @@ export const settingCopy: Record<string, SettingCopy> = {
   },
   weatherFix: {
     label: 'Dynamic weather fix',
-    description: 'Turn on if the weather stops changing.',
+    description: 'Try this if the weather stops changing. Turn it off for the hurricane mission or the mission may stop progressing.',
     tag: 'Beta',
   },
   rain_fix: {
