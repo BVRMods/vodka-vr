@@ -23,7 +23,7 @@ function fixture() {
     firstRunPending: true, setupBusy: null, setupResults: {}, setupChecks: [{ title: 'Driver', status: 'bad' }],
     calls, buttons, elements, pathsReady, pathFields, icons: { check: '✓', setup: '', folder: '', shaders: '' },
     ready: true, pathStates: Object.fromEntries(Object.keys(paths).map(k => [k, { state: 'ok', detail: 'Ready' }])),
-    saveSources: [{ label: 'Source <1>', dataDir: '/source', newest: 42, slots: 2 }],
+    saveSources: [{ label: 'Source <1>', dataDir: '/source', newest: 42, slots: 2, importable: true }],
     configQueue: Promise.resolve(), savingCount: 0, updateRevision: 0, structuredClone,
     t: (key, ...args) => key.replace(/\{(\d+)\}/g, (_, pos) => String(args[pos])),
     backendText: String, saveDate: String, shadersReady: () => false, el: id => elements[id], updateChrome() {}, renderPane() {},
@@ -130,6 +130,21 @@ test('only a successful shared import for the current destination advances setup
   deferred.resolve({ slots: 2, backupId: 'backup' })
   await done
   assert.doesNotMatch(s.renderFirstRunSetup(), /setup-prepare/)
+})
+
+test('a folder with saves of its own is switched away from, never imported into', async () => {
+  const s = fixture()
+  const args = { source: '/source', destination: '/current' }
+  s.saveSources[0].importable = false
+  s.importSaveSource = () => assert.fail('imported')
+  assert.match(s.renderFirstRunSetup(), /Import is only possible[^]*data-onboard="use"[^]*Use this folder/)
+  s.useSaveSource = async () => { s.setNotice('No story saves', true); return false }
+  await s.click('use', args)
+  assert.match(s.renderFirstRunSetup(), /No story saves/)
+  assert.doesNotMatch(s.renderFirstRunSetup(), /setup-prepare/)
+  s.useSaveSource = async src => { s.config.paths.dataDir = src.dataDir; return true }
+  await s.click('use', args)
+  assert.match(s.renderFirstRunSetup(), /Using the saves in \/source\.[^]*setup-prepare/)
 })
 
 test('preparation blocks path changes and import, while Skip and Finish remain available', async () => {

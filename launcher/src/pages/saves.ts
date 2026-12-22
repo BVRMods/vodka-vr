@@ -1,21 +1,39 @@
 import {
-  backupSaves, currentSaves, findSaves, importSaves, listSaveBackups,
+  backupSaves, checkSaveFolder, currentSaves, findSaves, importSaves, listSaveBackups,
   openSavesFolder, previewSaveImport, restoreSaves, type ImportResult, type SaveBackup,
 } from '../api/saves'
 import { backendText } from '../backend-text'
 import { icons } from '../controls'
 import { setNotice } from '../feedback'
 import { listSeparator, t } from '../i18n'
+import { changePath } from '../paths'
 import { el, isBusyProcess, tx } from '../render'
 import { state } from '../state'
 import type { SaveSource } from '../types'
 import { esc } from '../ui'
 import { type Page, views } from '../views'
 import { open } from '@tauri-apps/plugin-dialog'
-import { confirmSaveImport, confirmSaveRestore, saveDate, slotCount } from './saves/confirm'
+import { confirmSaveImport, confirmSaveRestore, confirmUseFolder, saveDate, slotCount } from './saves/confirm'
 import './saves.css'
 
 export { confirmSaveImport } from './saves/confirm'
+
+// The data folders this launcher used before, newest first.
+const FOLDERS_KEY = 'vodka-data-folders'
+
+function formerFolders(): string[] {
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem(FOLDERS_KEY) ?? '[]')
+    return Array.isArray(saved) ? saved.filter(dir => typeof dir === 'string' && dir !== '') : []
+  } catch {
+    return []
+  }
+}
+
+function rememberFolder(dataDir: string): void {
+  const folders = [dataDir, ...formerFolders().filter(dir => dir !== dataDir)].slice(0, 10)
+  try { localStorage.setItem(FOLDERS_KEY, JSON.stringify(folders)) } catch { /* The notice names it too. */ }
+}
 
 function redrawSaves(): void {
   if (state.tab === 'Saves') views.renderPane()
@@ -46,7 +64,7 @@ async function refreshSaveSources(): Promise<void> {
   state.saveSources = null
   redrawSaves()
   try {
-    const sources = await findSaves(dataDir, extra)
+    const sources = await findSaves(dataDir, extra, formerFolders())
     if (!active()) return
     // The backend also checks filesystem identity, including aliases and nested paths.
     const others = sources.filter(src => src.dataDir !== dataDir)
@@ -123,10 +141,12 @@ function renderSaves(): string {
   const disabled = saveChangesBlocked() ? ' disabled' : ''
   const destination = `data-destination="${esc(dataDir)}"`
   const sources = (state.saveSources ?? []).filter(src => src.dataDir !== dataDir)
+  const lost = current && !current.slots ? backups?.find(b => b.slots) : undefined
   const rows = sources.map((src, index) => {
     const older = !!(current?.newest && src.newest && src.newest < current.newest)
     const result = state.setupResults['saves:' + JSON.stringify([dataDir, src.dataDir])]
-    return `<article class="runtime-row">
+    const attrs = `data-source="${esc(src.dataDir)}" ${destination}${disabled}`
+    return `<article class="runtime-row save-source">
       <div class="runtime-info">
         <div class="runtime-title-line">
           <h3 class="runtime-title">${tx(src.label)}</h3>
@@ -138,9 +158,10 @@ function renderSaves(): string {
         ${result ? `<p class="runtime-files-note">${esc(backendText(result))}</p>` : ''}
       </div>
       <div class="runtime-actions" role="group" aria-label="${esc(src.dataDir)}">
-        <button type="button" class="btn sm primary" id="save-source-${index}" data-action="saves-import" data-source="${esc(src.dataDir)}" ${destination}${disabled}>
+        ${src.importable ? `<button type="button" class="btn sm primary" id="save-source-${index}" data-action="saves-import" ${attrs}>
           ${icons.download}<span>${tx('Import…')}</span>
-        </button>
+        </button>` : ''}
+        <button type="button" class="btn sm${src.importable ? '' : ' primary'}" id="save-use-${index}" data-action="saves-use" ${attrs}>${tx('Use this folder')}</button>
       </div>
     </article>`
   }).join('')
@@ -162,6 +183,7 @@ function renderSaves(): string {
           <button type="button" class="btn" id="saves-backup" data-action="saves-backup" ${destination}${current?.slots ? disabled : ' disabled'}>${tx('Back up now')}</button>
         </div>
       </div>
+      ${lost ? `<p class="save-warning">${tx('There are no readable saves here, but the backup from {0} has {1}. You can restore it below.', saveDate(lost.created), slotCount(lost.slots))}</p>` : ''}
       ${busy ? `<p class="runtime-detail" role="status">${busy}</p>` : ''}
       ${undo ? `<div class="runtime-actions save-undo" role="status">
         <span class="runtime-detail">${tx('Previous saves backed up as {0}', undo)}</span>
@@ -176,8 +198,8 @@ function renderSaves(): string {
         : `<p class="save-empty">${backups ? tx('No backups yet.') : tx('Loading backups…')}</p>`}
     </section>
     <section class="side-card" aria-labelledby="save-source-heading">
-      <h2 id="save-source-heading">${tx('Import from another install')}</h2>
-      <p>${tx('Your current saves are backed up first.')}</p>
+      <h2 id="save-source-heading">${tx('Other save folders')}</h2>
+      <p>${sources.length && !sources[0].importable ? tx('Import is only possible while the folder in use has no saves, so it never replaces progress. You can use the other folder instead.') : tx('Is your progress gone after an update? Switch to the folder that has it.')}</p>
       ${rows || (overview?.sourcesError ? saveError(overview.sourcesError)
         : `<p>${state.saveSources === null ? tx('Looking for saves…') : tx('No other saves found. Pick a folder to search another location.')}</p>`)}
       <button type="button" class="btn" id="saves-browse" data-action="saves-browse"${state.setupBusy ? ' disabled' : ''}>${icons.folder}<span>${tx('Pick folder')}</span></button>
@@ -192,7 +214,7 @@ const savesPage: Page = {
     if (document.activeElement?.id === 'saves-heading') document.activeElement.scrollIntoView({ block: 'start' })
   },
   update() {
-    for (const button of document.querySelectorAll<HTMLButtonElement>('.saves-page [data-action="saves-import"], .saves-page [data-action="saves-restore"]')) {
+    for (const button of document.querySelectorAll<HTMLButtonElement>('.saves-page .save-source button, .saves-page [data-action="saves-restore"]')) {
       button.disabled = saveChangesBlocked()
     }
     const backup = el<HTMLButtonElement>('saves-backup')
@@ -252,6 +274,26 @@ async function importSaveSource(src: SaveSource): Promise<ImportResult | null> {
   }
 }
 
+// Changes one setting. Both folders stay as they are. Also used by first run.
+async function useSaveSource(src: SaveSource): Promise<boolean> {
+  const dataDir = state.config.paths.dataDir
+  const tab = state.tab
+  if (!dataDir || src.dataDir === dataDir || saveChangesBlocked()) return false
+  const active = () => state.config.paths.dataDir === dataDir && state.tab === tab
+  try {
+    const checked = await changeSaves('saves-preview', async () => {
+      const current = await currentSaves(dataDir).catch(() => undefined)
+      if (!active() || !await confirmUseFolder(dataDir, current, src) || !active()) return false
+      await checkSaveFolder(dataDir, src.dataDir)
+      return active()
+    })
+    if (checked && !saveChangesBlocked()) await changePath('dataDir', src.dataDir)
+  } catch (error) {
+    if (active()) setNotice(error, true)
+  }
+  return state.config.paths.dataDir === src.dataDir
+}
+
 async function runSaveAction(name: string, triggerBtn?: HTMLButtonElement): Promise<void> {
   const dataDir = state.config.paths.dataDir
   if (!dataDir || state.updateInstalling) return
@@ -273,9 +315,9 @@ async function runSaveAction(name: string, triggerBtn?: HTMLButtonElement): Prom
     if (backup && !entry) return
     if (name === 'saves-open') return await openSavesFolder(dataDir, backup ?? null)
     if (saveChangesBlocked()) return
-    if (name === 'saves-import') {
+    if (name === 'saves-import' || name === 'saves-use') {
       const src = state.saveSources?.find(s => s.dataDir === source)
-      if (src) await importSaveSource(src)
+      if (src) await (name === 'saves-use' ? useSaveSource(src) : importSaveSource(src))
     } else if (name === 'saves-backup') {
       await changeSaves(name, async () => {
         await backupSaves(dataDir)
@@ -298,4 +340,4 @@ async function runSaveAction(name: string, triggerBtn?: HTMLButtonElement): Prom
   }
 }
 
-export { importSaveSource, refreshSaveSources, runSaveAction, savesPage }
+export { importSaveSource, refreshSaveSources, rememberFolder, runSaveAction, savesPage, useSaveSource }

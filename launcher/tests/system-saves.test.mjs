@@ -7,7 +7,7 @@ import { t } from '../src/i18n.ts'
 
 const names = ['esc', 'tx', 'renderSetup', 'renderHardware', 'renderSetupRow', 'renderRuntimeRow', 'renderRuntimes',
   'renderRuntimeBadgeHtml', 'runtimeDot', 'runSetupAction', 'applySetupFix', 'reviewSetupChange', 'applyAllSetupFixes', 'compactGpuName', 'formatBytes', 'larpRootDir',
-  'isBulkSetupFix', 'confirmSaveImport', 'confirmSaveRestore', 'slotCount', 'saveDate']
+  'isBulkSetupFix', 'confirmSaveImport', 'confirmUseFolder', 'confirmSaveRestore', 'slotCount', 'saveDate']
 const functions = statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name.text))
 assert.equal(functions.length, names.length)
 const script = launcherScript(functions.map(n => n.getText().replace(/^export /, '')).join('\n'))
@@ -28,6 +28,7 @@ function fixture() {
     t,
     selectedRuntimes: () => ({ recommended: packages.slice(0, 1), optional: packages.slice(1), verified: 1, pending: [] }),
     confirmChange: (heading, body, action) => ({ heading, body, action }),
+    confirmAction: (heading, body, action) => ({ heading, body, action }),
   }
   runInNewContext(script, s)
   return s
@@ -124,6 +125,10 @@ test('confirmation shows exact slot identities, age, escaping and the scope of r
   assert.match(fresh.body, /No current slots will be replaced/)
   const restore = s.confirmSaveRestore({ slots: 1, created: 1, id: 'restore & undo' })
   assert.match(restore.body, /1 slot[^]*restore &amp; undo[^]*replaces all current saves/)
+  const use = s.confirmUseFolder('C & D', { slots: 1, newest: 1712345500 }, { dataDir: '<other>', slots: 2, newest: 1712345000 })
+  assert.match(use.body, /In use now[^]*C &amp; D[^]*1 slot[^]*After switching[^]*&lt;other&gt;[^]*2 slots[^]*Nothing is copied or moved/)
+  assert.ok(use.body.includes(s.saveDate(1712345500)) && use.body.includes(s.saveDate(1712345000)))
+  assert.match(s.confirmUseFolder('C', undefined, { dataDir: 'D', slots: 2, newest: 1 }).body, /In use now[^]*After switching/)
   for (const text of [body, fresh.body, restore.body]) {
     assert.doesNotMatch(text, /<user>/)
   }

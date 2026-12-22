@@ -57,20 +57,14 @@ fn overview_and_preview_are_read_only_and_use_real_display_names() {
 }
 
 #[test]
-fn confirmed_import_replaces_matching_slots_and_restore_can_be_undone() {
+fn confirmed_import_fills_an_empty_folder_and_restore_can_be_undone() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("data");
     let title = data.join(TITLE);
     let active = title.join("saves");
     let source = temp.path().join("source");
     let incoming = source.join(TITLE).join("saves");
-    write(&title.join(LEGACY), b"active");
-    write(&active.join("profile/game/SARC0002/save"), b"keep");
-    write(
-        &active.join("elsewhere/game/SARC0001/save"),
-        b"other profile",
-    );
-    let original = snapshot(&active);
+    fs::create_dir_all(active.join("profile/game")).unwrap();
     let version = write_version(&incoming.join("profile/game"), "SARC0001", "v1", &["old"]);
     set_date(&version.join("manifest"), 100);
     write(&incoming.join("profile/game/SARC0003/save"), b"another");
@@ -78,52 +72,33 @@ fn confirmed_import_replaces_matching_slots_and_restore_can_be_undone() {
     let before = snapshot(temp.path());
     let plan = preview(&source, &data).unwrap();
     assert_eq!(snapshot(temp.path()), before);
-    assert_eq!((plan.slots, plan.newest, plan.older), (2, Some(200), true));
-    assert_eq!(
-        plan.replaced_slots,
-        [Slot {
-            profile: "profile".into(),
-            title: "game".into(),
-            name: "SARC0001".into()
-        }]
-    );
+    assert_eq!((plan.slots, plan.newest, plan.older), (2, Some(200), false));
+    assert!(plan.replaced_slots.is_empty());
     let confirmed: ImportPreview =
         serde_json::from_value(serde_json::to_value(plan).unwrap()).unwrap();
     let imported = import(&source, &data, Some(&confirmed), Some("LarpCity")).unwrap();
     assert_eq!(imported.slots, 2);
-    let id = imported.backup_id.unwrap();
-    let previous = backup::lookup(&title, &id).unwrap();
+    let previous = backup::lookup(&title, &imported.backup_id.unwrap()).unwrap();
     assert_eq!(previous.reason, "Before import from LarpCity");
-    assert_eq!(previous.slots, 3);
-    assert_eq!(snapshot(&previous.path), original);
-    assert_eq!(current_saves(&data).unwrap().slots, 4);
-    assert_eq!(
-        fs::read(active.join("profile/game/SARC0002/save")).unwrap(),
-        b"keep"
-    );
-    assert_eq!(
-        fs::read(active.join("elsewhere/game/SARC0001/save")).unwrap(),
-        b"other profile"
-    );
-    assert_eq!(
-        modified_seconds(
-            &active
-                .join(version.strip_prefix(&incoming).unwrap())
-                .join("manifest")
-        ),
-        Some(100)
-    );
-    let merged = snapshot(&active);
-    let undo = backup::restore(&title, &id).unwrap().unwrap();
-    assert_eq!(snapshot(&active), original);
-    assert_eq!(snapshot(&previous.path), original);
+    assert_eq!(previous.slots, 0);
+    assert_eq!(snapshot(&active), snapshot(&incoming));
+    let manifest = active
+        .join(version.strip_prefix(&incoming).unwrap())
+        .join("manifest");
+    assert_eq!(modified_seconds(&manifest), Some(100));
+
+    let manual = backup::snapshot(&title, Reason::Manual).unwrap();
+    write(&active.join("profile/game/SARC0002/save"), b"later");
+    let played = snapshot(&active);
+    let undo = backup::restore(&title, &manual.id).unwrap().unwrap();
+    assert_eq!(snapshot(&active), snapshot(&manual.path));
     let list = backup::list(&title).unwrap();
-    assert_eq!(list.len(), 2);
+    assert_eq!(list.len(), 3);
     assert_eq!(list[0].id, undo);
     assert_eq!(list[0].reason, "Before restore");
-    assert_eq!(list[0].slots, 4);
+    assert_eq!(list[0].slots, 3);
     backup::restore(&title, &undo).unwrap();
-    assert_eq!(snapshot(&active), merged);
+    assert_eq!(snapshot(&active), played);
 }
 
 #[test]
@@ -206,7 +181,10 @@ fn no_backup_is_ever_removed() {
         let id = format!("saves-backup-v1-{}", day * 86_400_000_000_000);
         let record = serde_json::json!({ "id": id, "reason": "Manual backup", "slots": 1 });
         write(&title.join(&id).join(LEGACY), b"old");
-        write(&title.join(&id).join("backup.json"), &serde_json::to_vec(&record).unwrap());
+        write(
+            &title.join(&id).join("backup.json"),
+            &serde_json::to_vec(&record).unwrap(),
+        );
     }
     let latest = backup::snapshot(title, Reason::Manual).unwrap();
     backup::restore(title, &latest.id).unwrap();

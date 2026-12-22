@@ -1,5 +1,6 @@
 use super::*;
-use crate::save_import::{TITLE, story_slots};
+use crate::platform::fixed_drive;
+use crate::save_import::{TITLE, check_importable, story_slots};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -12,11 +13,93 @@ pub struct SaveSource {
     pub slots: usize,
     /// Newest save, seconds since 1970.
     pub newest: u64,
+    /// The folder in use has no saves that an import would replace.
+    pub importable: bool,
 }
 
-pub fn find_saves(current: &Path, extra: Option<&Path>) -> Vec<SaveSource> {
-    let candidates = crate::platform::save_candidates();
+/// `previous` are the data folders the launcher used before, `configs` the
+/// folders launcher-config.json can live in, `launcher` that of the running
+/// launcher.
+pub fn find_saves(
+    current: &Path,
+    extra: Option<&Path>,
+    previous: Vec<PathBuf>,
+    configs: &[PathBuf],
+    launcher: Option<&Path>,
+) -> Vec<SaveSource> {
+    let mut candidates: Vec<_> = previous
+        .into_iter()
+        .map(|dir| (dir, "Used before".to_owned()))
+        .collect();
+    // Nobody asked for these. A path in some file must not make the launcher
+    // contact another machine.
+    let found = own_candidates(configs, launcher)
+        .into_iter()
+        .map(|dir| (dir, "Another VODKA folder".to_owned()))
+        .chain(crate::platform::save_candidates());
+    candidates.extend(found.filter(|(dir, _)| fixed_drive(dir)));
     collect_sources(current, candidates, extra)
+}
+
+/// The data folders other copies of the launcher used. A release unpacked
+/// into a new folder, or a switch between a portable and an installed
+/// configuration, starts with a data folder of its own.
+fn own_candidates(configs: &[PathBuf], launcher: Option<&Path>) -> Vec<PathBuf> {
+    let mut folders = configs.to_vec();
+    let cores = configs.iter().filter_map(|dir| remembered(dir, "larpExe"));
+    folders.extend(cores.filter_map(|core| core.parent().map(Path::to_owned)));
+    for near in launcher
+        .into_iter()
+        .flat_map(|dir| dir.ancestors().skip(1).take(2))
+    {
+        for release in releases(near) {
+            // Unpacking often adds a folder of the same name inside.
+            folders.extend(releases(&release));
+            folders.push(release);
+        }
+    }
+    folders.retain(|dir| fixed_drive(dir));
+    let mut found = Vec::new();
+    for folder in folders {
+        // The same places the launcher picks its first data folder from.
+        found.extend(remembered(&folder, "dataDir"));
+        found.extend(remembered(&folder, "gameDir").map(|dir| dir.join("data")));
+        found.push(folder.join("data"));
+    }
+    found
+}
+
+/// Folders in `dir` that are or were a release, by name or by what they hold.
+fn releases(dir: &Path) -> Vec<PathBuf> {
+    if !fixed_drive(dir) {
+        return Vec::new();
+    }
+    let folders = fs::read_dir(dir).into_iter().flatten().flatten();
+    folders
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().to_ascii_lowercase(),
+                entry.path(),
+            )
+        })
+        .filter(|(name, dir)| {
+            name.contains("vodka")
+                || name.contains("larp")
+                || dir.join("launcher-config.json").is_file()
+                || dir.join("vodka.exe").is_file()
+        })
+        .map(|(_, dir)| dir)
+        .collect()
+}
+
+/// A path that the launcher configuration in `folder` names.
+fn remembered(folder: &Path, key: &str) -> Option<PathBuf> {
+    let bytes = fs::read(folder.join("launcher-config.json")).ok()?;
+    let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    let config: serde_json::Value = serde_json::from_slice(json).ok()?;
+    let path = PathBuf::from(config["paths"][key].as_str()?);
+    path.is_absolute().then_some(path)
 }
 
 fn chosen_data_dirs(folder: &Path) -> impl Iterator<Item = PathBuf> {
@@ -45,6 +128,7 @@ fn collect_sources(
     candidates: Vec<(PathBuf, String)>,
     extra: Option<&Path>,
 ) -> Vec<SaveSource> {
+    let importable = check_importable(current).is_ok();
     // Different data roots can share a title directory through a junction.
     let mut seen = std::collections::HashSet::new();
     let mut found: Vec<SaveSource> = Vec::new();
@@ -74,6 +158,7 @@ fn collect_sources(
                 chosen,
                 slots,
                 newest,
+                importable,
             });
         }
     }
@@ -109,6 +194,54 @@ mod tests {
         assert!(find(&other, &saves.join("profile")).is_empty());
         fs::remove_file(slot.join("save")).unwrap();
         assert!(find(&other, &saves).is_empty());
+    }
+
+    #[test]
+    fn folders_of_other_launcher_copies_are_searched() {
+        let temp = tempfile::tempdir().unwrap();
+        let story = |data: &Path| {
+            let slot = data.join(TITLE).join("saves/profile/game/SARC0001");
+            fs::create_dir_all(&slot).unwrap();
+            fs::write(slot.join("save"), b"story").unwrap();
+        };
+        let downloads = temp.path().join("downloads");
+        let launcher = downloads.join("vodka-new");
+        let current = launcher.join("data");
+        let nested = downloads.join("vodka-old/vodka/data");
+        let renamed = downloads.join("before/data");
+        let chosen = temp.path().join("chosen");
+        let unrelated = downloads.join("unrelated/data");
+        for data in [&nested, &renamed, &chosen, &unrelated] {
+            story(data);
+        }
+        fs::write(downloads.join("before/vodka.exe"), b"").unwrap();
+        let config = temp.path().join("config");
+        fs::create_dir(&config).unwrap();
+        let json = serde_json::json!({ "paths": { "dataDir": chosen, "gameDir": "relative" } });
+        fs::write(
+            config.join("launcher-config.json"),
+            format!("\u{feff}{json}"),
+        )
+        .unwrap();
+
+        let find = || {
+            let dirs = own_candidates(&[config.clone()], Some(&launcher));
+            let named = dirs.into_iter().map(|dir| (dir, String::new())).collect();
+            collect_sources(&current, named, None)
+        };
+        let found = find();
+        assert_eq!(found.len(), 3);
+        for data in [&nested, &renamed, &chosen] {
+            assert!(
+                found.iter().any(|source| source.data_dir == *data),
+                "{data:?}"
+            );
+        }
+        assert!(found.iter().all(|source| source.importable));
+        story(&current);
+        let found = find();
+        assert_eq!(found.len(), 3);
+        assert!(found.iter().all(|source| !source.importable));
     }
 
     #[test]

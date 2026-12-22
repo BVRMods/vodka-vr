@@ -839,9 +839,18 @@ async fn pc_setup_apply(
     .map_err(|error| error.to_string())?
 }
 
-#[tauri::command]
-fn find_saves(data_dir: PathBuf, extra: Option<PathBuf>) -> Vec<pcsetup::SaveSource> {
-    pcsetup::find_saves(&data_dir, extra.as_deref())
+// Looks through several folders, so never on the window's thread.
+#[tauri::command(async)]
+fn find_saves(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    extra: Option<PathBuf>,
+    previous: Vec<PathBuf>,
+) -> Vec<pcsetup::SaveSource> {
+    let configs: Vec<PathBuf> = std::iter::once(state.base.clone()).chain(app.path().app_config_dir()).collect();
+    let launcher = shortcut::launcher_path(&app).ok();
+    pcsetup::find_saves(&data_dir, extra.as_deref(), previous, &configs, launcher.as_deref().and_then(Path::parent))
 }
 
 #[tauri::command]
@@ -1082,6 +1091,7 @@ fn main() {
             save_import::commands::backup_saves,
             save_import::commands::restore_saves,
             save_import::commands::preview_save_import,
+            save_import::commands::check_save_folder,
             save_import::commands::import_save_slots,
             save_import::commands::open_saves_folder,
         ])

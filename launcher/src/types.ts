@@ -319,4 +319,6 @@ export interface SaveSource {
   label: string
   slots: number
   newest: number
+  /** The folder in use has no saves that an import would replace. */
+  importable: boolean
 }

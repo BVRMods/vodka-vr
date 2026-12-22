@@ -51,6 +51,7 @@ const formattedMessages: readonly [RegExp, string][] = [
   [/^Choose a data folder with a regular saves directory: (.+)$/, 'Choose a data folder with a regular saves directory: {0}'],
   [/^Unusable save containers: (.+)\. Choose another backup\.$/, 'Unusable save containers: {0}. Choose another backup.'],
   [/^No story saves in (.+)$/, 'No story saves in {0}'],
+  [/^VODKA cannot write to the folder (.+)\.$/, 'VODKA cannot write to the folder {0}.'],
   [/^Cannot replace (.+)\. The active saves must be a regular directory\.$/, 'Cannot replace {0}. The active saves must be a regular directory.'],
   [/^Imported (\d+) save files\./, 'Imported {0} save files.'],
   [/ Your previous VODKA saves were kept in (.+)\.$/, ' Your previous VODKA saves were kept in {0}.'],

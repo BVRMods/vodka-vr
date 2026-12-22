@@ -26,6 +26,7 @@ pub(crate) use backup::before_update;
 
 const IMPORT_BUSY: &str = "Stop the current operation before importing saves.";
 const SAVE_BUSY: &str = "Stop the current operation before changing saves.";
+const NOT_EMPTY: &str = "The data folder in use already has saves. Nothing was imported.";
 
 enum Reason {
     Manual,
@@ -390,6 +391,39 @@ fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
     Ok(copied)
 }
 
+/// Import replaces the whole tree, so it is only for one without any save
+/// container, readable or not. The folders `saves/<profile>/<title>` alone,
+/// which the game makes at each start, hold nothing.
+pub(crate) fn check_importable(data_dir: &Path) -> Result<()> {
+    let saves = data_dir.join(TITLE).join("saves");
+    if !regular_directory(&saves)? {
+        return Ok(());
+    }
+    let mut dirs = vec![(saves, 0)];
+    while let Some((dir, depth)) = dirs.pop() {
+        for entry in fs::read_dir(&dir).with_context(|| format!("Reading {}", dir.display()))? {
+            let path = entry?.path();
+            ensure!(depth < 2 && plain_dir(&path), NOT_EMPTY);
+            dirs.push((path, depth + 1));
+        }
+    }
+    Ok(())
+}
+
+/// The last look before the launcher uses `source` as its data folder.
+pub(crate) fn check_usable(source: &Path, data_dir: &Path) -> Result<()> {
+    let saves = separate_source(source, data_dir)?;
+    ensure!(
+        story_slots(&saves).0 > 0,
+        "No story saves in {}",
+        source.display()
+    );
+    tempfile::tempfile_in(&saves)
+        .ok()
+        .with_context(|| format!("VODKA cannot write to the folder {}.", source.display()))?;
+    Ok(())
+}
+
 /// Use filesystem identity for case aliases, symlinks, junctions and mapped
 /// drives. Check containment before creating even a staging directory.
 pub(crate) fn separate_source(source: &Path, data_dir: &Path) -> Result<PathBuf> {
@@ -597,6 +631,7 @@ fn import_with_staging_hook(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| source.display().to_string());
+    check_importable(data_dir)?;
     let backup = backup::install(&staged, &title, Reason::Import(name))?;
     let note = backup.as_ref().map_or_else(String::new, |b| {
         format!(
@@ -812,6 +847,7 @@ mod tests {
         fs::remove_file(partial.join("1")).unwrap();
         assert_eq!(story_slots(&saves).0, 1);
         let before = snapshot(&saves);
+        fs::remove_dir_all(current.join(TITLE).join("saves")).unwrap();
         import_saves(&source, &current).unwrap();
         assert_eq!(snapshot(&saves), before);
         assert_eq!(snapshot(&current.join(TITLE).join("saves")), before);
@@ -844,6 +880,7 @@ mod tests {
         write_version(&game, "Player", "v1", &["settings"]);
         write_version(&game, "SARC0002", "v2", &[]);
         let before = snapshot(&saves);
+        fs::remove_dir_all(current.join(TITLE).join("saves")).unwrap();
         import_saves(&source, &current).unwrap();
         assert_eq!(snapshot(&saves), before);
         assert_eq!(snapshot(&current.join(TITLE).join("saves")), before);
@@ -887,6 +924,7 @@ mod tests {
         write(&game.join("SARC0000.old"), b"backup");
         write(&game.join("Player~0123456789abcdef"), b"unrelated");
         let before = snapshot(&saves);
+        fs::remove_dir_all(current.join(TITLE).join("saves")).unwrap();
         import_saves(&source, &current).unwrap();
         assert_eq!(snapshot(&current.join(TITLE).join("saves")), before);
     }
@@ -939,6 +977,7 @@ mod tests {
 
         write(&game.join("SARC0001/save"), b"legacy");
         assert_eq!(story_slots(&saves).0, 1);
+        fs::remove_dir_all(current.join(TITLE).join("saves")).unwrap();
         import_saves(&source, &current).unwrap();
         assert_eq!(fs::read(title.join(LEGACY)).unwrap(), b"legacy");
         assert_eq!(
@@ -1048,10 +1087,8 @@ mod tests {
         let source = temp.path().join("backup");
         let current = temp.path().join("current");
         let original = source.join(TITLE).join(LEGACY);
-        let title = current.join(TITLE);
-        let installed = title.join(LEGACY);
+        let installed = current.join(TITLE).join(LEGACY);
         write(&original, b"archive");
-        write(&installed, b"existing");
         let mut permissions = fs::metadata(&original).unwrap().permissions();
         let _restore = Restore(original.clone(), permissions.clone());
         permissions.set_readonly(true);
@@ -1063,32 +1100,64 @@ mod tests {
         fs::write(&installed, b"progress").unwrap();
         assert_eq!(fs::read(&original).unwrap(), b"archive");
         assert!(fs::metadata(&original).unwrap().permissions().readonly());
-        let previous = fs::read_dir(&title).unwrap()
-            .map(|e| e.unwrap().path()).find(|p| p != &title.join("saves")).unwrap();
-        assert_eq!(fs::read(previous.join(LEGACY)).unwrap(), b"existing");
     }
 
     #[test]
-    fn repeated_imports_keep_each_previous_tree() {
+    fn import_never_replaces_a_container() {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("source");
         let current = temp.path().join("current");
         let title = current.join(TITLE);
-        for data in [b"first", b"other", b"final"] {
-            write(&source.join(TITLE).join(LEGACY), data);
-            let message = import_saves(&source, &current).unwrap();
-            assert_eq!(message.contains("saves-backup-"), data != b"first");
-            assert_eq!(fs::read(title.join(LEGACY)).unwrap(), data);
+        let saves = title.join("saves");
+        write(&source.join(TITLE).join(LEGACY), b"other");
+        for file in [
+            "profile/game/SARC0001/save",
+            "profile/game/Player~x/v1/manifest",
+            "profile/game/SARC0002.gone/save",
+            "profile/note",
+            "note",
+        ] {
+            write(&saves.join(file), b"mine");
+            let before = snapshot(temp.path());
+            let error = import_saves(&source, &current).unwrap_err();
+            assert_eq!(error.to_string(), NOT_EMPTY, "{file}");
+            assert_eq!(snapshot(temp.path()), before);
+            fs::remove_dir_all(&saves).unwrap();
         }
+        // A save that arrives while the copy is made.
+        let error = import_with_staging_hook(&source, &current, None, None, |_| {
+            write(&title.join(LEGACY), b"late");
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), NOT_EMPTY);
+        assert_eq!(fs::read(title.join(LEGACY)).unwrap(), b"late");
+        fs::remove_dir_all(&saves).unwrap();
+        // What a start of the game leaves behind is not progress.
+        fs::create_dir_all(saves.join("profile/game")).unwrap();
+        import_saves(&source, &current).unwrap();
+        assert_eq!(fs::read(title.join(LEGACY)).unwrap(), b"other");
+    }
 
-        let mut backups: Vec<_> = fs::read_dir(&title)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| p != &title.join("saves"))
-            .map(|p| fs::read(p.join(LEGACY)).unwrap())
-            .collect();
-        backups.sort();
-        assert_eq!(backups, [b"first".to_vec(), b"other".to_vec()]);
+    #[test]
+    fn a_folder_is_used_only_with_a_readable_story_save() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let current = temp.path().join("current");
+        let saves = source.join(TITLE).join("saves");
+        assert!(check_usable(&source, &current).is_err());
+        assert!(!source.exists());
+        fs::create_dir_all(saves.join("profile/game/SARC0001")).unwrap();
+        let error = check_usable(&source, &current).unwrap_err();
+        assert!(
+            error.to_string().starts_with("No story saves in"),
+            "{error}"
+        );
+        write(&source.join(TITLE).join(LEGACY), b"story");
+        let before = snapshot(temp.path());
+        check_usable(&source, &current).unwrap();
+        assert!(check_usable(&source, &source).is_err());
+        assert_eq!(snapshot(temp.path()), before);
     }
 
     #[test]
@@ -1174,8 +1243,6 @@ mod tests {
             .unwrap()
             .set_modified(precise)
             .unwrap();
-        write(&current.join(TITLE).join(LEGACY), b"existing-save");
-
         let confirmed = preview(&source, &current).unwrap();
         // Simulate FAT32 2-second mtime truncation on the staged destination volume.
         let truncated = SystemTime::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 0);

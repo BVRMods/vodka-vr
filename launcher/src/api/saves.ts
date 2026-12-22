@@ -45,8 +45,12 @@ export interface ImportResult {
 export const currentSaves = (dataDir: string) =>
   invoke<CurrentSaves>('current_saves', { dataDir })
 
-export const findSaves = (dataDir: string, extra: string | null = null) =>
-  invoke<(SaveSource & { chosen: boolean })[]>('find_saves', { dataDir, extra })
+export const findSaves = (dataDir: string, extra: string | null, previous: string[]) =>
+  invoke<(SaveSource & { chosen: boolean })[]>('find_saves', { dataDir, extra, previous })
+
+/** Fails unless the launcher can switch to `source`. Changes nothing. */
+export const checkSaveFolder = (dataDir: string, source: string) =>
+  invoke<void>('check_save_folder', { dataDir, source })
 
 export const previewSaveImport = (dataDir: string, source: string) =>
   invoke<ImportPreview>('preview_save_import', { dataDir, source })
