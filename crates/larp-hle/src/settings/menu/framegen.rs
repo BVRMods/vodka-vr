@@ -113,7 +113,17 @@ fn generator(live: &Live, c: Choice) -> Report {
 /// The session has the generator. Every one of them also needs the upscaler.
 fn loaded(live: &Live, c: Choice) -> Report {
     if live.upscaling {
-        return limit(live, c);
+        let mut report = limit(live, c);
+        if c.rate >= 2 && c.saved.is_none() && live.auto == Some(Backend::Fsr)
+            && matches!(live.of(Backend::Dlss), Err(Blocked::Startup | Blocked::NeedsUnlock))
+        {
+            let hint = "Auto uses FSR this session. For DLSS, check the frame generation settings in the launcher and restart the game.";
+            report.notice = Some(match report.notice {
+                Some(limit) => format!("{limit} {hint}"),
+                None => hint.into(),
+            });
+        }
+        return report;
     }
     Report::blocked(
         "Not running",
@@ -250,10 +260,28 @@ mod tests {
             }
         }
         assert_eq!(multiplier(&live, pick(1, Some(Backend::Dlss))), Report::default());
-        // Auto has FSR, so it works and says so.
-        assert_eq!(auto_label(&live), "Auto (FSR)");
-        assert_eq!(multiplier(&live, pick(2, None)), Report::default());
-        assert_eq!(generator(&live, pick(2, None)), Report::default());
+    }
+
+    #[test]
+    fn auto_explains_the_dlss_restart_without_blocking_fsr() {
+        for why in [Blocked::Startup, Blocked::NeedsUnlock] {
+            let live = session(Err(why), Ok(TWO), Err(Blocked::Startup));
+            assert_eq!(auto_label(&live), "Auto (FSR)");
+            for rate in [2, 4] {
+                let report = multiplier(&live, pick(rate, None));
+                assert_eq!(generator(&live, pick(rate, None)), report);
+                assert!(!report.blocked && report.applies.is_none());
+                let text = report.notice.unwrap();
+                assert!(text.contains("Auto uses FSR") && text.contains("DLSS") && text.contains("restart"));
+                assert_eq!(text.contains("FSR supports up to 2x"), rate == 4);
+            }
+            assert_eq!(generator(&live, pick(1, None)), Report::default());
+            assert_eq!(multiplier(&live, pick(2, Some(Backend::Fsr))), Report::default());
+        }
+        for why in [Blocked::RequiresNvidia, Blocked::NotInstalled] {
+            let live = session(Err(why), Ok(TWO), Err(Blocked::Startup));
+            assert_eq!(multiplier(&live, pick(2, None)), Report::default());
+        }
     }
 
     #[test]
