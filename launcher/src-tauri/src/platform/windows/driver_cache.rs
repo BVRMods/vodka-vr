@@ -1,26 +1,20 @@
-//! The files NVIDIA's driver caches the game's shaders in: how large they
-//! are, and clearing them. Other programs keep theirs in the same folder,
-//! under names that do not tell whose they are. So only files the game itself
-//! listed as its own count here (`crates/larp-gpu`'s `drivercache.rs`).
+//! How much NVIDIA's driver keeps of finished shaders for the game: an
+//! estimate, and read only. Other programs' files are in the same folder,
+//! under names that do not tell whose they are. The game lists the files it
+//! had mapped (`crates/larp-gpu`'s `drivercache.rs`), which shows that it used
+//! them, not that no one else does. So nothing here opens or deletes one.
 
-use crate::{
-    config::Config,
-    pcsetup::{Check, Facts, Status},
-};
-use anyhow::{Context, Result, bail};
+use crate::pcsetup::{Check, Facts, Status};
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
-    os::windows::fs::{MetadataExt, OpenOptionsExt},
+    fs,
+    os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
 /// The game's list, in the shader cache folder: a creation time and a name
 /// each line.
 const LIST: &str = "pipelines/driver-cache-files.txt";
-/// From here on the driver's reading of a file at the start takes most of a
-/// minute on a slower disk.
-const LARGE: u64 = 8 << 30;
 const TITLE: &str = "NVIDIA shader cache for VODKA";
 
 fn folder() -> Option<PathBuf> {
@@ -64,56 +58,16 @@ fn row(bytes: Option<u64>) -> Check {
     match bytes {
         None => new(Status::Info, "Play for a minute first. Its size is shown here afterwards.".into()),
         Some(0) => new(Status::Ok, "Empty. The driver fills it again while you play.".into()),
+        // NVIDIA's own steps (its support answer 5735). There is none for the
+        // files of one game.
         Some(bytes) => new(
-            if bytes >= LARGE { Status::Warn } else { Status::Info },
+            Status::Info,
             format!(
-                "NVIDIA's driver keeps {} GB of finished shaders for VODKA and reads them in whole files, so a very large cache makes starting the game slower.",
+                "About {} GB, estimated from the files the driver opened for VODKA. A very large cache makes starting the game slower. To clear the cache of all games, set Shader Cache Size to Off in the NVIDIA app under Graphics, restart Windows and follow NVIDIA's guide \"Deleting NVIDIA Shader Cache files\".",
                 gb(bytes)
             ),
-        )
-        .fix("Clear VODKA's cache", false, false),
+        ),
     }
-}
-
-/// Whether a core runs, `names` being the lower-case image names of all
-/// processes. The installation lock covers one the launcher started, this
-/// one started without it.
-fn game_runs(names: &[String], exe: &Path) -> Result<bool> {
-    if names.is_empty() {
-        bail!("Could not check whether the game is running. Nothing was cleared.");
-    }
-    let core = exe.file_name().map(|name| name.to_string_lossy().to_ascii_lowercase());
-    Ok(names.iter().any(|name| name == "vodka.exe" || name == "larp.exe" || Some(name) == core.as_ref()))
-}
-
-pub(crate) fn clear(config: &Config) -> Result<String> {
-    if game_runs(&super::checks::processes(), &config.paths.larp_exe)? {
-        bail!("Close the game before clearing its shader cache.");
-    }
-    let Ok(list) = fs::read_to_string(config.paths.cache_dir.join(LIST)) else {
-        bail!("Play for a minute first. Its size is shown here afterwards.");
-    };
-    clear_files(&folder().context("Could not find the driver's shader cache folder.")?, &list)
-}
-
-fn clear_files(dir: &Path, list: &str) -> Result<String> {
-    let (mut cleared, mut kept) = (0, 0);
-    for (path, bytes) in listed(dir, list) {
-        // Refused while any program has it open.
-        let unused = File::options().read(true).share_mode(0).open(&path).map(drop);
-        if unused.and_then(|()| fs::remove_file(&path)).is_ok() {
-            cleared += bytes;
-        } else {
-            kept += 1;
-        }
-    }
-    if kept != 0 {
-        bail!("Cleared {} GB. {kept} file(s) are still in use. Restart Windows and try again.", gb(cleared));
-    }
-    Ok(format!(
-        "Cleared {} GB. Files of other games were not touched. The next start can take longer.",
-        gb(cleared)
-    ))
 }
 
 #[cfg(test)]
@@ -125,7 +79,7 @@ mod tests {
     }
 
     #[test]
-    fn only_listed_files_are_counted_and_cleared() {
+    fn only_listed_files_are_counted() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("DXCache");
         fs::create_dir(&dir).unwrap();
@@ -140,54 +94,16 @@ mod tests {
         list += &format!("{} ../out.nvph\n", fs::metadata(temp.path().join("out.nvph")).unwrap().creation_time());
         list += "5 0a1e.nvph\n5\n\n .nvph\n";
         assert_eq!(listed(&dir, &list).into_iter().collect::<Vec<_>>(), [(dir.join("0a1b.nvph"), 3000)]);
-
-        assert!(clear_files(&dir, &list).unwrap().starts_with("Cleared 0.1 GB."));
-        assert!(!dir.join("0a1b.nvph").exists());
-        for name in ["0a1c.nvph", "0a1d.nvph", "list.txt", "../out.nvph"] {
-            assert!(dir.join(name).exists(), "{name}");
-        }
-        assert!(listed(&dir, &list).is_empty());
     }
 
     #[test]
-    fn a_file_in_use_is_kept_and_said() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("0a1b.nvph");
-        fs::write(&path, "busy").unwrap();
-        let list = line(temp.path(), "0a1b.nvph");
-        let open = File::open(&path).unwrap();
-        let error = clear_files(temp.path(), &list).unwrap_err().to_string();
-        assert!(error.contains("Cleared 0.0 GB. 1 file(s) are still in use"), "{error}");
-        assert!(path.exists());
-        drop(open);
-        clear_files(temp.path(), &list).unwrap();
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn nothing_is_cleared_while_a_core_runs_or_when_that_is_unknown() {
-        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
-        let exe = Path::new(r"X:\play\Custom.exe");
-        assert!(game_runs(&[], exe).is_err());
-        assert!(!game_runs(&names(&["explorer.exe", "vodka-launcher.exe"]), exe).unwrap());
-        for core in ["vodka.exe", "larp.exe", "custom.exe"] {
-            assert!(game_runs(&names(&["explorer.exe", core]), exe).unwrap(), "{core}");
-        }
-    }
-
-    #[test]
-    fn the_row_offers_clearing_only_where_there_is_something() {
-        let of = |bytes| {
+    fn the_row_is_an_estimate_with_nothing_to_apply() {
+        for (bytes, status) in [(None, Status::Info), (Some(0), Status::Ok), (Some(1), Status::Info), (Some(17 << 30), Status::Info)] {
             let row = row(bytes);
-            (row.status, row.fix.is_some(), row.admin, row.reboot)
-        };
-        assert_eq!(of(None), (Status::Info, false, false, false));
-        assert_eq!(of(Some(0)), (Status::Ok, false, false, false));
-        assert_eq!(of(Some(1)), (Status::Info, true, false, false));
-        assert_eq!(of(Some(LARGE - 1)), (Status::Info, true, false, false));
-        assert_eq!(of(Some(LARGE)), (Status::Warn, true, false, false));
-        assert!(row(Some(17 << 30)).detail.contains("keeps 17.0 GB of"));
-        assert!(row(Some(300 << 20)).detail.contains("keeps 0.3 GB of"));
+            assert_eq!((row.status, row.fix.is_none(), row.admin, row.reboot), (status, true, false, false));
+        }
+        assert!(row(Some(17 << 30)).detail.starts_with("About 17.0 GB, estimated"));
+        assert!(row(Some(300 << 20)).detail.starts_with("About 0.3 GB, estimated"));
         let other = Facts { vendor: 0x1002, ..Facts::default() };
         assert!(check(&other, Path::new("")).is_none());
     }

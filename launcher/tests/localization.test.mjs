@@ -73,23 +73,16 @@ test('Benchmark failures keep the exit status and log name in every language', a
   await setLanguage('en', null)
 })
 
-test('the driver cache row and its results are translated in every locale', async () => {
+test('the driver cache row is translated in every locale', async () => {
   const lines = [
     "NVIDIA shader cache for VODKA",
-    "NVIDIA's driver keeps 17.3 GB of finished shaders for VODKA and reads them in whole files, so a very large cache makes starting the game slower.",
+    'About 17.3 GB, estimated from the files the driver opened for VODKA. A very large cache makes starting the game slower. To clear the cache of all games, set Shader Cache Size to Off in the NVIDIA app under Graphics, restart Windows and follow NVIDIA\'s guide "Deleting NVIDIA Shader Cache files".',
     'Play for a minute first. Its size is shown here afterwards.',
     'Empty. The driver fills it again while you play.',
-    "Clear VODKA's cache",
-    'Cleared 17.3 GB. Files of other games were not touched. The next start can take longer.',
-    'Cleared 17.3 GB. 2 file(s) are still in use. Restart Windows and try again.',
-    'Close the game before clearing its shader cache.',
-    'Could not check whether the game is running. Nothing was cleared.',
-    "Could not find the driver's shader cache folder.",
   ]
   const rust = read('../src-tauri/src/platform/windows/driver_cache.rs')
   for (const line of lines) {
-    const start = line.split(/17\.3|2 file/)[0]
-    assert.ok(rust.includes(start), line)
+    for (const part of line.split(/17\.3|"/)) assert.ok(rust.includes(part), part)
   }
   for (const lang of languages) {
     await setLanguage(lang, null)

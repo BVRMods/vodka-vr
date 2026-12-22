@@ -837,7 +837,7 @@ function replaceContent(host: HTMLElement, html: string | DocumentFragment): voi
 // Opening links and removing files require an explicit click on their own row.
 // Pagefile and DXR changes are reviewed one by one in their own preview.
 function isBulkSetupFix(check: SetupCheck): boolean {
-  return Boolean(check.fix) && !['gpu', 'driver', 'shaders', 'drivercache', 'pagefile', 'dxr'].includes(check.id)
+  return Boolean(check.fix) && !['gpu', 'driver', 'shaders', 'pagefile', 'dxr'].includes(check.id)
 }
 
 function focusPath(key: string): void {

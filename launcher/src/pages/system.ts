@@ -422,7 +422,7 @@ async function applySetupFix(id: string): Promise<boolean> {
     } else if (id === 'driver') {
       await invoke<void>('open_link', { name: 'nvidia-driver' })
     } else {
-      if (['nvprofile', 'gpupref', 'shaders', 'drivercache'].includes(id)) await state.runtimeAuto?.stop()
+      if (['nvprofile', 'gpupref', 'shaders'].includes(id)) await state.runtimeAuto?.stop()
       state.setupResults[id] = await invoke<string>('pc_fix', { config: state.config, id })
     }
     return true
