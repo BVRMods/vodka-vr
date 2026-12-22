@@ -21,7 +21,8 @@ const profiles = [
     hint: 'Full draw distance, crowds, and sharp upscaling.' },
 ]
 
-// Adapted from recompdev/tequila v0.3.0 (49973e7, GPL-3.0) and LMB v0.6.3.
+// Detail overrides adapted on 2026-12-17 from recompdev/tequila v0.3.0
+// (49973e7, GPL-3.0) and larp-more-better v0.6.3 (GPL-3.0-or-later).
 // Only the console selector owns these detail overrides.
 const proDetail: Values = {
   bvh_quality: 'ultra',
