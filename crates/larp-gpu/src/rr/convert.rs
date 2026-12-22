@@ -1195,11 +1195,17 @@ mod tests {
         }
         let mv = first_of(&frames[1], 4);
         assert_eq!(mv[0], 0.5);
-        assert_eq!(mv[1], 0.);
-        for (x, &value) in mv.iter().enumerate().skip(2) {
+        // Sky counts even at the centre. The rough first pixel is excluded.
+        for (x, &value) in mv.iter().enumerate().skip(1) {
             let ndc = (x as f32 + 0.5) / 4. - 1.;
             let z = 2. + 3. / (1. + ndc * ndc).sqrt();
-            assert!((value + 2. / z).abs() < 0.001);
+            let finite = match x {
+                1 => 2. / 3.,
+                2 => 3. / 4.,
+                3 => 4. / 5.,
+                _ => 1.,
+            };
+            assert!((value + finite * 2. / z).abs() < 0.001, "pixel {x}: {value}");
         }
         list.release();
     }

@@ -36,21 +36,27 @@ float surface_z(uint2 p, out bool wet) {
     return d > 0.0 && d <= 1.0 ? depth_ab.y / (d + depth_ab.x) : 0.0;
 }
 
-float filtered(uint2 p, float z, float3 n, bool wet, float center) {
-    float sum = center;
+// Filter inverse virtual depth, the translation term in homogeneous
+// projection. A sky sample contributes zero but still counts in the mean.
+float inverse_depth(float z, float inv_length, float d) {
+    return d >= 65504.0 ? 0.0 : rcp(z + d * inv_length);
+}
+
+float filtered(uint2 p, float z, float3 n, bool wet, float center, float inv_length) {
+    float sum = inverse_depth(z, inv_length, center);
     float count = 1.0;
     [loop] for (int y = -2; y <= 2; ++y) {
         [loop] for (int x = -2; x <= 2; ++x) {
             uint2 q = uint2(int2(p) + int2(x, y));
             if (any(q >= extent) || (x == 0 && y == 0)) continue;
             float d = ray_distance[q];
-            if (!(d > 0.0 && d < 65504.0)) continue;
+            if (!(d > 0.0) || !isfinite(d)) continue;
             float4 neighbor = normal_roughness[q];
             if (neighbor.a >= 0.65 || dot(n, neighbor.xyz) < 0.95) continue;
             bool other;
             float depth = surface_z(q, other);
             if (other == wet && abs(depth - z) <= 0.02 * z) {
-                sum += d;
+                sum += inverse_depth(z, inv_length, d);
                 count += 1.0;
             }
         }
@@ -69,13 +75,8 @@ float2 reflected(uint2 p, float2 surface) {
     if (!(d > 0.0) || !isfinite(d)) return surface;
     float2 ndc = (float2(p) + 0.5) / float2(extent) * float2(2, -2) + float2(-1, 1);
     float3 ray = float3(ndc / lens, -1.0);
-    // Homogeneous direction for sky. Finite distances are along the ray,
-    // while the projection's depth is along the camera axis.
-    float4 virtual_point = float4(ray, 0.0);
-    if (d < 65504.0) {
-        float travel = filtered(p, z, nr.xyz, wet, d);
-        virtual_point = float4(ray * (z + travel / length(ray)), 1.0);
-    }
+    float k = filtered(p, z, nr.xyz, wet, d, rsqrt(dot(ray, ray)));
+    float4 virtual_point = float4(ray, k);
     float3 prev = float3(dot(old_right, virtual_point), dot(old_up, virtual_point), dot(old_back, virtual_point));
     if (prev.z >= -0.0001) return surface;
     float2 previous_ndc = prev.xy * old_lens / -prev.z;
