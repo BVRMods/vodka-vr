@@ -31,6 +31,7 @@ export default {
   "For troubleshooting and testing. The defaults are best for most players.": "문제 해결 및 테스트용입니다. 대부분의 플레이어에게는 기본값이 가장 적합합니다.",
   "Turn on {0} first.": "먼저 {0} 옵션을 켜세요.",
   "Pinned in Settings → Launcher": "설정 → 런처에서 고정됨",
+  "Restore custom settings": "사용자 지정 설정 복원",
   "Quality preset": "그래픽 품질 프리셋",
   "Console quality": "콘솔 프로필",
   "Upscaling": "업스케일러",

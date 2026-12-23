@@ -1,5 +1,5 @@
 import { icons } from '../../controls'
-import { optionAvailable, syncDropdowns } from '../../dropdown'
+import { optionAvailable, previewDropdown, syncDropdowns } from '../../dropdown'
 import { getLanguage, t } from '../../i18n'
 import {
   el, formatSliderReadout, getFieldDimState, isIntelGpu, isNvidiaGpu,
@@ -9,6 +9,7 @@ import { state } from '../../state'
 import { esc } from '../../ui'
 import { bindingDefaults, defaultKeys } from './bindings'
 import { currentFit } from '../../vram-fit'
+import { showPreset } from './graphics-top'
 import { settingCopy, type SettingCopy } from './copy'
 
 const radioSelector = '[role=radio], .theme-chip'
@@ -44,6 +45,13 @@ export function prepareRow(row: HTMLElement, key: string): void {
   }
   const items = choices(row)
   relabel(row, key, items)
+  // A tier changes several settings. Only a confirmed dropdown choice may apply it.
+  if (key === 'preset') {
+    previewDropdown(row.querySelector('select')!, id => {
+      if (row.classList.contains('focused')) showPreset(id)
+    })
+    return
+  }
   // Both show every choice at once. Anything else is a switch or a stepper.
   if (key === 'console') {
     for (const item of items) item.innerHTML = `<span>${esc(item.textContent ?? '')}</span>`
@@ -201,7 +209,6 @@ function defaultText(row: HTMLElement, key: string): string {
   if (typeof value === 'boolean') return switchLabels(key)[Number(value)]
   if (key === 'rememberWindowState') return t('On')
   if (key === 'theme') return t('VODKA')
-  if (key === 'preset') return t('Balanced')
   if (row.querySelector('[data-slider]')) return formatSliderReadout(key, 'default').text
   if (row.querySelector('[data-title-switch]')) return t('Off')
   const option = [...row.querySelectorAll('option')].find((o) => o.value === (value ?? 'default'))
@@ -268,7 +275,6 @@ function renderCosts(key: string, impact: NonNullable<SettingCopy['impact']>): s
 export function showRow(row?: HTMLElement): void {
   const info = el('row-info')
   if (!info) return
-  delete info.dataset?.preset
   const announcement = el('row-announcement')!
   const previous = document.querySelector('.setting-row.focused')
   previous?.classList.remove('focused')
@@ -285,6 +291,14 @@ export function showRow(row?: HTMLElement): void {
   }
   row.classList.add('focused')
   const key = row.dataset.rowKey!
+  const label = row.querySelector('.setting-label')?.textContent?.trim() ?? ''
+  if (key === 'preset') {
+    const value = row.querySelector('select')?.selectedOptions[0]?.textContent
+    const summary = value ? label + ' · ' + value : label
+    if (announcement.textContent !== summary) announcement.textContent = summary
+    showPreset()
+    return
+  }
   const copy = settingCopy[key]
   const hint = getFieldDimState(key).offHint
   const original = row.querySelector<HTMLElement>('.setting-desc')?.textContent?.trim()
@@ -310,7 +324,6 @@ export function showRow(row?: HTMLElement): void {
     || input?.getAttribute('aria-valuetext') || input?.value
     || [...row.querySelectorAll('.kb-pill-key')].map(button => button.textContent).join(' / ')
     || (Object.hasOwn(defaultKeys, key) ? t('Off') : '')
-  const label = row.querySelector('.setting-label')?.textContent?.trim() ?? ''
   const fgNotes = key === 'frame_generator' || key === 'frame_generation' ? frameGeneratorNotes(key) : undefined
   const summary = value ? label + ' · ' + value : label
   if (announcement.textContent !== summary) announcement.textContent = summary
@@ -348,9 +361,8 @@ export function rowShortcut(event: KeyboardEvent): boolean {
   )
   const focused = document.activeElement?.closest<HTMLElement>('#settings-content .setting-row')
   const index = focused ? rows.indexOf(focused) : rows.findIndex((r) => r.classList.contains('focused'))
-  const row = target.closest('.looks') ? undefined : rows[index]
+  const row = rows[index]
   if (!row) {
-    // Presets keep left and right. Down enters the list.
     if (key !== 'ArrowDown' || !rows.length) return false
     rows[0].focus({ preventScroll: true })
     rows[0].scrollIntoView({ block: 'nearest' })
@@ -363,8 +375,7 @@ export function rowShortcut(event: KeyboardEvent): boolean {
   }
   if (focused && !row.classList.contains('focused') && /^(Arrow|Enter|r$)/i.test(key)) showRow(row)
   if (key === 'ArrowUp' || key === 'ArrowDown') {
-    const preset = key === 'ArrowUp' && index === 0 && document.querySelector<HTMLElement>('.look[tabindex="0"]')
-    const next = preset || rows[(index + (key === 'ArrowUp' ? -1 : 1) + rows.length) % rows.length]
+    const next = rows[(index + (key === 'ArrowUp' ? -1 : 1) + rows.length) % rows.length]
     next.focus({ preventScroll: true })
     next.scrollIntoView({ block: 'nearest' })
   } else if (key.toLowerCase() === 'r') {
@@ -375,12 +386,14 @@ export function rowShortcut(event: KeyboardEvent): boolean {
     if (key === 'Enter' && target.closest('button,select')) return false
     if (key === 'Enter') {
       const list = row.querySelector<HTMLSelectElement>('.picker select')
+        ?? row.querySelector<HTMLSelectElement>('#graphics-preset')
       const toggle = row.querySelector<HTMLInputElement>('.switch input')
       const action = row.querySelector<HTMLElement>('[data-kb-capture], .sub-link, [data-pick]')
         ?? row.querySelector<HTMLElement>('button:not(.revert-btn, [data-kb-remove], [data-clear-path]), input')
       if (list) {
         if (list.disabled) return false
         const trigger = row.querySelector<HTMLButtonElement>('.picker .dropdown-trigger')
+          ?? row.querySelector<HTMLButtonElement>('#graphics-preset-trigger')
         if (trigger) trigger.click()
         else {
           list.focus({ preventScroll: true })

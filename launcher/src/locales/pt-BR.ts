@@ -31,6 +31,7 @@ export default {
   "Pinned in Settings → Launcher": "Fixado em Configurações → Launcher",
   "Renders below your display resolution and rebuilds a sharp image from it. Auto picks the best method for your GPU. TAAU is the game’s own upscaler.": "Reconstrói uma imagem nítida a partir de uma resolução menor. Auto escolhe conforme a GPU. TAAU é o método do jogo.",
   "Disk space for decompressed game data, which speeds up loading.": "Espaço para dados descompactados que agilizam o carregamento.",
+  "Restore custom settings": "Restaurar configurações personalizadas",
   "Quality preset": "Predefinição de qualidade gráfica",
   "Console quality": "Perfil do console",
   "Upscaling": "Upscaling",

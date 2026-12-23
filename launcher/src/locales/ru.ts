@@ -30,6 +30,7 @@ export default {
   "For troubleshooting and testing. The defaults are best for most players.": "Для диагностики и тестов. Большинству игроков подойдут настройки по умолчанию.",
   "Turn on {0} first.": "Сначала включите «{0}».",
   "Pinned in Settings → Launcher": "Закреплено в «Настройки → Лаунчер»",
+  "Restore custom settings": "Восстановить свои настройки",
   "Quality preset": "Профиль качества графики",
   "Console quality": "Профиль консоли",
   "Upscaling": "Апскейлер",

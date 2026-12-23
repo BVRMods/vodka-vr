@@ -371,3 +371,20 @@ test('a change handler can replace the entire pane and move focus during commit'
   assert.equal(document.activeElement, replacement)
   assert.deepEqual(changes, [['change', 5, '']])
 })
+
+test('preset browsing previews without committing until confirmation and Escape restores the inspector', () => {
+  const { app, select, key, changes } = fixture()
+  const previews = []
+  app.previewDropdown(select, value => previews.push(value))
+  key('Enter')
+  key('End')
+  assert.equal(previews.at(-1), select.options.at(-1).value)
+  key('Escape')
+  assert.equal(previews.at(-1), undefined)
+  assert.equal(select.selectedIndex, 0)
+  assert.deepEqual(changes, [])
+  key('Enter')
+  key('ArrowDown')
+  key('Enter')
+  assert.deepEqual(changes, [['change', 2, 'same']])
+})

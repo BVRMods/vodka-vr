@@ -1,5 +1,5 @@
 import { icons, launchFields } from '../../controls'
-import { activeConsoleProfile, needsMoreVram, graphicsPresets, matchesPreset, presetHistory } from '../../graphics-presets'
+import { activeConsoleProfile, needsMoreVram, customPreset, graphicsPresets, matchesPreset, presetHistory } from '../../graphics-presets'
 import { t } from '../../i18n'
 import {
   getFieldDimState, isBusyProcess, isNvidiaGpu, renderSegmentedHtml, runtimeInstallStatus,
@@ -72,16 +72,18 @@ export function renderPresetRow(): string {
   const presets = graphicsPresets()
   const current = presets.find(matchesPreset)
   const history = presetHistory(current?.id)
-  const reset = presets.find(item => item.id === history?.id) ?? presets.find(item => item.id === 'balanced')!
   const pending = state.hardwarePending || !state.settingsLoaded
-  const buttons = presets.map(item => `<button type="button" class="seg-btn" role="radio" id="graphics-${item.id}"
-    data-action="graphics-preset" data-profile="${item.id}" title="${tx(item.hint)}" aria-checked="${item === current}"
-    tabindex="${item === (current ?? reset) ? 0 : -1}"${pending ? ' disabled' : ''}>${tx(item.label)}</button>`).join('')
+  const options = presets.map(item => `<option value="${item.id}"${item === current ? ' selected' : ''} title="${tx(item.hint)}">${tx(item.label)}</option>`)
+  if (!current || customPreset()) {
+    const hint = current ? 'Restore custom settings' : 'Your own mix of the settings below.'
+    options.push(`<option value="custom"${current ? '' : ' selected'} title="${tx(hint)}">${tx('Custom')}</option>`)
+  }
   return `<div class="setting-row" data-row-key="preset">
     <div class="setting-info"><span class="setting-label">${tx('Quality preset')}</span></div>
     <div class="setting-control-cell">
-      ${history?.undo && !history.undo.launch.console ? `<button type="button" class="link-btn" data-action="undo-preset">${tx('Undo')}</button>` : ''}
-      <button class="revert-btn" data-action="graphics-preset" data-profile="balanced"${pending ? ' disabled' : ''}>${tx('Default')}</button>
-      <div class="segmented" role="radiogroup" aria-label="${tx('Quality preset')}">${buttons}</div>
+      <div class="select-wrap">
+        <select class="select-native" id="graphics-preset" aria-label="${tx('Quality preset')}"${pending ? ' disabled' : ''}>${options.join('')}</select>
+      </div>
+      ${history?.undo && !history.undo.launch.console ? `<button type="button" class="link-btn" id="undo-preset" data-action="undo-preset"${pending ? ' disabled' : ''}>${tx('Undo')}</button>` : ''}
     </div></div>`
 }

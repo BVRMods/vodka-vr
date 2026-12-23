@@ -31,6 +31,7 @@ export default {
   "Pinned in Settings → Launcher": "Ayarlar → Başlatıcı kısmında sabitlendi",
   "Renders below your display resolution and rebuilds a sharp image from it. Auto picks the best method for your GPU. TAAU is the game’s own upscaler.": "Düşük çözünürlükten net görüntü oluşturur. Otomatik seçenek GPU’ya göre seçim yapar. TAAU oyunun kendi yöntemidir.",
   "Disk space for decompressed game data, which speeds up loading.": "Yüklemeyi hızlandırmak için açılmış oyun verilerine ayrılan disk alanı.",
+  "Restore custom settings": "Özel ayarları geri yükle",
   "Quality preset": "Grafik kalitesi ön ayarı",
   "Console quality": "Konsol profili",
   "Upscaling": "Çözünürlük yükseltici",

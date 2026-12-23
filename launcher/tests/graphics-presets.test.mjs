@@ -371,7 +371,8 @@ test('Graphics shows the active preset, gated Pro and a profile-scoped one-step 
   const app = fixture()
   const html = app.fields(['preset','console'])
   assert.match(html, /Quality preset.*Console profile/s)
-  assert.match(html, /data-profile="balanced"/)
+  assert.match(html, /<select [^>]*id="graphics-preset"[^>]*>.*value="balanced".*value="custom" selected/s)
+  assert.doesNotMatch(html, /data-action="graphics-preset"/)
   assert.doesNotMatch(app.renderPresetRow(), /aria-checked="true"/)
   assert.match(app.defaultResolutionLabel(), /Auto \(1920×1080\)/)
   const { displayWidth, displayHeight } = app.hardware
@@ -521,4 +522,72 @@ test('Graphics distinguishes queued, installing and manual DLSS and updates only
   s.runtimeProgress = undefined
   s.runtimeAuto = { manages: () => false, queuedIds: [] }
   assert.match(s.renderDlssRuntimeCallouts(), /data-runtime="dlss"/)
+})
+
+test('Custom survives multiple presets and restart, without forking Default twice or changing console details', () => {
+  const storage = new Map()
+  const localStorage = { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) }
+  const app = fixture()
+  let forks = 0
+  app.forkDefaultProfile = () => { forks++; app.config.activeProfile = 'Mine' }
+  app.localStorage = localStorage
+  app.config.launch.useMfgUnlocker = true
+  Object.assign(app.values, { frame_generation: 'off', frame_generator: 'dlss', draw_scale: '92%', lod_scale: '0.25' })
+  const before = { ...app.values }
+  app.applyGraphicsPreset('quality')
+  app.applyGraphicsPreset('performance')
+  assert.equal(forks, 1)
+  assert.equal(storage.size, 1)
+  assert.match(app.renderPresetRow(), /value="performance" selected.*value="custom"/s)
+  const next = fixture()
+  Object.assign(next, { config: app.config, values: app.values, localStorage })
+  next.config.paths.dataDir = 'elsewhere'
+  assert.doesNotMatch(next.renderPresetRow(), /value="custom"/)
+  next.config.paths.dataDir = 'data'
+  next.config.activeProfile = 'Other'
+  next.applyGraphicsPreset('custom')
+  assert.equal(next.writes.length, 0)
+  next.config.activeProfile = 'Mine'
+  next.values.bvh_quality = 'ultra'
+  next.applyGraphicsPreset('custom')
+  assert.deepEqual(next.values, { ...before, bvh_quality: 'ultra' })
+  assert.equal(next.config.launch.useMfgUnlocker, true)
+  assert.match(next.renderPresetRow(), /value="custom" selected/)
+  next.undoGraphicsPreset()
+  assert.equal(next.graphicsPresets().find(next.matchesPreset).id, 'performance')
+})
+
+test('a profile redraw stays usable after editing and a new custom mix replaces the old one', () => {
+  const app = fixture()
+  app.editingProfile = true
+  assert.doesNotMatch(app.renderPresetRow(), /<select[^>]*disabled/)
+  app.applyGraphicsPreset('quality')
+  assert.equal(app.writes.length, 0)
+  app.editingProfile = false
+  app.applyGraphicsPreset('quality')
+  app.values.draw_scale = '90%'
+  app.applyGraphicsPreset('balanced')
+  app.applyGraphicsPreset('custom')
+  assert.equal(app.values.draw_scale, '90%')
+  app.hardwarePending = true
+  assert.match(app.renderPresetRow(), /<select[^>]*disabled/)
+})
+
+test('Custom respects new Linux pins and ignores unrelated keys from storage', () => {
+  const app = fixture()
+  app.values.draw_scale = '90%'
+  app.applyGraphicsPreset('quality')
+  const next = fixture()
+  Object.assign(next, { config: app.config, values: app.values })
+  const saved = app.customPreset()
+  saved.launch.console = 'series-x'
+  saved.settings.reflex = 'boost'
+  next.config.linux = { pins: { upscaler: 'fsr', frame_generation: 'off' } }
+  next.localStorage = { getItem: () => '{' }
+  assert.doesNotMatch(next.renderPresetRow(), /value="custom"/)
+  next.localStorage.getItem = () => JSON.stringify(saved)
+  next.applyGraphicsPreset('custom')
+  assert.equal(next.writes[0].draw_scale, '90%')
+  for (const key of ['upscaler', 'frame_generation', 'reflex']) assert.ok(!(key in next.writes[0]))
+  assert.equal(next.config.launch.console, 'series-s')
 })

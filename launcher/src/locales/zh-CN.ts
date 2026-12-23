@@ -30,6 +30,7 @@ export default {
   "For troubleshooting and testing. The defaults are best for most players.": "用于排查问题和测试。建议大多数玩家保留默认设置。",
   "Turn on {0} first.": "请先开启「{0}」。",
   "Pinned in Settings → Launcher": "已在设置 → 启动器中固定",
+  "Restore custom settings": "恢复自定义设置",
   "Quality preset": "画质预设",
   "Console quality": "主机预设",
   "Upscaling": "超分辨率",

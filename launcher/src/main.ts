@@ -56,7 +56,7 @@ import {
   resolveEffectiveTokens,
 } from './palette'
 import { changePath, pickPath, refreshReady, resolveCoreMismatch } from './paths'
-import { applyConsoleProfile, applyPreset, smartFrameGeneration } from './graphics-presets'
+import { applyConsoleProfile, applyGraphicsPreset, applyPreset, smartFrameGeneration } from './graphics-presets'
 import { clearTrimUndo } from './vram-fit'
 import { refreshSettings, saveConfig, saveTitleSetting } from './persistence'
 import { el, formatTimestamp, shaderFolderIssue } from './render'
@@ -258,7 +258,10 @@ function wireEvents(): void {
   app.addEventListener('change', event => {
     if (state.updateInstalling) return
     const target = event.target as HTMLInputElement | HTMLSelectElement
-    if (target.dataset.profileSelect !== undefined) {
+    if (target.id === 'graphics-preset') {
+      clearTrimUndo()
+      applyGraphicsPreset(target.value)
+    } else if (target.dataset.profileSelect !== undefined) {
       const form = el('new-profile')
       if (target.value) {
         if (form) form.hidden = true

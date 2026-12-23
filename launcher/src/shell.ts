@@ -2,8 +2,8 @@ import { closeDropdown, dropdownTarget, syncDropdowns } from './dropdown'
 import { parents } from './pages/settings/sections'
 import { requiredSetupFailure, syncRunnerControls } from './runner-settings'
 import { actionbar, requestPlayAfterFocus, updateActionbar, updateTopbarLiveChip } from './actionbar'
-import { applyGraphicsPreset, resetExperimental, undoGraphicsPreset } from './graphics-presets'
-import { clearTrimUndo, handleFitAction } from './vram-fit'
+import { resetExperimental, undoGraphicsPreset } from './graphics-presets'
+import { handleFitAction } from './vram-fit'
 import { setPlayWhenDone } from './preparation'
 import { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, positionUpdateMenu, showPreviousVersions, showUpdate, updateLocksClose } from './updates'
 import { icons, pathsReady } from './controls'
@@ -833,10 +833,6 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'trim-fit':
     case 'undo-fit':
       handleFitAction(name)
-      break
-    case 'graphics-preset':
-      clearTrimUndo()
-      applyGraphicsPreset(triggerBtn?.dataset.profile ?? '')
       break
     case 'undo-preset':
       undoGraphicsPreset()

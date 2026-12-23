@@ -18,7 +18,7 @@ import { state } from '../state'
 import type { LaunchOptions, SettingsTab } from '../types'
 import { esc } from '../ui'
 import { type Page, views } from '../views'
-import { drawGraphicsTop, showPreset } from './settings/graphics-top'
+import { drawGraphicsTop } from './settings/graphics-top'
 import { renderDlssRuntimeCallouts } from './settings/presets'
 import { renderSection } from './settings/rows'
 import { filterRow, highlighted, searchTerms } from './settings/search'
@@ -262,8 +262,6 @@ function focusRow(event: Event): void {
   for (const part of document.querySelectorAll<HTMLElement>('.fit-track [data-segment]')) {
     part.classList.toggle('hot', part.dataset.segment === use)
   }
-  const look = target.closest<HTMLElement>('.look')?.dataset.profile
-  if (look && el('row-info')?.dataset.preset !== look) showPreset(look)
   const row = target.closest<HTMLElement>('.setting-row')
   if (row && !row.classList.contains('focused')) showRow(row)
 }
@@ -392,13 +390,10 @@ function drawSettingsTabContent(): void {
   }
   const fallback = terms.length ? 'setting-search' : filtering ? 'changed-filter' : 'category-' + state.settingsTab
   const top = !filtering && state.settingsTab === 'graphics'
-  // Graphics opens on the current preset. Keep it, or the selected row, through redraws.
-  const preset = top && !prevRow ? (sameView && el('row-info')?.dataset.preset) || 'current' : undefined
   drawGraphicsTop(fit, top)
   const selected = replaceSettingsRows(host, fragment, fallback)
   syncSettingsCounts()
-  if (preset) showPreset(preset === 'custom' ? undefined : preset)
-  else showRow(selected)
+  showRow(selected)
   drawVramCard()
   const notes = el('inspector-notes')
   if (notes) notes.innerHTML = renderInspectorNotes(filtering, host)
@@ -433,7 +428,7 @@ export function selectSettingsSection(section: SettingsTab, selectTab: (tab: 'Se
   if (canvas) canvas.scrollTop = 0
   el('settings-scroll')?.scrollTo(0, 0)
   if (path) focusPath(path)
-  else document.querySelector<HTMLElement>('.setting-row.focused, .version-view button, .look[tabindex="0"]')?.focus({ preventScroll: true })
+  else document.querySelector<HTMLElement>('.setting-row.focused, .version-view button')?.focus({ preventScroll: true })
 }
 
 export function handleSettingsShortcut(event: KeyboardEvent): boolean {
