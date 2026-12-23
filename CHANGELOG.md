@@ -2,22 +2,56 @@
 
 ## Unreleased
 
-- Frame generation hitch reports now separate presenter state lock waits, command submission and presentation. The presentation time includes waiting for the swap chain lock. (@timsan [#26](https://git.vodka.build/skuza/vodka/pulls/26))
+⚠️ AMD Radeon support is experimental (RDNA 2 or newer). Even high-end GPUs may crash, show missing textures or fail to start. Start with FSR and frame generation off.
 
-- Keep physical page contents visible to concurrent readers when a neighbouring mapping changes under Wine or Proton. Set `LARP_WINE_RESERVED_PAGES=0` to restore the previous mapping behavior. Adapted from [jfm1894’s LarpCity fix](https://github.com/larpcity/larp/pull/6330). (@timsan [#23](https://git.vodka.build/skuza/vodka/pulls/23))
+**Upgrading from 0.9.1 to 0.9.2.** Keep your cache. This update requires **0 shader rebuilds** and makes **0 translation table changes**. The new executable can refresh the startup pipeline list. Compatible driver pipelines are reused.
 
-### DualSense and controllers
-All of this is by twinsticks, on top of [dualsense-ps5-parity](https://github.com/Chris346logo/dualsense-ps5-parity) by Chris346logo.
+**Rolling back to 0.9.0 or 0.9.1.** Keep a copy of your launcher configuration before switching back. Older launchers reset Vietnamese to **Follow system language** and use English on a Vietnamese system. They can drop newer preferences when saving. Mod profiles are stored separately. For a settings profile that an older launcher can import, leave **DLSS RR preset** on **Auto** before exporting. For 0.9.0, also turn off **Raw reflections**.
 
-- **Controller speaker.** Phone calls, GPS and police radio play on the DualSense's own speaker, over USB and Bluetooth. **F10 → DualSense** has three choices: **Controller only** (default), **Controller and main output**, and **Off**. Headphones in the controller turn its speaker off.
-- **Haptics.** The title's haptic sounds play on the DualSense over USB and Bluetooth, with rumble, engine and trigger effects as on the console. The game's own vibration setting applies to all of them: off there is off here. VODKA does not touch the controller's volume in Windows, and a low one makes USB haptics weaker.
-- **Button remapping.** Give each button another job in **F10 → Controller** or the launcher, apart for on foot, driving, boats, aircraft and drones. **Aircraft bumper yaw** follows the remapped buttons. The back buttons of a DualSense Edge can be set too, but have not been tested on one.
-- **Light bar, touchpad and Create** have their own settings and keep their 0.9.1 behavior by default.
-- **Profiles** do not carry controller settings. They stay in this PC's `settings.ini` when you switch, import or export a profile, and 0.9.1 can still read exported profiles.
-- **Button prompts** follow the device you last used. Clicks and map marks with the mouse land where the pointer is.
-- **Low memory addresses.** VODKA reserves the addresses the game needs before anything else can take them, and the launcher explains the crash when something already has.
+### Frame pacing
 
-**Known limits.** The game picks its sound output when it starts or when Windows changes the default device, so choose the controller as the output first to hear the game on headphones plugged into it. Rumble stops while you use the mouse. Plugging in a USB cable ends that controller's Bluetooth link. With two DualSense controllers on USB cables, the controller speaker stays off.
+- The FPS limiter now splits the wait between the game's flip and the final call to Present. Both use one deadline, with time reserved for the frame copy. Small timer delays no longer shift the whole schedule. Frame generation keeps its own pacing. Set `LARP_PRESENT_GATE=0` to wait entirely at the flip.
+- Frame generation hitch reports separate time spent waiting for the presenter lock, submitting commands and presenting frames. Presentation time includes the swap chain lock wait. (@timsan [#26](https://git.vodka.build/skuza/vodka/pulls/26))
+
+### DualSense & controls
+
+- **DualSense over USB and Bluetooth.** Adjust adaptive triggers, vibration, haptics boost, light bar colors, wanted stars, touchpad gestures and the Create button in F10 or the launcher. Connecting a USB cable ends that pad's Bluetooth connection. The game's vibration switch still applies. Low controller volume in Windows weakens USB haptics. The light bar, touchpad and Create button keep their 0.9.1 defaults.
+- **Controller speaker.** Route phone calls, GPS and police radio to the controller alone (default), both outputs or the main output alone. Plugging headphones into the controller turns its speaker off. Choose it as the Windows audio output before starting to hear the game through those headphones. With two wired pads or an uncertain device match, audio stays on the main output.
+- **Button remapping.** Change buttons for on-foot actions, driving, boats, aircraft and drones in **F10 → Controller** or the launcher. Aircraft bumper yaw follows the new layout. DualSense Edge back buttons are configurable but untested. Controller settings stay on this PC when switching or exporting profiles. Changing them alone keeps the Default profile selected.
+- **Prompts and mouse input.** Prompts follow the last device used, including DirectInput and SDL controllers at startup. Mouse clicks and map markers follow the pointer. Rumble stops during mouse use.
+- @twinsticks contributed the controller integration, prompt switching and mouse fixes ([#19](https://git.vodka.build/skuza/vodka/pulls/19)), building on Chris346logo's [dualsense-ps5-parity](https://github.com/Chris346logo/dualsense-ps5-parity). Thanks to lobomfz for the light bar and audio findings, and to vingt-2, egormanga and Nielk1 for Bluetooth and trigger references.
+- Keyboard and mouse prompts now use drawings by @xafters, inspired by PengVIn ([#17](https://git.vodka.build/skuza/vodka/pulls/17)). Mouse buttons and motion cues follow the launcher accent using @Lucas_M54's design ([#7](https://git.vodka.build/skuza/vodka/issues/7)). Left and right clicks work as triggers in the vehicle radial wheel again (reported by @Lucas_M54, [#4](https://git.vodka.build/skuza/vodka/issues/4)).
+- The game stops using the previous on-foot button layout when it replaces the control table. (@tckqt and @troyhayes [#39](https://git.vodka.build/skuza/vodka/pulls/39))
+- **Keyboard Gas Ramp** lets you ease into full throttle in cars and boats. It is off by default. Set the rise time in **F10 → Controls → Driving** or **Keybinds** in the launcher. The setting stays in local bindings. (@ash [#45](https://git.vodka.build/skuza/vodka/pulls/45), [#50](https://git.vodka.build/skuza/vodka/issues/50))
+
+### Graphics & DLSS
+
+- Choose separate presets for DLSS Super Resolution and Ray Reconstruction. When RR is active, it replaces SR and the launcher keeps your SR choice. RR Auto requests F and falls back to E on older drivers. On Windows, the NVIDIA profile helper loads NVAPI from the system directory. (@sanjxz54 [#34](https://git.vodka.build/skuza/vodka/pulls/34))
+- DLSS Neural Rendering waits longer before retrying when VRAM pressure returns. Ultrawide uses the shipped lighting tile fix only once. Changing the Streamline or DLSS INT8 folder or the controller mode no longer invalidates the warm pipeline list. (@hombagay [gtahub #132](https://git.gtahub.st/skuza/vodka/pulls/132), [gtahub #131](https://git.gtahub.st/skuza/vodka/pulls/131), [gtahub #136](https://git.gtahub.st/skuza/vodka/pulls/136))
+- GPU readbacks now wait for the shader writes they depend on before copying data. (@lighterme [#9](https://git.vodka.build/skuza/vodka/pulls/9))
+
+### Launcher & mods
+
+- **Game display** on Windows lets you choose the last used, primary or a specific display. The game remembers window size and position and fits the window after an aspect ratio change. Wine and Proton remember the display only. (@ge1st [#18](https://git.vodka.build/skuza/vodka/pulls/18), [#27](https://git.vodka.build/skuza/vodka/pulls/27))
+- The quality preset dropdown includes a way back to your custom settings (suggested by @TheSlider, [#32](https://git.vodka.build/skuza/vodka/issues/32)). A resettable playtime counter includes menus and pauses across profiles for games started from the launcher (requested by @Lucas_M54, [#3](https://git.vodka.build/skuza/vodka/issues/3)).
+- System checks warn about single-channel RAM and suggest how to check the slots (@Nikita-P [#29](https://git.vodka.build/skuza/vodka/pulls/29), [#28](https://git.vodka.build/skuza/vodka/issues/28)). The window frame follows the launcher theme (@Nikita-P [#21](https://git.vodka.build/skuza/vodka/pulls/21), original patch by @newpdv with clipping and tests by @HombaGay420).
+- **Mod profiles** save mod and loader selections independently of settings profiles. New profiles start with everything off. Failed switches roll back, and interrupted switches offer recovery. (@Skila [#48](https://git.vodka.build/skuza/vodka/pulls/48))
+- **Mod updates** can check public release metadata on demand from GitHub, VODKA Git or Codeberg. Link a repository and optionally enter your installed version. The launcher never installs an update from these links and explains HTTP 451 responses. (@mkipp77-labs [#35](https://git.vodka.build/skuza/vodka/pulls/35))
+- **Tiếng Việt** is available in the launcher and selected automatically on Vietnamese systems. The game language stays separate. (@anlegame [gtahub #152](https://git.gtahub.st/skuza/vodka/pulls/152))
+
+### Linux & crash diagnostics
+
+- On Linux, automatic runner selection looks for GE-Proton 11-16 or newer first, then Proton Experimental, then older or unversioned GE builds. The launcher also gives a clearer warning when `vodka.exe` is missing.
+- Wine and Proton preserve page contents for concurrent readers during nearby memory remaps. Set `LARP_WINE_RESERVED_PAGES=0` to restore the previous behavior. (@timsan [#23](https://git.vodka.build/skuza/vodka/pulls/23), adapted from [@jfm1894's LarpCity fix](https://github.com/larpcity/larp/pull/6330))
+- VODKA reserves the low memory addresses the game needs earlier at startup. The launcher explains how to check Windows memory settings if those addresses are already in use. (@twinsticks [#19](https://git.vodka.build/skuza/vodka/pulls/19))
+- Crash reports retain the DXGI device removal reason and code. GPU timeout diagnostics check the fence and save in-flight pipeline details before querying the driver (reported by @maxedouttech, [#42](https://git.vodka.build/skuza/vodka/issues/42)). The launcher recognizes a background shader compiler fault in NVIDIA driver 621.47 (reported by @Spood, [#31](https://git.vodka.build/skuza/vodka/issues/31)).
+- Added pipeline and ray tracing diagnostics, a per-shader troubleshooting option and guidance for FidelityFX Frame Generation crashes (@hombagay [gtahub #145](https://git.gtahub.st/skuza/vodka/pulls/145), [gtahub #147](https://git.gtahub.st/skuza/vodka/pulls/147), [gtahub #149](https://git.gtahub.st/skuza/vodka/pulls/149), [gtahub #150](https://git.gtahub.st/skuza/vodka/pulls/150), [gtahub #153](https://git.gtahub.st/skuza/vodka/pulls/153)). Separate counters distinguish packed-index decoding and reuse during ray tracing refits and full builds (@timsan [#20](https://git.vodka.build/skuza/vodka/pulls/20)).
+
+### Build & testing
+
+- Release builds check that the profile-guided optimization data matches the compiler and build. The Opus header now uses the correct case for cross-builds on case-sensitive filesystems (reported by @Lucas_M54, [#5](https://git.vodka.build/skuza/vodka/issues/5)).
+- Tests cover guarded GPU writes across block expiry on Wine and avoid address underflow in three Windows image fixtures. (@timsan [#24](https://git.vodka.build/skuza/vodka/pulls/24), [#25](https://git.vodka.build/skuza/vodka/pulls/25))
+- The CI guard checks piped commands and PowerShell `iex` (@tckqt and @kstaff123 [#40](https://git.vodka.build/skuza/vodka/pulls/40)). Documentation corrects the performance panel scale and Linux pinned-key count (@tckqt and @Cuk-o [#41](https://git.vodka.build/skuza/vodka/pulls/41)).
 
 ## 0.9.1 - Raw reflections, faster driving streaming, road and shadow fixes
 
