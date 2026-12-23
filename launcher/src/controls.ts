@@ -428,6 +428,35 @@ export const autoCenterOptions: SegmentedOption[] = [
   { value: 'on', label: 'Stock' },
 ]
 
+/** Keyboard gas ramp, in milliseconds. `0` keeps full throttle the moment W is pressed. */
+export const gasRampOptions: SegmentedOption[] = [
+  { value: '0', label: 'Off' },
+  { value: '300', label: '300 ms' },
+  { value: '500', label: '500 ms' },
+  { value: '700', label: '700 ms' },
+  { value: '1000', label: '1000 ms' },
+  { value: '1500', label: '1500 ms' },
+]
+
+/** The step the launcher and F10 mark as recommended. The default stays off. */
+export const recommendedGasRamp = '700'
+
+/** The gas ramp choices with the recommended one marked, in the player's language. */
+export function gasRampChoices(recommendedLabel: string): SegmentedOption[] {
+  return gasRampOptions.map(option =>
+    option.value === recommendedGasRamp ? { ...option, label: `${option.label} · ${recommendedLabel}` } : option)
+}
+
+/** The option closest to a saved `GasRiseMs`, so a hand-edited value still shows a selection. */
+export function nearestGasRamp(ms: number): string {
+  if (!ms) return '0'
+  let best = gasRampOptions[1]
+  for (const option of gasRampOptions.slice(2)) {
+    if (Math.abs(Number(option.value) - ms) < Math.abs(Number(best.value) - ms)) best = option
+  }
+  return best.value
+}
+
 // This changes how on-foot bindings are interpreted. It has no key capture.
 export const autoPadLayoutControl = {
   key: 'autoPadLayout',

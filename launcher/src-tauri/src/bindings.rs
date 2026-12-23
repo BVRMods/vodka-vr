@@ -121,6 +121,8 @@ pub struct Bindings {
     pub prompts: String,
     pub keyboard_driving: bool,
     pub vehicle_auto_center: String,
+    /// `GasRiseMs`: milliseconds for held keyboard gas to reach full throttle (0 = off).
+    pub gas_rise_ms: u16,
     pub native_actions: bool,
     pub aircraft_bumper_yaw: bool,
     pub aircraft_tenkeyless: bool,
@@ -194,6 +196,7 @@ impl Default for Bindings {
             prompts: "auto".to_owned(),
             keyboard_driving: true,
             vehicle_auto_center: "auto".to_owned(),
+            gas_rise_ms: 0,
             native_actions: true,
             aircraft_bumper_yaw: false,
             aircraft_tenkeyless: false,
@@ -309,6 +312,9 @@ fn normalize_prompts(input: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+
+/// The longest gas rise or fall the game accepts.
+const MAX_GAS_RAMP_MS: u16 = 5000;
 
 fn normalize_auto_center(input: &str) -> Option<&'static str> {
     match input.trim().to_ascii_lowercase().as_str() {
@@ -495,6 +501,7 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
         prompts: defaults.prompts.clone(),
         keyboard_driving: defaults.keyboard_driving,
         vehicle_auto_center: defaults.vehicle_auto_center.clone(),
+        gas_rise_ms: defaults.gas_rise_ms,
         native_actions: defaults.native_actions,
         aircraft_bumper_yaw: defaults.aircraft_bumper_yaw,
         aircraft_tenkeyless: defaults.aircraft_tenkeyless,
@@ -579,6 +586,20 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
             b.vehicle_auto_center = normalize_auto_center(val)
                 .with_context(|| format!("bindings.ini line {line_no}: invalid VehicleAutoCenter"))?
                 .to_owned();
+            continue;
+        }
+        let rise = key.eq_ignore_ascii_case("GasRiseMs") || key.eq_ignore_ascii_case("gas_rise_ms");
+        let fall = key.eq_ignore_ascii_case("GasFallMs") || key.eq_ignore_ascii_case("gas_fall_ms");
+        if rise || fall {
+            let ms = val.parse::<u16>().ok()
+                .filter(|ms| *ms <= MAX_GAS_RAMP_MS)
+                .with_context(|| format!("bindings.ini line {line_no}: invalid {key}"))?;
+            if rise {
+                b.gas_rise_ms = ms;
+            } else {
+                // INI-only. Preserve the exact spelling, value and comment on unrelated edits.
+                keep(raw_line);
+            }
             continue;
         }
         if key.eq_ignore_ascii_case("AutoPadLayout") || key.eq_ignore_ascii_case("auto_pad_layout") {
@@ -722,6 +743,7 @@ pub fn validate_and_normalize(mut b: Bindings) -> Result<Bindings> {
     b.vehicle_auto_center = normalize_auto_center(&b.vehicle_auto_center)
         .context("Vehicle auto-center must be auto, off, or on")?
         .to_owned();
+    ensure!(b.gas_rise_ms <= MAX_GAS_RAMP_MS, "Gas ramp must be 0 to {MAX_GAS_RAMP_MS} ms");
 
     let mut normalized_keys: BTreeMap<String, Vec<String>> = ACTION_KEYS
         .iter()
@@ -776,6 +798,7 @@ pub fn format_ini(b: &Bindings) -> String {
     out.push_str(&format!("Prompts = {}\n", b.prompts));
     out.push_str(&format!("KeyboardDriving = {}\n", u8::from(b.keyboard_driving)));
     out.push_str(&format!("VehicleAutoCenter = {}\n", b.vehicle_auto_center));
+    out.push_str(&format!("GasRiseMs = {}\n", b.gas_rise_ms));
     out.push_str(&format!("NativeActions = {}\n", u8::from(b.native_actions)));
     if b.aircraft_bumper_yaw {
         out.push_str("AircraftBumperYaw = 1\n");
@@ -1045,6 +1068,7 @@ mod tests {
         assert!(text.contains("Prompts = auto"));
         assert!(text.contains("KeyboardDriving = 1"));
         assert!(text.contains("VehicleAutoCenter = auto"));
+        assert!(text.contains("GasRiseMs = 0"));
         assert!(text.contains("NativeActions = 1"));
         assert!(text.contains("AutoPadLayout = 1"));
         assert!(text.contains("WheelWeaponSwitch = 1"));
@@ -1396,6 +1420,33 @@ mod tests {
         assert!(normalize_key("0x00").is_err());
         assert!(normalize_key("0xFF").is_err());
         assert!(normalize_key("NotAKey").is_err());
+    }
+
+    #[test]
+    fn gas_ramp_round_trips_and_keeps_the_fall_setting_the_ui_does_not_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bindings.ini");
+        fs::write(&path, "GasRiseMs = 100\nGasFallMs = 120\n").unwrap();
+        let mut b = load(&path).unwrap().bindings.unwrap();
+        assert_eq!(b.gas_rise_ms, 100);
+        b.invert_y = !b.invert_y;
+        let mut b = save(&path, b).unwrap().bindings.unwrap();
+        assert_eq!(b.gas_rise_ms, 100);
+        assert!(parse("GasFallMs = -1\n").is_err());
+        assert!(parse("gas_fall_ms = 5001\n").is_err());
+        assert!(parse("GasFallMs = slow\n").is_err());
+        assert!(parse("GasFallMs = 5000\n").is_ok());
+        b.gas_rise_ms = 400;
+        let saved = save(&path, b).unwrap().bindings.unwrap();
+        assert_eq!(saved.gas_rise_ms, 400);
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("GasRiseMs = 400").count(), 1);
+        assert_eq!(text.matches("GasFallMs = 120").count(), 1, "unedited fall setting is kept");
+        assert!(parse("GasRiseMs = 5001\n").is_err());
+        assert!(parse("GasRiseMs = slow\n").is_err());
+        let mut too_long = saved;
+        too_long.gas_rise_ms = 5001;
+        assert!(save(&path, too_long).is_err());
     }
 
     #[test]

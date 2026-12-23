@@ -520,15 +520,22 @@ fn prompt_overrides_preserve_aliases_and_unknown_values_fall_through() {
 
 /// Vehicle controls settings (`crate::vehicle`), from `bindings.ini`:
 /// `KeyboardDriving` (default 1) and `VehicleAutoCenter` (`auto` / `off` / `on`, default `auto`).
+/// `GasRiseMs` (default 0, off) eases the keyboard gas from 0 to full over that many
+/// milliseconds while the key is held. `GasFallMs` (default 250, 0 snaps) eases it back down.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct VehicleSettings {
     pub keyboard_driving: bool,
     pub auto_center: AutoCenterMode,
+    pub gas_rise_ms: u16,
+    pub gas_fall_ms: u16,
 }
+
+/// Longest gas ramp `bindings.ini` may ask for.
+const GAS_RAMP_MAX_MS: u16 = 5000;
 
 impl Default for VehicleSettings {
     fn default() -> Self {
-        Self { keyboard_driving: true, auto_center: AutoCenterMode::Auto }
+        Self { keyboard_driving: true, auto_center: AutoCenterMode::Auto, gas_rise_ms: 0, gas_fall_ms: 250 }
     }
 }
 
@@ -642,6 +649,11 @@ Prompts = auto
 AutoPadLayout = 1
 KeyboardDriving = 1
 VehicleAutoCenter = auto
+# Keyboard gas ramp: milliseconds for W to reach full throttle (0 = off, full gas at once).
+# 700 is a good starting point.
+GasRiseMs = 0
+# Milliseconds for the gas to ease back to zero after release (0 = at once).
+GasFallMs = 250
 NativeActions = 1
 AircraftTenkeyless = 0
 WheelWeaponSwitch = 1
@@ -1404,6 +1416,16 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
         }
         if out.eq_ignore_ascii_case("KeyboardDriving") || out.eq_ignore_ascii_case("keyboard_driving") {
             b.vehicle.keyboard_driving = flag(input).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("GasRiseMs") || out.eq_ignore_ascii_case("gas_rise_ms") {
+            b.vehicle.gas_rise_ms =
+                input.trim().parse::<u16>().ok().filter(|ms| *ms <= GAS_RAMP_MAX_MS).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("GasFallMs") || out.eq_ignore_ascii_case("gas_fall_ms") {
+            b.vehicle.gas_fall_ms =
+                input.trim().parse::<u16>().ok().filter(|ms| *ms <= GAS_RAMP_MAX_MS).ok_or_else(err)?;
             continue;
         }
         if out.eq_ignore_ascii_case("VehicleAutoCenter") || out.eq_ignore_ascii_case("vehicle_auto_center") {
@@ -2169,6 +2191,15 @@ pub(crate) fn set_sprint_mode(mode: SprintMode) -> Result<PathBuf, String> {
     mutate_key("SprintMode", &[], mode.as_str())
 }
 
+/// Milliseconds the held keyboard gas takes to reach full throttle (`GasRiseMs`, 0 = off).
+pub(crate) fn gas_rise_ms() -> u16 {
+    load_bindings().map_or(0, |b| b.vehicle.gas_rise_ms)
+}
+
+pub(crate) fn set_gas_rise_ms(ms: u16) -> Result<PathBuf, String> {
+    mutate_key("GasRiseMs", &["gas_rise_ms"], &ms.min(GAS_RAMP_MAX_MS).to_string())
+}
+
 pub(crate) fn keyboard_driving_setting() -> bool {
     load_bindings().is_some_and(|b| b.vehicle.keyboard_driving)
 }
@@ -2480,7 +2511,7 @@ impl AnalogTriggers {
             }
         }
         // Digital retention promotes any trigger above half to a full press.
-        Sample { pad, retain_taps: retain_taps && self.mode == TriggerMode::Off }
+        Sample { pad, retain_taps: retain_taps && self.mode == TriggerMode::Off, ..Default::default() }
     }
 }
 
@@ -2535,11 +2566,64 @@ impl HeldLayout {
     }
 }
 
+/// Attack and release for keyboard gas, scoped to one seat and trigger destination.
+#[derive(Default)]
+struct GasRamp {
+    route: Option<(Seat, u8)>,
+    level: f32,
+    last: Option<Instant>,
+}
+
+impl GasRamp {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn select(&mut self, seat: Seat, destination: u8, enabled: bool) {
+        let route = (enabled && matches!(destination, 9 | 12)).then_some((seat, destination));
+        if self.route != route {
+            self.reset();
+            self.route = route;
+        }
+    }
+
+    /// The trigger to send for a keyboard gas `target` (0 or 1). With `rise_ms == 0` the target
+    /// passes through unchanged, as before.
+    fn step(&mut self, now: Instant, target: f32, rise_ms: u16, fall_ms: u16) -> f32 {
+        if rise_ms == 0 {
+            self.reset();
+            return target;
+        }
+        let dt = self.last.replace(now).map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32().min(0.1));
+        let target = target.clamp(0.0, 1.0);
+        if target > self.level {
+            self.level = (self.level + dt * 1000.0 / f32::from(rise_ms)).min(target);
+        } else if fall_ms == 0 {
+            self.level = target;
+        } else {
+            self.level = (self.level - dt * 1000.0 / f32::from(fall_ms)).max(target);
+        }
+        self.level
+    }
+}
+
+/// Seats whose keyboard W/S are gas and brake. Aircraft keep W/S as throttle.
+fn is_driving_seat(seat: Seat) -> bool {
+    matches!(seat, Seat::Driver | Seat::BoatDriver)
+}
+
+/// Whether the pad layout routes driving controls this frame. The gas ramp follows this, so it
+/// never touches aircraft, passengers, cinematic cameras, the radial wheel or quick navigation.
+fn routes_driving(seat: Seat, in_world: bool, radial_wheel: bool, quick_nav: bool, any_cinematic: bool) -> bool {
+    in_world && is_driving_seat(seat) && !radial_wheel && !quick_nav && !any_cinematic
+}
+
 #[derive(Default)]
 struct Mouse {
     window: usize,
     routing: HeldLayout,
     triggers: AnalogTriggers,
+    gas: GasRamp,
     velocity: [f32; 2],
     stick: [f32; 2],
     /// Positional 360-degree virtual stick for Weapon Wheel (`Tab`), `Alt`
@@ -2607,6 +2691,34 @@ impl Mouse {
             *self = Self { window, ..Default::default() };
             taps.reset();
         }
+    }
+
+    fn sample_cursor(&mut self, hwnd: HWND, unlocked: bool, now: Instant, elapsed: Duration, sensitivity: f32) {
+        if unlocked || (crate::mouselook::installed() && !crate::mouselook::captured()) {
+            // F6 releases the cursor every poll while keyboard driving continues.
+            *self = Self {
+                window: hwnd as usize,
+                routing: std::mem::take(&mut self.routing),
+                gas: std::mem::take(&mut self.gas),
+                ..Default::default()
+            };
+        } else if elapsed >= Duration::from_millis(8) {
+            self.pos_stick = [0.0; 2];
+            self.pos_mode = 0;
+            let displacement = recenter(hwnd, self.centered);
+            let delta = if self.centered { displacement.unwrap_or_default() } else { [0, 0] };
+            self.centered = displacement.is_some();
+            self.update_look(delta, now, elapsed, sensitivity);
+            self.last = Some(now);
+        }
+    }
+
+    fn finish_sample(&self, pad: PadState, retain_taps: bool) -> Sample {
+        let mut sample = self.triggers.finish(pad, retain_taps);
+        if self.gas.level > 0.0 {
+            sample.gas_trigger = self.gas.route.map(|(_, destination)| destination);
+        }
+        sample
     }
 
     fn update_look(&mut self, delta: [i32; 2], now: Instant, elapsed: Duration, sensitivity: f32) {
@@ -2706,7 +2818,7 @@ impl GameplayControls {
 
 /// Evaluates the virtual gamepad state for the current seat, UI mode, and held keys.
 #[allow(clippy::too_many_arguments)]
-fn eval_pad(
+fn eval_pad_at(
     b: &Bindings,
     held: impl Fn(u8) -> bool,
     keys: &[KeyState],
@@ -2718,6 +2830,8 @@ fn eval_pad(
     sprint_buttons: u32,
     mouse_stick: [f32; 2],
     gameplay_controls: GameplayControls,
+    ramp: &mut GasRamp,
+    now: Instant,
 ) -> PadState {
     let in_world = ui == UiMode::None;
     // Flight axes and gear remain available during Quick Navigation. Only
@@ -2744,7 +2858,8 @@ fn eval_pad(
     // The wheel shows literal button caps. Give it Space, Shift and Ctrl
     // while keeping steering, throttle and brake available.
     let driving_buttons = driving && !radial_wheel;
-    let driving_shortcuts = driving_buttons && !cinematic && !quick_nav_held;
+    let driving_shortcuts = routes_driving(seat, in_world, radial_wheel, quick_nav_held, cinematic);
+    ramp.select(seat, gameplay_controls.layout.source(12), driving_shortcuts && b.vehicle.gas_rise_ms != 0);
     // Keep Horn active in scripted / cinematic vehicle cameras so mission
     // prompts (e.g., honking to signal a passenger) remain reachable while
     // Ctrl stays reserved for leaning. Still yield to radial wheel and Quick Nav.
@@ -2895,11 +3010,36 @@ fn eval_pad(
                 vehicle_actions |= buttons & (Y | RIGHT_SHOULDER);
                 buttons &= !(Y | RIGHT_SHOULDER);
             }
-            let (mapped, lt, rt) = gameplay_controls.route(
+            // Split keyboard gas before routing collapses inputs into a digital mask.
+            // Mouse fire, other actions sharing a trigger and literal UI input stay independent.
+            let mut digital = f32::from(u8::from(gas)).max(move_up);
+            let mut pressure = 0.0;
+            if ramp.route.is_some() {
+                let mouse = |vk| is_mouse_button(vk) || matches!(vk, WHEEL_UP | WHEEL_DOWN);
+                let mouse_gas = b.axes[5].iter().copied().any(|vk| mouse(vk) && held(vk))
+                    || b.axes[1].iter().copied().any(|vk| matches!(vk, WHEEL_UP | WHEEL_DOWN) && vehicle_held(vk));
+                // A simultaneous mouse press must not interrupt a held keyboard ramp.
+                let keyboard = if mouse_gas {
+                    b.axes[5].iter().copied().any(|vk| !mouse(vk) && held(vk))
+                        || b.axes[1].iter().copied().any(|vk| !mouse(vk) && vehicle_held(vk))
+                } else {
+                    digital > 0.0
+                };
+                pressure = ramp.step(
+                    now, f32::from(u8::from(keyboard)), b.vehicle.gas_rise_ms, b.vehicle.gas_fall_ms,
+                );
+                digital = f32::from(u8::from(mouse_gas));
+            }
+            let (mapped, mut lt, mut rt) = gameplay_controls.route(
                 vehicle_actions,
                 f32::from(u8::from(brake)).max(move_down),
-                f32::from(u8::from(gas)).max(move_up),
+                digital,
             );
+            match ramp.route {
+                Some((_, 9)) => lt = lt.max(pressure),
+                Some((_, 12)) => rt = rt.max(pressure),
+                _ => {}
+            }
             buttons |= mapped;
             left_trigger = lt;
             right_trigger = rt;
@@ -2967,9 +3107,26 @@ fn control_seat(actual: Seat, keyboard_driving: bool, force_foot: bool, context:
     }
 }
 
+#[derive(Default)]
 pub(super) struct Sample {
     pub pad: PadState,
     pub retain_taps: bool,
+    pub(super) gas_trigger: Option<u8>,
+}
+
+impl Sample {
+    pub(super) fn merge(self, physical: PadState, taps: &mut Taps, now: u64) -> PadState {
+        let typed = taps.poll(self.pad, self.retain_taps, now);
+        let mut merged = super::with_keys(physical, &typed);
+        // Only ramped gas shares pressure with the controller. Scripted and
+        // manual light holds still need their exact keyboard pressure.
+        match self.gas_trigger {
+            Some(9) => merged.left_trigger = merged.left_trigger.max(physical.left_trigger),
+            Some(12) => merged.right_trigger = merged.right_trigger.max(physical.right_trigger),
+            _ => {}
+        }
+        merged
+    }
 }
 
 /// The pad mouse and keyboard make now, `keys` the keyboard's held keys as
@@ -2992,7 +3149,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         *m = Mouse::default();
         clear_wheel_inputs();
         forget_buttons();
-        return Some(Sample { pad: PadState::default(), retain_taps: false });
+        return Some(Sample::default());
     }
     m.sync_window(hwnd as usize, &LATCHED, taps);
     // The mouse buttons held now, a bit per virtual key, as the window's
@@ -3098,17 +3255,8 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
             [0, 0]
         };
         m.update_positional_stick(delta, b.sensitivity);
-    } else if unlocked || (crate::mouselook::installed() && !crate::mouselook::captured()) {
-        // A menu or F6 unlock: the cursor is the title's and the player's, not the look's.
-        *m = Mouse { window: hwnd as usize, routing: std::mem::take(&mut m.routing), ..Default::default() };
-    } else if elapsed >= Duration::from_millis(8) {
-        m.pos_stick = [0.0; 2];
-        m.pos_mode = 0;
-        let displacement = recenter(hwnd, m.centered);
-        let delta = if m.centered { displacement.unwrap_or_default() } else { [0, 0] };
-        m.centered = displacement.is_some();
-        m.update_look(delta, now, elapsed, b.sensitivity);
-        m.last = Some(now);
+    } else {
+        m.sample_cursor(hwnd, unlocked, now, elapsed, b.sensitivity);
     }
 
     // A stalled camera or an unknown stick mapping cannot establish that
@@ -3118,7 +3266,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     let seat = control_seat(
         actual_seat, crate::vehicle::keyboard_driving(), force_on_foot_mode() || rs_mouse_held, context,
     );
-    let driving = matches!(seat, Seat::Driver | Seat::BoatDriver);
+    let driving = is_driving_seat(seat);
     let cinematic = driving && any_cinematic;
     let (sprint_buttons, sprint_tap_release) =
         lock_sprint().sample(b, held, ui == UiMode::None && !driving && !seat.is_aircraft(), now);
@@ -3141,7 +3289,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     gameplay_controls.aircraft_native_yaw = b.native_actions.enabled
         && seat == Seat::AircraftPilot && crate::native_actions::aircraft_yaw_bound();
     // Menus, quick navigation, F5 and physical pads retain their own icons.
-    let route_driving = in_world && driving && !radial_wheel && !quick_nav && !any_cinematic;
+    let route_driving = routes_driving(seat, in_world, radial_wheel, quick_nav, any_cinematic);
     let selected = if (on_foot && b.auto_pad_layout) || route_driving {
         let detected = crate::native_actions::pad_layout(seat);
         let next = if on_foot { on_foot_layout(b, detected) } else { detected };
@@ -3168,7 +3316,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         gameplay_controls.blocked_triggers = m.triggers.held_over;
     }
     let walk_held = b.walk != 0 && held(b.walk);
-    let mut pad = eval_pad(
+    let mut pad = eval_pad_at(
         b,
         held,
         keys,
@@ -3180,9 +3328,11 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         sprint_buttons,
         m.stick,
         gameplay_controls,
+        &mut m.gas,
+        now,
     );
     walk_stick(&mut pad, b, foot_gameplay, context, rs_mouse_held, walk_held);
-    Some(m.triggers.finish(pad, on_foot && !unlocked))
+    Some(m.finish_sample(pad, on_foot && !unlocked))
 }
 
 
@@ -3818,6 +3968,27 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    // Single-poll fixtures have no prior throttle state.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_pad(
+        b: &Bindings,
+        held: impl Fn(u8) -> bool,
+        keys: &[KeyState],
+        seat: Seat,
+        cinematic: bool,
+        radial_wheel: bool,
+        ui: UiMode,
+        ui_pad: PadState,
+        sprint_buttons: u32,
+        mouse_stick: [f32; 2],
+        gameplay_controls: GameplayControls,
+    ) -> PadState {
+        eval_pad_at(
+            b, held, keys, seat, cinematic, radial_wheel, ui, ui_pad, sprint_buttons, mouse_stick,
+            gameplay_controls, &mut GasRamp::default(), Instant::now(),
+        )
+    }
 
     // GetAsyncKeyState is physical, window messages are logical: with the
     // buttons swapped, only the Mouse1/Mouse2 bits trade places.
@@ -6901,5 +7072,207 @@ pub(crate) mod tests {
         assert_eq!(w.poll(late + 1), Some(WHEEL_UP));
         assert_eq!(w.poll(late + 1 + WHEEL_PULSE_MS), None);
         assert_eq!(w.poll(late + 1 + WHEEL_PULSE_MS + WHEEL_GAP_MS + 1), None);
+    }
+
+    #[test]
+    fn gas_ramp_is_off_by_default_and_passes_the_key_through() {
+        let b = parse("").expect("empty file parses");
+        assert_eq!((b.vehicle.gas_rise_ms, b.vehicle.gas_fall_ms), (0, 250));
+        let (mut ramp, start) = (GasRamp::default(), Instant::now());
+        assert_eq!(ramp.step(start, 1.0, 0, 250), 1.0);
+        assert_eq!(ramp.step(start + std::time::Duration::from_millis(16), 0.0, 0, 250), 0.0);
+    }
+
+    #[test]
+    fn gas_ramp_settings_parse_and_reject_bad_values() {
+        let b = parse("GasRiseMs = 700\nGasFallMs = 0\n").expect("ramp settings parse");
+        assert_eq!((b.vehicle.gas_rise_ms, b.vehicle.gas_fall_ms), (700, 0));
+        let alias = parse("gas_rise_ms = 400\ngas_fall_ms = 100\n").expect("snake_case aliases parse");
+        assert_eq!((alias.vehicle.gas_rise_ms, alias.vehicle.gas_fall_ms), (400, 100));
+        assert!(parse("GasRiseMs = fast\n").is_err());
+        assert!(parse("GasRiseMs = -5\n").is_err());
+        assert!(parse("GasFallMs = 5001\n").is_err());
+    }
+
+    #[test]
+    fn gas_ramp_rises_over_the_configured_time_and_a_tap_stays_light() {
+        use std::time::Duration;
+        let (mut ramp, start) = (GasRamp::default(), Instant::now());
+        let at = |ms| start + Duration::from_millis(ms);
+        // 10 ms frames, key held: half throttle after half the 800 ms rise, full after all of it.
+        let mut level = 0.0;
+        for frame in 0..=40 {
+            level = ramp.step(at(frame * 10), 1.0, 800, 250);
+        }
+        assert!((level - 0.5).abs() < 0.05, "half way: {level}");
+        for frame in 41..=90 {
+            level = ramp.step(at(frame * 10), 1.0, 800, 250);
+        }
+        assert_eq!(level, 1.0);
+
+        // A 160 ms tap peaks well below full throttle, then falls back to zero.
+        let mut tap = GasRamp::default();
+        let mut peak = 0.0f32;
+        for frame in 0..=16 {
+            peak = peak.max(tap.step(at(frame * 10), 1.0, 800, 250));
+        }
+        assert!(peak > 0.1 && peak < 0.3, "light tap: {peak}");
+        let mut released = peak;
+        for frame in 17..=50 {
+            released = tap.step(at(frame * 10), 0.0, 800, 250);
+        }
+        assert_eq!(released, 0.0);
+    }
+
+    #[test]
+    fn gas_ramp_falls_at_once_when_fall_is_zero_and_limits_hitches() {
+        use std::time::Duration;
+        let (mut ramp, start) = (GasRamp::default(), Instant::now());
+        ramp.step(start, 1.0, 500, 0);
+        // A 2 s stall counts as one 100 ms frame, so it cannot jump to full gas.
+        let level = ramp.step(start + Duration::from_secs(2), 1.0, 500, 0);
+        assert!((level - 0.2).abs() < 0.01, "hitch limited: {level}");
+        assert_eq!(ramp.step(start + Duration::from_millis(2010), 0.0, 500, 0), 0.0);
+    }
+
+    #[test]
+    fn gas_ramp_routes_only_cars_and_boats_in_the_world() {
+        let routed = |seat, in_world, wheel, nav, cinematic| routes_driving(seat, in_world, wheel, nav, cinematic);
+        assert!(routed(Seat::Driver, true, false, false, false));
+        assert!(routed(Seat::BoatDriver, true, false, false, false));
+        for seat in [Seat::None, Seat::AircraftPilot, Seat::Passenger] {
+            assert!(!routed(seat, true, false, false, false), "{seat:?}");
+        }
+        assert!(!routed(Seat::Driver, false, false, false, false), "not in the world");
+        assert!(!routed(Seat::Driver, true, true, false, false), "radial wheel");
+        assert!(!routed(Seat::Driver, true, false, true, false), "quick navigation");
+        assert!(!routed(Seat::Driver, true, false, false, true), "cinematic camera");
+    }
+
+    #[test]
+    fn remapped_mouse_fire_is_instant_even_when_keyboard_gas_is_ramped() {
+        let b = parse("GasRiseMs = 700\nMoveUp = W\nMoveDown = S\nRT = Mouse1\n").unwrap();
+        let mut ramp = GasRamp::default();
+        let start = Instant::now();
+        let mut drive = |ms, keys: &[u8], layout| {
+            eval_pad_at(
+                &b, |key| keys.contains(&key), &[], Seat::Driver, false, false, UiMode::None,
+                PadState::default(), 0, [0.0; 2], GameplayControls { layout, ..Default::default() },
+                &mut ramp, start + Duration::from_millis(ms),
+            )
+        };
+        let digital = PadLayout::with_routes(&[(10, 6), (6, 10), (12, 7), (11, 12)]);
+        let pad = drive(0, &[b'W', 1], digital);
+        assert_eq!((pad.buttons, pad.right_trigger), (X, 1.0));
+        assert_eq!(drive(10, b"W", digital).right_trigger, 0.0);
+        assert_eq!(drive(20, &[1], digital).right_trigger, 1.0);
+        assert_eq!(drive(30, &[], digital).right_trigger, 0.0);
+
+        let swapped = PadLayout::with_routes(&[(12, 9), (9, 7), (11, 12)]);
+        drive(40, b"W", swapped);
+        let pad = drive(110, &[b'W', 1], swapped);
+        assert!((pad.left_trigger - 0.1).abs() < 0.001);
+        assert_eq!(pad.right_trigger, 1.0);
+        assert_eq!(drive(120, b"W", swapped).right_trigger, 0.0);
+        assert_eq!(drive(130, &[], PadLayout::default()).right_trigger, 0.0);
+    }
+
+    #[test]
+    fn keyboard_gas_coasts_without_easing_brakes_ui_or_mouse_bindings() {
+        let b = parse("GasRiseMs = 500\nMoveUp = W, Mouse4\nMoveDown = S\nRT = Mouse1, G\n").unwrap();
+        let mut ramp = GasRamp::default();
+        let start = Instant::now();
+        let mut drive = |ms, keys: &[u8], ui_pad| {
+            eval_pad_at(
+                &b, |key| keys.contains(&key), &[], Seat::BoatDriver, false, false, UiMode::None,
+                ui_pad, 0, [0.0; 2], GameplayControls::default(), &mut ramp, start + Duration::from_millis(ms),
+            )
+        };
+        let idle = PadState::default();
+        drive(0, b"W", idle);
+        assert!((drive(100, b"W", idle).right_trigger - 0.2).abs() < 0.001);
+        assert!((drive(200, b"G", idle).right_trigger - 0.4).abs() < 0.001);
+        let coast = drive(250, b"S", idle);
+        assert_eq!(coast.left_trigger, 1.0);
+        assert!((coast.right_trigger - 0.2).abs() < 0.001);
+        assert_eq!(drive(300, &[], PadState { right_trigger: 0.75, ..idle }).right_trigger, 0.75);
+        assert_eq!(drive(310, &[5], idle).right_trigger, 1.0);
+        assert_eq!(drive(320, &[], idle).right_trigger, 0.0);
+        assert_eq!(drive(420, &[5, b'W'], idle).right_trigger, 1.0);
+        assert!((drive(520, b"W", idle).right_trigger - 0.4).abs() < 0.001);
+    }
+
+    #[test]
+    fn unlocked_cursor_polls_preserve_keyboard_gas_and_stronger_pad_pressure() {
+        let mut b = stock_bindings();
+        b.vehicle.gas_rise_ms = 500;
+        let start = Instant::now();
+        let buttons = MouseButtons::default();
+        for (seat, layout, left) in [
+            (Seat::Driver, PadLayout::default(), false),
+            (Seat::BoatDriver, PadLayout::with_routes(&[(12, 9), (9, 12)]), true),
+        ] {
+            let mut mouse = Mouse::default();
+            let mut taps = Taps::default();
+            let mut poll = |ms, down, pressure| {
+                let now = start + Duration::from_millis(ms);
+                let hwnd = std::ptr::dangling_mut::<u8>() as HWND;
+                mouse.sync_window(hwnd as usize, &buttons, &mut taps);
+                // Exercise the same F6 branch as sample() before every pad evaluation.
+                mouse.sample_cursor(hwnd, true, now, Duration::from_millis(8), b.sensitivity);
+                let typed = eval_pad_at(
+                    &b, |key| down && key == b'W', &[], seat, false, false, UiMode::None,
+                    PadState::default(), 0, mouse.stick, GameplayControls { layout, ..Default::default() },
+                    &mut mouse.gas, now,
+                );
+                let physical = PadState { left_trigger: pressure, right_trigger: pressure, ..Default::default() };
+                let pad = mouse.finish_sample(typed, false).merge(physical, &mut taps, ms * 1000);
+                if left { pad.left_trigger } else { pad.right_trigger }
+            };
+            assert_eq!(poll(0, true, 0.0), 0.0);
+            assert!((poll(100, true, 0.0) - 0.2).abs() < 0.001);
+            assert_eq!(poll(200, true, 1.0), 1.0);
+            assert!((poll(300, true, 0.1) - 0.6).abs() < 0.001);
+            assert_eq!(poll(350, false, 0.8), 0.8);
+            assert!((poll(400, false, 0.0) - 0.2).abs() < 0.001);
+            buttons.lose_focus();
+            assert_eq!(poll(410, true, 0.0), 0.0);
+        }
+    }
+
+    #[test]
+    fn trigger_merge_preserves_exact_pressure_outside_the_gas_route() {
+        let mut mouse = Mouse::default();
+        mouse.triggers.mode = TriggerMode::Scripted;
+        mouse.triggers.level = [0.2, 0.3];
+        let physical = PadState { left_trigger: 0.8, right_trigger: 0.9, ..Default::default() };
+        let pad = mouse.finish_sample(PadState::default(), false).merge(physical, &mut Taps::default(), 0);
+        assert_eq!((pad.left_trigger, pad.right_trigger), (0.2, 0.3));
+    }
+
+    #[test]
+    fn gas_ramp_resets_on_focus_loss_and_route_changes() {
+        let mut b = stock_bindings();
+        b.vehicle.gas_rise_ms = 500;
+        let buttons = MouseButtons::default();
+        let mut mouse = Mouse::default();
+        let mut taps = Taps::default();
+        let start = Instant::now();
+        let mut drive = |ms, seat, wheel| {
+            mouse.sync_window(1, &buttons, &mut taps);
+            eval_pad_at(
+                &b, |key| key == b'W', &[], seat, false, wheel, UiMode::None, PadState::default(),
+                0, [0.0; 2], GameplayControls::default(), &mut mouse.gas, start + Duration::from_millis(ms),
+            ).right_trigger
+        };
+        assert_eq!(drive(0, Seat::Driver, false), 0.0);
+        assert!(drive(100, Seat::Driver, false) > 0.0);
+        buttons.lose_focus();
+        assert_eq!(drive(110, Seat::Driver, false), 0.0);
+        assert!(drive(210, Seat::Driver, false) > 0.0);
+        assert_eq!(drive(220, Seat::BoatDriver, false), 0.0);
+        assert!(drive(320, Seat::BoatDriver, false) > 0.0);
+        assert_eq!(drive(330, Seat::BoatDriver, true), 1.0);
+        assert_eq!(drive(340, Seat::BoatDriver, false), 0.0);
     }
 }

@@ -192,6 +192,8 @@ Use the top row of number keys. Release the number to keep that pressure, then r
 
 **Slow walk** — Walk is unbound by default. Add `Walk = LAlt` to `bindings.ini` and hold **Left Alt** while moving on foot. Set `WalkScale` to a fraction (0.1–1.0) or percentage (10%–100%) of full stick travel. The default is 0.3. Values outside the range are clamped. Vehicles, menus, minigames and the radio keep normal movement. With this example and the default `RightStickMouse = Alt`, use **Right Alt** for mouse stick control and partial triggers.
 
+**Gas ramp** is off by default. To ease into full throttle in cars and boats, choose **Gas ramp** under **F10 → Controls → Driving** or **Keyboard Gas Ramp** in the launcher's **Keybinds** tab. You can also set `GasRiseMs` in `bindings.ini` to the time in milliseconds to reach full throttle (try 700). Set `GasFallMs` to adjust release time (default 250). Both accept 0 to 5000 ms. Zero rise disables the ramp and zero fall releases immediately. The ramp applies only to keyboard gas mapped to an analog trigger.
+
 With **Keyboard vehicle controls** on, pilots use **W/S** for throttle, **Shift/Ctrl** for pitch, **Q/E** for yaw and **G** for landing gear. Throttle follows the forward and back bindings. Choose two non-conflicting pitch keys under **F10 → Key bindings → Aircraft** or **Vehicles and aircraft** in the launcher to keep those keys on throttle. If either direction has no usable key, forward and back control pitch instead.
 
 For a classic PC flight layout, enable **Aircraft bumper yaw** under **F10 → Controls → Aircraft**. Edit the active `bindings.ini`, use **F10 → Key bindings → Aircraft**, or open **Keybinds → Vehicles and aircraft** in the launcher:

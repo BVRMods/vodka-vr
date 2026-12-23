@@ -4,8 +4,10 @@ import { backendText } from '../backend-text'
 import {
   autoCenterOptions,
   autoPadLayoutControl,
+  gasRampChoices,
   icons,
   keybindGroups,
+  nearestGasRamp,
   promptStyleOptions,
   sprintModeOptions,
 } from '../controls'
@@ -519,6 +521,16 @@ function renderKeybindsTab(bindingsOnly = true): string {
           </div>
         </div>
 
+        <div class="setting-row" data-row-key="gasRiseMs">
+          <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">${tx('Keyboard Gas Ramp')}</span></div>
+            <p class="setting-desc">${tx('How long W takes to reach full gas, like an analog trigger. A quick tap stays light. Cars and boats only.')}</p>
+          </div>
+          <div class="setting-control-cell">
+            ${renderChoices('kb-gasramp', 'gasRiseMs', 'Keyboard Gas Ramp', nearestGasRamp(b.gasRiseMs), gasRampChoices(t('Recommended')))}
+          </div>
+        </div>
+
         <div class="setting-row" data-row-key="sprintMode">
           <div class="setting-info">
             <div class="setting-label-row"><span class="setting-label">${tx('Sprint input')}</span></div>
@@ -566,6 +578,10 @@ function handleBindingClick(button: HTMLButtonElement): boolean {
     state.bindingsState.vehicleAutoCenter = button.dataset.kbAutocenter as AutoCenterMode
     views.drawSettingsTabContent()
     void persistBindings(t('Vehicle auto-center saved'))
+  } else if (button.dataset.kbGasramp && state.bindingsState) {
+    state.bindingsState.gasRiseMs = Number(button.dataset.kbGasramp)
+    views.drawSettingsTabContent()
+    void persistBindings(t('Gas ramp saved'))
   } else {
     return false
   }

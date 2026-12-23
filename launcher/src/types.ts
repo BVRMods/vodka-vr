@@ -269,6 +269,8 @@ export interface Bindings {
   prompts: PromptStyle
   keyboardDriving: boolean
   vehicleAutoCenter: AutoCenterMode
+  /** bindings.ini `GasRiseMs`: milliseconds for held keyboard gas to reach full throttle; 0 is off. */
+  gasRiseMs: number
   nativeActions: boolean
   aircraftBumperYaw: boolean
   aircraftTenkeyless: boolean

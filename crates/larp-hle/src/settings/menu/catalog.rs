@@ -78,7 +78,11 @@ const CONTROLS: &[Group] = &[
         Item::Control(Id::AutoPadLayout),
         Item::Control(Id::PromptStyle),
     ]),
-    group("Driving", &[Item::Control(Id::KeyboardDriving), Item::Control(Id::VehicleAutoCenter)]),
+    group("Driving", &[
+        Item::Control(Id::KeyboardDriving),
+        Item::Control(Id::VehicleAutoCenter),
+        Item::Control(Id::GasRamp),
+    ]),
     group("Aircraft", &[Item::Control(Id::AircraftBumperYaw), Item::Control(Id::AircraftTenkeyless)]),
     CONTROLLER,
 ];
@@ -599,7 +603,7 @@ mod tests {
             .collect();
         expected.extend([
             Id::AimSensitivity, Id::StickSensitivity, Id::InvertY, Id::SprintMode, Id::KeyboardDriving,
-            Id::VehicleAutoCenter, Id::NativeActions, Id::AircraftBumperYaw, Id::AircraftTenkeyless,
+            Id::VehicleAutoCenter, Id::GasRamp, Id::NativeActions, Id::AircraftBumperYaw, Id::AircraftTenkeyless,
             Id::WheelWeaponSwitch, Id::AutoPadLayout,
             Id::PromptStyle, Id::ResetDefaults,
         ].map(Item::Control));

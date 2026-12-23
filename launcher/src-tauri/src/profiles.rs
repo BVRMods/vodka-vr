@@ -814,6 +814,28 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_gas_is_local_even_when_exporting_a_custom_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.data_dir = root.path().join("data");
+        let bindings = config.paths.data_dir.join("bindings.ini");
+        let path = root.path().join("profile.json");
+        for name in ["Default", "Driving"] {
+            config.active_profile = name.to_owned();
+            settings::atomic_write(&bindings, b"MoveUp = W\nGasRiseMs = 0\n").unwrap();
+            export(config.clone(), &path).unwrap();
+            let off = fs::read(&path).unwrap();
+            settings::atomic_write(&bindings, b"MoveUp = W\nGasRiseMs = 700\nGasFallMs = 120\n").unwrap();
+            export(config.clone(), &path).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), off);
+            let json = String::from_utf8(off).unwrap().to_ascii_lowercase();
+            for key in ["gasrise", "gasfall", "gas_rise", "gas_fall", "bindings"] {
+                assert!(!json.contains(key), "local binding leaked into profile: {key}");
+            }
+        }
+    }
+
+    #[test]
     fn exports_default_without_a_configured_data_directory() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("Default.json");

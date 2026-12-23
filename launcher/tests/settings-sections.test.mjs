@@ -9,6 +9,7 @@ import { launcherScript, statements } from './launcher-source.mjs'
 import {
   autoPadLayoutControl, dualsenseFields, friendlyDescriptions, launchFields, pathFields, percentageKeys,
   percentageSlider, segmentedTitleControls, sprintModeOptions, titleSwitchOff,
+  gasRampChoices, nearestGasRamp,
 } from '../src/controls.ts'
 import { LAUNCHER_LANGUAGES, setLanguage, t } from '../src/i18n.ts'
 import {
@@ -291,7 +292,7 @@ test('aim sensitivity accepts its default and Controls and Keybinds both flag di
     bindingsState: { ...bindingDefaults, enabled: false, keys: {} },
     boot: { singleKeyActions: [] }, bindingConflicts, keybindGroups: [], autoPadLayoutControl, icons: {},
     t, tx: t, esc: String, renderSubviewLink: () => '', renderBindingSwitch: () => '', renderChoices: () => '',
-    autoCenterOptions: [], promptStyleOptions: [], sprintModeOptions,
+    autoCenterOptions: [], promptStyleOptions: [], sprintModeOptions, gasRampChoices, nearestGasRamp,
   }
   runHandlers(s, 'renderKeybindsTab')
   const controls = s.renderKeybindsTab(false)
@@ -897,4 +898,11 @@ test('index.html avoids inline <style> tags and Tauri CSP explicitly allows styl
   assert.doesNotMatch(html, /<style[\s>]/i)
   assert.match(html, /<link\s+rel="stylesheet"\s+href="\/boot-splash\.css"/)
   assert.match(tauriConf.app.security.csp, /style-src-attr\s+'unsafe-inline'/)
+})
+
+test('only zero keyboard gas rise displays Off', () => {
+  assert.equal(nearestGasRamp(0), '0')
+  for (const ms of [1, 100, 150, 300, 400]) assert.equal(nearestGasRamp(ms), '300')
+  assert.equal(nearestGasRamp(401), '500')
+  assert.equal(nearestGasRamp(5000), '1500')
 })
