@@ -36,7 +36,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
+use larp_game::settings::{BLOCK_SIZE, ControllerOption, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
 
 #[cfg(test)]
 pub(crate) use menu::first_binding_row;
@@ -193,6 +193,7 @@ impl Opt {
                 let scale = larp_gpu::dlss::default_scale(crate::console::current());
                 format!("default ({})", self.number(f64::from(scale)))
             }
+            None if self.def.target.layer_default() == Some("match trigger strength") => "Match trigger strength".to_owned(),
             None if let Some(ours) = layer_default(self.def) => format!("default ({ours})"),
             None => match self.title {
                 Some(v) => format!("title ({})", self.number(v)),
@@ -437,6 +438,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::RainFix
         | Target::StickSensitivity(_)
         | Target::StickCurve(_)
+        | Target::Controller(_)
         | Target::PerfAlerts => None,
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
@@ -560,6 +562,7 @@ fn ours(def: &Setting, value: Option<f64>) {
             use larp_gpu::overlay::perf::{self, Size};
             perf::set_size(Size::of(value.unwrap_or_default() as u32));
         }
+        Target::Controller(option) => crate::modules::gameinput::options::set(option, value.map(|v| v as f32)),
         Target::PerfAlerts => {
             use larp_gpu::overlay::advisor;
             advisor::set_mode(advisor::Mode::from_setting(value));
@@ -611,6 +614,14 @@ fn ours_status(def: &Setting) -> String {
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::PerfAlerts => larp_gpu::overlay::advisor::status(),
         Target::ColorFilter => larp_gpu::color_filter::status(),
+        Target::Controller(ControllerOption::TriggerStrength) => match crate::modules::gameinput::trigger_strength_default() {
+            10 => String::new(),
+            0 => "Default: the launcher's Trigger strength, off.".into(),
+            level => format!("Default: the launcher's Trigger strength, {level} here."),
+        },
+        Target::Controller(ControllerOption::LightBarColor) if crate::modules::gameinput::light_bar_fixed() => {
+            "Default: the launcher's light bar color, over the police lights too.".into()
+        }
         Target::StickSensitivity(_) | Target::StickCurve(_) => {
             if crate::mouselook::pad_screens_supported() {
                 String::new()
@@ -629,6 +640,7 @@ fn ours_status(def: &Setting) -> String {
         | Target::PanelScale
         | Target::PerfOverlay
         | Target::PanelKey(_)
+        | Target::Controller(_)
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -646,10 +658,18 @@ pub(crate) fn read_ini(path: &Path) -> std::io::Result<Option<String>> {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// How often [`save_ini`] was called on this thread.
+    static INI_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Flush a private sibling file, then check that the source has not changed
 /// while writing. Never truncate a different writer's pending .ini.new file.
 pub(crate) fn save_ini(path: &Path, previous: Option<&str>, text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
+    #[cfg(test)]
+    INI_WRITES.set(INI_WRITES.get() + 1);
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let new = path.with_extension(format!("ini.{}.{id}.new", std::process::id()));
@@ -677,12 +697,19 @@ fn save_choice(
     def: &Setting,
     value: &str,
 ) -> std::io::Result<()> {
+    save_choices(path, file, &[(def, value)])
+}
+
+/// Several choices in one write: all of them are saved, or none.
+fn save_choices(path: &Path, file: &mut file::File, choices: &[(&Setting, &str)]) -> std::io::Result<()> {
     let previous = read_ini(path)?;
     let mut pending = match &previous {
         Some(text) => file::File::parse(text),
         None => file::File::parse(&file.text()),
     };
-    pending.set(def.key, value, def.page);
+    for (def, value) in choices {
+        pending.set(def.key, value, def.page);
+    }
     save_ini(path, previous.as_deref(), &pending.text())?;
     *file = pending;
     Ok(())
@@ -1119,6 +1146,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::RainFix
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
+            | Target::Controller(_)
             | Target::PerfAlerts => None,
         }
     }
@@ -1181,6 +1209,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::RainFix
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
+            | Target::Controller(_)
             | Target::PerfAlerts => {}
         }
     }

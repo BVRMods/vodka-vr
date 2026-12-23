@@ -366,7 +366,7 @@ test('Auto follows the console for all host backends while explicit Performance 
 })
 
 test('localized Auto selection follows profile changes without overwriting the saved choice', async () => {
-  const names = ['renderUpscalerModeSelectHtml', 'displayChoice', 'choicesFor', 'nativeAvailable',
+  const names = ['renderUpscalerModeSelectHtml', 'displayChoice', 'isAutoDefault', 'choicesFor', 'nativeAvailable',
     'formatChoiceLabel', 'settingValue', 'setLaunchOptionValue', 'launchChoiceLabel']
   const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
   const cases = statements.find(node => ts.isVariableStatement(node) && node.declarationList.declarations[0].name.getText() === 'TITLE_CASE')
@@ -408,7 +408,7 @@ test('localized Auto selection follows profile changes without overwriting the s
 })
 
 test('texture controls explain defaults and retain numeric values in every language', async () => {
-  const names = ['renderLaunchFieldRow', 'renderTitleSettingRow', 'handleLaunchInput', 'formatChoiceLabel']
+  const names = ['renderLaunchFieldRow', 'renderTitleSettingRow', 'handleLaunchInput', 'formatChoiceLabel', 'isAutoDefault', 'defaultChoiceLabel']
   const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
   const launch = { mipBias: null, streamBudget: null }
   const bias = launchFields.find(field => field.key === 'mipBias')
@@ -613,7 +613,7 @@ test('Frame Warp and reach show localized requirements and preserve degree choic
   const warp = { key: 'frame_warp', label: 'Reflex 2 Frame Warp' }
   const reach = { key: 'frame_warp_reach', label: 'Frame Warp reach', defaultDetail: '1.9', choices: ['1.0', '1.5', '1.9', '2.5', '3.0', '4.0'] }
   assert.equal(upscalingTabFields[upscalingTabFields.indexOf(warp.key) + 1], reach.key)
-  const names = ['renderTitleSettingRow', 'getFieldDimState', 'formatChoiceLabel']
+  const names = ['renderTitleSettingRow', 'getFieldDimState', 'formatChoiceLabel', 'isAutoDefault', 'defaultChoiceLabel']
   const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
   const values = { upscaler: 'fsr', frame_generation: '2x' }
   const value = key => values[key] ?? 'default'

@@ -20,6 +20,8 @@ function fixture() {
     calls, select, boot: { defaultLaunch: { ...launch }, platform: {} },
     config: { activeProfile: 'Default', profiles: { 'profile 1': {} }, launch, paths: { dataDir: 'data' } },
     pendingSettingWrites: {}, values: {}, settingsRequest: 0, savingCount: 0,
+    definitions: new Map([['frame_rate', { inProfiles: true }], ['controller_speaker', { inProfiles: false }],
+      ['controller_remap_cross', { inProfiles: false }], ['controller_remap_circle', { inProfiles: false }]]),
     settingsQueue: Promise.resolve(), configQueue: Promise.resolve(), bindingsQueue: Promise.resolve(),
     window: { clearTimeout() {} }, document: { querySelectorAll: () => [select] },
     t: text => text, tx: text => text, el() {}, structuredClone,
@@ -70,6 +72,36 @@ test('changing Default forks on launch or INI edits, leaving global settings and
   await app.editProfile({ kind: 'select', name: 'Next' })
   assert.deepEqual(app.calls, ['save_config', 'save_settings', 'edit_profile', 'clear', 'render'])
   assert.equal(app.config.activeProfile, 'Next')
+})
+
+test('controller settings stay out of profiles, so they leave Default alone and save once', async () => {
+  const app = fixture()
+  const saved = []
+  const invoke = app.invoke
+  app.invoke = async (command, args) => {
+    if (command === 'save_settings') saved.push(args.changes)
+    return invoke(command, args)
+  }
+  const save = async changes => {
+    app.calls.length = 0
+    app.pendingSettingWrites = changes
+    await app.flushSettingWrites()
+    return [...app.calls]
+  }
+  // The first remap: every button of its place, in one write.
+  const remap = { controller_remap_cross: 'circle', controller_remap_circle: 'cross' }
+  assert.deepEqual(await save(remap), ['save_settings'])
+  assert.deepEqual({ ...saved[0] }, remap)
+  assert.deepEqual(await save({ controller_speaker: 'off' }), ['save_settings'])
+  assert.deepEqual(await save({ frame_rate: 'default', controller_speaker: 'both' }), ['save_settings'])
+  assert.equal(app.config.activeProfile, 'Default')
+  // One that profiles carry among them, or one this launcher does not know.
+  for (const changes of [{ controller_speaker: 'off', frame_rate: '60' }, { newer: 'on' }]) {
+    app.config.activeProfile = 'Default'
+    assert.deepEqual(await save(changes), ['save_config', 'save_settings'])
+    assert.equal(app.config.activeProfile, 'Profile 2')
+    assert.deepEqual({ ...saved.at(-1) }, changes)
+  }
 })
 
 test('a queued save failure aborts the switch and leaves the original selection and Undo intact', async () => {

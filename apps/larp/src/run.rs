@@ -223,7 +223,8 @@ pub fn run(
     larp_gpu::dlss::nr::begin_run(temp.with_file_name("nr-session.lock"), crate::BUILD_ID);
     // Host device creation (including upscaler setup) can map driver caches
     // before the title has a chance to reserve its 32-bit graphics heap.
-    larp_hle::modules::xmem::reserve_low4g_cushion();
+    // `main` reserved its place first of all: this is the second try.
+    larp_hle::modules::xmem::reserve_low4g_cushion().log("before device creation");
     // Issue #121 / #96: prevent Windows display sleep and screensavers while playing
     // (especially on gamepad / cutscenes where no mouse/keyboard events arrive).
     struct SleepInhibitGuard;
@@ -316,7 +317,7 @@ pub fn run(
     // DualSense adaptive triggers, R2 notch, PS5 rumble curve, light bar and
     // USB haptics (ported from larpcity/larp #1525/#1380/#1672): hooks into
     // the title before it runs, and their release when `run` returns.
-    larp_hle::modules::gameinput::install_dualsense_triggers();
+    larp_hle::modules::gameinput::install_dualsense_triggers(&hash);
     struct PadReleaseGuard;
     impl Drop for PadReleaseGuard {
         fn drop(&mut self) {
@@ -375,6 +376,7 @@ pub fn run(
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     larp_hle::mouselook::install_for(&hash, image.base());
+    larp_hle::mapmark::install_for(&hash, image.base());
     larp_hle::vehicle::install_for(&hash, image.base());
     larp_hle::native_actions::install_for(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());

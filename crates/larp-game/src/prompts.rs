@@ -771,6 +771,39 @@ fn cap_number(probe: &[u8]) -> Option<u8> {
 /// The base of the live icon classes.
 const LIVE_BASE: &[u8] = b"larp_live.LiveIcon";
 
+/// The package prefix of the title's own icon classes ([`ICON_CLASS`]).
+const TITLE_PLATFORM: &[u8] = b"platform_xbsx";
+/// The class the title's own icon sprites are bound to in a served movie,
+/// once the title's class names are live icons: the icon number follows.
+/// As long as [`ICON_CLASS`], in its package.
+const BEFORE_CLASS: &[u8] = b"platform_xbsx.input_icons.Main_Before_";
+const _: () = assert!(BEFORE_CLASS.len() == ICON_CLASS.len());
+/// What the names the title's own icon sprites were exported under end in
+/// once those names belong to live icons.
+const BEFORE_EXPORT: &[u8] = b".larp_before";
+
+fn before_class(number: u32) -> Vec<u8> {
+    let mut class = BEFORE_CLASS.to_vec();
+    class.extend(number.to_string().bytes());
+    class
+}
+
+/// Whether the title's own icon classes and exported icons become live icons
+/// in a served movie as well (`LARP_PROMPTS_LIVE_SYMBOLS=1`). Off, only what
+/// the title looks up is live: hint boxes already on screen keep their look
+/// until the title draws them again.
+fn live_symbols() -> bool {
+    std::env::var("LARP_PROMPTS_LIVE_SYMBOLS").is_ok_and(|value| value.trim() == "1")
+}
+
+/// How many of the title's own icons the last movie made by
+/// [`with_alternates`] shows as live icons.
+static LIVE_SYMBOLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub(crate) fn live_symbol_count() -> u32 {
+    LIVE_SYMBOLS.load(Ordering::Relaxed)
+}
+
 /// The class name of icon `number` under `platform`.
 pub(crate) fn icon_class(platform: &[u8], number: u32) -> Vec<u8> {
     let mut class = platform.to_vec();
@@ -791,8 +824,9 @@ pub(crate) struct Exported {
 /// each number of `numbers` a live class whose instances hold an instance
 /// of that icon in each look (`classes`: the class of each look of
 /// [`LOOKS`]) and show the one whose marker the probe answers with, frame
-/// by frame.
-fn live_classes(abc: &mut Abc, numbers: &[(u32, Vec<Vec<u8>>)]) -> Option<()> {
+/// by frame. Those of `title_named` (bits of icon numbers) are defined
+/// under the title's own icon class name as well.
+fn live_classes(abc: &mut Abc, numbers: &[(u32, Vec<Vec<u8>>)], title_named: u64) -> Option<()> {
     let object = abc.ancestry(&SPRITE_ASSET_ANCESTRY[..1]);
     let sprite = abc.ancestry(&SPRITE_ASSET_ANCESTRY[..6]);
     let markers: Vec<u32> = LOOK_MARKERS
@@ -814,7 +848,7 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, Vec<Vec<u8>>)]) -> Option<()> {
         if !numbers.iter().any(|(_, classes)| classes.len() == count) {
             continue;
         }
-        live_base(abc, numbers, &sprite, &markers[..count], base_name)?;
+        live_base(abc, numbers, &sprite, &markers[..count], base_name, title_named)?;
     }
     Some(())
 }
@@ -825,6 +859,7 @@ fn live_base(
     sprite: &[u32],
     markers: &[u32],
     base_name: &[u8],
+    title_named: u64,
 ) -> Option<()> {
     let count = markers.len();
     let base = abc.class_name(base_name)?;
@@ -923,21 +958,26 @@ fn live_base(
         if classes.len() != count {
             continue;
         }
-        let name = abc.class_name(&icon_class(LIVE_PLATFORM, *number))?;
-        let mut code = Code::new().getlocal(0).pushscope().getlocal(0);
-        for class in classes {
-            let class = abc.class_name(class)?;
-            code = code.getlex(class);
-        }
+        let looks: Vec<u32> = classes.iter().map(|class| abc.class_name(class)).collect::<Option<_>>()?;
         let probe = if count == 3 { abc.string(LOOK_PROBE) } else { abc.string(&cap_probe(*number)?) };
-        code = code.pushstring(probe).constructsuper(count as u32 + 1).returnvoid();
-        let constructor = Body {
-            parameters: 0,
-            max_stack: count as u32 + 2,
-            locals: 1,
-            code,
-        };
-        abc.class(name, &live_ancestry, constructor, &[], Vec::new())?;
+        // The title's own name too, for the icons it makes without the
+        // lookup: by its class, or placing the sprite it was exported as.
+        let title = title_named & (1u64 << number) != 0;
+        for platform in [LIVE_PLATFORM, TITLE_PLATFORM].into_iter().take(1 + usize::from(title)) {
+            let name = abc.class_name(&icon_class(platform, *number))?;
+            let mut code = Code::new().getlocal(0).pushscope().getlocal(0);
+            for &class in &looks {
+                code = code.getlex(class);
+            }
+            code = code.pushstring(probe).constructsuper(count as u32 + 1).returnvoid();
+            let constructor = Body {
+                parameters: 0,
+                max_stack: count as u32 + 2,
+                locals: 1,
+                code,
+            };
+            abc.class(name, &live_ancestry, constructor, &[], Vec::new())?;
+        }
     }
     Some(())
 }
@@ -1077,9 +1117,44 @@ pub(crate) fn with_alternates(
             (number, classes)
         })
         .collect();
-    live_classes(&mut abc, &live).ok_or(Refusal::Unreadable)?;
+    // The title's own icon classes, and the names its icon sprites are
+    // exported under, become live icons as well: hint boxes make icons from
+    // those without the lookup, and kept the look the movie was loaded in.
+    // The title's sprites keep a class and names of their own.
+    let renames: Vec<(Vec<u8>, Vec<u8>)> = if live_symbols() {
+        live.iter().map(|(number, _)| (icon_class(TITLE_PLATFORM, *number), before_class(*number))).collect()
+    } else {
+        Vec::new()
+    };
+    let renamed = if renames.is_empty() { None } else { movie.with_classes_renamed(&renames, BEFORE_EXPORT) };
+    let renamed_movie = renamed.as_ref().and_then(|renamed| Movie::parse(&renamed.movie));
+    let found: &[(Vec<u8>, Vec<Vec<u8>>)] = match (&renamed, &renamed_movie) {
+        (Some(renamed), Some(_)) => &renamed.found,
+        _ => &[],
+    };
+    let mut title_named = 0u64;
+    let mut symbols = Vec::with_capacity(found.len());
+    for (class, exports) in found {
+        let Some(number) = icon_number(class).filter(|&number| number < u64::BITS) else {
+            continue;
+        };
+        title_named |= 1 << number;
+        symbols.push(gfx::EmptySymbol { class: class.clone(), exports: exports.clone() });
+    }
+    if !renames.is_empty() {
+        let kept: Vec<String> = live.iter()
+            .filter(|(number, _)| title_named & (1 << number) == 0)
+            .map(|(number, _)| String::from_utf8_lossy(&icon_class(TITLE_PLATFORM, *number)).into_owned())
+            .collect();
+        if !kept.is_empty() {
+            tracing::warn!(classes = kept.join(", "), "prompts: these icons of the title's could not be made live");
+        }
+    }
+    live_classes(&mut abc, &live, title_named).ok_or(Refusal::Unreadable)?;
     let abc = abc.do_abc().ok_or(Refusal::Unreadable)?;
-    let combined = movie.with_sprite_copies(&copies, &abc).ok_or(Refusal::Unreadable)?;
+    let target = if symbols.is_empty() { &movie } else { renamed_movie.as_ref().unwrap_or(&movie) };
+    let combined = target.with_sprite_copies_and_symbols(&copies, &symbols, &abc).ok_or(Refusal::Unreadable)?;
+    LIVE_SYMBOLS.store(u32::try_from(symbols.len()).unwrap_or(u32::MAX), Ordering::Relaxed);
     Ok((combined, exported))
 }
 
@@ -2058,6 +2133,28 @@ mod tests {
         assert!(!missing.classes().unwrap().iter().any(|(_, name)| *name == literal.as_slice()));
     }
 
+    /// Runs the calling test in a process of its own with
+    /// `LARP_PROMPTS_LIVE_SYMBOLS` as given, which is read from the
+    /// environment. True in that process: the test goes on there.
+    fn with_live_symbols(value: Option<&str>) -> bool {
+        const CHILD: &str = "LARP_TEST_PROMPTS_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let current = std::thread::current();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", current.name().unwrap(), "--nocapture"])
+            .env(CHILD, "1")
+            .env_remove("LARP_PROMPTS_LIVE_SYMBOLS");
+        if let Some(value) = value {
+            child.env("LARP_PROMPTS_LIVE_SYMBOLS", value);
+        }
+        let output = child.output().unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && said.contains("1 passed;"), "{said}{}", String::from_utf8_lossy(&output.stderr));
+        false
+    }
+
     #[test]
     fn the_served_icon_movie_exports_every_look_under_its_own_classes() {
         use larp_formats::gfx::{Change, Movie};
@@ -2065,6 +2162,9 @@ mod tests {
         use super::playstation::tests::title_like;
         use super::{ICON_CLASS, Style, alternate_platform, with_alternates};
 
+        if !with_live_symbols(Some("1")) {
+            return;
+        }
         let own = title_like();
         let keys = Style::KeyCaps.redraw(&own, &square).unwrap();
         let looks: [(Option<Style>, &[u8]); 2] = [(None, &own), (Some(Style::KeyCaps), &keys)];
@@ -2096,12 +2196,48 @@ mod tests {
                 }
             }
         }
-        // The title's own classes are kept, showing the base look.
+        // The title's own icon classes are live icons now, on sprites of
+        // their own that place nothing; its sprites keep their look under
+        // the names before. Every other class is kept.
         let base = Movie::parse(&keys).unwrap();
+        let mut live = 0;
         for (id, class) in base.classes().unwrap() {
+            if classes.contains(&(id, class)) {
+                assert!(!class.starts_with(ICON_CLASS) || exported.iter().all(|look| {
+                    super::icon_number(class).is_none_or(|n| look.numbers & (1 << n) == 0)
+                }), "{class:?}");
+                continue;
+            }
+            let number = super::icon_number(class).unwrap();
+            assert!(classes.contains(&(id, super::before_class(number).as_slice())));
+            let (now, _) = classes.iter().find(|(_, name)| *name == class).unwrap();
+            assert_ne!(*now, id);
+            assert!(sprites.iter().find(|s| s.id == *now).unwrap().placements.is_empty());
+            live += 1;
+        }
+        assert!(live >= 20, "{live}");
+        assert_eq!(exported.iter().map(|look| look.style).collect::<Vec<_>>(), [None, Some(Style::KeyCaps)]);
+    }
+
+    #[test]
+    fn the_title_keeps_its_own_classes_unless_live_symbols_are_asked_for() {
+        use larp_formats::gfx::Movie;
+
+        use super::playstation::tests::title_like;
+        use super::{Style, with_alternates};
+
+        let own = title_like();
+        let keys = Style::KeyCaps.redraw(&own, &square).unwrap();
+        let looks: [(Option<Style>, &[u8]); 2] = [(None, &own), (Some(Style::KeyCaps), &keys)];
+        if !with_live_symbols(None) {
+            return;
+        }
+        let (combined, _) = with_alternates(&keys, &looks, None).unwrap();
+        let classes = Movie::parse(&combined).unwrap().classes().unwrap();
+        for (id, class) in Movie::parse(&keys).unwrap().classes().unwrap() {
             assert!(classes.contains(&(id, class)));
         }
-        assert_eq!(exported.iter().map(|look| look.style).collect::<Vec<_>>(), [None, Some(Style::KeyCaps)]);
+        assert_eq!(super::live_symbol_count(), 0);
     }
 
 }

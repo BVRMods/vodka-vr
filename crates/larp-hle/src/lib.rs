@@ -14,6 +14,7 @@
 pub mod beer;
 pub mod firstperson;
 mod host;
+pub mod mapmark;
 pub mod modules;
 pub mod mouselook;
 pub mod native_actions;

@@ -11,6 +11,7 @@ import { bindingDefaults, defaultKeys } from './bindings'
 import { currentFit } from '../../vram-fit'
 import { showPreset } from './graphics-top'
 import { settingCopy, type SettingCopy } from './copy'
+import { remapDefaultName } from '../remap'
 
 const radioSelector = '[role=radio], .theme-chip'
 const choices = (row: Element) => [...row.querySelectorAll<HTMLButtonElement>(radioSelector)]
@@ -208,6 +209,7 @@ function defaultText(row: HTMLElement, key: string): string {
       : undefined
   if (typeof value === 'boolean') return switchLabels(key)[Number(value)]
   if (key === 'rememberWindowState') return t('On')
+  if (key.startsWith('pad:')) return remapDefaultName(key)
   if (key === 'theme') return t('VODKA')
   if (row.querySelector('[data-slider]')) return formatSliderReadout(key, 'default').text
   if (row.querySelector('[data-title-switch]')) return t('Off')

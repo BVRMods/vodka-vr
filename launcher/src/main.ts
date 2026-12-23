@@ -19,6 +19,7 @@ import {
   refreshBindings,
 } from './pages/keybinds'
 import { appendLogs, refreshLogs, setAutoScroll, showProcessResult } from './pages/logs'
+import { cancelRemapCapture, resetRemapAction, startRemapCapture } from './pages/remap'
 import { changeMods, refreshMods, setMod } from './pages/mods'
 import {
   ingestLogMetrics,
@@ -155,7 +156,12 @@ function wireEvents(): void {
         return
       } else if (handleBindingClick(button)) {
         return
+      } else if (button.dataset.remapCapture) {
+        startRemapCapture(button.dataset.remapCapture)
+      } else if (button.dataset.remapCancel) {
+        cancelRemapCapture()
       } else if (button.dataset.jumpSettings || button.dataset.settingsTab) {
+        state.capturingRemap = null
         selectSettingsSection((button.dataset.jumpSettings || button.dataset.settingsTab) as SettingsTab, selectTab, button.dataset.focusPath)
         if (button.hasAttribute('data-show-overrides')) {
           const pins = document.querySelector<HTMLDetailsElement>('.runner-pins')
@@ -167,6 +173,7 @@ function wireEvents(): void {
         }
       } else if (button.dataset.tab) {
         state.capturingBind = null
+        state.capturingRemap = null
         selectTab(button.dataset.tab, button.getAttribute('role') !== 'tab')
       } else if (button.dataset.onboard) {
         await runFirstRunAction(button, pickPath, launchProcess)
@@ -209,6 +216,8 @@ function wireEvents(): void {
         if (kind === 'setting') {
           saveSegmentedSetting(key, 'default')
           refreshSettingsViewPreservingFocus()
+        } else if (kind === 'remap') {
+          resetRemapAction(key)
         } else if (key === 'console') {
           clearTrimUndo()
           applyConsoleProfile(state.boot.defaultLaunch.console)
@@ -396,6 +405,18 @@ function wireEvents(): void {
         }
         const token = domKeyToToken(event)
         if (token) commitCapturedKey(token)
+        return
+      }
+      if (state.capturingRemap) {
+        if (event.key !== 'Escape' && event.target instanceof Element && event.target.closest('#notice button')) return
+        event.preventDefault()
+        event.stopPropagation()
+        // Holding the Enter that started listening does nothing. The rest wait
+        // for the controller, but Escape and the Cancel button cancel.
+        const onCancel = event.target instanceof Element && event.target.closest('[data-remap-cancel]')
+        if (event.key === 'Escape' || (onCancel && !event.repeat && (event.key === 'Enter' || event.key === ' '))) {
+          cancelRemapCapture()
+        }
         return
       }
       if (state.paletteOpen) {

@@ -13,6 +13,7 @@ import { setLanguage, t } from './i18n'
 import { updateCrashCard } from './pages/crash-card'
 import { refreshBindings } from './pages/keybinds'
 import { resetPlaytime } from './pages/settings-launcher-rows'
+import { resetRemap } from './pages/remap'
 import { logsPage, renderLogActions, runLogAction } from './pages/logs'
 import { benchmarkPage } from './pages/benchmark'
 import { modsPage, refreshMods, runModAction } from './pages/mods'
@@ -849,6 +850,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'reset-experimental':
       resetExperimental()
+      break
+    case 'reset-remap':
+      await resetRemap()
       break
     case 'install-dlss-fg':
       await installRuntimeIds(dlssFgStackState().missingIds)
