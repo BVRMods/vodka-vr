@@ -254,7 +254,7 @@ pub fn run(
     };
     // On-screen button prompts (PC keyboard key caps, PlayStation, or stock Xbox):
     //   LARP_PROMPTS env var overrides; otherwise `Prompts` in `bindings.ini`
-    //   (`auto` selects PC keyboard key caps whenever `bindings.ini` is active).
+    //   Auto follows real input, using connected pads until the first activity.
     {
         use larp_game::prompts::Style;
         use larp_hle::modules::gameinput::mnk::{self, PromptMode};
@@ -275,23 +275,12 @@ pub fn run(
         if let Some(b) = larp_game::identify(&hash) {
             match selected {
                 SelectedPrompts::Auto => {
-                    let at_start = if larp_hle::modules::gameinput::playstation::connected() {
-                        Some(Style::PlayStation)
-                    } else if larp_hle::modules::gameinput::xinput_connected() {
-                        None
-                    } else if mnk::enabled() {
-                        Some(Style::KeyCaps)
-                    } else {
-                        None
-                    };
-                    let pick: larp_game::prompts::hook::Pick = Box::new(move || {
-                        use larp_hle::modules::gameinput::LastInput;
-                        match larp_hle::modules::gameinput::last_input() {
-                            None => at_start,
-                            Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
-                            Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
-                            Some(LastInput::Pad) => None,
-                        }
+                    use larp_hle::modules::gameinput::{LastInput, auto_prompt_input};
+                    let input = auto_prompt_input();
+                    let pick: larp_game::prompts::hook::Pick = Box::new(move || match input() {
+                        LastInput::KeyboardMouse => Some(Style::KeyCaps),
+                        LastInput::PlayStationPad => Some(Style::PlayStation),
+                        LastInput::Pad => None,
                     });
                     // SAFETY: image is mapped and no title threads run yet.
                     match unsafe {

@@ -2583,9 +2583,10 @@ fn sdl_allowed(value: Option<&str>) -> bool {
     })
 }
 
-/// The host's input: pads from SDL when it starts, else from XInput; the
-/// keyboard either way.
-fn host() -> Box<dyn Source> {
+// Auto can need the base movie before GameInputCreate. Share the SDL
+// reader (including its first tick and any startup failure) with the hub.
+// Starting the reader alone does not poll keys, advance scripts or send rumble.
+static SDL: LazyLock<Option<std::sync::Arc<sdl::Shared>>> = LazyLock::new(|| {
     let asked = std::env::var_os("LARP_SDL");
     let asked = asked.as_deref().map(|value| value.to_string_lossy());
     if !sdl_allowed(asked.as_deref()) {
@@ -2593,14 +2594,63 @@ fn host() -> Box<dyn Source> {
             "host pads: from XInput; LARP_SDL={} skips SDL3.dll (unset LARP_SDL to use SDL again)",
             asked.as_deref().unwrap_or_default().trim()
         );
-        return Box::new(host::Host::default());
+        return None;
     }
     match sdl::start() {
-        Ok(sdl) => sdl,
+        Ok(shared) => Some(shared),
         Err(why) => {
             tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
-            Box::new(host::Host::default())
+            None
         }
+    }
+});
+
+/// Choose a prompt family at movie load. Presence is only a fallback and
+/// must never be recorded as activity or disable the keyboard fallback.
+pub fn auto_prompt_input() -> impl Fn() -> LastInput {
+    let native = playstation::connected();
+    let xbox = !native && xinput_connected();
+    let keys = mnk::enabled();
+    // Wait for the first SDL enumeration here, never inside the movie hook.
+    let mapped = if native || xbox { None } else { SDL.as_deref() };
+    move || prompt_input(last_input(), native, xbox, keys, || mapped.and_then(sdl::Shared::prompt_pad))
+}
+
+fn prompt_input(
+    last: Option<LastInput>, native: bool, xbox: bool, keys: bool, mapped: impl FnOnce() -> Option<LastInput>,
+) -> LastInput {
+    if let Some(input) = last {
+        input
+    } else if native {
+        LastInput::PlayStationPad
+    } else if xbox {
+        LastInput::Pad
+    } else {
+        mapped().unwrap_or(if keys { LastInput::KeyboardMouse } else { LastInput::Pad })
+    }
+}
+
+#[test]
+fn auto_prompts_use_presence_only_until_real_input() {
+    use LastInput::{KeyboardMouse, Pad, PlayStationPad};
+    let idle = |native, xbox, keys, mapped| prompt_input(None, native, xbox, keys, || mapped);
+    assert_eq!(idle(false, false, true, None), KeyboardMouse);
+    assert_eq!(idle(false, false, false, None), Pad);
+    assert_eq!(idle(false, false, true, Some(Pad)), Pad);
+    assert_eq!(idle(false, false, true, Some(PlayStationPad)), PlayStationPad);
+    assert_eq!(idle(false, true, true, None), Pad);
+    assert_eq!(idle(true, true, true, Some(Pad)), PlayStationPad);
+    for last in [KeyboardMouse, Pad, PlayStationPad, KeyboardMouse] {
+        for (native, xbox) in [(false, false), (true, false), (false, true)] {
+            assert_eq!(prompt_input(Some(last), native, xbox, true, || panic!("polled SDL")), last);
+        }
+    }
+}
+
+fn host() -> Box<dyn Source> {
+    match SDL.as_ref() {
+        Some(shared) => shared.source(),
+        None => Box::new(host::Host::default()),
     }
 }
 
