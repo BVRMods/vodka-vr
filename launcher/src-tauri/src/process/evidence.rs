@@ -120,6 +120,30 @@ impl ArchiveFailure {
     }
 }
 
+/// Where this game build stops when its 32-bit graphics heap was refused.
+const LOW_HEAP_BREAKPOINT: u64 = 0x19f4f58;
+
+/// The runtime could not place 32-bit title memory: no room below 4 GB (error
+/// 8 or 14). Flag bit 2 marks those requests. A lower-case line, without its
+/// time.
+pub(super) fn low_memory_refused(trace: &str) -> bool {
+    let Some(fields) =
+        trace.strip_prefix("warn larp_hle::modules::xmem: xmemvirtualalloc: failed size=")
+    else {
+        return false;
+    };
+    let field = |name: &str| {
+        fields
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix(name)?.strip_prefix('='))
+    };
+    field("constrained") == Some("true")
+        && matches!(field("error"), Some("8" | "14"))
+        && field("flags")
+            .and_then(|flags| u64::from_str_radix(flags.strip_prefix("0x")?, 16).ok())
+            .is_some_and(|flags| flags & 4 != 0)
+}
+
 /// Loader stack locations, separate from free-form title output. The loader
 /// numbers frames consecutively from zero, including raw (unmapped) PCs.
 #[derive(Default, Clone)]
@@ -248,6 +272,10 @@ pub(super) struct Diagnostics {
     /// The waits for the graphics card, by their numbers, that the log last
     /// had as unfinished after most of the title's 30 seconds, and when.
     card_waits: Vec<(u64, Instant)>,
+    /// When the runtime last found no room for 32-bit title memory.
+    pub(super) low_memory: Option<Instant>,
+    /// When the latest fault in `fault` was reported.
+    pub(super) fault_at: Option<Instant>,
 }
 
 impl Diagnostics {
@@ -349,6 +377,7 @@ impl Diagnostics {
                 _ => None,
             };
             self.fault.clear();
+            self.fault_at = Some(Instant::now());
             self.stack = FaultStack {
                 collecting: trimmed.starts_with("larp: unhandled exception "),
                 ..Default::default()
@@ -414,6 +443,9 @@ impl Diagnostics {
             .map_or(trimmed, |(_, rest)| rest.trim_start());
         if self.fault.is_empty() {
             self.observe_storage(trace);
+            if low_memory_refused(trace) {
+                self.low_memory = Some(Instant::now());
+            }
         }
         self.observe_card_wait(trace);
         // Older runtimes wrap a failed offline host in this generic error.
@@ -535,6 +567,29 @@ impl Diagnostics {
         let lower = self.fault.join("\n").to_ascii_lowercase();
         (!commit_failure(&lower) && !lower.contains("llvm error: out of memory"))
             .then_some(self.archive_fault?.1)
+    }
+
+    /// The game stopped itself because its 32-bit memory was refused: the
+    /// refusal, then a breakpoint in the game's own code, right after it or
+    /// at the place known for it.
+    pub(super) fn low_memory_crash(&self, kind: Kind, code: Option<i32>, tail: &str) -> bool {
+        let (Kind::Play, Some(code), Some(refused)) = (kind, code, self.low_memory) else {
+            return false;
+        };
+        let lower = tail.to_ascii_lowercase();
+        let site = match primary_exception(code as u32, &lower) {
+            Some((0x8000_0003, site)) => site,
+            None if code as u32 == 0x8000_0003 => fault_site(&lower, 0x8000_0003),
+            _ => None,
+        };
+        let fault_at = self.fault_at.unwrap_or_else(Instant::now);
+        !commit_failure(&lower)
+            && site.is_some_and(|(module, offset)| {
+                module.starts_with("larp-image-")
+                    && module.ends_with(".dll")
+                    && (offset == LOW_HEAP_BREAKPOINT
+                        || fault_at.saturating_duration_since(refused) <= Duration::from_secs(15))
+            })
     }
 
     pub(super) fn startup_error(

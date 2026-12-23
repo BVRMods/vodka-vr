@@ -27,6 +27,13 @@ pub(crate) struct Crash {
     confidence: Confidence,
 }
 
+#[cfg(test)]
+impl Crash {
+    pub(super) fn steps(&self) -> &[&'static str] {
+        &self.next_steps
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum ImageError {
     Malformed,
@@ -60,6 +67,7 @@ struct Evidence<'a> {
     image: Option<ImageError>,
     panic: bool,
     archive: bool,
+    low_memory: bool,
     watchdog: bool,
     rtss_dlss_fg: bool,
     /// A long wait for the graphics card was under way at the fault.
@@ -89,6 +97,16 @@ const CARD_WAIT: &str = "At one point the game waited 20 seconds or longer for t
 const PROFILE: &str = "Try one session with the Series S profile.";
 const FRAME_GEN: &str = "Try disabling frame generation and Settings → Graphics → Frame generation → Unlock frame generation.";
 const SYSTEM: &str = "Review the PC checks in System.";
+const NO_MODS: &str = "Try again without mods.";
+const LOW_MEMORY_STEPS: &[&str] = if crate::platform::WRAPPED {
+    &[NO_MODS]
+} else {
+    &[
+        "Open Windows Security → App & browser control → Exploit protection settings, and check that Bottom-up ASLR and High-entropy ASLR are on.",
+        "Restart Windows.",
+        NO_MODS,
+    ]
+};
 const ACCESS: u32 = 0xc000_0005;
 const RTSS_CAUSE: &str = "RivaTuner Statistics Server (RTSS) hooked into DLSS Frame Generation and caused the crash.";
 const RTSS_STEPS: &[&str] = &[
@@ -114,6 +132,7 @@ const RULES: &[Rule] = &[
     Rule("load-image", |e| e.image == Some(ImageError::Load), Likely, "Windows could not load the cached game image.", &[LOGS, VERIFY, UPDATE]),
     Rule("panic", |e| e.panic, Likely, "VODKA stopped on an internal error.", &[UPDATE]),
     Rule("archive", |e| e.archive, Likely, "The game repeatedly failed to read an archive.", &[VERIFY, "Check the storage drive for errors."]),
+    Rule("low-memory", |e| e.low_memory, Likely, "Something is using memory the game needs, so the game could not start.", LOW_MEMORY_STEPS),
     Rule("gpu-wait", |e| e.watchdog && e.card_wait, Likely, CARD_WAIT, &[SYSTEM, PROFILE]),
     Rule("gpu-waited", |e| e.watchdog && e.card_waited, Likely, CARD_WAIT, &[SYSTEM, PROFILE]),
     Rule("watchdog", |e| e.watchdog, Likely, "The game may have timed out waiting for a frame or shader compilation.", &["Try Play again to reuse completed shaders.", "Close memory-intensive apps."]),
@@ -182,6 +201,7 @@ pub(super) fn classify(
             && ((diagnostics.panic.is_some() && tail.is_empty())
                 || tail.starts_with("larp: panic on thread ")),
         archive: diagnostics.archive_hint(Kind::Play, code).is_some(),
+        low_memory: diagnostics.low_memory_crash(Kind::Play, code, tail),
         watchdog: matches!(fault, ACCESS | 0x8000_0003)
             && site.is_some_and(|(name, offset)| {
                 name.starts_with("larp-image-")
