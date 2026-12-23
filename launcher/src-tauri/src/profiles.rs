@@ -237,6 +237,9 @@ fn read_profile(path: &Path) -> Result<ProfileFile> {
         else {
             bail!(field_error("unknown", &path, raw, ""));
         };
+        if !def.in_profiles() {
+            continue; // This PC's own, as some launch options are.
+        }
         let value = serde_json::from_str::<String>(raw)
             .ok()
             .filter(|v| settings::valid_choice(def, v))
@@ -1320,6 +1323,87 @@ mod tests {
         let error = edit(&file, config, Action::Import(file.clone())).unwrap_err();
         assert!(error.to_string().contains("Creating"), "{error:#}");
         assert!(!ini.exists());
+    }
+
+    /// Every controller option at another value than its default, as F10 and
+    /// the launcher write them.
+    fn controller_section() -> String {
+        let mut text = "[controller]\n; mine\n".to_owned();
+        for def in settings::SETTINGS.iter().filter(|def| !def.in_profiles()) {
+            let default = def.target.layer_default();
+            let choice = def.choices.iter().find(|c| Some(c.text) != default).unwrap();
+            text.push_str(&format!("{} = {}\n", def.key, choice.text));
+        }
+        assert!(text.contains("controller_touchpad = ") && text.contains("controller_light_bar = off"));
+        text
+    }
+
+    #[test]
+    fn controller_settings_stay_on_this_pc() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let mut config = Config::default();
+        config.paths.data_dir = base.join("data");
+        let ini = settings::path(&config.paths.data_dir);
+        let controller = controller_section();
+        settings::atomic_write(&ini, format!("[picture]\nframe_rate = 60\n\n{controller}").as_bytes()).unwrap();
+        let kept = || {
+            let text = fs::read_to_string(&ini).unwrap();
+            let start = text.find("[controller]").unwrap();
+            text[start..].trim_end().to_owned()
+        };
+
+        // An export has none of them, whatever they are set to.
+        let path = base.join("Mine.json");
+        export(config.clone(), &path).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(json["settings"], serde_json::json!({ "frame_rate": "60" }));
+
+        // Switching, importing and deleting leave the section as it is.
+        let (config, _) = edit(base, config, Action::Create("Second".into())).unwrap();
+        assert!(config.profiles.values().all(|p| p.settings.keys().all(|key| settings::in_profiles(key))));
+        for name in ["Default", "Second", "Default", "Second"] {
+            let config = Config::load(base).unwrap();
+            if config.active_profile == name {
+                continue;
+            }
+            edit(base, config, Action::Select(name.into())).unwrap();
+            assert_eq!(kept(), controller.trim_end(), "{name}");
+        }
+        let config = Config::load(base).unwrap();
+        assert!(config.profiles.values().all(|p| p.settings.keys().all(|key| settings::in_profiles(key))));
+
+        // A file with some, as a test build may have written, is imported
+        // without them, nonsense included.
+        let file = base.join("Theirs.json");
+        fs::write(
+            &file,
+            r#"{"name":"Theirs","launch":{},"settings":{"frame_rate":"30","controller_touchpad":"map","controller_light_bar":"loud"}}"#,
+        )
+        .unwrap();
+        let read = read_profile(&file).unwrap();
+        assert_eq!(read.settings, Values::from([("frame_rate".into(), "30".into())]));
+        let mut unknown = config.clone();
+        unknown.profiles.values_mut().for_each(|p| {
+            p.settings.insert("controller_light_bar".into(), "off".into());
+        });
+        assert!(unknown.profiles.values_mut().all(|p| p.store_defaults() && !p.store_defaults()));
+        edit(base, Config::load(base).unwrap(), Action::Delete).unwrap();
+        assert_eq!(kept(), controller.trim_end());
+    }
+
+    /// 0.9.1 refuses a profile with a key that is not on this list. A setting
+    /// added since must stay out of profiles, or out of them at its default
+    /// (`SettingsProfile::store_defaults`), before it is added here.
+    #[test]
+    fn profiles_carry_only_what_the_last_release_reads() {
+        let mut keys: Vec<_> = settings::SETTINGS
+            .iter()
+            .filter(|def| !def.ini_only() && !def.at_launch() && def.in_profiles())
+            .map(|def| def.key)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, include_str!("profile_keys_0.9.1.txt").lines().collect::<Vec<_>>());
     }
 
     #[test]

@@ -390,7 +390,7 @@ test('Clear removes one colliding slot and saves once, preserving unrelated keys
 })
 
 function resetFixture() {
-  const names = ['fields', 'changedSettings', 'resetActiveSettingsTab', 'isFieldModified', 'isTitleModified', 'isLaunchModified', 'settingValue']
+  const names = ['fields', 'changedSettings', 'resetActiveSettingsTab', 'isFieldModified', 'isTitleModified', 'isAutoDefault', 'isLaunchModified', 'settingValue']
   const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
   const calls = []
   const state = {

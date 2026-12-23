@@ -131,7 +131,7 @@ function group(label: string, contents: string): string {
 export function renderSection(section: Section, filtering: boolean): string {
   switch (section.id) {
     case 'controls':
-      return renderKeybindsTab(false) + group('Controller', fields(groups.controls![2][1]))
+      return renderKeybindsTab(false) + groups.controls!.slice(2).map(([label, keys]) => group(label, fields(keys, filtering))).join('')
     case 'keybinds':
       return renderKeybindsTab()
     case 'launcher':

@@ -36,6 +36,7 @@ use std::sync::Mutex;
 
 #[cfg(all(windows, feature = "diagnostics"))]
 mod cadence;
+pub(super) mod usb;
 
 /// The mixer's per-group output step (title offset) and its first 17 bytes
 /// (`push rsi; push rdi; push rbx; sub rsp, 0xa0; mov rsi, [rcx+0x7b0]`, all

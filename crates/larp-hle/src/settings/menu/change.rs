@@ -7,6 +7,25 @@ use larp_game::settings::{Setting, Target, When};
 use larp_overlay::settings::Control;
 
 const PAUSE: Duration = Duration::from_millis(400);
+/// The step of a setting back to its default, for one whose default is none of
+/// its choices ("light bar color").
+const DEFAULT: usize = usize::MAX;
+
+/// The choice the menu shows for the setting: the step waiting to be saved,
+/// else the file's.
+pub(super) fn chosen(s: &State, opt: &Opt) -> Pick {
+    match s.menu.shown_index(Item::Option(opt.def.key)) {
+        Some(DEFAULT) => None,
+        Some(i) => Some(i),
+        None => opt.wanted,
+    }
+}
+
+/// Whether the default is a step of its own.
+fn default_apart(def: &Setting) -> bool {
+    use larp_game::settings::ControllerOption as C;
+    matches!(def.target, Target::Controller(C::LightBarColor | C::JasonLightBar | C::LuciaLightBar))
+}
 
 pub(super) fn default_value(s: &State, opt: &Opt) -> Option<f64> {
     let def = opt.def;
@@ -20,11 +39,33 @@ pub(super) fn default_value(s: &State, opt: &Opt) -> Option<f64> {
             let on = crate::settings::rain_fix_default(std::env::var("LARP_RAIN_FIX").ok().as_deref());
             Some(if on { 1.0 } else { 0.0 })
         }
+        Target::Controller(option) if let Some(v) = pad_default(option) => Some(v),
+        // A default that is none of the choices ("light bar color").
+        Target::Controller(_) if default_apart(def) => None,
         _ => crate::settings::layer_default(def)
             .and_then(|text| def.choices.iter().find(|c| c.text == text))
             .map(|c| c.value)
             .or_else(|| Some(scaled_default(def.key, opt.title?, draw_scale_value(&s.opts)))),
     }
+}
+
+/// Where one of the controller's options starts that follows the launcher or
+/// another option.
+fn pad_default(option: larp_game::settings::ControllerOption) -> Option<f64> {
+    use crate::modules::gameinput as pad;
+    use larp_game::settings::ControllerOption as C;
+    Some(match option {
+        C::Connection => f64::from(pad::connection_default()),
+        C::VibrationStrength => f64::from(pad::vibration_strength_default()),
+        C::TriggerStrength => f64::from(pad::trigger_strength_default()),
+        C::AimTrigger | C::ShootTrigger | C::BrakeTrigger | C::GasTrigger => f64::from(pad::trigger_strength()),
+        _ => return None,
+    })
+}
+
+/// A default that has no number, in words.
+pub(super) fn default_text(opt: &Opt) -> String {
+    crate::settings::layer_default(opt.def).map_or_else(|| "Game".into(), catalog::capital)
 }
 
 fn hidden(def: &Setting, index: usize) -> bool {
@@ -47,8 +88,7 @@ pub(super) fn effective(s: &State, opt: &Opt) -> Option<f64> {
         return Some(value);
     }
     let def = opt.def;
-    let pick = s.menu.shown_index(Item::Option(def.key)).or(opt.wanted);
-    match pick {
+    match chosen(s, opt) {
         // A saved Native may have come from a different profile.
         Some(i) if hidden(def, i) => Some(2.0 / 3.0),
         Some(i) => Some(def.choices[i].value),
@@ -72,6 +112,10 @@ impl Steps {
             .min_by(|&(_, &a), &(_, &b)| {
                 (def.choices[a].value - v).abs().total_cmp(&(def.choices[b].value - v).abs())
             }).map(|(i, _)| i));
+        if default_apart(def) {
+            order.insert(0, DEFAULT);
+            return Self { order, at: Some(at.map_or(0, |i| i + 1)) };
+        }
         Self { order, at }
     }
 
@@ -166,6 +210,7 @@ pub(super) fn flush(s: &mut State) -> bool {
 }
 
 fn commit(s: &mut State, item: Item, index: Pick) {
+    let index = index.filter(|&i| i != DEFAULT);
     match item {
         Item::Control(id) => {
             let result = index.map_or_else(|| controls::reset(id), |i| controls::apply(id, i));

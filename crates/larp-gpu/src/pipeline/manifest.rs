@@ -324,8 +324,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_INPUT_SCRIPT",
     "LARP_CONTROLS",
     "LARP_PROMPTS",
-    // Which prompt icons follow the device in use: it reaches no pipeline.
+    // The controller's sound, haptics and connection, and which prompt icons
+    // follow it: none of them reaches a pipeline.
     "LARP_PROMPTS_LIVE_SYMBOLS",
+    "LARP_DS_LINK",
     "LARP_MNK_BINDINGS",
     "LARP_DS_TRIGGERS",
     "LARP_DS_TRIGGER_STRENGTH",
@@ -1671,12 +1673,11 @@ mod tests {
     }
 
     #[test]
-    fn input_switches_preserve_blob_and_manifest_identity() {
+    fn controller_switches_preserve_blob_and_manifest_identity() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for key in [
-            "LARP_PROMPTS_LIVE_SYMBOLS",
-        ] {
+            "LARP_PROMPTS_LIVE_SYMBOLS",             "LARP_DS_LINK",         ] {
             assert!(RUNTIME_ONLY.contains(&key), "{key}");
             assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))), "{key}_EXTRA");
             for value in ["0", "1", "both", "bluetooth", "-6"] {

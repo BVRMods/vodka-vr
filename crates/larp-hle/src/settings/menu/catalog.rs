@@ -1,7 +1,7 @@
 //! The rows in F10. The game definitions own the values and how they apply.
 use std::borrow::Cow;
 
-use larp_game::settings::Setting;
+use larp_game::settings::{Choice, Page, Setting};
 use crate::settings::definitions;
 
 use crate::modules::gameinput::mnk;
@@ -14,11 +14,14 @@ pub(super) enum Tab {
     Display,
     Controls,
     KeyBindings,
+    DualSense,
     Advanced,
 }
 
 impl Tab {
-    pub(super) const ALL: [Tab; 5] = [Self::Graphics, Self::Display, Self::Controls, Self::KeyBindings, Self::Advanced];
+    pub(super) const ALL: [Tab; 6] = [
+        Self::Graphics, Self::Display, Self::Controls, Self::KeyBindings, Self::DualSense, Self::Advanced,
+    ];
 
     pub(super) fn name(self) -> &'static str {
         match self {
@@ -26,6 +29,7 @@ impl Tab {
             Self::Display => "Display",
             Self::Controls => "Controls",
             Self::KeyBindings => "Key bindings",
+            Self::DualSense => "DualSense",
             Self::Advanced => "Advanced",
         }
     }
@@ -48,12 +52,63 @@ const fn group(title: &'static str, items: &'static [Item]) -> Group {
     Group { title, items, note: None, major: false }
 }
 
+/// What the DualSense tab says at its top while no PlayStation controller is
+/// connected.
+pub(super) const FOR_PLAYSTATION: &str = "For PlayStation controllers.";
+
+/// What only PlayStation controllers have. The text of what a PS4 controller
+/// can use too says so; the rest needs a DualSense.
+const PLAYSTATION: &[Group] = &[
+    group("Controller", &[
+        Item::Option("controller_connection"), Item::Option("controller_vibration_strength"),
+        Item::Option("controller_trigger_strength"), Item::Option("controller_trigger_aim"),
+        Item::Option("controller_trigger_shoot"), Item::Option("controller_trigger_brake"),
+        Item::Option("controller_trigger_gas"), Item::Option("controller_trigger_stiffness"),
+    ]),
+    group("Sound and light", &[
+        Item::Option("controller_light_bar"),
+        Item::Option("controller_light_bar_color"), Item::Option("controller_light_bar_jason"),
+        Item::Option("controller_light_bar_lucia"), Item::Option("controller_wanted_stars"),
+    ]),
+    group("Touchpad", &[
+        Item::Option("controller_touchpad"), Item::Option("controller_touchpad_sensitivity"),
+        Item::Option("controller_touchpad_invert"), Item::Option("controller_swipe_up"),
+        Item::Option("controller_swipe_up_hold"), Item::Option("controller_swipe_down"),
+        Item::Option("controller_swipe_down_hold"), Item::Option("controller_swipe_left"),
+        Item::Option("controller_swipe_left_hold"), Item::Option("controller_swipe_right"),
+        Item::Option("controller_swipe_right_hold"),
+    ]),
+];
+
+/// Whether a setting can do something in this run. One whose controller is not
+/// connected still shows.
+pub(super) fn usable(key: &str) -> bool {
+    match key {
+        // Not with the adaptive triggers turned off in the launcher.
+        "controller_trigger_aim" | "controller_trigger_shoot" | "controller_trigger_brake" | "controller_trigger_gas"
+        | "controller_trigger_stiffness" => cfg!(test) || crate::modules::gameinput::adaptive_triggers_available(),
+        _ => true,
+    }
+}
+
+/// One trigger's own strength, which is Trigger strength's until it is set.
+pub(super) fn follows_trigger_strength(def: &Setting) -> bool {
+    def.target.layer_default() == Some("match trigger strength")
+}
+
+/// "light bar color" as "Light bar color".
+pub(super) fn capital(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
+}
+
 pub(super) fn groups(tab: Tab) -> &'static [Group] {
     match tab {
         Tab::Graphics => &[IMAGE, SMOOTHNESS, DETAIL, EFFECTS, EXPERIMENTAL],
         Tab::Display => &[SCREEN, BRIGHTNESS, CAMERA, OVERLAYS],
         Tab::Controls => CONTROLS,
         Tab::KeyBindings => BINDINGS,
+        Tab::DualSense => PLAYSTATION,
         Tab::Advanced => &[RENDERING, OVERRIDES, SHADOWS, LIGHTING, WATER, TEXTURES, WORLD],
     }
 }
@@ -128,6 +183,7 @@ const BINDINGS: &[Group] = &[
     group("Defaults", &[Item::Control(Id::ResetDefaults)]),
 ];
 
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Words {
     pub label: &'static str,
     pub about: &'static str,
@@ -494,6 +550,7 @@ pub(super) fn words(key: &str) -> Words {
 pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
     Cow::Borrowed(match (key, text) {
         ("panel_key", "pageup") => "Page Up",
+        ("controller_connection", "usb") => "USB",
         ("panel_key", "pagedown") => "Page Down",
         ("panel_key", "scrolllock") => "Scroll Lock",
         ("panel_key", "printscreen") => "Print Screen",
@@ -553,13 +610,26 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
         (_, "medium") => "Medium",
         (_, "high") => "High",
         (_, "ultra") => "Ultra",
+        (key, _) if key.starts_with("controller_") => return capital(text).into(),
         _ => text,
     })
+}
+
+/// One of the DualSense's options, whose words are its definition's.
+fn ours(def: &Setting) -> bool {
+    def.page == Page::Controller
+}
+
+/// Numbers to slide along, at most one ("off") among them not one.
+fn numbers(choices: &[Choice]) -> bool {
+    let numbers = choices.iter().filter(|c| c.text.trim_end_matches('%').parse::<f64>().is_ok()).count();
+    numbers >= 5 && numbers + 1 >= choices.len()
 }
 
 pub(super) fn kind(def: &Setting) -> Kind {
     match def.choices {
         _ if def.key == "resolution" => Kind::Fixed,
+        choices if ours(def) && numbers(choices) => Kind::Slider,
         [a, b] if (a.text, b.text) == ("off", "on") => Kind::Switch,
         _ => entry(def.key).map_or(Kind::Stepper, |e| e.kind),
     }
@@ -591,39 +661,73 @@ mod tests {
     use super::*;
     use super::super::controls;
 
-    #[test]
-    fn every_setting_and_control_appears_once_with_short_distinct_copy() {
-        let mut expected: Vec<_> = definitions()
+    /// Every setting and control there is.
+    fn all() -> Vec<Item> {
+        let mut all: Vec<_> = definitions()
             .filter(|s| (!s.at_launch() && !s.ini_only()) || s.key == "resolution")
             .map(|s| Item::Option(s.key))
             .collect();
-        expected.extend([
+        all.extend([
             Id::AimSensitivity, Id::StickSensitivity, Id::InvertY, Id::SprintMode, Id::KeyboardDriving,
             Id::VehicleAutoCenter, Id::NativeActions, Id::AircraftBumperYaw, Id::AircraftTenkeyless,
             Id::WheelWeaponSwitch, Id::AutoPadLayout,
             Id::PromptStyle, Id::ResetDefaults,
         ].map(Item::Control));
-        expected.extend((0..mnk::CONTROLS.len()).map(|i| Item::Control(Id::Bind(i))));
+        all.extend((0..mnk::CONTROLS.len()).map(|i| Item::Control(Id::Bind(i))));
+        all
+    }
 
+    #[test]
+    fn every_setting_and_control_appears_once_with_short_distinct_copy() {
+        let mut expected = all();
         for tab in Tab::ALL {
-            let mut labels = std::collections::HashSet::new();
-            for &item in groups(tab).iter().flat_map(|g| g.items) {
-                let at = expected.iter().position(|&i| i == item)
-                    .unwrap_or_else(|| panic!("unknown or repeated row {item:?} in {tab:?}"));
-                expected.swap_remove(at);
-                let (label, about) = match item {
-                    Item::Option(key) => {
-                        let w = words(key);
-                        (w.label, w.about)
-                    }
-                    Item::Control(id) => controls::words(id),
-                };
-                assert!((1..=34).contains(&label.chars().count()), "{tab:?}: {label}");
-                assert!((1..=200).contains(&about.chars().count()), "{label}: {about}");
-                assert!(labels.insert(label), "duplicate {label} in {tab:?}");
+            let mut in_tab = std::collections::HashSet::new();
+            for group in groups(tab) {
+                for &item in group.items {
+                    let at = expected.iter().position(|&i| i == item)
+                        .unwrap_or_else(|| panic!("unknown or repeated row {item:?} in {tab:?}"));
+                    expected.swap_remove(at);
+                    let (label, about) = match item {
+                        Item::Option(key) => {
+                            let w = words(key);
+                            (w.label, w.about)
+                        }
+                        Item::Control(id) => controls::words(id),
+                    };
+                    assert!((1..=34).contains(&label.chars().count()), "{tab:?}: {label}");
+                    assert!((1..=200).contains(&about.chars().count()), "{label}: {about}");
+                    assert!(in_tab.insert(label), "duplicate {label} in {tab:?}: {}", group.title);
+                }
             }
         }
         assert!(expected.is_empty(), "missing rows: {expected:?}");
+    }
+
+    /// All the DualSense's settings are in the DualSense tab, after the
+    /// key bindings, and only there.
+    #[test]
+    fn the_dualsense_tab_holds_the_controller_settings() {
+        let at = Tab::ALL.iter().position(|&t| t == Tab::DualSense).unwrap();
+        assert_eq!(Tab::ALL[at - 1], Tab::KeyBindings);
+        let items: Vec<Item> = groups(Tab::DualSense).iter().flat_map(|g| g.items).copied().collect();
+        let pads: Vec<&Setting> = definitions().filter(|d| d.page == Page::Controller).collect();
+        assert_eq!(pads.len(), items.len());
+        for def in pads {
+            assert!(items.contains(&Item::Option(def.key)), "{}", def.key);
+        }
+        assert_eq!(groups(Tab::DualSense).iter().map(|g| g.title).collect::<Vec<_>>(), ["Controller", "Sound and light", "Touchpad"]);
+    }
+
+    /// What a PS4 controller has too says so, and nothing else does: read from
+    /// the code that uses each. It has no adaptive triggers or haptics
+    /// here.
+    #[test]
+    fn the_settings_a_ps4_controller_can_use_say_so() {
+        for def in definitions().filter(|d| d.page == Page::Controller) {
+            let there = def.key == "controller_connection"
+                || ["controller_light_bar", "controller_touchpad", "controller_swipe_"].iter().any(|start| def.key.starts_with(start));
+            assert_eq!(def.about.contains("PS4"), there, "{}: {}", def.key, def.about);
+        }
     }
 
     #[test]

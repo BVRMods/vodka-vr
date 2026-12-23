@@ -145,6 +145,9 @@ pub enum Target {
     StickSensitivity(Stick),
     /// How one of the pad's sticks answers small moves: 0 linear, 1 quadratic.
     StickCurve(Stick),
+    /// One of the controller's options ([`ControllerOption`]): 0 off, 1 on
+    /// where it does not say otherwise.
+    Controller(ControllerOption),
 }
 
 /// One of the pad's sticks ([`Target::StickSensitivity`], [`Target::StickCurve`]).
@@ -189,7 +192,20 @@ impl Target {
             Target::RawReflections => Some("off"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
-            Target::ScreenEffect(_) => Some("on"),
+            Target::Controller(ControllerOption::Connection) => Some("auto"),
+            Target::Controller(ControllerOption::VibrationStrength) => Some("10"),
+            Target::Controller(ControllerOption::Touchpad) => Some("map and swipes"),
+            Target::Controller(ControllerOption::TouchInvert | ControllerOption::WantedStars | ControllerOption::SwipeHoldUp | ControllerOption::SwipeHoldDown | ControllerOption::SwipeHoldLeft | ControllerOption::SwipeHoldRight | ControllerOption::AlwaysOnStiffness) => Some("off"),
+            Target::Controller(ControllerOption::TouchSpeed) => Some("5"),
+            Target::Controller(ControllerOption::TriggerStrength) => Some("10"),
+            Target::Controller(ControllerOption::LightBarColor) => Some("controller's own"),
+            Target::Controller(ControllerOption::JasonLightBar | ControllerOption::LuciaLightBar) => Some("light bar color"),
+            Target::Controller(ControllerOption::AimTrigger | ControllerOption::ShootTrigger | ControllerOption::BrakeTrigger | ControllerOption::GasTrigger) => Some("match trigger strength"),
+            Target::Controller(ControllerOption::SwipeUp) => Some("d-pad up"),
+            Target::Controller(ControllerOption::SwipeDown) => Some("d-pad down"),
+            Target::Controller(ControllerOption::SwipeLeft) => Some("d-pad left"),
+            Target::Controller(ControllerOption::SwipeRight) => Some("d-pad right"),
+            Target::ScreenEffect(_) | Target::Controller(_) => Some("on"),
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
@@ -253,9 +269,74 @@ impl Target {
             | Target::PerfAlerts
             | Target::PerfOverlay
             | Target::StickSensitivity(_)
-            | Target::StickCurve(_) => false,
+            | Target::StickCurve(_)
+            | Target::Controller(_) => false,
         }
     }
+}
+
+/// An option of the controller that the title's menus do not have
+/// ([`Target::Controller`]): those of the PS5 build's menus that the Xbox
+/// build has not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControllerOption {
+    /// The light bar shows the title's colours (police pursuit).
+    LightBar,
+    /// How the pad is reached: 0 the cable while it is
+    /// in, 1 Bluetooth, 2 the cable alone.
+    Connection,
+    /// How strong a DualSense vibrates (Vibration Strength), the same over USB
+    /// and Bluetooth, as a part of a PS5's at its default: the default 10 is
+    /// 1, 1 to 9 a tenth each, 0 off.
+    VibrationStrength,
+    /// What fingers on the touchpad do: 0 nothing, 1 the map, 2 the map and
+    /// D-pad swipes (the default), 3 the swipes alone.
+    Touchpad,
+    /// Whether the map goes along with a finger on the touchpad, rather than
+    /// the view: off unless chosen.
+    TouchInvert,
+    /// How far the touchpad moves the map and how short a swipe may be: 1 unless
+    /// chosen.
+    TouchSpeed,
+    /// How strong the adaptive triggers are: 10 as the title has them, 0 off.
+    /// The launcher's choice, else 10, unless chosen.
+    TriggerStrength,
+    /// The light bar's colour while the title does not light it: 1 to 7, in the
+    /// menu's order. The controller's own, or the launcher's, unless chosen.
+    LightBarColor,
+    /// What a swipe on the touchpad presses during gameplay: 0 nothing, 1 to 16
+    /// in the menu's order. Its D-pad direction unless chosen.
+    SwipeUp,
+    SwipeDown,
+    SwipeLeft,
+    SwipeRight,
+    /// What is held down while the finger stays after the swipe: nothing more
+    /// than the swipe unless chosen.
+    SwipeHoldUp,
+    SwipeHoldDown,
+    SwipeHoldLeft,
+    SwipeHoldRight,
+    /// The light bar's colour while the player is Jason, or Lucia: as Light Bar
+    /// Color's, 1 to 7. That one unless chosen.
+    JasonLightBar,
+    LuciaLightBar,
+    /// The wanted stars on a DualSense's player lights: off unless chosen.
+    WantedStars,
+    /// Each trigger's own strength (as [`Self::TriggerStrength`], 0 off): L2
+    /// and R2 on foot and as a passenger, and in the driver's seat. Trigger
+    /// Strength's unless chosen, and wherever the seat is not sure.
+    AimTrigger,
+    ShootTrigger,
+    BrakeTrigger,
+    GasTrigger,
+    /// A light, steady resistance on both triggers while the title sets none
+    /// on them: 1 to 10, off unless chosen.
+    AlwaysOnStiffness,
+}
+
+impl ControllerOption {
+    /// How many there are: each has its number, from 0.
+    pub const COUNT: usize = ControllerOption::AlwaysOnStiffness as usize + 1;
 }
 
 /// One of the title's screen effects the layer can leave out ([`Target::ScreenEffect`]).
@@ -417,6 +498,8 @@ pub enum Page {
     Picture,
     /// Fields the title reads whose effect on this host is not known.
     Untested,
+    /// The controller's options: the DualSense's.
+    Controller,
 }
 
 /// One value offered: its text in the file and the menu, and the number
@@ -481,6 +564,12 @@ impl Setting {
         false
     }
 
+    /// Whether a settings profile carries it. The controller's options are
+    /// this PC's own, and older launchers refuse a profile with a key they do
+    /// not know.
+    pub const fn in_profiles(&self) -> bool {
+        !matches!(self.page, Page::Controller)
+    }
 
     /// Whether the option is given at the launch alone, by its environment
     /// variable: the output size, which the launcher passes through
@@ -511,6 +600,34 @@ macro_rules! numbers {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+
+/// The light bar colours a player can choose, in the menu's order.
+const LIGHT_BAR_COLORS: &[Choice] = &[
+    c("blue", 1.0), c("red", 2.0), c("amber", 3.0), c("magenta", 4.0), c("green", 5.0), c("purple", 6.0),
+    c("white", 7.0),
+];
+
+/// The pad buttons a swipe on the touchpad can press.
+const PAD_BUTTONS: &[Choice] = &[
+    c("off", 0.0), c("cross", 1.0), c("circle", 2.0), c("square", 3.0), c("triangle", 4.0), c("L1", 5.0),
+    c("R1", 6.0), c("L2", 7.0), c("R2", 8.0), c("L3", 9.0), c("R3", 10.0), c("d-pad up", 11.0),
+    c("d-pad down", 12.0), c("d-pad left", 13.0), c("d-pad right", 14.0), c("options", 15.0), c("touchpad click", 16.0),
+];
+
+/// Always On Stiffness: off, then 1 (barely there) to 10 (the full 8 of 8).
+const STIFFNESS_LEVELS: &[Choice] = &[
+    c("off", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("5", 5.0), c("6", 6.0), c("7", 7.0),
+    c("8", 8.0), c("9", 9.0), c("10", 10.0),
+];
+
+/// Trigger Strength's levels, which each trigger's own strength shares: 10
+/// is as on PS5, 11 to 20 stronger, up to the controller's full at 20.
+const TRIGGER_LEVELS: &[Choice] = &[
+    c("off", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("5", 5.0), c("6", 6.0), c("7", 7.0),
+    c("8", 8.0), c("9", 9.0), c("10", 10.0), c("11", 11.0), c("12", 12.0), c("13", 13.0), c("14", 14.0),
+    c("15", 15.0), c("16", 16.0), c("17", 17.0), c("18", 18.0), c("19", 19.0), c("20", 20.0),
+];
+
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
@@ -1334,6 +1451,9 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: None,
     },
+
+
+
     Setting {
         key: "left_stick_sensitivity",
         page: Page::Picture,
@@ -1459,6 +1579,252 @@ pub const SETTINGS: &[Setting] = &[
     untested("vrs_enabled", "Variable-rate shading", "Variable-rate shading.", 0x619, Kind::Bool, SWITCH, When::Now),
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
+    Setting {
+        key: "controller_light_bar",
+        page: Page::Controller,
+        label: "Light bar effect",
+        about: "Police lights on the light bar. Turn this off to keep your Light bar color on all the time. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::LightBar),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_light_bar_color",
+        page: Page::Controller,
+        label: "Light bar color",
+        about: "Not on PS5. The light bar's color while the police are not chasing you. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::LightBarColor),
+        choices: LIGHT_BAR_COLORS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_light_bar_jason",
+        page: Page::Controller,
+        label: "Jason's light bar color",
+        about: "Not on PS5. Instead of Light bar color while you play Jason. Police lights still win. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::JasonLightBar),
+        choices: LIGHT_BAR_COLORS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_light_bar_lucia",
+        page: Page::Controller,
+        label: "Lucia's light bar color",
+        about: "Not on PS5. Instead of Light bar color while you play Lucia. Police lights still win. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::LuciaLightBar),
+        choices: LIGHT_BAR_COLORS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_wanted_stars",
+        page: Page::Controller,
+        label: "Wanted stars on player lights",
+        about: "DualSense only, not on PS5. Player lights show wanted stars like PS5 player numbers. All off with none, all five blink at six.",
+        target: Target::Controller(ControllerOption::WantedStars),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_connection",
+        page: Page::Controller,
+        label: "Controller connection",
+        about: "Auto: cable if it's in, else Bluetooth. Bluetooth: always wireless. USB: no haptics or sound without cable. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::Connection),
+        choices: &[c("auto", 0.0), c("bluetooth", 1.0), c("usb", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_vibration_strength",
+        page: Page::Controller,
+        label: "Vibration strength",
+        about: "DualSense, on top of the game's own vibration setting: off there is off here. A low Windows volume for the controller makes it weaker.",
+        target: Target::Controller(ControllerOption::VibrationStrength),
+        choices: &[
+            c("off", 0.0), c("1", 0.1), c("2", 0.2), c("3", 0.3), c("4", 0.4), c("5", 0.5), c("6", 0.6),
+            c("7", 0.7), c("8", 0.8), c("9", 0.9), c("10", 1.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_trigger_strength",
+        page: Page::Controller,
+        label: "Trigger strength",
+        about: "DualSense: how strong the adaptive triggers are. 10 is as on PS5. Above 10: stronger than PS5, uses more battery.",
+        target: Target::Controller(ControllerOption::TriggerStrength),
+        choices: TRIGGER_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_trigger_aim",
+        page: Page::Controller,
+        label: "Aim trigger",
+        about: "Not on PS5. L2 on foot and as a passenger. Default and when unsure: Trigger strength. Above 10: stronger than PS5, uses more battery.",
+        target: Target::Controller(ControllerOption::AimTrigger),
+        choices: TRIGGER_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_trigger_shoot",
+        page: Page::Controller,
+        label: "Shoot trigger",
+        about: "Not on PS5. R2 on foot and as a passenger. Default and when unsure: Trigger strength. Above 10: stronger than PS5, uses more battery.",
+        target: Target::Controller(ControllerOption::ShootTrigger),
+        choices: TRIGGER_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_trigger_brake",
+        page: Page::Controller,
+        label: "Brake trigger",
+        about: "Not on PS5. L2 in the driver's seat of any vehicle. Default and when unsure: Trigger strength. Above 10: stronger than PS5, uses more battery.",
+        target: Target::Controller(ControllerOption::BrakeTrigger),
+        choices: TRIGGER_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_trigger_gas",
+        page: Page::Controller,
+        label: "Gas trigger",
+        about: "Not on PS5. R2 in the driver's seat of any vehicle. Default and when unsure: Trigger strength. Above 10: stronger than PS5, uses more battery.",
+        target: Target::Controller(ControllerOption::GasTrigger),
+        choices: TRIGGER_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_trigger_stiffness",
+        page: Page::Controller,
+        label: "Always on stiffness",
+        about: "Not on PS5, uses more battery. Steady resistance on both triggers, 10 is full. Adds to light game effects. Off in menus, the map and F10.",
+        target: Target::Controller(ControllerOption::AlwaysOnStiffness),
+        choices: STIFFNESS_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_touchpad",
+        page: Page::Controller,
+        label: "Touchpad",
+        about: "Not on PS5. One finger moves around the map, two zoom it. Swipes are D-pad presses outside the map. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::Touchpad),
+        choices: &[c("off", 0.0), c("map", 1.0), c("swipes", 3.0), c("map and swipes", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_touchpad_sensitivity",
+        page: Page::Controller,
+        label: "Touchpad sensitivity",
+        about: "How fast the touchpad moves and zooms the map, 1 to 10. Higher also takes shorter swipes. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::TouchSpeed),
+        choices: &[
+            c("1", 0.3), c("2", 0.45), c("3", 0.6), c("4", 0.8), c("5", 1.0), c("6", 1.25), c("7", 1.5),
+            c("8", 1.9), c("9", 2.4), c("10", 3.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_touchpad_invert",
+        page: Page::Controller,
+        label: "Invert touchpad map",
+        about: "Off: you move across the map the way your finger goes. On: your finger pulls the map along. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::TouchInvert),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_swipe_up",
+        page: Page::Controller,
+        label: "Swipe up",
+        about: "What this swipe on the touchpad presses while you play. Needs Swipes on under Touchpad. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::SwipeUp),
+        choices: PAD_BUTTONS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_swipe_down",
+        page: Page::Controller,
+        label: "Swipe down",
+        about: "What this swipe on the touchpad presses while you play. Needs Swipes on under Touchpad. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::SwipeDown),
+        choices: PAD_BUTTONS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_swipe_left",
+        page: Page::Controller,
+        label: "Swipe left",
+        about: "What this swipe on the touchpad presses while you play. Needs Swipes on under Touchpad. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::SwipeLeft),
+        choices: PAD_BUTTONS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_swipe_right",
+        page: Page::Controller,
+        label: "Swipe right",
+        about: "What this swipe on the touchpad presses while you play. Needs Swipes on under Touchpad. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::SwipeRight),
+        choices: PAD_BUTTONS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_swipe_up_hold",
+        page: Page::Controller,
+        label: "Swipe up and hold",
+        about: "Held down while the finger stays after the swipe. Off: only the swipe. Needs Swipes on. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::SwipeHoldUp),
+        choices: PAD_BUTTONS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_swipe_down_hold",
+        page: Page::Controller,
+        label: "Swipe down and hold",
+        about: "Held down while the finger stays after the swipe. Off: only the swipe. Needs Swipes on. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::SwipeHoldDown),
+        choices: PAD_BUTTONS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_swipe_left_hold",
+        page: Page::Controller,
+        label: "Swipe left and hold",
+        about: "Held down while the finger stays after the swipe. Off: only the swipe. Needs Swipes on. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::SwipeHoldLeft),
+        choices: PAD_BUTTONS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_swipe_right_hold",
+        page: Page::Controller,
+        label: "Swipe right and hold",
+        about: "Held down while the finger stays after the swipe. Off: only the swipe. Needs Swipes on. Also works with a PS4 controller.",
+        target: Target::Controller(ControllerOption::SwipeHoldRight),
+        choices: PAD_BUTTONS,
+        when: When::Now,
+        env: None,
+    },
 ];
 
 #[cfg(test)]
@@ -1782,6 +2148,40 @@ mod tests {
             assert_eq!(s.env, Some(format!("LARP_{}", key.to_ascii_uppercase()).as_str()), "{key}");
             assert!(s.about.starts_with("Experimental"), "{key}");
             assert!(lines(s.about, 74) <= 2, "{key}: {}", s.about);
+        }
+    }
+
+    #[test]
+    fn controller_options_are_live_on_their_own_page() {
+        let defs: Vec<_> = SETTINGS.iter().filter(|s| matches!(s.target, Target::Controller(_))).collect();
+        // One row for each option.
+        assert_eq!(defs.len(), ControllerOption::COUNT);
+        // Each character's colour is chosen from Light Bar Color's.
+        for key in ["controller_light_bar_jason", "controller_light_bar_lucia"] {
+            let def = defs.iter().find(|s| s.key == key).unwrap();
+            assert_eq!(def.choices, LIGHT_BAR_COLORS, "{key}");
+            assert_eq!(def.target.layer_default(), Some("light bar color"), "{key}");
+        }
+        for def in SETTINGS.iter().filter(|s| s.page == Page::Controller) {
+            assert!(matches!(def.target, Target::Controller(_)));
+        }
+        let haptics = defs.iter().find(|s| s.target == Target::Controller(ControllerOption::VibrationStrength)).unwrap();
+        // Off, then 1 to 10, each stronger: 10, the default, the samples as
+        // they are, as on a PS5, and 1 a tenth of that.
+        assert_eq!(haptics.choices.len(), 11);
+        assert_eq!((haptics.choices[0].text, haptics.choices[0].value), ("off", 0.0));
+        assert_eq!((haptics.choices[1].text, haptics.choices[1].value), ("1", 0.1));
+        assert_eq!((haptics.choices[10].text, haptics.choices[10].value), ("10", 1.0));
+        assert_eq!(haptics.target.layer_default(), Some("10"));
+        for (level, pair) in (1..).zip(haptics.choices.windows(2)) {
+            assert_eq!(pair[1].text, level.to_string());
+            assert!(pair[1].value > pair[0].value);
+        }
+        for def in defs {
+            assert!(def.key.starts_with("controller_") && !def.in_profiles(), "{}", def.key);
+            assert_eq!((def.page, def.when, def.env), (Page::Controller, When::Now, None));
+            assert!(def.target.layer_default().is_some() && !def.target.in_block() && !def.at_launch());
+            assert!(def.label.len() < 32 && lines(def.about, 74) <= 2, "{}", def.about);
         }
     }
 }

@@ -25,10 +25,19 @@ pub(super) const RESET: &str = "Reset to default";
 
 pub(super) fn tabs(view: &SettingsView) -> impl Iterator<Item = (usize, Rect)> + '_ {
     const GAP: f32 = 2.0;
+    const SIDES: f32 = 32.0;
     let mut x = LOGO.right() + 16.0;
+    // Closer together rather than the last one cut off: every tab stays in sight.
+    let names: f32 = view.tabs.iter().map(|name| measure(name, TAB)).sum();
+    let sides = ((CLOSE.x - x - names) / view.tabs.len().max(1) as f32 - GAP).min(SIDES);
+    let fits = sides >= 20.0;
     view.tabs.iter().enumerate().map(move |(i, name)| {
-        let available = (CLOSE.x - x) / (view.tabs.len() - i) as f32 - GAP;
-        let width = (measure(name, TAB) + 32.0).min(available.max(0.0));
+        let width = if fits {
+            measure(name, TAB) + sides
+        } else {
+            let available = (CLOSE.x - x) / (view.tabs.len() - i) as f32 - GAP;
+            (measure(name, TAB) + SIDES).min(available.max(0.0))
+        };
         let rect = Rect::new(x, CLOSE.y, width, CLOSE.height);
         x = rect.right() + GAP;
         (i, rect)

@@ -114,7 +114,41 @@ pub fn take_drag() -> Option<DragStep> {
     lock(&DRAG).take()
 }
 
+/// What fingers on a PlayStation pad's touchpad ask of the map since it last
+/// took it: the pan, as a drag about the middle of the screen, and the zoom,
+/// in the wheel's units (positive: in).
+static TOUCH: Mutex<([f32; 2], i32)> = Mutex::new(([0.0; 2], 0));
+
+/// The touchpad on the open map: `pan` of its width and height, `zoom` in the
+/// wheel's units. The map's cursor is the pad's then, in the middle.
+pub(super) fn touch_map(pan: [f32; 2], zoom: i32) {
+    if (pan == [0.0; 2] && zoom == 0) || !pan.iter().all(|v| v.is_finite()) {
+        return;
+    }
+    on_pad_activity();
+    // A drag pulls the map along; the view goes with the finger the other way.
+    let pulls = super::options::chosen(larp_game::settings::ControllerOption::TouchInvert) == Some(1.0);
+    let way = if pulls { 1.0 } else { -1.0 };
+    let mut touch = lock(&TOUCH);
+    touch.0[0] += pan[0] * way;
+    touch.0[1] += pan[1] * way;
+    touch.1 = touch.1.saturating_add(zoom);
+}
+
+/// The touchpad's drag and zoom since they were last taken.
+pub fn take_touch() -> (Option<DragStep>, i32) {
+    let (pan, zoom) = std::mem::replace(&mut *lock(&TOUCH), ([0.0; 2], 0));
+    let step = (pan != [0.0; 2]).then(|| DragStep {
+        prev_norm: [0.5; 2],
+        cur_norm: [0.5 + pan[0], 0.5 + pan[1]],
+        dx_px: (pan[0] * 1920.0).round() as i32,
+        dy_px: (pan[1] * 1080.0).round() as i32,
+    });
+    (step, zoom)
+}
+
 fn clear_map_inputs() {
+    *lock(&TOUCH) = ([0.0; 2], 0);
     ZOOM_WHEEL.store(0, Ordering::Relaxed);
     *lock(&DRAG) = None;
 }
@@ -536,6 +570,30 @@ fn log_click(selected_first: bool, waited: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn touches_add_up_to_one_drag_and_zoom_until_the_map_takes_them() {
+        use larp_game::settings::ControllerOption::TouchInvert;
+        // A touch also takes the map's cursor from the mouse.
+        let _guard = lock(&CURSOR_TEST);
+        touch_map([0.0; 2], 0);
+        assert_eq!(take_touch(), (None, 0));
+        touch_map([0.1, -0.05], 60);
+        let (step, zoom) = take_touch();
+        assert_eq!(step.map(|s| (s.dx_px, s.dy_px, zoom)), Some((-192, 54, 60)));
+        super::super::options::set(TouchInvert, Some(1.0));
+        touch_map([0.1, -0.05], 0);
+        touch_map([0.1, 0.0], 60);
+        touch_map([f32::NAN, 0.0], 5);
+        let (step, zoom) = take_touch();
+        let step = step.unwrap();
+        assert_eq!(zoom, 60);
+        assert_eq!(step.prev_norm, [0.5; 2]);
+        assert!((step.cur_norm[0] - 0.7).abs() < 1e-6 && (step.cur_norm[1] - 0.45).abs() < 1e-6);
+        assert_eq!((step.dx_px, step.dy_px), (384, -54));
+        super::super::options::set(TouchInvert, None);
+        assert_eq!(take_touch(), (None, 0));
+    }
 
     #[test]
     fn a_poll_before_the_map_receives_button_up_must_not_lose_the_click() {

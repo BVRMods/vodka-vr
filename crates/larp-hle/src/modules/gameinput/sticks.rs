@@ -279,9 +279,10 @@ mod tests {
         std::fs::write(&path, "[picture]\nleft_stick_sensitivity = 25%\nright_stick_curve = quadratic\n").unwrap();
         crate::settings::load(path.clone());
         std::fs::remove_file(path).unwrap();
-        // With MNK disabled the known image publishes screen support only.
-        // Replace it before any lookup, without installing a mouse hook.
-        crate::mouselook::install_for(crate::mouselook::BUILD, 0x1_4000_0000);
+        // The known image publishes screen support. Replace it before any
+        // lookup, without a hook: with MNK disabled `install_for` would hook
+        // the map for the touchpad, in an image this test does not have.
+        crate::mouselook::set_screens(crate::mouselook::BUILD, 0x1_4000_0000);
         assert!(crate::mouselook::pad_screens_supported());
         assert!(!crate::mouselook::installed());
         crate::mouselook::install_for("unknown", usize::MAX);

@@ -7,6 +7,8 @@ use larp_game::settings::{Target as OptionTarget, When};
 use larp_overlay::{KeyHint, settings::{Control, Info, Row, Setting, Tag}};
 
 pub(super) fn refresh(s: &mut State, now: Instant, mut dirty: bool) {
+    let playstation = crate::modules::gameinput::playstation_connected();
+    dirty |= std::mem::replace(&mut s.menu.playstation, playstation) != playstation;
     let generation = overlay::advisor::generation();
     if s.menu.sampled.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(500)) {
         let stats = overlay::settings_stats();
@@ -30,7 +32,7 @@ pub(super) fn refresh(s: &mut State, now: Instant, mut dirty: bool) {
 
 fn visible(s: &State, item: Item) -> bool {
     let Item::Option(key) = item else { return true };
-    option(s, key).is_some() && catalog::relevant(key, &|k| {
+    option(s, key).is_some() && catalog::usable(key) && catalog::relevant(key, &|k| {
         option(s, k).and_then(|opt| effective(s, opt)).unwrap_or_default()
     })
 }
@@ -39,6 +41,10 @@ pub(super) fn build(s: &mut State) -> SettingsView {
     let page = s.menu.page;
     let mut rows = Vec::new();
     let mut items = Vec::new();
+    if Tab::ALL[page] == Tab::DualSense && !s.menu.playstation {
+        rows.push(Row::Heading { title: catalog::FOR_PLAYSTATION.into(), note: None, major: false });
+        items.push(None);
+    }
     for group in catalog::groups(Tab::ALL[page]) {
         let mut entries = group.items.iter().copied().filter(|&item| visible(s, item)).peekable();
         if entries.peek().is_none() && !group.major {
@@ -65,7 +71,7 @@ pub(super) fn build(s: &mut State) -> SettingsView {
     s.menu.items = items;
     let mut view = SettingsView {
         version: overlay::version().into(),
-        tabs: Tab::ALL.map(|t| t.name().into()).into(),
+        tabs: Tab::ALL.map(|t| t.name().to_owned()).into(),
         tab: page,
         limiter: overlay::advisor::latest().and_then(|d| d.limiter()),
         fps: s.menu.stats.0,
@@ -102,7 +108,9 @@ fn hints(listening: bool) -> Vec<KeyHint> {
 }
 
 fn value(opt: &Opt, number: Option<f64>) -> String {
-    let Some(v) = number else { return "Game".into() };
+    let Some(v) = number else {
+        return if opt.def.page == larp_game::settings::Page::Controller { change::default_text(opt) } else { "Game".into() };
+    };
     if let Some(c) = opt.def.choices.iter().find(|c| (c.value - v).abs() < 1e-4) {
         return catalog::choice(opt.def.key, c.text).into_owned();
     }
@@ -113,6 +121,15 @@ fn value(opt: &Opt, number: Option<f64>) -> String {
         return format!("{:.0}%", v * 100.0);
     }
     opt.number(v).replace('x', "×")
+}
+
+/// A trigger's own strength that is not chosen: it goes with Trigger strength.
+const FOLLOWS: &str = "Match trigger strength";
+
+fn follows(s: &State, opt: &Opt) -> bool {
+    opt.env.is_none()
+        && s.menu.shown_index(Item::Option(opt.def.key)).or(opt.wanted).is_none()
+        && catalog::follows_trigger_strength(opt.def)
 }
 
 fn shown_value(s: &State, opt: &Opt, number: Option<f64>) -> String {
@@ -145,7 +162,7 @@ fn setting(s: &State, item: Item) -> Setting {
                     Kind::Stepper => Control::Stepper { value: shown_value(s, opt, current), index, count },
                 }
             };
-            let saved = pending.or(opt.wanted);
+            let saved = change::chosen(s, opt);
             let tag = if let Some(text) = framegen::report(s, key).tag {
                 Some(Tag { text, warn: true })
             } else if opt.env.is_some() && !def.at_launch() {
@@ -154,6 +171,9 @@ fn setting(s: &State, item: Item) -> Setting {
                 Some("Raw reflections".into())
             } else if waits_for_start(s, opt, saved) {
                 Some("Next start".into())
+            } else if follows(s, opt) {
+                // Its slider has only room for a number.
+                Some(FOLLOWS.into())
             } else {
                 None
             };
@@ -225,7 +245,7 @@ fn info(s: &State, item: Item) -> Info {
             } else {
                 value(opt, default_value(s, opt))
             };
-            let reset = s.menu.shown_index(item).or(opt.wanted).is_some();
+            let reset = change::chosen(s, opt).is_some();
             (words.label, words.about.to_owned(), report.applies.unwrap_or(applies), default, reset)
         }
         Item::Control(id) => {

@@ -112,6 +112,8 @@ pub(super) struct Menu {
     stats: (Option<f32>, Option<Vram>),
     /// How each frame generator stands, sampled with `stats`.
     frame_gen: larp_gpu::dlssfg::Live,
+    /// Whether a PlayStation controller is connected (the DualSense tab).
+    playstation: bool,
 }
 
 impl Menu {

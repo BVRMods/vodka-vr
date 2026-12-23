@@ -35,14 +35,52 @@ mod feedback;
 mod haptics;
 pub(crate) mod menumouse;
 pub mod mnk;
+pub mod options;
 pub mod playstation;
+mod ps5_rumble;
 mod ps5_trigger;
+mod seat;
 pub(crate) mod sticks;
 mod taps;
 mod touchpad;
 pub(crate) use feedback::set_feedback_strength;
 use feedback::{Feedback, Motors};
 pub(crate) use mnk::aim_settings;
+
+/// The connection where the menu does not say, as the setting's choices have it.
+pub(crate) fn connection_default() -> u8 {
+    match playstation::default_link() {
+        playstation::Link::Auto => 0,
+        playstation::Link::Bluetooth => 1,
+        playstation::Link::Usb => 2,
+    }
+}
+
+/// Vibration Strength where the menu does not say.
+pub(crate) fn vibration_strength_default() -> f32 {
+    haptics::usb::STRENGTH
+}
+
+/// The trigger strength (0-10) where the menu does not say: the launcher's.
+pub(crate) fn trigger_strength_default() -> u8 {
+    playstation::default_trigger_intensity().level()
+}
+
+/// Whether the launcher or `LARP_DS_LIGHTBAR` fixes the light bar's colour.
+pub(crate) fn light_bar_fixed() -> bool {
+    playstation::configured_lightbar().is_some()
+}
+
+/// Trigger Strength now (0-10): the menu's, else the launcher's.
+pub(crate) fn trigger_strength() -> u8 {
+    playstation::trigger_intensity().level()
+}
+
+/// Whether the adaptive triggers are on (not `LARP_DS_TRIGGERS=0`), for a pad
+/// that has them.
+pub(crate) fn adaptive_triggers_available() -> bool {
+    playstation::hooks_enabled()
+}
 
 /// The F10 settings menu has the input.
 pub(crate) fn f10_open() -> bool {
@@ -151,6 +189,9 @@ pub enum LastInput {
 
 /// [`LastInput`] encoded as a u8; 0 until any input is seen.
 static LAST_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// The kind of pad used last ([`LastInput::Pad`] or
+/// [`LastInput::PlayStationPad`]), kept while the keyboard and mouse are used.
+static LAST_PAD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 impl LastInput {
     const fn code(self) -> u8 {
@@ -195,13 +236,18 @@ pub fn xinput_connected() -> bool {
 
 /// Installs the DualSense adaptive-trigger, R2 vehicle notch, PS5 rumble curve,
 /// dynamic light bar and USB PadHaptics hooks (ported from larpcity/larp
-/// #1525/#1380/#1672). Call once the title is mapped, before it runs.
-pub fn install_dualsense_triggers() {
+/// #1525/#1380/#1672). Call once the title is mapped, before it runs. `hash`:
+/// the image's BLAKE3; the parts that patch code go in only for the build they
+/// were read in.
+pub fn install_dualsense_triggers(hash: &str) {
     #[cfg(windows)]
     {
-        playstation::install_hook();
+        let exact = hash == crate::mouselook::BUILD;
+        playstation::install_hook(exact);
         haptics::install();
     }
+    #[cfg(not(windows))]
+    let _ = hash;
 }
 
 /// Stops rumble and releases DualSense adaptive triggers on all open
@@ -233,6 +279,9 @@ pub(crate) fn note_input(input: LastInput, why: &'static str) {
     static LINES: AtomicU32 = AtomicU32::new(0);
     const MOST_LINES: u32 = 300;
     let before = LastInput::from_code(LAST_INPUT.swap(input.code(), Ordering::Relaxed));
+    if input != LastInput::KeyboardMouse {
+        LAST_PAD.store(input.code(), Ordering::Relaxed);
+    }
     if before != Some(input) {
         #[cfg(windows)]
         larp_game::prompts::hook::note_switch();
@@ -394,6 +443,81 @@ pub(crate) fn mouse_moved(counts: u32, packets: u32) {
 /// The kind of device the player used last; `None` until any input is seen.
 pub fn last_input() -> Option<LastInput> {
     LastInput::from_code(LAST_INPUT.load(Ordering::Relaxed))
+}
+
+/// Whether the keyboard and mouse are what the player uses now, as the
+/// prompts tell it: the motors then stop ([`PadAside`]) until a pad is
+/// pressed or moved again.
+pub(crate) fn keyboard_in_use() -> bool {
+    last_input() == Some(LastInput::KeyboardMouse)
+}
+
+/// Whether the PlayStation pad is not the one in use: the keyboard and mouse,
+/// or another pad that is still connected, was used last. It then gives
+/// nothing back (no vibration or trigger resistance) until it is
+/// pressed or moved again; its motors stop as [`follow_pad_in_use`] leaves it
+/// out.
+pub(crate) fn playstation_aside() -> bool {
+    playstation_aside_of(last_input(), HOST_OTHER_PAD.load(Ordering::Relaxed))
+}
+
+/// [`playstation_aside`] for the device used last, with another pad
+/// connected or not.
+fn playstation_aside_of(last: Option<LastInput>, other: bool) -> bool {
+    match last {
+        Some(LastInput::KeyboardMouse) => true,
+        Some(LastInput::Pad) => other,
+        Some(LastInput::PlayStationPad) | None => false,
+    }
+}
+
+#[test]
+fn the_playstation_pad_steps_aside_for_the_keyboard_and_another_pad_in_use() {
+    assert!(playstation_aside_of(Some(LastInput::KeyboardMouse), false));
+    assert!(playstation_aside_of(Some(LastInput::Pad), true));
+    // The other pad gone: the PlayStation pad is all there is.
+    assert!(!playstation_aside_of(Some(LastInput::Pad), false));
+    assert!(!playstation_aside_of(Some(LastInput::PlayStationPad), true));
+    assert!(!playstation_aside_of(None, true));
+}
+
+/// Whether an Xbox or other pad, still connected, is the pad used last, also
+/// while the keyboard and mouse are used after it. A PlayStation pad that is
+/// connected too then has none of the PS5's ways with the title's rumble
+/// (`ps5_rumble`): the other pad gets the title's own.
+pub(crate) fn other_pad_in_use() -> bool {
+    other_pad_in_use_of(LastInput::from_code(LAST_PAD.load(Ordering::Relaxed)), HOST_OTHER_PAD.load(Ordering::Relaxed))
+}
+
+/// [`other_pad_in_use`] for the kind of pad used last, with another pad
+/// connected or not.
+fn other_pad_in_use_of(last_pad: Option<LastInput>, other: bool) -> bool {
+    last_pad == Some(LastInput::Pad) && other
+}
+
+#[test]
+fn the_ps5_ways_step_aside_while_another_pad_is_in_hand() {
+    assert!(other_pad_in_use_of(Some(LastInput::Pad), true));
+    // The other pad gone, the PlayStation pad used, or nothing used yet.
+    assert!(!other_pad_in_use_of(Some(LastInput::Pad), false));
+    assert!(!other_pad_in_use_of(Some(LastInput::PlayStationPad), true));
+    assert!(!other_pad_in_use_of(None, true));
+}
+
+/// Whether one of the host's own pads (SDL's or XInput's) is a PlayStation
+/// controller, and whether one that is not is connected.
+static HOST_PLAYSTATION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_OTHER_PAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a PlayStation controller is connected, read by us or by the host.
+#[cfg(not(test))]
+pub(crate) fn playstation_connected() -> bool {
+    playstation::connected_now() || HOST_PLAYSTATION.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn playstation_connected() -> bool {
+    false
 }
 
 /// A pad of the host's (not the script, not the keyboard) has pressed
@@ -1647,12 +1771,64 @@ impl AutoHid {
     }
 }
 
+/// The motors while the keyboard and mouse are in use: stopped once as they
+/// take over, then left still; the title's newest request is kept and sent
+/// as soon as the pad is touched again.
+#[derive(Default)]
+struct PadAside {
+    aside: bool,
+    held: Option<Motors>,
+}
+
+impl PadAside {
+    /// What to send now of `asked` (`None`: nothing new), with the keyboard
+    /// in use or not.
+    fn request(&mut self, keyboard: bool, asked: Option<Motors>) -> Option<Motors> {
+        if keyboard {
+            if asked.is_some() {
+                self.held = asked;
+            }
+            let stop = !self.aside;
+            self.aside = true;
+            return stop.then_some(Motors::default());
+        }
+        let held = self.held.take();
+        if std::mem::take(&mut self.aside) { asked.or(held) } else { asked }
+    }
+}
+
+#[test]
+fn the_motors_stop_for_the_keyboard_and_come_back_with_the_pad() {
+    let mut aside = PadAside::default();
+    let (first, newest) = (Motors(0x1_0000_1234), Motors(0x1_ffff_0000));
+    assert_eq!(aside.request(false, Some(first)), Some(first));
+    assert_eq!(aside.request(false, None), None);
+    // The keyboard takes over: one stop, then nothing while the title asks.
+    assert_eq!(aside.request(true, None), Some(Motors::default()));
+    assert_eq!(aside.request(true, Some(first)), None);
+    assert_eq!(aside.request(true, Some(newest)), None);
+    assert_eq!(aside.request(true, None), None);
+    // The pad again: the newest request at once, then as before.
+    assert_eq!(aside.request(false, None), Some(newest));
+    assert_eq!(aside.request(false, None), None);
+    assert_eq!(aside.request(false, Some(first)), Some(first));
+    // A request on the very poll the pad comes back is the one sent.
+    assert_eq!(aside.request(true, Some(newest)), Some(Motors::default()));
+    assert_eq!(aside.request(false, Some(first)), Some(first));
+    // Nothing asked while the keyboard was in use: nothing to send back.
+    assert_eq!(aside.request(true, None), Some(Motors::default()));
+    assert_eq!(aside.request(false, None), None);
+}
+
 /// The output thread stops every departed target before starting any
-/// replacement, even when the title has not submitted a new request.
+/// replacement, even when the title has not submitted a new request. A pad
+/// that takes over without a new request gets `playing`, what the others
+/// were sent last, at once.
 fn motor_updates(
     previous: &[MotorTarget],
     current: &[MotorTarget],
     request: Option<Motors>,
+    playing: Motors,
     mut send: impl FnMut(MotorTarget, Motors),
 ) {
     for &target in previous {
@@ -1664,7 +1840,84 @@ fn motor_updates(
         for &target in current {
             send(target, wanted);
         }
+    } else if playing != Motors::default() {
+        for &target in current {
+            if !previous.contains(&target) {
+                send(target, playing);
+            }
+        }
     }
+}
+
+/// Leaves of `targets` the pads of the kind used last: an Xbox or other pad
+/// when one was (the first of them unless more already were targets), the
+/// PlayStation pad when it was, so that only the pad in hand vibrates. With
+/// nothing used yet, or the pad used last gone, they stay as they were. The
+/// keyboard and mouse stop them all ([`PadAside`]).
+fn follow_pad_in_use(
+    targets: &mut Vec<MotorTarget>,
+    last: Option<LastInput>,
+    pads: &[Option<PadState>; PADS],
+    ps_slots: &[bool; PADS],
+    hid: Option<u64>,
+) {
+    let other = |slot: usize| pads[slot].is_some() && !ps_slots[slot];
+    match last {
+        Some(LastInput::Pad) if (0..PADS).any(other) => {
+            targets.retain(|target| matches!(*target, MotorTarget::Host(slot) if other(slot)));
+            if targets.is_empty() {
+                targets.extend((0..PADS).find(|&slot| other(slot)).map(MotorTarget::Host));
+            }
+        }
+        Some(LastInput::PlayStationPad) => {
+            let mut kept: Vec<_> =
+                targets.iter().copied().filter(|target| !matches!(*target, MotorTarget::Host(slot) if other(slot))).collect();
+            if kept.is_empty() {
+                kept.extend(hid.map(MotorTarget::Hid));
+            }
+            if kept.is_empty() {
+                kept.extend((0..PADS).find(|&slot| pads[slot].is_some() && ps_slots[slot]).map(MotorTarget::Host));
+            }
+            if !kept.is_empty() {
+                *targets = kept;
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn only_the_pad_in_hand_vibrates() {
+    use MotorTarget::{Hid, Host};
+    let mut pads = [None; PADS];
+    let mut ps_slots = [false; PADS];
+    // An Xbox pad on slot 1, a DualSense over HID and also on slot 2 (SDL).
+    pads[1] = Some(PadState::default());
+    pads[2] = Some(PadState::default());
+    ps_slots[2] = true;
+    let follow = |targets: &[MotorTarget], last| {
+        let mut targets = targets.to_vec();
+        follow_pad_in_use(&mut targets, last, &pads, &ps_slots, Some(7));
+        targets
+    };
+    let pad = Some(LastInput::Pad);
+    let playstation = Some(LastInput::PlayStationPad);
+    // Auto picked the DualSense: the Xbox pad in hand takes it over.
+    assert_eq!(follow(&[Hid(7)], pad), [Host(1)]);
+    // Every pad a target (Both, Off): the kind in hand alone.
+    let all = [Host(0), Host(1), Host(2), Host(3), Hid(7)];
+    assert_eq!(follow(&all, pad), [Host(1)]);
+    assert_eq!(follow(&all, playstation), [Host(0), Host(2), Host(3), Hid(7)]);
+    // Auto picked the Xbox pad: the DualSense in hand takes it over.
+    assert_eq!(follow(&[Host(1)], playstation), [Hid(7)]);
+    // Nothing used yet, or the keyboard: as Auto chose.
+    assert_eq!(follow(&[Hid(7)], None), [Hid(7)]);
+    assert_eq!(follow(&[Hid(7)], Some(LastInput::KeyboardMouse)), [Hid(7)]);
+    // The Xbox pad gone: the DualSense stays.
+    pads[1] = None;
+    let mut targets = vec![Hid(7)];
+    follow_pad_in_use(&mut targets, pad, &pads, &ps_slots, Some(7));
+    assert_eq!(targets, [Hid(7)]);
 }
 
 #[test]
@@ -1966,8 +2219,21 @@ mod auto_hid_tests {
 
     fn updates(old: &[MotorTarget], new: &[MotorTarget], request: Option<Motors>) -> Vec<(MotorTarget, Motors)> {
         let mut out = Vec::new();
-        motor_updates(old, new, request, |target, command| out.push((target, command)));
+        motor_updates(old, new, request, Motors::default(), |target, command| out.push((target, command)));
         out
+    }
+
+    #[test]
+    fn a_pad_that_takes_over_gets_what_plays_at_once() {
+        use MotorTarget::{Hid, Host};
+        let playing = Feedback::default().motors(12, 34);
+        let mut out = Vec::new();
+        motor_updates(&[Hid(5)], &[Host(1)], None, playing, |target, command| out.push((target, command)));
+        assert_eq!(out, [(Hid(5), Motors::default()), (Host(1), playing)]);
+        out.clear();
+        // The same pads: nothing new to send.
+        motor_updates(&[Host(1)], &[Host(1)], None, playing, |target, command| out.push((target, command)));
+        assert!(out.is_empty());
     }
 
     #[test]
@@ -2557,18 +2823,23 @@ impl Hub {
             larp_tracy::thread_name("gameinput: rumble");
             let mut last = Feedback::default();
             let mut previous = Vec::new();
+            let mut aside = PadAside::default();
+            let mut playing = Motors::default();
             loop {
                 std::thread::sleep(POLL);
-                hub.rumble(&mut last, &mut previous);
+                hub.rumble(&mut last, &mut previous, &mut aside, &mut playing);
             }
         });
         hub
     }
 
     /// Route the newest motor levels to the active input source.
-    fn rumble(&self, last: &mut Feedback, previous: &mut Vec<MotorTarget>) {
+    fn rumble(&self, last: &mut Feedback, previous: &mut Vec<MotorTarget>, aside: &mut PadAside, playing: &mut Motors) {
         let wanted = Motors(self.rumble.swap(0, Ordering::Relaxed));
         let send = wanted.needs_send(last, Feedback::current());
+        let request = aside.request(keyboard_in_use(), send.then_some(wanted));
+        let send = request.is_some();
+        let wanted = request.unwrap_or_default();
         // Snapshot changes only. Never hold up a poll on slow host I/O.
         let changed = {
             let targets = lock(&self.motor_targets);
@@ -2579,10 +2850,13 @@ impl Hub {
         }
         let current = changed.as_ref().unwrap_or(previous);
         let mut rumbler = lock(&self.rumbler);
-        motor_updates(previous, current, send.then_some(wanted), |target, output| match target {
+        motor_updates(previous, current, send.then_some(wanted), *playing, |target, output| match target {
             MotorTarget::Host(slot) => rumbler(slot, output),
             MotorTarget::Hid(id) => playstation::rumble(id, output),
         });
+        if send {
+            *playing = wanted;
+        }
         if let Some(targets) = changed {
             *previous = targets;
         }
@@ -2620,18 +2894,21 @@ impl Hub {
             stats::poll_host(wait, typed.elapsed());
             (pads, host_ids, ps_slots, keys, source.focused(), scripted, script_b)
         };
+        HOST_PLAYSTATION.store(ps_slots.contains(&true), Ordering::Relaxed);
+        let other = pads.iter().zip(&ps_slots).any(|(pad, ps)| pad.is_some() && !ps);
+        HOST_OTHER_PAD.store(other, Ordering::Relaxed);
         auto.sample_into(mode, &pads, &ps_slots, reports, playstation::pads_into);
-        {
-            let mut targets = lock(&self.motor_targets);
-            if mode == playstation::Mode::Native {
-                let was_native = matches!(targets.first(), Some(MotorTarget::Hid(_)));
-                let active = !reports.is_empty();
-                if was_native != active {
-                    tracing::info!(active, "native PlayStation input");
-                }
+        // The targets are made here and set once, below: the rumble thread
+        // never sees Auto's pick before the pad in hand is followed.
+        let mut targets = Vec::new();
+        if mode == playstation::Mode::Native {
+            let was_native = matches!(lock(&self.motor_targets).first(), Some(MotorTarget::Hid(_)));
+            let active = !reports.is_empty();
+            if was_native != active {
+                tracing::info!(active, "native PlayStation input");
             }
-            auto.motor_targets(mode, &pads, reports, &mut targets);
         }
+        auto.motor_targets(mode, &pads, reports, &mut targets);
         let activity = host_activity(&pads, &ps_slots);
         let mut hid = reports.first().copied();
         let hid_ps_pad = hid.map(|(_, pad)| pad);
@@ -2640,6 +2917,7 @@ impl Hub {
         if let Some(input) = pad_moved {
             note_input(input, "pad pressed or moved");
         }
+        let connected = pads;
         let physical_zero = pads[0];
         pads[0] = scripted;
         let activity = select_host_pads(mode, &mut pads, activity, hid_ps_pad);
@@ -2650,6 +2928,9 @@ impl Hub {
                 tracing::debug!(?input, "input: a pad is in use, keyboard fallback disabled");
             }
         }
+        // Only the pad in hand vibrates, from this poll on.
+        follow_pad_in_use(&mut targets, last_input(), &connected, &ps_slots, reports.first().map(|&(id, _)| id));
+        *lock(&self.motor_targets) = targets;
         stats::host_pads(&pads, now());
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
@@ -2666,6 +2947,10 @@ impl Hub {
         } else {
             hotkeys_and_menu(host_pad, keys, back, chord)
         };
+        // Looked up once a poll, and only where something asks.
+        let (asked, known) = (std::cell::Cell::new(Some(gameplay)), std::cell::OnceCell::new());
+        let gameplay = || *known.get_or_init(|| asked.take().is_some_and(|look| look()));
+        seat::sample(&gameplay);
         // F10 sees the original combined input. Route SDL, XInput and native
         // PlayStation buttons individually before merging them with keyboard input.
         let has_aircraft_buttons = host_pad.buttons & AIRCRAFT_STYLE_BUTTONS != 0;
@@ -2686,7 +2971,7 @@ impl Hub {
         };
         AIRCRAFT_PAD_ACTIONS.store(actions, Ordering::Release);
         let pad = pad.map(|raw| {
-            let pad = sticks::shaped(raw, physical_zero, pads[0], gameplay);
+            let pad = sticks::shaped(raw, physical_zero, pads[0], &gameplay);
             if larp_gpu::framewarp::active() {
                 larp_gpu::framewarp::set_vehicle(!matches!(crate::vehicle::seat(), crate::vehicle::Seat::None));
             }

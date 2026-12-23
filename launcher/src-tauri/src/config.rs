@@ -284,13 +284,14 @@ impl SettingsProfile {
         false
     }
 
-    // Off is the default, and 0.9.0 refuses profiles carrying keys it does not know.
+    // Older launchers refuse profiles carrying keys they do not know. The
+    // controller's options are this PC's own and never go into one; of the
+    // others, Off is the default of raw reflections, which 0.9.0 lacks.
     pub(crate) fn store_defaults(&mut self) -> bool {
-        if self.settings.get("raw_reflections").is_some_and(|v| v == "off") {
-            self.settings.remove("raw_reflections");
-            return true;
-        }
-        false
+        let before = self.settings.len();
+        self.settings
+            .retain(|key, value| crate::settings::in_profiles(key) && !(key == "raw_reflections" && value == "off"));
+        self.settings.len() != before
     }
 }
 

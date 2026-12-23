@@ -311,7 +311,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
         }
     }
 
-    for (page, section) in [(Page::Picture, "picture"), (Page::Untested, "untested")] {
+    for (page, section) in [(Page::Picture, "picture"), (Page::Controller, "controller"), (Page::Untested, "untested")] {
         let additions: Vec<_> = launcher_settings()
             .filter_map(|def| {
                 let value = changes.get(def.key)?;
@@ -351,12 +351,17 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
     Ok(format!("{bom}{}{newline}", out.join(newline)))
 }
 
+/// Whether profiles carry the setting of this key: see `Setting::in_profiles`.
+pub(crate) fn in_profiles(key: &str) -> bool {
+    SETTINGS.iter().find(|def| def.key == key).is_none_or(|def| def.in_profiles())
+}
+
 pub(crate) fn apply_profile(text: &str, values: &Values) -> Result<String> {
     let mut changes: Values = launcher_settings()
-        .filter(|def| !def.at_launch())
+        .filter(|def| !def.at_launch() && def.in_profiles())
         .map(|def| (def.key.to_owned(), DEFAULT.to_owned()))
         .collect();
-    changes.extend(values.clone());
+    changes.extend(values.iter().filter(|(key, _)| in_profiles(key)).map(|(key, value)| (key.clone(), value.clone())));
     rewrite(text, &changes)
 }
 
@@ -610,6 +615,24 @@ mod tests {
         for (key, invalid) in [(warp, "boost"), (scale, "20%")] {
             assert!(rewrite("", &Values::from([(key.into(), invalid.into())])).is_err());
         }
+    }
+
+    #[test]
+    fn controller_options_are_saved_in_their_own_section() {
+        let key = "controller_swipe_up";
+        let other = "controller_swipe_down";
+        for name in [key, other] {
+            let def = definitions().into_iter().find(|d| d.key == name).unwrap();
+            assert!(!def.advanced && !def.launch_only, "{name}");
+        }
+        let changes = Values::from([(key.into(), "triangle".into()), (other.into(), "cross".into())]);
+        let text = rewrite("[picture]\nframe_rate = 120\n", &changes).unwrap();
+        let (picture, controller) = text.split_once("[controller]").unwrap();
+        assert!(picture.starts_with("[picture]\nframe_rate = 120\n") && !picture.contains("controller_"), "{text}");
+        assert!(controller.contains("controller_swipe_up = triangle") && controller.contains("controller_swipe_down = cross"));
+        assert_eq!(parse(&text)[key], "triangle");
+        let reset = rewrite(&text, &Values::from([(key.into(), DEFAULT.into())])).unwrap();
+        assert!(!parse(&reset).contains_key(key) && parse(&reset)[other] == "cross");
     }
 
     #[test]

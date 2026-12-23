@@ -202,22 +202,48 @@ pub fn installed() -> bool {
     BASE.load(Ordering::Acquire) != 0
 }
 
-/// Installs the look hook if mouse and keyboard is on (`bindings.ini`), its
-/// `NativeAim` not off and the image (`blake3_hex`) is [`BUILD`]. Call
-/// before the title runs.
-pub fn install_for(blake3_hex: &str, base: usize) {
+/// Publishes the title's screens if its image (`blake3_hex`) is [`BUILD`]:
+/// what [`install_for`] does first, without a hook.
+pub(crate) fn set_screens(blake3_hex: &str, base: usize) {
     SCREENS.store(if blake3_hex == BUILD { base } else { 0 }, Ordering::Release);
-    let Some(aim) = crate::modules::gameinput::aim_settings() else { return };
-    if !aim.native {
-        tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
-        return;
+}
+
+/// Installs what the mouse and the touchpad need of the title, if its image
+/// (`blake3_hex`) is [`BUILD`]: the look hook if mouse and keyboard is on
+/// (`bindings.ini`) and its `NativeAim` not off; with mouse and keyboard off,
+/// the map's hooks for the pad's touchpad. Call before the title runs.
+pub fn install_for(blake3_hex: &str, base: usize) {
+    set_screens(blake3_hex, base);
+    let aim = crate::modules::gameinput::aim_settings();
+    match &aim {
+        None => {}
+        Some(aim) if !aim.native => tracing::info!("mouse aiming: through the right stick (NativeAim = 0)"),
+        Some(_) if blake3_hex != BUILD => {
+            tracing::info!("mouse aiming: through the right stick (no look hook for this build)");
+        }
+        // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
+        Some(aim) => unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) },
     }
-    if blake3_hex != BUILD {
-        tracing::info!("mouse aiming: through the right stick (no look hook for this build)");
-        return;
+    if aim.is_none() && blake3_hex == BUILD {
+        let truekeys = crate::runtime::image_path(base).is_some_and(|exe| exe.parent().is_some_and(truekeys_in));
+        if truekeys {
+            tracing::info!("map: the touchpad is off on the map because TrueKeys is installed");
+        } else {
+            // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
+            unsafe { install_map(base, false) };
+        }
     }
-    // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
-    unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) };
+}
+
+/// TrueKeys is installed in the game's folder, as the launcher tells: it
+/// changes the same code of the title. A manual uninstall can leave its files,
+/// but then both loaders are the same.
+fn truekeys_in(game: &std::path::Path) -> bool {
+    let loader = |name: &str| std::fs::read(game.join(name)).ok().filter(|bytes| !bytes.is_empty());
+    game.join("truekeys.ini").is_file()
+        && loader("amd_fidelityfx_loader_xbox_original.dll")
+            .zip(loader("amd_fidelityfx_loader_xbox.dll"))
+            .is_some_and(|(original, active)| original != active)
 }
 
 /// Installs the look hook: `base` the title's image, of [`BUILD`];
@@ -1278,6 +1304,73 @@ pub fn menu_or_paused() -> Option<&'static str> {
     screen_shown(BASE.load(Ordering::Acquire), false)
 }
 
+/// The player's wanted stars, read at most every quarter second; `None` where
+/// they cannot be read surely. One log line when the number changes.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn wanted_stars() -> Option<u8> {
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, Option<u8>)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    match *last {
+        Some((at, stars)) if now.duration_since(at) < std::time::Duration::from_millis(250) => stars,
+        before => {
+            // SAFETY: `SCREENS` is set only for the image of [`BUILD`].
+            let stars = unsafe { crate::vehicle::wanted_stars(SCREENS.load(Ordering::Acquire)) };
+            if before.is_none_or(|(_, was)| was != stars) {
+                match stars {
+                    Some(stars) => tracing::info!(stars, "player lights: wanted stars"),
+                    None => tracing::info!("player lights: wanted stars not readable, normal lights"),
+                }
+            }
+            *last = Some((now, stars));
+            stars
+        }
+    }
+}
+
+/// Who the player is, at most every quarter second.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn character() -> Option<crate::vehicle::Character> {
+    use crate::vehicle::Character;
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, Option<Character>)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    match *last {
+        Some((at, who)) if now.duration_since(at) < std::time::Duration::from_millis(250) => who,
+        before => {
+            // SAFETY: `SCREENS` is set only for the image of [`BUILD`].
+            let who = unsafe { crate::vehicle::character(SCREENS.load(Ordering::Acquire)) };
+            if before.is_none_or(|(_, was)| was != who) {
+                tracing::info!(?who, "light bar: the player's character");
+            }
+            *last = Some((now, who));
+            who
+        }
+    }
+}
+
+/// Which trigger settings count now, read at most every 50 ms (a change of
+/// seat shows within that). One log line when it changes.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn trigger_place() -> crate::vehicle::TriggerPlace {
+    use crate::vehicle::TriggerPlace;
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, TriggerPlace)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    match *last {
+        Some((at, place)) if now.duration_since(at) < std::time::Duration::from_millis(50) => place,
+        before => {
+            // SAFETY: `SCREENS` is set only for the image of [`BUILD`].
+            let place = unsafe { crate::vehicle::trigger_place(SCREENS.load(Ordering::Acquire)) };
+            if before.is_none_or(|(_, was)| was != place) {
+                tracing::info!(?place, "triggers: own strengths of this place");
+            }
+            *last = Some((now, place));
+            place
+        }
+    }
+}
+
 pub(crate) fn pad_screens_supported() -> bool {
     SCREENS.load(Ordering::Acquire) != 0
 }
@@ -1522,7 +1615,7 @@ unsafe fn map_active_at(base: usize, handler: u64, cam: u64, recent: bool) -> bo
 
 /// The title's map is open and updating.
 pub fn map_active() -> bool {
-    let base = BASE.load(Ordering::Acquire);
+    let base = SCREENS.load(Ordering::Acquire);
     if base == 0 || !MAP_HOOKED.load(Ordering::Relaxed) {
         return false;
     }
@@ -1554,7 +1647,7 @@ fn forget_map() {
 unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved registers.
     let handler = unsafe { (*regs).rcx };
-    let base = BASE.load(Ordering::Acquire);
+    let base = SCREENS.load(Ordering::Acquire);
     // SAFETY: checked pointers.
     unsafe {
         if base == 0
@@ -1575,7 +1668,7 @@ unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
 unsafe extern "C" fn map_bind_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved registers.
     let handler = unsafe { (*regs).rcx };
-    let base = BASE.load(Ordering::Acquire);
+    let base = SCREENS.load(Ordering::Acquire);
     // SAFETY: checked pointers.
     unsafe {
         if !map_handler_bound(base, handler) {
@@ -1721,21 +1814,23 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
     };
     // SAFETY: the stub's return-address slot.
     unsafe { *slot = ret };
-    let base = BASE.load(Ordering::Acquire);
+    let base = SCREENS.load(Ordering::Acquire);
     let handler = LIVE_MAP_HANDLER.load(Ordering::Acquire) as u64;
     let cam = rax;
     // SAFETY: pointers checked before the map's state is read.
     if base == 0 || !ptr_ok(cam) || cam & 0x0f != 0 || !unsafe { map_active_at(base, handler, cam, true) } {
-        let _ = (mm::take_drag(), mm::take_zoom_wheel());
+        let _ = (mm::take_drag(), mm::take_zoom_wheel(), mm::take_touch());
         return;
     }
     LIVE_MAP_CAM.store(cam as usize, Ordering::Release);
     LAST_MAP_UPDATE_US.store(now_us().max(1), Ordering::Release);
-    if !LOGGED_MAP.swap(true, Ordering::Relaxed) {
+    if MENUS_ON.load(Ordering::Relaxed) && !LOGGED_MAP.swap(true, Ordering::Relaxed) {
         tracing::info!("menu mouse: the map is open, its cursor follows the mouse");
     }
-    if ui_mode() != UiMode::Map {
-        let _ = (mm::take_drag(), mm::take_zoom_wheel());
+    // Hooked for the pad alone: its touchpad moves the map, the mouse does not.
+    let pad_only = !MENUS_ON.load(Ordering::Relaxed);
+    if if pad_only { crate::modules::gameinput::f10_open() } else { ui_mode() != UiMode::Map } {
+        let _ = (mm::take_drag(), mm::take_zoom_wheel(), mm::take_touch());
         return;
     }
     // Opening: what is queued waits.
@@ -1743,9 +1838,17 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
     if unsafe { ((cam + 0x450) as *const u32).read_unaligned() } != 0 {
         return;
     }
-    let drag = mm::take_drag();
-    let wheel = mm::take_zoom_wheel();
-    let follow = mm::map_cursor_active();
+    let (drag, wheel, follow) = match (mm::take_drag(), mm::take_zoom_wheel()) {
+        _ if pad_only => (None, 0, false),
+        (drag, wheel) => (drag, wheel, mm::map_cursor_active()),
+    };
+    // A PlayStation pad's touchpad: about the middle, where the pad's cursor is.
+    let (touch_drag, touch_zoom) = mm::take_touch();
+    let (drag, wheel, pivot) = if touch_drag.is_some() || touch_zoom != 0 {
+        (touch_drag, touch_zoom, [0.5; 2])
+    } else {
+        (drag, wheel, mm::cursor_norm())
+    };
     if !follow && drag.is_none() && wheel == 0 {
         return;
     }
@@ -1799,7 +1902,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                 } else {
                     let factor = 1.24_f32.powf((wheel as f32 / 120.0).clamp(-12.0, 12.0));
                     if factor.is_finite() && factor > 0.0 {
-                        let [x, y] = mm::cursor_norm();
+                        let [x, y] = pivot;
                         let pivot = Vec4([x, y, 0.0, 0.0]);
                         let zoom: unsafe extern "C" fn(u64, f32, *const [f32; 4]) -> u8 =
                             std::mem::transmute(base + MAP_ZOOM_STEP_PIVOT);
@@ -2109,12 +2212,11 @@ fn log_menu_click(screens: usize, found: Option<bool>) {
     }
 }
 
-/// The map's and the menus' hooks, after the look's.
+/// The map's hooks; with `mouse` also the cursor that follows it.
 ///
 /// # Safety
 /// As [`install`].
-unsafe fn install_menus(base: usize) {
-    MENUS_ON.store(true, Ordering::Release);
+unsafe fn install_map(base: usize, mouse: bool) {
     let same = |rva: usize, bytes: &[u8]| image_bytes(base, rva, bytes.len()) == bytes;
     // SAFETY (each hook below): the image of [`BUILD`] before the title
     // runs; each entry's prologue (or call site's target) is compared first.
@@ -2156,7 +2258,8 @@ unsafe fn install_menus(base: usize) {
                             && same(MAP_MARK_PANNED, &MAP_MARK_PANNED_PROLOGUE)
                             && same(MAP_MGR_RESET_IDLE, &MAP_MGR_RESET_IDLE_PROLOGUE);
                         MAP_HELPERS_OK.store(helpers, Ordering::Release);
-                        if helpers
+                        if mouse
+                            && helpers
                             && let Err(e) = unsafe {
                                 callhook::redirect_call(
                                     base + MAP_CENTER_CURSOR_SITE,
@@ -2171,7 +2274,12 @@ unsafe fn install_menus(base: usize) {
                             zoom = map_zoom_hooked(),
                             raycast = MAP_RAYCAST_OK.load(Ordering::Relaxed),
                             helpers,
-                            "menu mouse: map cursor, drag and wheel zoom hooked"
+                            "{}",
+                            if mouse {
+                                "menu mouse: map cursor, drag and wheel zoom hooked"
+                            } else {
+                                "map: hooked for the touchpad, without the mouse"
+                            }
                         );
                     }
                     Err(e) => tracing::warn!("menu mouse: no map drag (its call is not the code expected: {e})"),
@@ -2180,6 +2288,17 @@ unsafe fn install_menus(base: usize) {
             Err(e) => tracing::warn!("menu mouse: no map drag (no return stub: {e})"),
         }
     }
+}
+
+/// The map's and the menus' hooks for the mouse, after the look's.
+///
+/// # Safety
+/// As [`install`].
+unsafe fn install_menus(base: usize) {
+    MENUS_ON.store(true, Ordering::Release);
+    // SAFETY: the caller's promise.
+    unsafe { install_map(base, true) };
+    let same = |rva: usize, bytes: &[u8]| image_bytes(base, rva, bytes.len()) == bytes;
     let fwui = same(FWUI_GET_BOUNDS, &FWUI_GET_BOUNDS_PROLOGUE)
         && same(FWUI_IS_FOCUSABLE_1, &FWUI_IS_FOCUSABLE_1_PROLOGUE)
         && same(FWUI_IS_FOCUSABLE_2, &FWUI_IS_FOCUSABLE_2_PROLOGUE)
@@ -2337,6 +2456,25 @@ mod tests {
         hud[5].set(3);
         entries[1][1].set(0); // incomplete wheel entry
         assert!(!play());
+    }
+
+    #[test]
+    fn truekeys_is_known_by_its_files() {
+        let dir = std::env::temp_dir().join(format!("larp-truekeys-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        assert!(!super::truekeys_in(&dir));
+        put("amd_fidelityfx_loader_xbox.dll", "theirs");
+        put("truekeys.ini", "");
+        assert!(!super::truekeys_in(&dir));
+        put("amd_fidelityfx_loader_xbox_original.dll", "");
+        assert!(!super::truekeys_in(&dir));
+        put("amd_fidelityfx_loader_xbox_original.dll", "the game's");
+        assert!(super::truekeys_in(&dir));
+        // Uninstalled by hand: the original is back.
+        put("amd_fidelityfx_loader_xbox.dll", "the game's");
+        assert!(!super::truekeys_in(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
