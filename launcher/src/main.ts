@@ -27,7 +27,7 @@ import {
   updateQuickGraphics,
   updateShaderDrawer,
 } from './pages/play'
-import { refreshSaveSources } from './pages/saves'
+import { refreshPlaytime, refreshSaveSources } from './pages/saves'
 import {
   selectSettingsSection,
   drawSettingsTabContent,
@@ -586,6 +586,7 @@ async function main(): Promise<void> {
   state.definitions = new Map(state.boot.definitions.map(def => [def.key, def]))
 
   await Promise.all([
+    listen('playtime-changed', () => { void refreshPlaytime() }),
     listen<DiagnosticLogLine[]>('process-log', ({ payload }) => {
       for (const line of payload) ingestLogMetrics(line)
       appendLogs(payload, formatTimestamp())

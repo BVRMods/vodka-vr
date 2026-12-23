@@ -292,6 +292,10 @@ export const settingCopy: Record<string, SettingCopy> = {
   theme: { label: 'Theme' },
   autoMinimize: { label: 'While playing', description: 'The launcher comes back when you quit the game.' },
   rememberWindowState: { label: 'Remember window size' },
+  playtime: {
+    label: 'Total playtime',
+    description: 'Counts time in games started here, including menus and pauses.',
+  },
   desktopShortcut: {
     label: 'Desktop shortcut',
     description: 'Starts the game directly, without opening the launcher.',

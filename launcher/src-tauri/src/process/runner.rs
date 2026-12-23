@@ -487,6 +487,12 @@ impl Runner {
             .unwrap_or_default()
             .as_secs();
         let mut running = crate::platform::RunningChild::spawn(command, &mut output.installation)?;
+        let mut playtime = crate::playtime::Session::start(
+            &output.app.state::<crate::Launcher>().base,
+            output.status.kind,
+            crate::platform::WRAPPED,
+            Instant::now(),
+        );
         // The Unix wrapper's PID cannot identify a guest crash record.
         let pid = if !crate::platform::WRAPPED {
             running.child.id()
@@ -550,6 +556,9 @@ impl Runner {
                     && (lower.contains("larp_gpu::") || lower.contains("larp_loader::"))
                 {
                     guest_started = true;
+                    if let Some(session) = &mut playtime {
+                        session.guest_started(Instant::now());
+                    }
                     output.message("Game running");
                     if minimize_window && let Some(window) = output.app.get_webview_window("main") {
                         let _ = window.minimize();
@@ -586,7 +595,14 @@ impl Runner {
             }
             if exit.is_none() {
                 let cancelled = self.active.lock().unwrap().cancelled;
-                exit = match running.poll(cancelled) {
+                let polled = running.poll(cancelled);
+                // Finish at the last poll, before draining inherited pipes or returning an error.
+                if let Some(session) = &mut playtime
+                    && session.observe(Instant::now(), &polled)
+                {
+                    let _ = output.app.emit("playtime-changed", ());
+                }
+                exit = match polled {
                     Ok(status) => status,
                     Err(error) => {
                         // A failed signal must surface promptly. Keep a reaper
