@@ -21,13 +21,14 @@ use larp_core::pad::{
 };
 use larp_formats::abc::{Abc, Body, Code, SPRITE_ASSET_ANCESTRY};
 use larp_formats::gfx::{
-    self, Change, Contour, Depth, Edge, Movie, Placement, Point, ShapeBody, Sprite,
+    self, Change, Contour, Depth, Movie, Placement, Point, ShapeBody, Sprite,
 };
 
 #[cfg(windows)]
 mod font;
 #[cfg(windows)]
 pub mod hook;
+mod picture;
 mod playstation;
 
 /// What the icon movie's button pictures become.
@@ -148,9 +149,6 @@ const FACE_BUTTONS: [PadControl; 4] = [PadControl::A, PadControl::B, PadControl:
 /// One icon cell: 64 pixels of 20 twips, the size of the title's own icon
 /// pictures (Series 1.0.2.1).
 const CELL_TWIPS: i32 = 1280;
-/// The cap's distance from the cell's edge and its corner radius.
-const CAP_MARGIN_TWIPS: i32 = 50;
-const CAP_RADIUS_TWIPS: i32 = 220;
 /// The label's distance from the cell's edge.
 const LABEL_MARGIN_TWIPS: i32 = 250;
 /// The tallest a row of a label is drawn: half the cell, so that a letter
@@ -190,7 +188,9 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         VK_BACK => "\u{232B}",
         VK_TAB => "Tab",
         VK_RETURN => "\u{21B5}",
-        0x10 | 0xA0 | 0xA1 => "Shift",
+        0x10 => "Shift",
+        0xA0 => "LShift",
+        0xA1 => "RShift",
         0x11 | 0xA2 | 0xA3 => "Ctrl",
         0x12 | 0xA4 | 0xA5 => "Alt",
         0x14 => "Caps",
@@ -441,30 +441,6 @@ fn right_stick_mouse_labels(controls: &[PadControl]) -> Option<Vec<&'static str>
     }
 }
 
-/// The key cap: a rounded square, clockwise.
-fn cap() -> Contour {
-    let (low, high) = (CAP_MARGIN_TWIPS, CELL_TWIPS - CAP_MARGIN_TWIPS);
-    let (near, far) = (low + CAP_RADIUS_TWIPS, high - CAP_RADIUS_TWIPS);
-    let point = |x, y| Point { x, y };
-    let corner = |cx, cy, x, y| Edge::Curve {
-        control: point(cx, cy),
-        to: point(x, y),
-    };
-    Contour {
-        start: point(near, low),
-        edges: vec![
-            Edge::Line(point(far, low)),
-            corner(high, low, high, near),
-            Edge::Line(point(high, far)),
-            corner(high, high, far, high),
-            Edge::Line(point(near, high)),
-            corner(low, high, low, far),
-            Edge::Line(point(low, near)),
-            corner(low, low, near, low),
-        ],
-    }
-}
-
 /// The labels of `keys` placed in the cell, from `glyphs`: in one row, or
 /// in two rows of two keys for four. `None` when a character has no glyph.
 fn label(keys: &[&str], glyphs: &HashMap<char, Glyph>) -> Option<Vec<Contour>> {
@@ -698,7 +674,7 @@ fn draw_key_caps(
     }
     let mut bodies: Vec<ShapeBody> = Vec::new();
     for (number, shapes) in &icons {
-        // The back shape becomes the cap, the next one the label, and any
+        // The back shape becomes the outline, the next one the face, and any
         // further ones nothing.
         let [back, front, rest @ ..] = shapes.as_slice() else {
             continue;
@@ -706,14 +682,33 @@ fn draw_key_caps(
         let Some(keys) = controls(*number).and_then(labels) else {
             continue;
         };
-        let Some(label) = label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
+        // Keys with a picture of their own are drawn, not spelled out.
+        let picture = match keys.as_slice() {
+            &[key] => picture::picture(key),
+            keys => controls(*number)
+                .and_then(|controls| picture::cluster(controls, keys, &glyphs)),
+        };
+        // Any other key: its name on a cap.
+        let Some(picture) =
+            picture.or_else(|| label(&keys, &glyphs).map(|text| picture::text_cap(&text)))
         else {
             continue;
         };
         // Fill style 0, as the title's own shapes have it: with the cap's
         // colour as style 1, the first screen stayed black in one run.
-        bodies.push(gfx::shape(*back, WHITE, &[cap()]).ok_or(Refusal::Unreadable)?);
-        bodies.push(label);
+        let fills: Vec<_> = picture
+            .front
+            .iter()
+            .map(|(colour, parts)| (*colour, parts.as_slice()))
+            .collect();
+        let (Some(outline), Some(face)) = (
+            gfx::shape(*back, BLACK, &picture.back),
+            gfx::shape_fills(*front, &fills),
+        ) else {
+            // A malformed glyph must not blank this icon or suppress its neighbours.
+            continue;
+        };
+        bodies.extend([outline, face]);
         for &shape in rest {
             bodies.push(gfx::shape(shape, BLACK, &[]).ok_or(Refusal::Unreadable)?);
         }
@@ -1378,6 +1373,11 @@ mod tests {
         })
     }
 
+    /// [`key_caps`] with every control on a key that is spelled out.
+    fn text_caps(movie: &[u8], glyph: &dyn Fn(char) -> Option<Glyph>) -> Result<Vec<u8>, Refusal> {
+        super::draw_key_caps(movie, glyph, &|c| Some(vec!["Tab"; c.len()]))
+    }
+
     /// A square glyph for each character of `text`.
     fn squares(text: &str) -> HashMap<char, Glyph> {
         text.chars()
@@ -1408,6 +1408,27 @@ mod tests {
         found
     }
 
+    /// The body after its id of the shape `id` of `movie`, whose tags may
+    /// have short or long headers.
+    fn drawing(movie: &[u8], id: u16) -> Vec<u8> {
+        let mut at = 13;
+        while at + 2 <= movie.len() {
+            let header = u16::from_le_bytes([movie[at], movie[at + 1]]);
+            at += 2;
+            let mut len = usize::from(header & 0x3F);
+            if len == 0x3F {
+                len = u32::from_le_bytes(movie[at..at + 4].try_into().unwrap()) as usize;
+                at += 4;
+            }
+            let body = &movie[at..at + len];
+            if header >> 6 == DEFINE_SHAPE_3 && body.starts_with(&id.to_le_bytes()) {
+                return body[2..].to_vec();
+            }
+            at += len;
+        }
+        panic!("no shape {id}");
+    }
+
     /// The body of each shape tag of a fixture movie, by the shape's id.
     fn shape_bodies(movie: &[u8]) -> Vec<(u16, &[u8])> {
         fixture_tags(movie)
@@ -1434,13 +1455,13 @@ mod tests {
     }
 
     #[test]
-    fn every_known_icon_becomes_a_white_cap_under_a_black_label() {
+    fn every_known_icon_becomes_a_white_cap_with_a_black_rim() {
         let mut icons = known_icons();
         // An icon whose number is not a gamepad control keeps its picture.
         icons.push((3, vec![1, 2]));
         let original = icon_movie(&icons);
 
-        let redrawn = key_caps(&original, &square).unwrap();
+        let redrawn = text_caps(&original, &square).unwrap();
 
         let bodies = shape_bodies(&redrawn);
         assert_eq!(bodies.len(), 3 * ICONS.len() + 2);
@@ -1452,8 +1473,8 @@ mod tests {
             .concat();
             match (id < 100, id % 100) {
                 (true, _) => assert_eq!(body, picture(id), "{id}"),
-                (false, 0) => assert_eq!(fill(body), WHITE_FILL, "{id}"),
-                (false, 1) => assert_eq!(fill(body), BLACK_FILL, "{id}"),
+                (false, 0) => assert_eq!(fill(body), BLACK_FILL, "{id}"),
+                (false, 1) => assert_eq!(fill(body), WHITE_FILL, "{id}"),
                 (false, _) => assert_eq!(body, empty, "{id}"),
             }
         }
@@ -1524,7 +1545,7 @@ mod tests {
     #[test]
     fn a_movie_where_no_icon_can_be_drawn_is_left_alone() {
         assert_eq!(
-            key_caps(&icon_movie(&known_icons()), &|_| None),
+            text_caps(&icon_movie(&known_icons()), &|_| None),
             Err(Refusal::NothingDrawn)
         );
     }
@@ -1606,12 +1627,12 @@ mod tests {
                 .collect();
         }
 
-        let redrawn = key_caps(&parts.movie(), &square).unwrap();
+        let redrawn = text_caps(&parts.movie(), &square).unwrap();
 
         for (id, body) in shape_bodies(&redrawn) {
             match id % 100 {
-                2 => assert_eq!(fill(body), WHITE_FILL, "{id}"),
-                1 => assert_eq!(fill(body), BLACK_FILL, "{id}"),
+                2 => assert_eq!(fill(body), BLACK_FILL, "{id}"),
+                1 => assert_eq!(fill(body), WHITE_FILL, "{id}"),
                 _ => assert_eq!(body.len(), 13, "{id}"),
             }
         }
@@ -1650,37 +1671,43 @@ mod tests {
 
     #[test]
     fn an_icon_whose_key_has_no_glyph_keeps_its_picture() {
-        let no_arrows = |character: char| {
-            if ('\u{2190}'..='\u{2193}').contains(&character) {
-                None
-            } else {
-                square(character)
-            }
+        use PadControl as C;
+        let no_t = |character: char| (character != 'T').then(|| square(character)).flatten();
+        // The direction pad's keys need a "T", the others do not.
+        let labels = |c: &[PadControl]| {
+            let pad = matches!(c[0], C::Up | C::Down | C::Left | C::Right);
+            Some(vec![if pad { "Tab" } else { "Esc" }; c.len()])
         };
 
-        let redrawn = key_caps(&icon_movie(&known_icons()), &no_arrows).unwrap();
+        let redrawn = super::draw_key_caps(&icon_movie(&known_icons()), &no_t, &labels).unwrap();
 
-        // Icons 4 to 11 are the direction pad's, on the arrow keys.
+        // Icons 4 to 11 are the direction pad's.
         redrawn_only(&redrawn, |id| !(4..=11).contains(&(id / 100)));
     }
 
     #[test]
-    fn the_enter_key_labels_the_a_button_and_backspace_the_b_button() {
-        let only = |wanted: char| {
-            move |character: char| {
-                if character == wanted {
-                    square(character)
-                } else {
-                    None
-                }
-            }
+    fn an_unclosed_glyph_preserves_its_whole_icon_only() {
+        let glyph = |ch| {
+            let mut glyph = square(ch)?;
+            let _ = glyph.contours[0].edges.pop();
+            Some(glyph)
         };
+        let movie = icon_movie(&known_icons());
+        let drawn = super::draw_key_caps(&movie, &glyph, &|controls| {
+            Some(vec![if controls == [PadControl::A] { "Q" } else { "Space" }])
+        }).unwrap();
+        redrawn_only(&drawn, |id| id / 100 != 30);
+    }
 
-        let enter = key_caps(&icon_movie(&known_icons()), &only('\u{21B5}')).unwrap();
-        let backspace = key_caps(&icon_movie(&known_icons()), &only('\u{232B}')).unwrap();
+    #[test]
+    fn the_enter_key_labels_the_a_button_and_backspace_the_b_button() {
+        // Both are pictures, so no font is needed for them.
+        let redrawn = key_caps(&icon_movie(&known_icons()), &|_| None).unwrap();
 
-        redrawn_only(&enter, |id| id / 100 == 30);
-        redrawn_only(&backspace, |id| id / 100 == 31);
+        let bodies: HashMap<u16, &[u8]> = shape_bodies(&redrawn).into_iter().collect();
+        assert_ne!(bodies[&3001], picture(3001));
+        assert_ne!(bodies[&3101], picture(3101));
+        assert_ne!(bodies[&3001][2..], bodies[&3101][2..]);
         assert_eq!(key_label(VK_RETURN), Some("\u{21B5}"));
         assert_eq!(key_label(VK_BACK), Some("\u{232B}"));
         assert_eq!(controls(30), Some(&[PadControl::A][..]));
@@ -1710,6 +1737,120 @@ mod tests {
         assert_eq!(key_label(b'Q'), Some("Q"));
         assert_eq!(key_label(0x70), Some("F1"));
         assert_eq!(key_label(0xFF), None);
+    }
+
+    #[test]
+    fn a_mouse_key_is_drawn_as_a_mouse_without_a_font() {
+        use super::{BLACK, draw_key_caps, labels_for};
+        use larp_formats::gfx::Movie;
+
+        let bound = [
+            (PadControl::RightTrigger, vec![0x01]),
+            (PadControl::LeftTrigger, vec![0x02]),
+        ];
+        let redrawn = draw_key_caps(&icon_movie(&known_icons()), &|_| None, &|c| {
+            labels_for(Some(&bound), c)
+        })
+        .unwrap();
+
+        // Icons 35 and 37 are the triggers; the stick's become mice too.
+        let movie = Movie::parse(&redrawn).unwrap();
+        for id in [3500, 3700, 2600, 2100] {
+            assert_eq!(movie.shape_look(id).unwrap().rgba, Some(BLACK), "{id}");
+            assert!(movie.shape_look(id + 1).unwrap().rgba.is_some(), "{id}");
+        }
+        for label in ["LMB", "RMB", "MMB", "Space", "Mouse", "M\u{2191}", "M\u{2193}", "M\u{2190}", "M\u{2192}"] {
+            let picture = super::picture::picture(label).unwrap();
+            assert!(larp_formats::gfx::shape(1, BLACK, &picture.back).is_some(), "{label}");
+            let fills: Vec<_> = picture.front.iter().map(|(c, p)| (*c, p.as_slice())).collect();
+            assert!(larp_formats::gfx::shape_fills(1, &fills).is_some(), "{label}");
+        }
+        assert!(super::picture::picture("M4").is_none(), "a side button keeps its name");
+    }
+
+    #[test]
+    fn mouse_fronts_survive_sprite_copy_with_all_fills() {
+        use super::{Style, alternate_platform, draw_key_caps, icon_class, labels_for, still_shapes, with_alternates};
+        use larp_formats::gfx::Movie;
+
+        let own = super::playstation::tests::title_like();
+        let bound = [(PadControl::A, vec![1]), (PadControl::B, vec![2]), (PadControl::X, vec![4])];
+        let keys = draw_key_caps(&own, &|_| None, &|c| labels_for(Some(&bound), c)).unwrap();
+        let style = Some(Style::KeyCaps);
+        let (combined, _) = with_alternates(&own, &[(None, &own), (style, &keys)], None).unwrap();
+        let movie = Movie::parse(&combined).unwrap();
+        let classes = movie.classes().unwrap();
+        let sprites = movie.sprites().unwrap();
+        let fronts = [30u16, 31, 32].map(|number| {
+            let class = icon_class(alternate_platform(style), u32::from(number));
+            let &(id, _) = classes.iter().find(|(_, name)| *name == class.as_slice()).unwrap();
+            let sprite = sprites.iter().find(|s| s.id == id).unwrap();
+            let front = still_shapes(sprite).unwrap()[1];
+            let original = number * 100 + 1;
+            assert_ne!(front, original);
+            let copied = drawing(&combined, front);
+            assert_eq!(copied, drawing(&keys, original));
+            assert_ne!(copied, drawing(&own, original));
+            copied
+        });
+        assert_ne!(fronts[0], fronts[1]);
+        assert_ne!(fronts[0], fronts[2]);
+        assert_ne!(fronts[1], fronts[2]);
+    }
+
+    #[test]
+    fn shift_and_direction_keys_are_drawn_as_pictures() {
+        use super::picture::{cluster, picture};
+        use PadControl as C;
+        for label in ["Shift", "LShift", "RShift", "\u{2191}", "\u{2193}", "\u{2190}", "\u{2192}"] {
+            assert!(picture(label).is_some(), "{label}");
+        }
+        assert_eq!(key_label(0x10), Some("Shift"));
+        assert_eq!(key_label(0xA0), Some("LShift"));
+        assert_eq!(key_label(0xA1), Some("RShift"), "no L on the right key");
+
+        // Face, hollow arrow and its island, then L or R (with a counter).
+        let parts = [0x10, 0xA0, 0xA1]
+            .map(|vk| picture(key_label(vk).unwrap()).unwrap().front[0].1.len());
+        assert_eq!(parts, [3, 4, 5]);
+
+        let glyphs = squares("WASD");
+        let stick = [C::LeftStickUp, C::LeftStickLeft, C::LeftStickDown, C::LeftStickRight];
+        let mut drawn = vec![
+            cluster(&stick, &["W", "A", "S", "D"], &glyphs).unwrap(),
+            cluster(&[C::Up, C::Down], &["\u{2191}", "\u{2193}"], &glyphs).unwrap(),
+        ];
+        assert_eq!(drawn[0].front.len(), 1, "all four keys are white");
+        assert_eq!(drawn[1].front.len(), 2, "left and right are grey");
+        drawn.extend(["Shift", "LShift", "RShift", "\u{21B5}", "\u{232B}", "\u{2191}"].map(|l| picture(l).unwrap()));
+        for picture in drawn {
+            assert!(larp_formats::gfx::shape(1, [0; 4], &picture.back).is_some());
+            let fills: Vec<_> = picture.front.iter().map(|(c, p)| (*c, p.as_slice())).collect();
+            assert!(larp_formats::gfx::shape_fills(1, &fills).is_some());
+        }
+        assert!(cluster(&stick, &["W", "A", "S", "D"], &HashMap::new()).is_none(), "no font");
+        assert!(cluster(&[C::A, C::B], &["W", "A"], &glyphs).is_none(), "no directions");
+    }
+
+    #[test]
+    fn remapped_arrow_tips_follow_the_keys_in_their_action_slots() {
+        use super::picture::cluster;
+        use PadControl as C;
+        let glyphs = squares("W");
+        let pad = [C::Up, C::Left, C::Down, C::Right];
+        let pair = [C::Up, C::Down];
+        let [left, up, right, down] = [0x25, 0x26, 0x27, 0x28].map(|vk| key_label(vk).unwrap());
+        let tips = |controls: &[C], keys: &[&str]| {
+            let group = cluster(controls, keys, &glyphs).unwrap();
+            group.front[0].1.iter().skip(1).step_by(2)
+                .map(|sign| [sign.start.x, sign.start.y]).collect::<Vec<_>>()
+        };
+        assert_eq!(tips(&pair, &[left, right]), [[565, 420], [715, 840]]);
+        assert_eq!(tips(&pair, &["W", left])[1], [565, 840]);
+        assert_eq!(
+            tips(&pad, &[right, down, left, up]),
+            [[715, 420], [220, 915], [565, 840], [1060, 765]]
+        );
     }
 
     #[test]
@@ -1835,16 +1976,16 @@ mod tests {
         ];
         let keys = draw_key_caps(&own, &square, &|c| labels_for(Some(&normal), c)).unwrap();
         let looks: [(Option<Style>, &[u8]); 2] = [(None, &own), (Some(Style::KeyCaps), &keys)];
-        let bindings = [
-            (PadControl::A, vec![0x20]),
-            (PadControl::X, vec![b'X']),
-            (LITERAL_A_SLOT, vec![VK_RETURN]),
-        ];
-        let draw = |glyph: &dyn Fn(char) -> Option<Glyph>| {
+        let draw = |literal_key, glyph: &dyn Fn(char) -> Option<Glyph>| {
+            let bindings = [
+                (PadControl::A, vec![0x20]),
+                (PadControl::X, vec![b'X']),
+                (LITERAL_A_SLOT, vec![literal_key]),
+            ];
             let driving = draw_key_caps(&own, glyph, &|c| labels_for(Some(&bindings), c)).unwrap();
             super::with_alternates(&keys, &looks, Some(&driving)).unwrap().0
         };
-        let combined = draw(&square);
+        let combined = draw(VK_RETURN, &square);
         let movie = Movie::parse(&combined).unwrap();
         let classes = movie.classes().unwrap();
         let sprites = movie.sprites().unwrap();
@@ -1860,7 +2001,7 @@ mod tests {
             let &(id, _) = classes.iter().find(|(_, class)| *class == name.as_slice()).unwrap();
             let sprite = sprites.iter().find(|s| s.id == id).unwrap();
             let front = super::still_shapes(sprite).unwrap()[1];
-            (name.clone(), movie.shape_look(front).unwrap())
+            (name.clone(), drawing(&combined, front))
         };
         let moved = KeyCapLayout::driving_with_literals(
             |from| Some(if from == 6 { 7 } else { from }), &[6, 7],
@@ -1878,7 +2019,6 @@ mod tests {
         // switches from Space to X while riding, unless handbrake owns X.
         let (riding_x, x_label) = selected(land, 32);
         assert_eq!(riding_x, super::icon_class(super::DRIVE_PLATFORM, 32));
-        assert_eq!(x_label.high.y - x_label.low.y, super::TALLEST_ROW_TWIPS as i32);
         assert_ne!(x_label, selected(normal, 32).1);
         assert_eq!(selected(normal, 32).1, selected(land, 30).1);
         assert_eq!(selected(moved, 32), selected(land, 30));
@@ -1888,9 +2028,11 @@ mod tests {
         assert_eq!(selected(moved, 33), selected(normal, 33));
         assert_ne!(enter, selected(normal, 30).1);
         assert_ne!(enter, selected(moved, 32).1);
-        // The one square Enter glyph fills the row height. Shift and Space are wider.
-        assert_eq!(enter.high.y - enter.low.y, super::TALLEST_ROW_TWIPS as i32);
-        let missing = draw(&|ch| if ch == '\u{21B5}' { None } else { square(ch) });
+        let reference = draw_key_caps(&own, &|_| None, &|_| {
+            Some(vec![key_label(VK_RETURN).unwrap()])
+        }).unwrap();
+        assert_eq!(enter, drawing(&reference, 3301));
+        let missing = draw(b'Q', &|ch| if ch == 'Q' { None } else { square(ch) });
         let missing = Movie::parse(&missing).unwrap();
         assert!(!missing.classes().unwrap().iter().any(|(_, name)| *name == literal.as_slice()));
     }

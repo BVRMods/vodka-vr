@@ -657,10 +657,23 @@ fn delta(from: Point, to: Point) -> Option<[i32; 2]> {
 /// starts, or a coordinate does not fit the record's fields.
 #[must_use]
 pub fn shape(id: u16, rgba: [u8; 4], contours: &[Contour]) -> Option<ShapeBody> {
-    if !contours.iter().all(Contour::closed) {
+    shape_fills(id, &[(rgba, contours)])
+}
+
+/// [`shape`] in several solid colours: each group of contours in its own.
+/// The groups must not overlap. `None` also for no group, or more than 3.
+#[must_use]
+pub fn shape_fills(id: u16, fills: &[([u8; 4], &[Contour])]) -> Option<ShapeBody> {
+    let fill_bits = match fills.len() {
+        1 => 1,
+        2 | 3 => 2,
+        _ => return None,
+    };
+    let contours = || fills.iter().flat_map(|&(_, contours)| contours);
+    if !contours().all(Contour::closed) {
         return None;
     }
-    let points = || contours.iter().flat_map(Contour::points);
+    let points = || contours().flat_map(Contour::points);
     let bounds = [
         points().map(|p| p.x).min().unwrap_or(0),
         points().map(|p| p.x).max().unwrap_or(0),
@@ -679,14 +692,23 @@ pub fn shape(id: u16, rgba: [u8; 4], contours: &[Contour]) -> Option<ShapeBody> 
     for value in bounds {
         bits.signed(value, count);
     }
-    // Byte-aligned from here: one solid fill style, no line styles, then
-    // one fill-index bit and no line-index bits.
+    // Byte-aligned from here: the solid fill styles, no line styles, then
+    // the fill-index bits and no line-index bits.
     bits.free = 0;
-    bits.bytes.extend([1, 0]);
-    bits.bytes.extend(rgba);
-    bits.bytes.extend([0, 0x10]);
-    for (index, contour) in contours.iter().enumerate() {
-        let first = index == 0;
+    bits.bytes.push(u8::try_from(fills.len()).ok()?);
+    for &(rgba, _) in fills {
+        bits.bytes.push(0);
+        bits.bytes.extend(rgba);
+    }
+    bits.bytes.extend([0, fill_bits << 4]);
+    // The fill style (from 1) in force, set by the first contour of a group.
+    let mut filling = 0;
+    let styled = (1u32..)
+        .zip(fills)
+        .flat_map(|(style, &(_, contours))| contours.iter().map(move |contour| (style, contour)));
+    for (style, contour) in styled {
+        let first = style != filling;
+        filling = style;
         bits.put(0, 1);
         bits.put(
             if first {
@@ -701,7 +723,7 @@ pub fn shape(id: u16, rgba: [u8; 4], contours: &[Contour]) -> Option<ShapeBody> 
         bits.signed(contour.start.x, count);
         bits.signed(contour.start.y, count);
         if first {
-            bits.put(1, 1);
+            bits.put(style, u32::from(fill_bits));
         }
         let mut at = contour.start;
         for edge in &contour.edges {
@@ -753,7 +775,7 @@ mod tests {
         Change, Contour, DEFINE_SHAPE_3, DEFINE_SPRITE, DO_ABC, Depth, END, EXPORT_ASSETS, Edge,
         IMPORT_ASSETS, IMPORT_ASSETS_2, Movie, PLACE_OBJECT, PLACE_OBJECT_2, PLACE_OBJECT_3,
         Placement, Point, REMOVE_OBJECT_2, SHOW_FRAME, SYMBOL_CLASS, ShapeBody, Sprite, SpriteCopy,
-        Tag, names_movie, shape, tags,
+        Tag, names_movie, shape, shape_fills, tags,
     };
 
     fn tag(code: u16, body: &[u8]) -> Vec<u8> {
@@ -801,13 +823,21 @@ mod tests {
         }
     }
 
-    /// The flags of each style change record of a written shape, decoded
-    /// apart from the writer: after the id, the bounds (`bounds_bytes` of
-    /// them) and 8 bytes of styles, records of one fill bit and no line
-    /// bits.
-    fn record_flags(body: &ShapeBody, bounds_bytes: usize) -> Vec<u32> {
+    /// Decode style changes independently of the writer. Each move either
+    /// selects FillStyle0 (Some) or keeps the previous contour's fill (None).
+    fn fill_changes(body: &ShapeBody, bounds_bytes: usize, colours: &[[u8; 4]]) -> Vec<Option<u32>> {
         let bytes = &body.bytes;
-        let mut at = (2 + bounds_bytes + 8) * 8;
+        let mut offset = 2 + bounds_bytes;
+        assert_eq!(usize::from(bytes[offset]), colours.len());
+        offset += 1;
+        for colour in colours {
+            assert_eq!(bytes[offset], 0, "solid fill");
+            assert_eq!(&bytes[offset + 1..offset + 5], colour);
+            offset += 5;
+        }
+        let fill_bits: u8 = if colours.len() == 1 { 1 } else { 2 };
+        assert_eq!(&bytes[offset..offset + 2], &[0, fill_bits << 4]);
+        let mut at = (offset + 2) * 8;
         let mut take = |count: usize| {
             let mut value = 0;
             for _ in 0..count {
@@ -821,14 +851,16 @@ mod tests {
             if take(1) == 0 {
                 let flags = take(5);
                 if flags == 0 {
+                    // Six zero bits end the records, followed only by byte padding.
+                    assert_eq!(at.div_ceil(8), bytes.len());
+                    let padding = bytes.len() * 8 - at;
+                    assert_eq!(bytes[bytes.len() - 1] & ((1 << padding) - 1), 0);
                     return found;
                 }
-                found.push(flags);
-                if flags & 1 != 0 {
-                    let width = take(5) as usize;
-                    take(2 * width);
-                }
-                take(usize::from(flags & 2 != 0) + usize::from(flags & 4 != 0));
+                assert!(matches!(flags, 0b00001 | 0b00011));
+                let width = take(5) as usize;
+                take(2 * width);
+                found.push((flags == 0b00011).then(|| take(usize::from(fill_bits))));
             } else if take(1) == 1 {
                 let width = take(4) as usize + 2;
                 let both = take(1) == 1;
@@ -1338,8 +1370,40 @@ mod tests {
         let ring = shape(2, [0; 4], &[hole, outer]).unwrap();
 
         // Bounds of 6-bit fields take 4 bytes, of 7-bit fields 5.
-        assert_eq!(record_flags(&triangle, 4), [0b00011]);
-        assert_eq!(record_flags(&ring, 5), [0b00011, 0b00001]);
+        assert_eq!(fill_changes(&triangle, 4, &[[0; 4]]), [Some(1)]);
+        assert_eq!(fill_changes(&ring, 5, &[[0; 4]]), [Some(1), None]);
+    }
+
+    #[test]
+    fn solid_fills_change_at_group_boundaries_and_keep_empty_slots() {
+        let ring = [
+            lines(point(0, 0), &[point(20, 0), point(20, 20), point(0, 20), point(0, 0)]),
+            lines(point(5, 5), &[point(5, 15), point(15, 15), point(15, 5), point(5, 5)]),
+        ];
+        let second = [lines(point(24, 0), &[point(32, 0), point(24, 8), point(24, 0)])];
+        let third = [lines(point(36, 0), &[point(44, 0), point(36, 8), point(36, 0)])];
+        let [a, b, c] = [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]];
+        // The second and third groups widen the bounds to seven bits per coordinate.
+        let two = shape_fills(7, &[(a, &ring), (b, &second)]).unwrap();
+        assert_eq!(fill_changes(&two, 5, &[a, b]), [Some(1), None, Some(2)]);
+        let three = shape_fills(7, &[(a, &ring), (b, &second), (c, &third)]).unwrap();
+        assert_eq!(fill_changes(&three, 5, &[a, b, c]), [Some(1), None, Some(2), Some(3)]);
+        let gap = shape_fills(7, &[(a, &ring), (b, &[]), (c, &third)]).unwrap();
+        assert_eq!(fill_changes(&gap, 5, &[a, b, c]), [Some(1), None, Some(3)]);
+    }
+
+    #[test]
+    fn invalid_fill_counts_and_bad_later_contours_are_refused() {
+        assert_eq!(shape_fills(1, &[]), None);
+        assert_eq!(shape_fills(1, &[([0; 4], &[][..]); 4]), None);
+        let good = [lines(point(0, 0), &[point(4, 0), point(0, 4), point(0, 0)])];
+        for bad in [
+            lines(point(0, 0), &[point(1, 0)]),
+            lines(point(1 << 30, 0), &[point(1 << 30, 0)]),
+            lines(point(0, 0), &[point(1 << 16, 0), point(0, 0)]),
+        ] {
+            assert_eq!(shape_fills(1, &[([0; 4], &good), ([1; 4], &[bad])]), None);
+        }
     }
 
     #[test]
