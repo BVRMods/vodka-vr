@@ -5256,6 +5256,23 @@ pub(crate) mod tests {
         assert_eq!(select(Seat::Driver, classic, b"W"), classic);
     }
 
+    pub(crate) fn assert_foot_keys_and_caps(layout: PadLayout) {
+        let b = stock_bindings();
+        let controls = GameplayControls { layout, ..Default::default() };
+        let caps = foot_caps(layout);
+        for (vk, from) in [(0xa0, 6), (0x20, 7), (b'R', 5), (0xa2, 10)] {
+            let keys = [ks(vk)];
+            let pad = eval_pad(
+                &b, |key| key_held(&keys, key), &keys, Seat::None, false, false,
+                UiMode::None, PadState::default(), 0, [0.0; 2], controls,
+            );
+            let to = layout.source(from);
+            assert_eq!(pad.buttons, PAD_SOURCES[usize::from(to)]);
+            // Classic uses the original labels without an override.
+            assert_eq!(caps.foot_label(to), (layout != PadLayout::default()).then_some(from));
+        }
+    }
+
     #[test]
     fn on_foot_keys_follow_the_active_pad_layout() {
         let b = stock_bindings();
