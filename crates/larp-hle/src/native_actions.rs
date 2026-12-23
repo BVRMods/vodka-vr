@@ -2636,7 +2636,9 @@ mod tests {
         // Only the two headers and the gap between them need backing storage.
         const MAP: usize = SOURCES_CAP - CONTROLS_COUNT;
         let scan = |count: u32, lt_enabled: bool, rt_active: bool, keys: [u32; 2]| {
-            let mut headers = [0u8; MAP + 16];
+            let mut image = crate::title_image::TitleImage::new(CONTROLS_COUNT..SOURCES_CAP + 16);
+            let base = image.base() as u64;
+            let headers = image.bytes_mut();
             let mut controls = Aligned([[0u8; CONTROL_SIZE]; 2]);
             let mut mappings = Aligned([[0u8; 0x60]; 2]);
             let mut entries = [0u64; 2];
@@ -2662,7 +2664,6 @@ mod tests {
             headers[4..12].copy_from_slice(&(controls.0.as_ptr() as u64).to_le_bytes());
             headers[MAP..MAP + 4].copy_from_slice(&1u32.to_le_bytes());
             headers[MAP + 8..MAP + 16].copy_from_slice(&(group.0.as_ptr() as u64).to_le_bytes());
-            let base = headers.as_ptr() as u64 - CONTROLS_COUNT as u64;
             // SAFETY: both header RVAs point into headers and all referenced arrays stay live.
             let result = unsafe { scan_minigame_active(base, &[], &[]) };
             assert_eq!(result.stick, (StickContext::Idle, None));

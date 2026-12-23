@@ -27,6 +27,10 @@ pub mod settings;
 pub mod spatial_fallback;
 pub mod vehicle;
 
+#[cfg(test)]
+#[path = "../../../scripts/tests/title_image.rs"]
+mod title_image;
+
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use larp_gpu::bvh;
