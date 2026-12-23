@@ -25,7 +25,7 @@ fn page() -> SettingsView {
     rows.extend(vec![setting("Sun shadows", Control::Switch(true)); 12]);
     SettingsView {
         version: "0.7.8".into(),
-        tabs: ["Graphics", "Display", "Controls", "Key bindings", "DualSense", "Advanced"].map(String::from).into(),
+        tabs: ["Graphics", "Display", "Controls", "Key bindings", "Controller", "Advanced"].map(String::from).into(),
         tab: 0,
         limiter: None,
         fps: None,
@@ -70,6 +70,23 @@ fn every_tab_is_whole_beside_the_others() {
         }
         view = page();
     }
+}
+
+/// A row of controller buttons is as wide as its pictures, says so when it has
+/// none or listens, and is pressed like a key.
+#[test]
+fn a_pad_row_shows_its_buttons_and_is_pressed_like_a_key() {
+    let row = |buttons: Vec<u8>, listening: bool| Control::Pad { buttons, look: PadLook::PlayStation, listening };
+    let one = control_rect(&row(vec![0], false), 100.0);
+    let three = control_rect(&row(vec![0, 1, 2], false), 100.0);
+    assert!(three.width >= one.width);
+    assert_eq!(pad_text(&[], false), "None");
+    assert_eq!(pad_text(&[3], true), "Press a button");
+    assert_eq!(pad_text(&[3], false), "");
+    let mut view = page();
+    view.rows[1] = setting("Jump", row(vec![2], false));
+    let rect = control(&view, 1);
+    assert!(matches!(target(&view, rect.center()), Some(Target::Press(1))));
 }
 
 #[test]

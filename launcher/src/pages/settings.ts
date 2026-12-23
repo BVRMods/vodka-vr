@@ -18,6 +18,7 @@ import type { LaunchOptions, SettingsTab } from '../types'
 import { esc } from '../ui'
 import { type Page, views } from '../views'
 import { drawGraphicsTop, showPreset } from './settings/graphics-top'
+import { watchPadLook } from './remap'
 import { renderDlssRuntimeCallouts } from './settings/presets'
 import { renderSection } from './settings/rows'
 import { filterRow, highlighted, searchTerms } from './settings/search'
@@ -238,7 +239,7 @@ export function revealSetting(key: string): void {
 function decorateRow(row: HTMLElement, key: string): void {
   const label = row.querySelector<HTMLElement>('.setting-label')!
   const cell = row.querySelector<HTMLElement>('.setting-control-cell')
-  if (!cell || ['aspectRatio', 'palette', 'version', 'desktopShortcut', 'keybinds', 'experimental', 'driverProfile', 'preset'].includes(key)) return
+  if (!cell || ['aspectRatio', 'palette', 'version', 'desktopShortcut', 'keybinds', 'buttons', 'experimental', 'driverProfile', 'preset'].includes(key)) return
   const existing = cell.querySelector<HTMLButtonElement>('.revert-btn')
   if (existing) {
     // A disabled dependency can still have an explicit preference to clear.
@@ -411,6 +412,7 @@ function drawSettingsTabContent(): void {
   scroller.addEventListener('focusin', focusRow)
   updateSyncPill()
   views.updateChrome()
+  void watchPadLook()
 }
 
 export function selectSettingsSection(section: SettingsTab, selectTab: (tab: 'Settings') => void, path?: string): void {

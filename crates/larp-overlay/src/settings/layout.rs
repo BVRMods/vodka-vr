@@ -158,8 +158,31 @@ pub(super) fn control_rect(control: &Control, middle: f32) -> Rect {
         Control::Key { text, .. } => {
             place(RIGHT, (measure(text, VALUE) + 24.0).clamp(120.0, CONTROL_WIDTH), BUTTON_HEIGHT)
         }
+        Control::Pad { buttons, look, listening } => {
+            let inside = if *listening || buttons.is_empty() {
+                measure(pad_text(buttons, *listening), VALUE)
+            } else {
+                crate::pad::row_width(buttons, *look, PAD_ICON, PAD_GAP)
+            };
+            place(RIGHT, (inside + 24.0).clamp(120.0, CONTROL_WIDTH), BUTTON_HEIGHT)
+        }
         Control::Button(text) => place(RIGHT, button_width(text), BUTTON_HEIGHT),
         _ => place(RIGHT, CONTROL_WIDTH, BUTTON_HEIGHT),
+    }
+}
+
+/// How high a button's picture is in a [`Control::Pad`], and the room between two.
+pub(super) const PAD_ICON: f32 = 26.0;
+pub(super) const PAD_GAP: f32 = 5.0;
+
+/// What a [`Control::Pad`] says instead of pictures.
+pub(super) fn pad_text(buttons: &[u8], listening: bool) -> &'static str {
+    if listening {
+        "Press a button"
+    } else if buttons.is_empty() {
+        "None"
+    } else {
+        ""
     }
 }
 
@@ -242,7 +265,7 @@ pub(super) fn target(view: &SettingsView, at: Point) -> Option<Target> {
             }
             Control::Switch(_) => return Some(Target::Switch(i)),
             Control::Slider { .. } => return Some(Target::Slider(i, widgets::slider_fraction(rect, at.x))),
-            Control::Key { .. } | Control::Button(_) => return Some(Target::Press(i)),
+            Control::Key { .. } | Control::Pad { .. } | Control::Button(_) => return Some(Target::Press(i)),
             Control::Fixed(_) => {}
         }
     }

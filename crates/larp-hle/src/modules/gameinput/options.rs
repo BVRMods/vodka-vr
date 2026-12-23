@@ -1,6 +1,7 @@
 //! The controller's options of the F10 menu and the launcher that the title's
 //! own menus do not have: the PS5 version's own, which the Xbox build's menus
-//! leave out, each on until it is turned off, and how the pad is reached.
+//! leave out, each on until it is turned off, and how the pad is reached;
+//! what each button presses; and what a DualSense Edge's back buttons press.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -46,10 +47,11 @@ mod tests {
     #[test]
     fn each_option_is_kept_apart_until_cleared() {
         // One the other tests leave alone.
-        let option = ControllerOption::WantedStars;
+        let option = ControllerOption::RemapDroneTouchpad;
+        assert_eq!(option as usize, COUNT - 1 - 4);
         set(option, Some(3.0));
         assert_eq!(chosen(option), Some(3.0));
-        assert_eq!(chosen(ControllerOption::TouchSpeed), None);
+        assert_eq!(chosen(ControllerOption::RemapDroneOptions), None);
         set(option, Some(f32::NAN));
         assert_eq!(chosen(option), None);
     }

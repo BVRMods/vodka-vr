@@ -31,6 +31,7 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod edge;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod endpoint;
 mod engine_haptics;
@@ -42,12 +43,14 @@ pub mod options;
 pub mod playstation;
 mod ps5_rumble;
 mod ps5_trigger;
+pub(crate) mod remap;
 mod seat;
 pub(crate) mod sticks;
 mod taps;
 mod touchpad;
 pub(crate) use feedback::set_feedback_strength;
 use feedback::{Feedback, Motors};
+use remap::PadRemaps;
 pub(crate) use mnk::aim_settings;
 
 /// Whether headphones are in the connected DualSense's jack. Its first report
@@ -534,9 +537,54 @@ pub(crate) fn playstation_connected() -> bool {
     playstation::connected_now() || HOST_PLAYSTATION.load(Ordering::Relaxed)
 }
 
+/// Whether a pad that is not a PlayStation controller is connected.
+#[cfg(not(test))]
+fn other_pad_connected() -> bool {
+    HOST_OTHER_PAD.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test says of them: the tests run at the same time.
+    static PRETENDED: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+}
+
+#[cfg(test)]
+pub(crate) fn pretend_pads(playstation: bool, other: bool) {
+    PRETENDED.set((playstation, other));
+}
+
 #[cfg(test)]
 pub(crate) fn playstation_connected() -> bool {
-    false
+    PRETENDED.get().0
+}
+
+#[cfg(test)]
+fn other_pad_connected() -> bool {
+    PRETENDED.get().1
+}
+
+/// Whether a controller's buttons are drawn as on a PlayStation pad (else as
+/// on an Xbox one), as the button prompts choose: a fixed prompt style, else
+/// the pad used last while it is still connected, else a PlayStation pad if
+/// one is connected, else an Xbox look only when another pad is: with no pad
+/// at all the buttons are PlayStation ones.
+pub(crate) fn pad_look_playstation() -> bool {
+    match mnk::PromptMode::from_env().unwrap_or_else(mnk::prompt_mode) {
+        mnk::PromptMode::PlayStation => return true,
+        mnk::PromptMode::Xbox => return false,
+        _ => {}
+    }
+    pad_look_of(last_input(), playstation_connected(), other_pad_connected())
+}
+
+/// [`pad_look_playstation`] for the pad used last and the pads connected.
+fn pad_look_of(last: Option<LastInput>, playstation: bool, other: bool) -> bool {
+    match last {
+        Some(LastInput::PlayStationPad) if playstation || !other => true,
+        Some(LastInput::Pad) if other => false,
+        _ => playstation || !other,
+    }
 }
 
 /// A pad of the host's (not the script, not the keyboard) has pressed
@@ -1222,7 +1270,9 @@ fn menu_input(
     let held = menu_held(&pad, &keys, back.held, chord);
     let anything = !keys.is_empty() || pad.pressed();
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
-    let (taken, closing) = crate::settings::input_with_pad_ids(held, anything, &raw_vks, back.ids);
+    // The buttons themselves, before any remap: what a remap row binds.
+    let buttons = remap::held(&pad);
+    let (taken, closing) = crate::settings::input_with_pad_ids(held, anything, &raw_vks, back.ids, buttons);
     let pad_block = filter_menu_input(&mut pad, &mut keys, back.held, closing, chord);
     mnk::CLOSING_INPUTS.store(closing, Ordering::Release);
     mnk::set_menu_open(taken);
@@ -1706,6 +1756,113 @@ fn aircraft_wheel_test_poll() -> impl FnMut(u32, bool) -> (u32, u32) {
         let actions = wheel.route(Some(&mut pad), true, wheel_open);
         assert_eq!(pad.right_x, 0.6);
         (pad.buttons, actions)
+    }
+}
+
+/// The chosen buttons come first and "Aircraft bumper yaw" works on what they
+/// press, as in a poll: with it on (`true`) and off.
+#[cfg(test)]
+mod aircraft_remap_tests {
+    use super::*;
+
+    const L1: usize = 4;
+    const R1: usize = 5;
+    const SQUARE: usize = 2;
+    const CIRCLE: usize = 1;
+
+    struct Poll {
+        wanted: [usize; 16],
+        remaps: remap::PadRemaps,
+        routing: AircraftPadRouting,
+        yaw: bool,
+    }
+
+    impl Poll {
+        fn swapped(yaw: bool, a: usize, b: usize) -> Self {
+            let mut wanted = std::array::from_fn(|at| at);
+            wanted.swap(a, b);
+            Self { wanted, remaps: Default::default(), routing: Default::default(), yaw }
+        }
+
+        /// What two pads holding `buttons` give the title, and the actions.
+        fn pads(&mut self, buttons: [u32; 2], wheel_open: bool, f10: bool) -> ([u32; 2], u32) {
+            let mut pads = [None; PADS];
+            for (pad, buttons) in pads.iter_mut().zip(buttons) {
+                *pad = Some(PadState { buttons, ..Default::default() });
+            }
+            self.remaps.apply(&self.wanted, &mut pads, &mut None, (!f10).then_some(0), f10, || true);
+            if f10 {
+                self.routing = Default::default();
+                return ([0; 2], 0);
+            }
+            let actions = if self.yaw { self.routing.route(&mut pads, &mut None, true, wheel_open) } else { 0 };
+            ([pads[0].unwrap().buttons, pads[1].unwrap().buttons], actions)
+        }
+
+        fn one(&mut self, buttons: u32, wheel_open: bool) -> (u32, u32) {
+            let (pads, actions) = self.pads([buttons, 0], wheel_open, false);
+            (pads[0], actions)
+        }
+    }
+
+    #[test]
+    fn swapped_bumpers_swap_the_yaw() {
+        let mut on = Poll::swapped(true, L1, R1);
+        assert_eq!(on.one(LEFT_SHOULDER, false), (0, RIGHT_SHOULDER));
+        assert_eq!(on.one(0, false), (0, 0));
+        assert_eq!(on.one(RIGHT_SHOULDER | A, false), (A, LEFT_SHOULDER | A));
+        let mut off = Poll::swapped(false, L1, R1);
+        assert_eq!(off.one(LEFT_SHOULDER, false), (RIGHT_SHOULDER, 0));
+        assert_eq!(off.one(RIGHT_SHOULDER | A, false), (LEFT_SHOULDER | A, 0));
+    }
+
+    #[test]
+    fn a_bumper_that_presses_square_opens_and_holds_the_wheel() {
+        let mut on = Poll::swapped(true, L1, SQUARE);
+        assert_eq!(on.one(LEFT_SHOULDER, false), (LEFT_SHOULDER, 0));
+        // Square is a bumper now: it neither closes the wheel nor yaws in it.
+        assert_eq!(on.one(LEFT_SHOULDER | X | Y, true), (LEFT_SHOULDER | Y, 0));
+        assert_eq!(on.one(X, true), (0, 0));
+        assert_eq!(on.one(X, false), (0, LEFT_SHOULDER));
+        let mut off = Poll::swapped(false, L1, SQUARE);
+        assert_eq!(off.one(LEFT_SHOULDER, false), (X, 0));
+        assert_eq!(off.one(X, false), (LEFT_SHOULDER, 0));
+    }
+
+    #[test]
+    fn a_square_that_presses_circle_leaves_the_wheel_to_circle() {
+        let mut on = Poll::swapped(true, SQUARE, CIRCLE);
+        assert_eq!(on.one(X, false), (B, 0));
+        assert_eq!(on.one(B, false), (LEFT_SHOULDER, 0));
+        assert_eq!(on.one(B | X, true), (LEFT_SHOULDER | B, 0));
+        let mut off = Poll::swapped(false, SQUARE, CIRCLE);
+        assert_eq!(off.one(X, false), (B, 0));
+        assert_eq!(off.one(B, false), (X, 0));
+    }
+
+    #[test]
+    fn one_pad_holding_the_wheel_is_not_the_other_holding_it() {
+        let mut on = Poll::swapped(true, L1, R1);
+        assert_eq!(on.pads([X, 0], false, false), ([LEFT_SHOULDER, 0], 0));
+        // The second pad's Square, in a wheel already open, uses an item.
+        assert_eq!(on.pads([X, X | LEFT_SHOULDER], true, false), ([LEFT_SHOULDER, X | RIGHT_SHOULDER], 0));
+        assert_eq!(on.pads([0, X], true, false), ([0, X], 0));
+        let mut off = Poll::swapped(false, L1, R1);
+        assert_eq!(off.pads([X, LEFT_SHOULDER], false, false), ([X, RIGHT_SHOULDER], 0));
+    }
+
+    #[test]
+    fn a_button_held_while_f10_closes_does_nothing_until_it_is_let_go() {
+        for yaw in [true, false] {
+            let mut poll = Poll::swapped(yaw, L1, R1);
+            poll.pads([LEFT_SHOULDER, 0], false, true);
+            for _ in 0..2 {
+                assert_eq!(poll.one(LEFT_SHOULDER, false), (0, 0), "{yaw}");
+            }
+            assert_eq!(poll.one(0, false), (0, 0));
+            let pressed = if yaw { (0, RIGHT_SHOULDER) } else { (RIGHT_SHOULDER, 0) };
+            assert_eq!(poll.one(LEFT_SHOULDER, false), pressed, "{yaw}");
+        }
     }
 }
 
@@ -2751,6 +2908,8 @@ struct State {
     slots: [Slot; DEVICES],
     taps: taps::Taps,
     callbacks: Vec<Registration>,
+    /// What outlives a poll of the remapped buttons.
+    remaps: PadRemaps,
     /// Asynchronous enumerations, delivered by the next poll.
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
@@ -2807,6 +2966,7 @@ impl Hub {
                 slots: Default::default(),
                 taps: Default::default(),
                 callbacks: Vec::new(),
+                remaps: Default::default(),
                 pending: Vec::new(),
                 running: Vec::new(),
             }),
@@ -2971,18 +3131,24 @@ impl Hub {
         let gameplay = || *known.get_or_init(|| asked.take().is_some_and(|look| look()));
         seat::sample(&gameplay);
         // F10 sees the original combined input. Route SDL, XInput and native
-        // PlayStation buttons individually before merging them with keyboard input.
-        let has_aircraft_buttons = host_pad.buttons & AIRCRAFT_STYLE_BUTTONS != 0;
+        // PlayStation buttons individually before merging them with keyboard input:
+        // each pad remapped first, so that what follows works on the actions.
+        let wanted = remap::wanted(|| remap::Set::of_seat(crate::vehicle::seat()));
+        let menu_open = f10_open();
+        let mut state = self.state();
+        if state.remaps.apply(&wanted, &mut pads, &mut hid, pad.is_some().then_some(menu_block), menu_open, &gameplay) {
+            pad = Some(joined_input(mode, &pads, hid.map(|(_, pad)| pad)));
+        }
+        let has_aircraft_buttons = pad.is_some_and(|pad| pad.buttons & AIRCRAFT_STYLE_BUTTONS != 0);
         let wheel_open = has_aircraft_buttons && crate::mouselook::radial_wheel_active();
         let in_context = has_aircraft_buttons
             && pad.is_some_and(|pad| aircraft_pad_in_context(pad, &keys, wheel_open));
-        let mut state = self.state();
         let actions = if in_context {
             let fire_ready = crate::native_actions::aircraft_fire_ready();
             let actions = state.aircraft_pad.route(&mut pads, &mut hid, fire_ready, wheel_open);
-            let mut routed = joined_input(mode, &pads, hid.map(|(_, pad)| pad));
-            routed.buttons &= !menu_block;
-            pad = Some(routed);
+            // F10's part is off the buttons already; another button may press
+            // the same action now.
+            pad = Some(joined_input(mode, &pads, hid.map(|(_, pad)| pad)));
             actions
         } else {
             state.aircraft_pad = Default::default();
@@ -4043,6 +4209,30 @@ mod extended_scan_tests {
         ] {
             assert_eq!(extended_scan_code(vk, raw), raw, "vk {vk:#x}");
         }
+    }
+}
+
+#[cfg(test)]
+mod pad_look_tests {
+    use super::{LastInput, pad_look_of};
+
+    #[test]
+    fn buttons_look_like_the_pad_used_or_connected_and_playstation_with_none() {
+        use LastInput::{KeyboardMouse, Pad, PlayStationPad};
+        // No pad: PlayStation, whatever was used last.
+        for last in [None, Some(KeyboardMouse), Some(PlayStationPad), Some(Pad)] {
+            assert!(pad_look_of(last, false, false), "{last:?}");
+        }
+        // Only a DualSense: PlayStation. Only another pad: Xbox.
+        for last in [None, Some(KeyboardMouse), Some(PlayStationPad), Some(Pad)] {
+            assert!(pad_look_of(last, true, false), "{last:?}");
+            assert!(!pad_look_of(last, false, true), "{last:?}");
+        }
+        // Both: the one used last, a DualSense when the keyboard was.
+        assert!(pad_look_of(Some(PlayStationPad), true, true));
+        assert!(!pad_look_of(Some(Pad), true, true));
+        assert!(pad_look_of(Some(KeyboardMouse), true, true));
+        assert!(pad_look_of(None, true, true));
     }
 }
 

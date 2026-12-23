@@ -618,21 +618,21 @@ mod tests {
     }
 
     #[test]
-    fn controller_options_are_saved_in_their_own_section() {
-        let key = "controller_swipe_up";
-        let other = "controller_swipe_down";
-        for name in [key, other] {
+    fn controller_buttons_are_saved_in_their_own_section() {
+        let key = "controller_remap_cross";
+        let edge = "controller_edge_left_paddle";
+        for name in [key, edge] {
             let def = definitions().into_iter().find(|d| d.key == name).unwrap();
             assert!(!def.advanced && !def.launch_only, "{name}");
         }
-        let changes = Values::from([(key.into(), "triangle".into()), (other.into(), "cross".into())]);
+        let changes = Values::from([(key.into(), "triangle / Y".into()), (edge.into(), "cross".into())]);
         let text = rewrite("[picture]\nframe_rate = 120\n", &changes).unwrap();
         let (picture, controller) = text.split_once("[controller]").unwrap();
         assert!(picture.starts_with("[picture]\nframe_rate = 120\n") && !picture.contains("controller_"), "{text}");
-        assert!(controller.contains("controller_swipe_up = triangle") && controller.contains("controller_swipe_down = cross"));
-        assert_eq!(parse(&text)[key], "triangle");
+        assert!(controller.contains("controller_remap_cross = triangle / Y") && controller.contains("controller_edge_left_paddle = cross"));
+        assert_eq!(parse(&text)[key], "triangle / Y");
         let reset = rewrite(&text, &Values::from([(key.into(), DEFAULT.into())])).unwrap();
-        assert!(!parse(&reset).contains_key(key) && parse(&reset)[other] == "cross");
+        assert!(!parse(&reset).contains_key(key) && parse(&reset)[edge] == "cross");
     }
 
     #[test]

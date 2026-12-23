@@ -83,7 +83,9 @@ test('where Auto is a real choice it says Auto and is in the list once', async (
 })
 
 test('each F10 DualSense option sits once in Controls, before the launch-time Controller group', () => {
+  // The buttons' rows (what each presses, the Edge's back buttons) are the Controller page's.
   const keys = [...read('../crates/larp-game/src/settings.rs').matchAll(/key: "(controller_\w+)"/g)].map(m => m[1])
+    .filter(key => !key.startsWith('controller_remap_') && !key.startsWith('controller_edge_'))
   assert.ok(keys.length > 0)
   const controls = groups.controls
   const before = controls.slice(0, controls.findIndex(([label]) => label === 'Controller')).flatMap(([, keys]) => keys)

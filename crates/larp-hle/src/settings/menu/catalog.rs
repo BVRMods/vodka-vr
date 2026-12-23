@@ -5,6 +5,7 @@ use larp_game::settings::{Choice, Page, Setting};
 use crate::settings::definitions;
 
 use crate::modules::gameinput::mnk;
+use crate::modules::gameinput::remap::Set;
 
 use super::controls::Id;
 
@@ -14,13 +15,15 @@ pub(super) enum Tab {
     Display,
     Controls,
     KeyBindings,
+    Controller,
     DualSense,
     Advanced,
 }
 
 impl Tab {
-    pub(super) const ALL: [Tab; 6] = [
-        Self::Graphics, Self::Display, Self::Controls, Self::KeyBindings, Self::DualSense, Self::Advanced,
+    pub(super) const ALL: [Tab; 7] = [
+        Self::Graphics, Self::Display, Self::Controls, Self::KeyBindings, Self::Controller, Self::DualSense,
+        Self::Advanced,
     ];
 
     pub(super) fn name(self) -> &'static str {
@@ -29,6 +32,7 @@ impl Tab {
             Self::Display => "Display",
             Self::Controls => "Controls",
             Self::KeyBindings => "Key bindings",
+            Self::Controller => "Controller",
             Self::DualSense => "DualSense",
             Self::Advanced => "Advanced",
         }
@@ -39,6 +43,8 @@ impl Tab {
 pub(super) enum Item {
     Option(&'static str),
     Control(Id),
+    /// One of [`PAD_ACTIONS`], or [`RESET_BUTTONS`].
+    Pad(u8),
 }
 
 pub(super) struct Group {
@@ -109,6 +115,7 @@ pub(super) fn groups(tab: Tab) -> &'static [Group] {
         Tab::Display => &[SCREEN, BRIGHTNESS, CAMERA, OVERLAYS],
         Tab::Controls => CONTROLS,
         Tab::KeyBindings => BINDINGS,
+        Tab::Controller => BUTTONS,
         Tab::DualSense => PLAYSTATION,
         Tab::Advanced => &[RENDERING, OVERRIDES, SHADOWS, LIGHTING, WATER, TEXTURES, WORLD],
     }
@@ -182,6 +189,153 @@ const BINDINGS: &[Group] = &[
         bind("RightStickMouse"), bind("LookUp"), bind("LookDown"), bind("LookLeft"), bind("LookRight"),
     ]),
     group("Defaults", &[Item::Control(Id::ResetDefaults)]),
+];
+
+/// What works with every controller. The sticks are in the Controls tab.
+///
+/// Each row is an action of the game, as the Key bindings tab lists them: the
+/// row shows which buttons do it now in its set (see
+/// `crate::modules::gameinput::remap::Set`) and binds another (see
+/// `change::bind_button`). Swimming is on foot: the game does not say when the
+/// player swims.
+const BUTTONS: &[Group] = &[
+    group("On foot", &[Item::Pad(0), Item::Pad(1), Item::Pad(2), Item::Pad(3), Item::Pad(4), Item::Pad(5), Item::Pad(6)]),
+    group("Combat", &[Item::Pad(7), Item::Pad(8), Item::Pad(9), Item::Pad(10), Item::Pad(11)]),
+    group("Driving", &[
+        Item::Pad(12), Item::Pad(13), Item::Pad(14), Item::Pad(15), Item::Pad(16), Item::Pad(17), Item::Pad(18),
+        Item::Pad(19), Item::Pad(20), Item::Pad(21),
+    ]),
+    Group {
+        title: "Flying",
+        note: Some(FLYING),
+        major: false,
+        items: &[
+            Item::Pad(22), Item::Pad(23), Item::Pad(24), Item::Pad(25), Item::Pad(26), Item::Pad(27), Item::Pad(28),
+            Item::Pad(29),
+        ],
+    },
+    Group {
+        title: "Boats and swimming",
+        note: Some(SWIMMING),
+        major: false,
+        items: &[
+            Item::Pad(30), Item::Pad(31), Item::Pad(32), Item::Pad(33), Item::Pad(34), Item::Pad(35), Item::Pad(36),
+            Item::Pad(37),
+        ],
+    },
+    group("Phone and menus", &[Item::Pad(38), Item::Pad(39), Item::Pad(40), Item::Pad(41)]),
+    group("DualSense Edge", &[
+        Item::Option("controller_edge_left_paddle"), Item::Option("controller_edge_right_paddle"),
+        Item::Option("controller_edge_left_fn"), Item::Option("controller_edge_right_fn"),
+    ]),
+    group("Defaults", &[Item::Pad(RESET_BUTTONS)]),
+];
+
+/// Under Flying.
+const FLYING: &str = "Aircraft bumper yaw (Controls) puts yaw on L1/R1, fire on Cross and the weapon wheel on Square.";
+/// Under Boats and swimming.
+const SWIMMING: &str = "Swimming uses your On foot buttons. Changing one here changes it on foot too.";
+
+/// The row that puts every action back on its own button, in every set.
+pub(super) const RESET_BUTTONS: u8 = u8::MAX;
+
+/// The words of row `at` of the Controller tab.
+pub(super) fn pad_words(at: u8) -> Words {
+    match PAD_ACTIONS.get(usize::from(at)) {
+        Some(a) => a.words,
+        None => Words {
+            label: "Reset controller buttons",
+            about: "Puts every action back on its own button, on foot and in every vehicle.",
+        },
+    }
+}
+
+/// A row of the Controller tab: an action, the set of buttons it is done with
+/// (`None`: every set alike), and the button that does it by default, in the
+/// order remapping has.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PadAction {
+    pub words: Words,
+    pub set: Option<Set>,
+    pub button: usize,
+}
+
+impl PadAction {
+    /// The same action while "Aircraft bumper yaw" is on: L1 and R1 turn the
+    /// nose and Cross fires, so those are the buttons the row is about.
+    pub(super) const fn with_bumper_yaw(self) -> Self {
+        let button = match (self.set, self.button) {
+            (Some(Set::Fly), 2) => 4,
+            (Some(Set::Fly), 1) => 5,
+            (Some(Set::Fly), 5) => 0,
+            (_, button) => button,
+        };
+        Self { button, ..self }
+    }
+}
+
+/// What binding an action row does, after what the action is.
+macro_rules! pad {
+    ($label:literal, $set:expr, $button:literal, $about:literal) => {
+        PadAction {
+            words: Words {
+                label: $label,
+                about: concat!(
+                    $about,
+                    " Press Cross or Enter, then the new button; Esc or 5 seconds cancels. Its old button takes what \
+                     the new one did. Only while you play."
+                ),
+            },
+            set: $set,
+            button: $button,
+        }
+    };
+}
+
+/// The Controller tab's actions, by their [`Item::Pad`] number.
+pub(super) const PAD_ACTIONS: &[PadAction] = &[
+    pad!("Sprint / Confirm", Some(Set::Foot), 0, "Sprint on foot, swim faster and confirm."),
+    pad!("Jump / Climb", Some(Set::Foot), 2, "Jump and climb on foot."),
+    pad!("Crouch", Some(Set::Foot), 8, "Crouch on foot."),
+    pad!("Look behind", Some(Set::Foot), 9, "Look behind on foot."),
+    pad!("Enter vehicle", Some(Set::Foot), 3, "Get into a vehicle."),
+    pad!("Interact", Some(Set::Foot), 13, "Interact, and the partner menu."),
+    pad!("D-pad left", Some(Set::Foot), 12, "The left contextual action on foot."),
+    pad!("Fire", Some(Set::Foot), 7, "Fire or attack."),
+    pad!("Aim", Some(Set::Foot), 6, "Aim."),
+    pad!("Reload / Cancel", Some(Set::Foot), 1, "Reload, cancel and melee."),
+    pad!("Weapon wheel", Some(Set::Foot), 4, "Hold it for the weapon wheel."),
+    pad!("Take cover", Some(Set::Foot), 5, "Take cover."),
+    pad!("Accelerate", Some(Set::Drive), 7, "Accelerate in a car or on a bike."),
+    pad!("Brake", Some(Set::Drive), 6, "Brake in a car or on a bike."),
+    pad!("Handbrake", Some(Set::Drive), 0, "The handbrake."),
+    pad!("Horn", Some(Set::Drive), 8, "The horn."),
+    pad!("Fire from vehicle", Some(Set::Drive), 5, "Fire from a car or a bike."),
+    pad!("Weapon wheel", Some(Set::Drive), 4, "Hold it for the weapon wheel while driving."),
+    pad!("Look behind", Some(Set::Drive), 9, "Look behind while driving."),
+    pad!("Radio", Some(Set::Drive), 12, "The radio."),
+    pad!("Headlights", Some(Set::Drive), 13, "The headlights."),
+    pad!("Exit vehicle", Some(Set::Drive), 3, "Get out of a car or off a bike."),
+    pad!("Throttle / Accelerate", Some(Set::Fly), 7, "Throttle in a plane, a helicopter or a blimp."),
+    pad!("Yaw left", Some(Set::Fly), 2, "Turn the nose left."),
+    pad!("Yaw right", Some(Set::Fly), 1, "Turn the nose right."),
+    pad!("Fire", Some(Set::Fly), 5, "Fire the aircraft's weapons."),
+    pad!("Landing gear", Some(Set::Fly), 8, "Raise and lower the landing gear."),
+    pad!("Exit aircraft", Some(Set::Fly), 3, "Get out of the aircraft."),
+    pad!("Drone up", Some(Set::Drone), 7, "Fly a drone up. Drones have their own buttons."),
+    pad!("Drone down", Some(Set::Drone), 6, "Fly a drone down. Drones have their own buttons."),
+    pad!("Accelerate", Some(Set::Boat), 7, "Accelerate a boat."),
+    pad!("Brake", Some(Set::Boat), 6, "Brake a boat."),
+    pad!("Boat jump", Some(Set::Boat), 2, "Jump with a boat."),
+    pad!("Horn", Some(Set::Boat), 8, "The boat's horn."),
+    pad!("Fire from boat", Some(Set::Boat), 5, "Fire from a boat."),
+    pad!("Look behind", Some(Set::Boat), 9, "Look behind in a boat."),
+    pad!("Exit boat", Some(Set::Boat), 3, "Get out of the boat."),
+    pad!("Swim faster", Some(Set::Foot), 0, "Swim faster. The same button as Sprint / Confirm on foot."),
+    pad!("Phone", None, 10, "Open the phone. Up in menus. In every seat."),
+    pad!("Quick navigation", None, 11, "Hold it for quick navigation. In every seat."),
+    pad!("Map", None, 15, "Open the map. In every seat."),
+    pad!("Pause menu", None, 14, "Open the pause menu. In every seat."),
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -552,6 +706,7 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
     Cow::Borrowed(match (key, text) {
         ("panel_key", "pageup") => "Page Up",
         ("controller_connection", "usb") => "USB",
+        (key, _) if key.starts_with("controller_edge_") => return capital(text).into(),
         ("panel_key", "pagedown") => "Page Down",
         ("panel_key", "scrolllock") => "Scroll Lock",
         ("panel_key", "printscreen") => "Print Screen",
@@ -666,8 +821,10 @@ mod tests {
     fn all() -> Vec<Item> {
         let mut all: Vec<_> = definitions()
             .filter(|s| (!s.at_launch() && !s.ini_only()) || s.key == "resolution")
+            .filter(|s| !s.key.starts_with("controller_remap_"))
             .map(|s| Item::Option(s.key))
             .collect();
+        all.extend((0..PAD_ACTIONS.len() as u8).chain([RESET_BUTTONS]).map(Item::Pad));
         all.extend([
             Id::AimSensitivity, Id::StickSensitivity, Id::InvertY, Id::SprintMode, Id::KeyboardDriving,
             Id::VehicleAutoCenter, Id::NativeActions, Id::AircraftBumperYaw, Id::AircraftTenkeyless,
@@ -684,6 +841,8 @@ mod tests {
         for tab in Tab::ALL {
             let mut in_tab = std::collections::HashSet::new();
             for group in groups(tab) {
+                // Look behind, say, is a row on foot and one in each vehicle.
+                let mut in_group = std::collections::HashSet::new();
                 for &item in group.items {
                     let at = expected.iter().position(|&i| i == item)
                         .unwrap_or_else(|| panic!("unknown or repeated row {item:?} in {tab:?}"));
@@ -694,24 +853,35 @@ mod tests {
                             (w.label, w.about)
                         }
                         Item::Control(id) => controls::words(id),
+                        Item::Pad(at) => {
+                            let w = pad_words(at);
+                            (w.label, w.about)
+                        }
                     };
                     assert!((1..=34).contains(&label.chars().count()), "{tab:?}: {label}");
                     assert!((1..=200).contains(&about.chars().count()), "{label}: {about}");
-                    assert!(in_tab.insert(label), "duplicate {label} in {tab:?}: {}", group.title);
+                    let first = if matches!(item, Item::Pad(_)) { in_group.insert(label) } else { in_tab.insert(label) };
+                    assert!(first, "duplicate {label} in {tab:?}: {}", group.title);
                 }
             }
         }
         assert!(expected.is_empty(), "missing rows: {expected:?}");
     }
 
+    /// One of the Controller tab's: what a button presses, or a DualSense
+    /// Edge's back button.
+    fn buttons(def: &Setting) -> bool {
+        def.key.starts_with("controller_remap_") || def.key.starts_with("controller_edge_")
+    }
+
     /// All the DualSense's settings are in the DualSense tab, after the
-    /// key bindings, and only there.
+    /// Controller tab, and only there.
     #[test]
     fn the_dualsense_tab_holds_the_controller_settings() {
         let at = Tab::ALL.iter().position(|&t| t == Tab::DualSense).unwrap();
-        assert_eq!(Tab::ALL[at - 1], Tab::KeyBindings);
+        assert_eq!(Tab::ALL[at - 1], Tab::Controller);
         let items: Vec<Item> = groups(Tab::DualSense).iter().flat_map(|g| g.items).copied().collect();
-        let pads: Vec<&Setting> = definitions().filter(|d| d.page == Page::Controller).collect();
+        let pads: Vec<&Setting> = definitions().filter(|d| d.page == Page::Controller && !buttons(d)).collect();
         assert_eq!(pads.len(), items.len());
         for def in pads {
             assert!(items.contains(&Item::Option(def.key)), "{}", def.key);
@@ -724,11 +894,49 @@ mod tests {
     /// here.
     #[test]
     fn the_settings_a_ps4_controller_can_use_say_so() {
-        for def in definitions().filter(|d| d.page == Page::Controller) {
+        for def in definitions().filter(|d| d.page == Page::Controller && !buttons(d)) {
             let there = def.key == "controller_connection"
                 || ["controller_light_bar", "controller_touchpad", "controller_swipe_"].iter().any(|start| def.key.starts_with(start));
             assert_eq!(def.about.contains("PS4"), there, "{}: {}", def.key, def.about);
         }
+    }
+
+    /// The Controller tab has every action and the Edge's buttons, after the key
+    /// bindings: each action once in its set, and every set has some.
+    #[test]
+    fn the_controller_tab_holds_every_action_and_the_edges_buttons() {
+        let at = Tab::ALL.iter().position(|&t| t == Tab::Controller).unwrap();
+        assert_eq!(Tab::ALL[at - 1], Tab::KeyBindings);
+        let items: Vec<Item> = groups(Tab::Controller).iter().flat_map(|g| g.items).copied().collect();
+        let actions: Vec<Item> = items.iter().copied().filter(|i| matches!(i, Item::Pad(at) if *at != RESET_BUTTONS)).collect();
+        assert_eq!(actions, (0..PAD_ACTIONS.len() as u8).map(Item::Pad).collect::<Vec<_>>());
+        assert_eq!(items.last(), Some(&Item::Pad(RESET_BUTTONS)));
+        let (buttons, edge): (Vec<&Setting>, Vec<&Setting>) = definitions()
+            .filter(|d| d.page == larp_game::settings::Page::Controller && buttons(d))
+            .partition(|d| d.key.starts_with("controller_remap_"));
+        assert_eq!(buttons.len(), 16 * Set::ALL.len());
+        assert_eq!(edge.len(), 4);
+        for def in edge {
+            assert!(items.contains(&Item::Option(def.key)), "{}", def.key);
+            assert_eq!(kind(def), Kind::Stepper, "{}", def.key);
+        }
+        for set in Set::ALL {
+            assert!(PAD_ACTIONS.iter().any(|a| a.set == Some(set)), "{set:?}");
+        }
+        for (at, a) in PAD_ACTIONS.iter().enumerate() {
+            assert!(a.button < 16);
+            let twice = PAD_ACTIONS[..at].iter().any(|b| b.set == a.set && b.button == a.button);
+            assert_eq!(twice, a.words.label == "Swim faster", "{}", a.words.label);
+        }
+        // "Aircraft bumper yaw" moves an aircraft's yaw and fire, nothing else.
+        let moved: Vec<_> = PAD_ACTIONS.iter().map(|a| (a, a.with_bumper_yaw()))
+            .filter(|(a, b)| a.button != b.button).map(|(a, b)| (a.set, a.words.label, b.button)).collect();
+        let fly = Some(Set::Fly);
+        assert_eq!(moved, [(fly, "Yaw left", 4), (fly, "Yaw right", 5), (fly, "Fire", 0)]);
+        assert_eq!(groups(Tab::Controller).iter().map(|g| g.title).collect::<Vec<_>>(),
+            ["On foot", "Combat", "Driving", "Flying", "Boats and swimming", "Phone and menus", "DualSense Edge", "Defaults"]);
+        assert_eq!(choice("controller_edge_left_fn", "d-pad up"), "D-pad up");
+        assert_eq!(choice("controller_edge_left_fn", "off"), "Off");
     }
 
     #[test]

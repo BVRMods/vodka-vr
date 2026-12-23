@@ -1334,7 +1334,7 @@ mod tests {
             let choice = def.choices.iter().find(|c| Some(c.text) != default).unwrap();
             text.push_str(&format!("{} = {}\n", def.key, choice.text));
         }
-        assert!(text.contains("controller_touchpad = ") && text.contains("controller_light_bar = off"));
+        assert!(text.contains("controller_remap_fly_cross = ") && text.contains("controller_light_bar = off"));
         text
     }
 
@@ -1378,7 +1378,7 @@ mod tests {
         let file = base.join("Theirs.json");
         fs::write(
             &file,
-            r#"{"name":"Theirs","launch":{},"settings":{"frame_rate":"30","controller_touchpad":"map","controller_light_bar":"loud"}}"#,
+            r#"{"name":"Theirs","launch":{},"settings":{"frame_rate":"30","controller_remap_cross":"triangle / Y","controller_light_bar":"loud"}}"#,
         )
         .unwrap();
         let read = read_profile(&file).unwrap();

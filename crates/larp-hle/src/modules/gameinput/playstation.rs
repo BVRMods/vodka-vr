@@ -2303,6 +2303,7 @@ mod host {
             let link = Connection {
                 pad,
                 dongle: product == DONGLE,
+                edge: super::super::edge::is(product),
                 bluetooth,
             };
             let name = pad.name();
@@ -2414,6 +2415,8 @@ mod host {
         pad: Sony,
         /// The DualShock 4 adapter, which reports while no pad is paired.
         dongle: bool,
+        /// A DualSense Edge, with its back buttons.
+        edge: bool,
         bluetooth: bool,
     }
 
@@ -2425,6 +2428,7 @@ mod host {
         let Connection {
             pad: kind,
             dongle,
+            edge,
             bluetooth,
         } = link;
         // Sets the state (and optional touchpad pulse update), returning the
@@ -2660,6 +2664,9 @@ mod host {
                 Some(None)
             } else {
                 parse(kind, report, bluetooth).map(|mut state| {
+                    if edge {
+                        super::super::edge::add(&mut state, report, bluetooth);
+                    }
                     let gestures = touchpad_mode != super::super::touchpad::TouchpadMode::Off;
                     let packets = if gestures {
                         super::super::touchpad::parse_report(kind, report, bluetooth)

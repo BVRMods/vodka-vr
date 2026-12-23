@@ -658,10 +658,18 @@ pub(crate) fn read_ini(path: &Path) -> std::io::Result<Option<String>> {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// How often [`save_ini`] was called on this thread.
+    static INI_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Flush a private sibling file, then check that the source has not changed
 /// while writing. Never truncate a different writer's pending .ini.new file.
 pub(crate) fn save_ini(path: &Path, previous: Option<&str>, text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
+    #[cfg(test)]
+    INI_WRITES.set(INI_WRITES.get() + 1);
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let new = path.with_extension(format!("ini.{}.{id}.new", std::process::id()));
@@ -689,12 +697,19 @@ fn save_choice(
     def: &Setting,
     value: &str,
 ) -> std::io::Result<()> {
+    save_choices(path, file, &[(def, value)])
+}
+
+/// Several choices in one write: all of them are saved, or none.
+fn save_choices(path: &Path, file: &mut file::File, choices: &[(&Setting, &str)]) -> std::io::Result<()> {
     let previous = read_ini(path)?;
     let mut pending = match &previous {
         Some(text) => file::File::parse(text),
         None => file::File::parse(&file.text()),
     };
-    pending.set(def.key, value, def.page);
+    for (def, value) in choices {
+        pending.set(def.key, value, def.page);
+    }
     save_ini(path, previous.as_deref(), &pending.text())?;
     *file = pending;
     Ok(())

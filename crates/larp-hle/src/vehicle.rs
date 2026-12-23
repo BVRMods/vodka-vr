@@ -668,7 +668,7 @@ unsafe fn seat_in(base: usize) -> Option<(Seat, Option<u32>, bool)> {
                 let vt = vehicle_model_type(veh);
                 // Wheelchairs keep the player in seat 0 while using on-foot
                 // LT/RT aim & shoot controls (matching `0x144efb330`); report
-                // `Passenger` so auto-center holds.
+                // `Passenger` so driving remaps stay off and auto-center holds.
                 if vehicle_has_tag(base, veh, VEH_TAG_WHEELCHAIR) {
                     (Seat::Passenger, vt, true)
                 } else {

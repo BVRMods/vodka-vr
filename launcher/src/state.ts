@@ -105,6 +105,8 @@ class LauncherState {
   lastSaveFailure: { error: unknown } | undefined
   capturedButton: number | null = null
   capturingBind: { action: string; index: number | null } | null = null
+  /** The controller button row waiting for the button it is to press. */
+  capturingRemap: string | null = null
   lookKeysOpen = false
   telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
   shaderStats = new ShaderStats()
