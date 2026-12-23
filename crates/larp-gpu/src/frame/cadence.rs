@@ -16,14 +16,8 @@ const INITIAL: Duration = Duration::from_millis(4);
 const REPORT_OVERRUN: Duration = Duration::from_micros(100);
 
 fn wake_tolerance(interval: Duration) -> Duration {
-    let tolerance = (interval / 20).min(Duration::from_micros(1_500));
-    // At 30 FPS even the first punctual wake after a late one must leave
-    // at least 32 ms between entries.
-    if interval == interval_of(30) {
-        tolerance.min(precise_period(interval) - Duration::from_millis(32))
-    } else {
-        tolerance
-    }
+    // Recover at most 3% of a frame, with a 32.833 ms floor at 30 FPS.
+    (interval * 3 / 100).min(Duration::from_micros(500))
 }
 
 pub(crate) fn enabled() -> bool {
@@ -384,20 +378,36 @@ mod tests {
     fn steady_coarse_wakes_hold_thirty_fps_without_short_frames() {
         let start = Instant::now();
         let mut clock = at(start, 30);
-        let jitter = Duration::from_micros(800);
+        let period = precise_period(interval_of(30));
+        let jitter = Duration::from_micros(400);
         let first = present(&mut clock, start, MS(1), jitter);
         let mut prev = first;
         let frames = 30 * 600;
         for _ in 0..frames {
             let entry = present(&mut clock, prev + MS(1), MS(1), jitter);
-            assert!(entry - prev >= MS(32));
+            assert_eq!(entry - prev, period);
             prev = entry;
         }
         let fps = f64::from(frames) / (prev - first).as_secs_f64();
         assert!((fps - 30.0).abs() < 0.00001, "average {fps} FPS");
         let on_time = present(&mut clock, prev + MS(1), MS(1), Duration::ZERO);
-        assert_eq!(on_time - prev, precise_period(interval_of(30)) - jitter);
-        assert!(on_time - prev >= MS(32));
+        assert_eq!(on_time - prev, period - jitter);
+        assert!(on_time - prev >= Duration::from_micros(32_830));
+    }
+
+    #[test]
+    fn a_stall_at_thirty_fps_leaves_a_full_period_before_the_next_present() {
+        let start = Instant::now();
+        let mut clock = at(start, 30);
+        let period = precise_period(interval_of(30));
+        let mut prev = start;
+        for us in [800, 1_300, 1_400] {
+            let stall = Duration::from_micros(us);
+            let late = present(&mut clock, prev + MS(1), MS(1), stall);
+            assert_eq!(late - prev, period + stall);
+            prev = present(&mut clock, late + MS(1), MS(1), Duration::ZERO);
+            assert_eq!(prev - late, period);
+        }
     }
 
     #[test]
@@ -454,11 +464,11 @@ mod tests {
     #[test]
     fn only_bounded_wake_jitter_can_shorten_the_next_interval() {
         for (fps, bound) in [
-            (20, 1_500_000),
-            (30, 1_333_333),
-            (40, 1_250_000),
-            (60, 833_350),
-            (120, 416_650),
+            (20, 500_000),
+            (30, 500_000),
+            (40, 500_000),
+            (60, 500_000),
+            (120, 249_990),
         ] {
             let start = Instant::now();
             let mut clock = at(start, fps);
