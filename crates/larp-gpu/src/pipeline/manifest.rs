@@ -324,6 +324,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_INPUT_SCRIPT",
     "LARP_CONTROLS",
     "LARP_PROMPTS",
+    // Which prompt icons follow the device in use: it reaches no pipeline.
+    "LARP_PROMPTS_LIVE_SYMBOLS",
     "LARP_MNK_BINDINGS",
     "LARP_DS_TRIGGERS",
     "LARP_DS_TRIGGER_STRENGTH",
@@ -1663,6 +1665,24 @@ mod tests {
                 let mut changed = base.clone();
                 changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
                 assert_eq!(base.identity(), changed.identity(), "{spelling}={value}");
+                assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+            }
+        }
+    }
+
+    #[test]
+    fn input_switches_preserve_blob_and_manifest_identity() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in [
+            "LARP_PROMPTS_LIVE_SYMBOLS",
+        ] {
+            assert!(RUNTIME_ONLY.contains(&key), "{key}");
+            assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))), "{key}_EXTRA");
+            for value in ["0", "1", "both", "bluetooth", "-6"] {
+                let mut changed = base.clone();
+                changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+                assert_eq!(base.identity(), changed.identity(), "{key}={value}");
                 assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
             }
         }

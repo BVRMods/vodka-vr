@@ -288,7 +288,9 @@ mod tests {
         assert!(!crate::mouselook::pad_screens_supported());
         assert_eq!(read(crate::mouselook::pad_gameplay), PUSHED);
         assert_eq!(read(|| true), PadState { left_x: 0.25, right_y: -0.25, ..PUSHED });
-        assert_eq!(super::super::last_input(), Some(super::super::LastInput::Pad));
+        // W went down at the first poll; the pad has been pushed the same way
+        // since, which is no new press or move: the prompts stay on the keys.
+        assert_eq!(super::super::last_input(), Some(super::super::LastInput::KeyboardMouse));
         assert_eq!(read(|| false), PUSHED);
         // F10 captures the full push before response or Frame Warp.
         assert!(crate::settings::input(crate::settings::TOGGLE, true));

@@ -2984,6 +2984,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
     if MENU_OPEN.load(Relaxed) || hwnd.is_null() || pid != std::process::id() {
         crate::mouselook::set_captured(hwnd, false);
+        capture_changed(&CURSOR_CAPTURED, false);
         crate::mouselook::set_right_stick_override(false);
         crate::mouselook::set_stick_routed(false);
         if m.window != 0 {
@@ -3047,6 +3048,13 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     let in_world = ui == UiMode::None && crate::mouselook::menu_or_paused().is_none();
     let native_eligible = crate::mouselook::installed() && in_world && !unlocked;
     crate::mouselook::set_captured(hwnd, native_eligible);
+    // Windows asks for the cursor only as the mouse moves or clicks: the click
+    // that focused the window asked before the look took the mouse, and with a
+    // controller in hand nothing asks again. Ask now, so that the cursor hides
+    // as the look takes the mouse and shows as a menu or the map takes it.
+    if capture_changed(&CURSOR_CAPTURED, crate::mouselook::captured()) {
+        refresh_cursor();
+    }
     let radial_wheel = crate::mouselook::radial_wheel_active();
     let rs_mouse = native_eligible && rs_mouse_held;
     crate::mouselook::set_right_stick_override(rs_mouse);
@@ -3377,6 +3385,14 @@ fn focus_click(message: u32, wparam: usize, lparam: isize) -> bool {
 
 static PAD_CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
 
+/// Whether the look held the mouse at the last poll ([`capture_changed`]).
+static CURSOR_CAPTURED: AtomicBool = AtomicBool::new(false);
+
+/// Notes whether the look holds the mouse `now`; true when that changed.
+fn capture_changed(was: &AtomicBool, now: bool) -> bool {
+    was.swap(now, Relaxed) != now
+}
+
 fn pad_cursor_hidden(was_hidden: bool, pad: bool, keyboard: bool, free: bool) -> bool {
     !free && !keyboard && (pad || was_hidden)
 }
@@ -3424,6 +3440,12 @@ pub(super) fn refresh_cursor() {
             PAD_CURSOR_HIDDEN.store(false, Relaxed);
         }
     }
+}
+
+/// Whether the Windows arrow shows over the title's `ui`: on its menus, and
+/// on the map only once F6 has freed the mouse.
+fn shows_arrow(ui: UiMode, unlocked: bool) -> bool {
+    ui == UiMode::Menu || unlocked
 }
 
 fn show_arrow() {
@@ -3743,14 +3765,20 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
                 | wm::WM_MOUSEWHEEL
         )
     {
-        super::note_input(super::LastInput::KeyboardMouse);
+        super::note_input(super::LastInput::KeyboardMouse, "mouse button or wheel");
     }
-    // The title's menus and map: the cursor shows and is theirs.
+    // The title's menus and map: the mouse is theirs. The menus show the
+    // arrow; the map has its own pointer, its circle.
     let ui = crate::mouselook::ui_mode();
     if ui != UiMode::None {
         match message {
             wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT => {
-                show_arrow();
+                if shows_arrow(ui, user_unlocked()) {
+                    show_arrow();
+                } else {
+                    // SAFETY: a plain Win32 call on the window's thread.
+                    unsafe { wm::SetCursor(std::ptr::null_mut()) };
+                }
                 return Some(1);
             }
             _ => {
@@ -3818,6 +3846,13 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn the_map_hides_the_arrow_and_the_menus_show_it() {
+        assert!(!shows_arrow(UiMode::Map, false));
+        assert!(shows_arrow(UiMode::Map, true), "F6 frees the mouse");
+        assert!(shows_arrow(UiMode::Menu, false));
+    }
 
     // GetAsyncKeyState is physical, window messages are logical: with the
     // buttons swapped, only the Mouse1/Mouse2 bits trade places.
@@ -6002,6 +6037,19 @@ pub(crate) mod tests {
         assert!(!pad_cursor_hidden(true, false, true, false));
         assert!(!pad_cursor_hidden(true, true, false, true));
         assert!(!pad_cursor_hidden(false, false, false, false));
+    }
+
+    #[test]
+    fn the_cursor_is_asked_for_again_only_when_the_capture_changes() {
+        let was = AtomicBool::new(false);
+        // Focused by a click, then held by the look a poll later.
+        assert!(!capture_changed(&was, false));
+        assert!(capture_changed(&was, true));
+        // Held poll after poll: no more requests.
+        assert!(!capture_changed(&was, true));
+        // A menu, the map, F10, F6 or Alt-Tab lets it go: once.
+        assert!(capture_changed(&was, false));
+        assert!(!capture_changed(&was, false));
     }
 
     #[test]

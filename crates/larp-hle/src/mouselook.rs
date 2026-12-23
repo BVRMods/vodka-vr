@@ -1068,20 +1068,23 @@ struct MouseBatch {
     dy: i32,
     /// Any packet moved the mouse.
     moved: bool,
-    /// Any single packet moved at least 4 counts (switches prompts to keyboard/mouse).
-    loud: bool,
+    /// The counts and packets of a real mouse, for the prompts.
+    hand_counts: u32,
+    hand_packets: u32,
 }
 
 impl MouseBatch {
-    fn add(&mut self, dx: i32, dy: i32) {
+    /// `injected`: no device is behind the packet, so another program sent it
+    /// (a pad mapped to the mouse).
+    fn add(&mut self, dx: i32, dy: i32, injected: bool) {
         if dx == 0 && dy == 0 {
             return;
         }
         self.moved = true;
-        // Require at least 4 raw counts in a single packet so nudging the desk
-        // does not switch live prompts back to keyboard/mouse.
-        if dx.saturating_abs().saturating_add(dy.saturating_abs()) >= 4 {
-            self.loud = true;
+        if !injected {
+            let counts = dx.unsigned_abs().saturating_add(dy.unsigned_abs());
+            self.hand_counts = self.hand_counts.saturating_add(counts);
+            self.hand_packets = self.hand_packets.saturating_add(1);
         }
         // Same wrapping sum as AtomicPair::add would have produced per packet.
         self.dx = self.dx.wrapping_add(dx);
@@ -1093,9 +1096,9 @@ impl MouseBatch {
             return;
         }
         crate::vehicle::note_mouse_motion();
-        if self.loud {
-            crate::modules::gameinput::note_input(crate::modules::gameinput::LastInput::KeyboardMouse);
-        }
+        // The prompts go to keyboard/mouse once a hand moves the mouse, not
+        // on a desk's knock.
+        crate::modules::gameinput::mouse_moved(self.hand_counts, self.hand_packets);
         if STICK_ROUTED.load(Ordering::Relaxed) {
             STICK_DELTA.add(self.dx, self.dy);
         } else {
@@ -1128,7 +1131,7 @@ fn add_raw_packet(batch: &mut MouseBatch, bytes: &[u8]) -> Option<usize> {
         // SAFETY: this mouse record includes the entire RAWMOUSE payload.
         let mouse = unsafe { payload.as_ptr().cast::<RAWMOUSE>().read_unaligned() };
         if mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16 == 0 {
-            batch.add(mouse.lLastX, mouse.lLastY);
+            batch.add(mouse.lLastX, mouse.lLastY, header.hDevice.is_null());
         }
     }
     Some(len)
@@ -1534,6 +1537,11 @@ pub fn map_active() -> bool {
             recent,
         )
     }
+}
+
+/// The open map's camera, 0 for none: read on the map's thread.
+pub(crate) fn live_map_camera() -> usize {
+    if map_active() { LIVE_MAP_CAM.load(Ordering::Acquire) } else { 0 }
 }
 
 fn forget_map() {
@@ -2022,6 +2030,7 @@ unsafe extern "C" fn ui_screens_before(regs: *mut Regs) {
     if ui_mode() != UiMode::Menu {
         return;
     }
+    let clicked = mm::click_pending();
     let Some([nx, ny]) = mm::take_hover_if_moved() else { return };
     let base = BASE.load(Ordering::Acquire);
     // SAFETY: `callhook`'s saved registers.
@@ -2058,6 +2067,9 @@ unsafe extern "C" fn ui_screens_before(regs: *mut Regs) {
                 };
                 walk_focus(base, kind == 1, obj, obj, px, py, 0, &mut best);
             }
+            if clicked {
+                log_menu_click(count, best.as_ref().map(|(_, hover)| matches!(hover, Hover::ListItem { .. })));
+            }
             let Some((_, hover)) = best else { return };
             let set_target = |mgr: bool, root: u64, widget: u64| {
                 let (at, how) = if mgr { (FWUI_MGR_SET_TARGET, 2) } else { (FWUI_CTRL_SET_TARGET, 3) };
@@ -2083,6 +2095,18 @@ unsafe extern "C" fn ui_screens_before(regs: *mut Regs) {
             }
         }
     });
+}
+
+/// The first clicks on menus: what the screen hook found under the cursor
+/// (`None` nothing, else whether a list's item).
+fn log_menu_click(screens: usize, found: Option<bool>) {
+    static LINES: AtomicU32 = AtomicU32::new(0);
+    if LINES.fetch_add(1, Ordering::Relaxed) < 40 {
+        match found {
+            Some(list_item) => tracing::info!(screens, list_item, "menu mouse: a click selects the item under the cursor"),
+            None => tracing::info!(screens, "menu mouse: a click found no item under the cursor"),
+        }
+    }
 }
 
 /// The map's and the menus' hooks, after the look's.
@@ -2186,17 +2210,21 @@ mod tests {
         let mut batch = MouseBatch::default();
         for (dx, dy) in packets {
             per_packet.add(dx, dy);
-            batch.add(dx, dy);
+            batch.add(dx, dy, false);
         }
         assert_eq!((batch.dx, batch.dy), per_packet.take());
-        assert!(batch.moved && batch.loud);
+        assert!(batch.moved);
+        assert_eq!((batch.hand_counts, batch.hand_packets), (i32::MAX as u32 + 13, 6));
 
-        // Small packets alone never count as a deliberate move.
-        let mut quiet = MouseBatch::default();
+        // Another program's packets turn the camera and are no hand's.
+        let mut injected = MouseBatch::default();
         for _ in 0..100 {
-            quiet.add(1, 1);
+            injected.add(1, 1, true);
         }
-        assert_eq!((quiet.dx, quiet.dy, quiet.moved, quiet.loud), (100, 100, true, false));
+        assert_eq!((injected.dx, injected.dy, injected.moved), (100, 100, true));
+        assert_eq!((injected.hand_counts, injected.hand_packets), (0, 0));
+        injected.add(-3, 4, false);
+        assert_eq!((injected.hand_counts, injected.hand_packets), (7, 1));
         assert!(!MouseBatch::default().moved);
     }
 
@@ -2219,9 +2247,14 @@ mod tests {
         assert_eq!(super::add_raw_packet(&mut batch, &bytes[..len - 1]), None);
         assert!(!batch.moved);
         assert_eq!(super::add_raw_packet(&mut batch, &bytes), Some(len));
-        assert_eq!(batch.dx, 4);
-        batch.add(-4, 0);
-        assert_eq!((batch.dx, batch.dy, batch.moved, batch.loud), (0, 0, true, true));
+        // No device in the header: injected.
+        assert_eq!((batch.dx, batch.hand_packets), (4, 0));
+        // Opposing packets are motion as well.
+        batch.add(-4, 0, false);
+        batch.add(4, 0, false);
+        batch.add(-4, 0, false);
+        assert_eq!((batch.dx, batch.dy, batch.moved), (0, 0, true));
+        assert_eq!((batch.hand_counts, batch.hand_packets), (12, 3));
     }
 
     #[test]
