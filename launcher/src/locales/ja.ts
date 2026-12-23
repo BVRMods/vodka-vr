@@ -1861,7 +1861,6 @@ export default {
   "Apply Best RTX Setup": "最適な RTX 設定を適用",
   "Apply recommended settings": "推奨設定を適用",
   "Auto (default)": "自動 (デフォルト)",
-  "Auto holds the camera free for 1.5s after mouse motion (GTA V PC feel). F8 cycles live in-game.": "「自動」では、マウスを動かしたあと 1.5 秒間カメラを自由に保ちます (GTA V PC 版の操作感)。ゲーム中に F8 で切り替えます。",
   "Auto scales text and controls to fit the window.": "「自動」では、文字とコントロールをウィンドウに合わせて拡大縮小します。",
   "Blurs movement to make it look smoother.": "動きをぼかして滑らかに見せます。",
   "Boosts FPS by rendering fewer pixels.": "描画するピクセル数を減らして FPS を上げます。",

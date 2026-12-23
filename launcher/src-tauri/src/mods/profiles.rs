@@ -221,11 +221,22 @@ pub(crate) fn edit_checked(
         // A journal can only narrow a fresh plan. Never rename a path from disk
         // directly, or touch new files installed since the interrupted switch.
         let (live, mut changes) = plan(&config, Some(&recovery.outgoing))?;
-        ensure!(
-            live.folders.keys().eq(recovery.outgoing.folders.keys())
-                && live.vise.keys().eq(recovery.outgoing.vise.keys()),
-            "profile-recovery"
-        );
+        // New folders have no recorded moves. If an original folder is missing,
+        // keep the journal and tell the player what to reconnect before retrying.
+        for dir in recovery.outgoing.vise.keys() {
+            ensure!(
+                live.vise.contains_key(dir),
+                "Restore the original VISE installation in {} and try again.",
+                dir.display()
+            );
+        }
+        for dir in recovery.outgoing.folders.keys() {
+            ensure!(
+                live.folders.contains_key(dir),
+                "Restore the original mod folder selection for {} and try again.",
+                dir.display()
+            );
+        }
         changes.retain(|(from, _)| recovery.destinations.contains(from));
         config.launch.disable_native_mods = recovery.outgoing.native_off;
         // Leave the journal in place on any failure, including another interruption.
@@ -384,7 +395,25 @@ fn interrupted_switch_requires_explicit_recovery_after_first_or_last_move() -> R
         fs::write(dir.join("new.dll"), b"later")?;
         assert!(edit(base, config.clone(), Action::Create("New".into())).is_err());
         assert!(summary(base)?.pending);
+
+        let runner = base.join("runner");
+        let other = runner.join("mods");
+        fs::create_dir_all(&other)?;
+        fs::write(other.join("one.dll"), b"other")?;
+        let mut changed = config.clone();
+        changed.paths.mods_dir = other.clone();
+        let journal = fs::read(base.join(FILE))?;
+        let error = edit(base, changed, Action::Restore).unwrap_err();
+        assert!(error.to_string().contains(dir.to_str().unwrap()));
+        assert_eq!(fs::read(base.join(FILE))?, journal);
+
+        // A newly selected core adds its own folder to the original selection.
+        if count == 2 {
+            config.paths.larp_exe = runner.join("vodka.exe");
+            fs::write(&config.paths.larp_exe, [])?;
+        }
         let restored = edit(base, config, Action::Restore)?;
+        assert_eq!(fs::read(other.join("one.dll"))?, b"other");
         assert!(!restored.launch.disable_native_mods);
         assert!(!summary(base)?.pending);
         for (from, _) in moves {

@@ -759,7 +759,6 @@ export default {
   "Auto (PC)": "Tự động (PC)",
   "Auto (default)": "Tự động (mặc định)",
   "Auto ({0})": "Tự động ({0})",
-  "Auto holds the camera free for 1.5s after mouse motion (GTA V PC feel). F8 cycles live in-game.": "Tự động giữ camera tự do trong 1.5s sau khi di chuột (cảm giác như GTA V PC). F8 chuyển đổi trực tiếp trong game.",
   "Auto scales text and controls to fit the window.": "Tự động co giãn chữ và điều khiển cho vừa cửa sổ.",
   "Auto · Performance (INT8 2:4)": "Tự động · Hiệu năng (INT8 2:4)",
   "Auto · Precision (INT8)": "Tự động · Chính xác (INT8)",

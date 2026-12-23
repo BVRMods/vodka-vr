@@ -787,7 +787,6 @@ export default {
   "Auto (PC)": "Otomatik (PC)",
   "Auto (default)": "Otomatik (varsayılan)",
   "Auto ({0})": "Otomatik ({0})",
-  "Auto holds the camera free for 1.5s after mouse motion (GTA V PC feel). F8 cycles live in-game.": "Otomatik modda, fareyi hareket ettirdikten sonra kamera 1,5 saniye serbest kalır (GTA V PC'deki gibi). Oyun sırasında F8 ile mod değiştirebilirsiniz.",
   "Auto scales text and controls to fit the window.": "Otomatik mod, metin ve kontrolleri pencereye sığacak şekilde boyutlandırır.",
   "Auto · Performance (INT8 2:4)": "Otomatik · Performans (INT8 2:4)",
   "Auto · Precision (INT8)": "Otomatik · Hassasiyet (INT8)",

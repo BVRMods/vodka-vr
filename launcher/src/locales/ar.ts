@@ -787,7 +787,6 @@ export default {
   "Auto (PC)": "تلقائي (الكمبيوتر)",
   "Auto (default)": "تلقائي (افتراضي)",
   "Auto ({0})": "تلقائي ({0})",
-  "Auto holds the camera free for 1.5s after mouse motion (GTA V PC feel). F8 cycles live in-game.": "يُبقي الوضع التلقائي الكاميرا حرة لمدة 1.5 ثانية بعد تحريك الماوس، كما في GTA V على الكمبيوتر. اضغط F8 للتبديل أثناء اللعب.",
   "Auto scales text and controls to fit the window.": "يضبط الوضع التلقائي حجم النص وعناصر التحكم لتناسب النافذة.",
   "Auto · Performance (INT8 2:4)": "تلقائي · الأداء (INT8 2:4)",
   "Auto · Precision (INT8)": "تلقائي · الدقة (INT8)",

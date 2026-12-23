@@ -3650,10 +3650,7 @@ fn removal_check(host: &Host) -> ([u64; 2], Option<Removal>) {
 /// Save CPU-side evidence before any more driver calls. Keep the full DRED
 /// report's budget intact if the driver does return.
 #[cold]
-fn saved_reason(
-    claim: &mut ending::Claim, removed: Removal, pipelines: impl Iterator<Item = Option<Names>>,
-    query: impl FnOnce() -> windows::core::Result<()>,
-) -> windows::core::Error {
+fn save_failure_pipelines(claim: &mut ending::Claim, pipelines: impl Iterator<Item = Option<Names>>) {
     use std::fmt::Write;
     const LIMIT: usize = 12 << 10;
     let mut report = claim.saved.clone();
@@ -3669,6 +3666,14 @@ fn saved_reason(
         save_failure(&report);
         claim.saved = report;
     }
+}
+
+#[cold]
+fn saved_reason(
+    claim: &mut ending::Claim, removed: Removal, pipelines: impl Iterator<Item = Option<Names>>,
+    query: impl FnOnce() -> windows::core::Result<()>,
+) -> windows::core::Error {
+    save_failure_pipelines(claim, pipelines);
     match removed {
         Removal::Driver(reason) => reason,
         Removal::Fence => query().err().unwrap_or_else(|| windows::core::Error::from_hresult(DXGI_ERROR_DEVICE_REMOVED)),
@@ -17932,7 +17937,9 @@ impl Host {
             let (marks, fence) = signal_result(
                 signalled,
                 |e| {
-                    claim.set(Some(ending::claim(&format!("a submission could not be followed by a signal ({e})"))));
+                    let mut failure = ending::claim(&format!("a submission could not be followed by a signal ({e})"));
+                    save_failure_pipelines(&mut failure, runs.iter().map(|run| run.record.try_pipelines()));
+                    claim.set(Some(failure));
                     // SAFETY: a plain query on the device that submitted these runs.
                     removal_reason(unsafe { self.device.GetDeviceRemovedReason() }, e.code())
                 },

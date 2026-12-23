@@ -796,7 +796,6 @@ export default {
   "Auto (default)": "自動（預設）",
   "Auto ({0})": "自動（{0}）",
   "Auto grows the launcher with its window, so a maximized window on a big screen gets bigger text and controls.": "選擇「自動」後，啟動器會隨視窗大小調整縮放。在大螢幕上最大化視窗時，文字和控制元件也會放大。",
-  "Auto holds the camera free for 1.5s after mouse motion (GTA V PC feel). F8 cycles live in-game.": "選「自動」時，移動滑鼠後可自由轉動鏡頭 1.5 秒，手感類似 GTA V PC 版。遊戲內按 F8 切換。",
   "Auto scales text and controls to fit the window.": "選擇「自動」後，文字和控制項會隨視窗大小縮放。",
   "Auto · Performance (INT8 2:4)": "自動 · 效能（INT8 2:4）",
   "Auto · Precision (INT8)": "自動 · 精度（INT8）",

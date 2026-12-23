@@ -787,7 +787,6 @@ export default {
   "Auto (PC)": "Auto (PC)",
   "Auto (default)": "Auto (predeterminado)",
   "Auto ({0})": "Auto ({0})",
-  "Auto holds the camera free for 1.5s after mouse motion (GTA V PC feel). F8 cycles live in-game.": "En Auto, la cámara queda libre durante 1,5 s tras mover el ratón (como en GTA V para PC). Pulsa F8 para cambiar de modo mientras juegas.",
   "Auto scales text and controls to fit the window.": "En Auto, el texto y los controles se ajustan al tamaño de la ventana.",
   "Auto · Performance (INT8 2:4)": "Auto · Rendimiento (INT8 2:4)",
   "Auto · Precision (INT8)": "Auto · Precisión (INT8)",

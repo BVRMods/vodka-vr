@@ -790,7 +790,6 @@ export default {
   "Auto (default)": "자동(기본값)",
   "Auto ({0})": "자동 ({0})",
   "Auto grows the launcher with its window, so a maximized window on a big screen gets bigger text and controls.": "자동으로 설정하면 창 크기에 맞춰 런처가 확대되어, 큰 화면에서 최대화해도 글자와 버튼이 쾌적하게 커집니다.",
-  "Auto holds the camera free for 1.5s after mouse motion (GTA V PC feel). F8 cycles live in-game.": "자동은 마우스 이동 후 1.5초간 자유 시점을 유지합니다 (GTA V PC 감각). 인게임에서 F8로 실시간 전환합니다.",
   "Auto scales text and controls to fit the window.": "자동으로 설정하면 창 크기에 맞춰 글자와 버튼 크기가 조절됩니다.",
   "Auto · Performance (INT8 2:4)": "자동 · 성능 (INT8 2:4)",
   "Auto · Precision (INT8)": "자동 · 정밀도 (INT8)",

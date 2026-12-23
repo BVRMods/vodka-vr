@@ -790,7 +790,6 @@ export default {
   "Auto (default)": "Auto (par défaut)",
   "Auto ({0})": "Auto ({0})",
   "Auto grows the launcher with its window, so a maximized window on a big screen gets bigger text and controls.": "Le mode automatique adapte la taille du lanceur à celle de sa fenêtre : sur un grand écran, lorsque la fenêtre est agrandie, le texte et les commandes deviennent plus grands.",
-  "Auto holds the camera free for 1.5s after mouse motion (GTA V PC feel). F8 cycles live in-game.": "Le mode Auto conserve la visée libre pendant 1,5 s après un mouvement de souris (comme dans GTA V sur PC). F8 permet de changer de mode directement en jeu.",
   "Auto scales text and controls to fit the window.": "Le mode automatique adapte la taille du texte et des commandes à la fenêtre.",
   "Auto · Performance (INT8 2:4)": "Auto · Performance (INT8 2:4)",
   "Auto · Precision (INT8)": "Auto · Précision (INT8)",

@@ -787,7 +787,6 @@ export default {
   "Auto (default)": "Авто (по умолчанию)",
   "Auto ({0})": "Авто ({0})",
   "Auto grows the launcher with its window, so a maximized window on a big screen gets bigger text and controls.": "В автоматическом режиме масштаб зависит от размера окна. При разворачивании на большом экране текст и элементы управления увеличиваются.",
-  "Auto holds the camera free for 1.5s after mouse motion (GTA V PC feel). F8 cycles live in-game.": "В режиме «Авто» камера остаётся свободной 1,5 с после движения мыши, как в GTA V на ПК. Нажмите F8 в игре для смены режима.",
   "Auto scales text and controls to fit the window.": "В режиме «Авто» размер текста и элементов управления зависит от размера окна.",
   "Auto · Performance (INT8 2:4)": "Авто · Скорость (INT8 2:4)",
   "Auto · Precision (INT8)": "Авто · Точность (INT8)",
