@@ -1617,6 +1617,9 @@
   letter-spacing: 0;
   text-transform: uppercase;
 }
+:root[lang="vi"] :is(.nv, .look span, #topbar-launch) {
+  font-family: var(--font-sans);
+}
 #topbar-launch > * {
   transform: skewX(12deg);
 }

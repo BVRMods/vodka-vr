@@ -72,6 +72,12 @@
   --font-display: Archivo, "Segoe UI Variable Display", "Segoe UI", "Malgun Gothic", system-ui, sans-serif;
 }
 
+:root[lang="vi"] {
+  /* The bundled Archivo subset lacks most Vietnamese letters, which would mix fonts inside words. */
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+}
+
 html[dir="rtl"] {
   /* Archivo covers the Latin wordmark. Use local Arabic faces for the UI. */
   --font-sans: "Segoe UI", "Noto Sans Arabic", Tahoma, Arial, system-ui, sans-serif;

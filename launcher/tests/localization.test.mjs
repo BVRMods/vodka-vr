@@ -236,6 +236,11 @@ test('Windows display language, regional aliases and manual overrides', async ()
   ]) assert.equal(systemLocale([tag]), expected)
   assert.equal(systemLocale(['?', 'ko-KR']), 'ko')
   assert.equal(systemLocale(['ja-JP']), 'ja')
+  assert.equal(await setLanguage('auto', 'vi-VN'), 'auto')
+  assert.deepEqual(document.documentElement, { lang: 'vi', dir: 'ltr' })
+  assert.equal(t('Play'), 'Chơi')
+  assert.equal(await setLanguage('vi', 'en-US'), 'vi')
+  assert.equal(t('Total playtime: {0}', '3 h'), 'Tổng thời gian chơi: 3 h')
   assert.equal(await setLanguage('auto', 'ar-EG'), 'auto')
   assert.deepEqual(document.documentElement, { lang: 'ar', dir: 'rtl' })
   assert.match(t('Play'), /\p{Script=Arabic}/u)
@@ -249,6 +254,17 @@ test('Windows display language, regional aliases and manual overrides', async ()
   await Promise.all([setLanguage('fr', null), setLanguage('de', null)])
   assert.equal(getLanguage(), 'de')
   assert.equal(t('toString'), 'toString')
+})
+
+test('Vietnamese covers the native descriptions used when the launcher has no shorter copy', async () => {
+  const vi = (await import('../src/locales/vi.ts')).default
+  const settings = read('../../crates/larp-game/src/settings.rs')
+  const descriptions = new Set()
+  for (const [, literal] of settings.matchAll(/(?:about: |untested\("[^"]+", "[^"]+", )("(?:[^"\\]|\\.)*")/g)) {
+    descriptions.add(JSON.parse(literal))
+  }
+  assert.ok(descriptions.size > 100)
+  assert.deepEqual([...descriptions].filter(key => !vi[key]?.trim()), [])
 })
 
 test('Game Default labels only the upscaler and preserves the saved off value', () => {
@@ -380,7 +396,7 @@ test('localized Auto selection follows profile changes without overwriting the s
     refreshSettingsViewPreservingFocus() { html = state.renderUpscalerModeSelectHtml('quick-upscaler-mode') },
   }
   runInNewContext(launcherScript([cases, ...functions].map(node => node.getText()).join('\n')), state)
-  assert.equal(languages.length, 13)
+  assert.equal(languages.length, 14)
   for (const code of ['en', ...languages]) {
     await setLanguage(code, null)
     const hint = t(friendlyDescriptions.upscaler_mode)
@@ -694,7 +710,7 @@ test('the shared shell keeps preparation results and cancellation available duri
   assert.match(read('../src/pages/settings.ts'), /renderProfileControls\(\)/)
 })
 
-test('shader replacements folder help and bundled-folder notice are translated in all 13 locales', async () => {
+test('shader replacements folder help and bundled-folder notice are translated in all 14 locales', async () => {
   const field = pathFields.find(field => field.key === 'shaderReplace')
   const keys = [field.help, 'This is VODKA’s bundled shader folder, already used when the setting is blank. The setting stays blank.']
   assert.ok(read('../src/paths.ts').includes(keys[1]))
@@ -707,12 +723,12 @@ test('shader replacements folder help and bundled-folder notice are translated i
   }
 })
 
-test('shader progress toggle and drawer messages are translated in all 13 locales', async () => {
+test('shader progress toggle and drawer messages are translated in all 14 locales', async () => {
   const field = launchFields.find(field => field.key === 'hidePipelineBanner')
   assert.equal(field.control, 'toggle')
   assert.equal(field.label, 'Hide shader progress')
   assert.equal(field.description, 'Hides the on-screen shader loading bar.')
-  assert.deepEqual([...languages].sort(), ['ar', 'de', 'es', 'fr', 'it', 'ja', 'ko', 'pl', 'pt-BR', 'ru', 'tr', 'zh-CN', 'zh-TW'])
+  assert.deepEqual([...languages].sort(), ['ar', 'de', 'es', 'fr', 'it', 'ja', 'ko', 'pl', 'pt-BR', 'ru', 'tr', 'vi', 'zh-CN', 'zh-TW'])
   const keys = [field.label, field.description, 'Preparing shaders', 'Translating shaders in compatibility mode', 'Finishing…']
   for (const code of languages) {
     const catalog = (await import('../src/locales/' + code + '.ts')).default
@@ -1290,7 +1306,7 @@ test('aircraft bindings match F10 defaults and have translated controls', async 
   }
 })
 
-test('all 13 catalogs and English fallback cover the stick messages', async () => {
+test('all 14 catalogs and English fallback cover the stick messages', async () => {
   globalThis.document = { documentElement: {} }
   const stickKeys = ['left_stick_sensitivity', 'right_stick_sensitivity', 'left_stick_curve', 'right_stick_curve']
   const title = read('../../crates/larp-game/src/settings.rs')
@@ -1302,7 +1318,7 @@ test('all 13 catalogs and English fallback cover the stick messages', async () =
   assert.equal(messages.size, 9)
   assert.match(friendlyDescriptions.first_person, /F7/)
   const locales = LAUNCHER_LANGUAGES.map(([code]) => code).filter(code => code !== 'auto' && code !== 'en')
-  assert.equal(new Set(locales).size, 13)
+  assert.equal(new Set(locales).size, 14)
   try {
     for (const code of locales) {
       const catalog = (await import('../src/locales/' + code + '.ts')).default
@@ -1535,7 +1551,7 @@ test('updater lines without a version are translated whole, never as a file name
   await setLanguage('en', null)
 })
 
-test('profile labels, dialogs and errors use all 13 catalogs and keep stable option values', async () => {
+test('profile labels, dialogs and errors use all 14 catalogs and keep stable option values', async () => {
   const names = ['renderProfileSelect', 'renderProfileControls', 'profileLabel', 'profileError']
   const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name.text))
   const state = {
@@ -1546,7 +1562,7 @@ test('profile labels, dialogs and errors use all 13 catalogs and keep stable opt
   const source = read('../src/profiles.ts')
   const keys = [...source.matchAll(/\btx?\('([^']+)'/g)].map(match => match[1])
   keys.push('Manage profiles', 'Choose the settings to use next time you play.')
-  assert.equal(languages.length, 13)
+  assert.equal(languages.length, 14)
   for (const code of ['en', ...languages]) {
     await setLanguage(code, null)
     if (code !== 'en') {
