@@ -1747,25 +1747,46 @@ mod tests {
         let bound = [
             (PadControl::RightTrigger, vec![0x01]),
             (PadControl::LeftTrigger, vec![0x02]),
+            (PadControl::RightStick, vec![0x04]),
+            (PadControl::LeftShoulder, vec![0x05]),
+            (PadControl::RightShoulder, vec![0x06]),
         ];
         let redrawn = draw_key_caps(&icon_movie(&known_icons()), &|_| None, &|c| {
             labels_for(Some(&bound), c)
         })
         .unwrap();
 
-        // Icons 35 and 37 are the triggers; the stick's become mice too.
+        // Check the actual two-fill faces in the movie, including the wheel
+        // click (25), side buttons (34/36) and mouse motion (21 through 24).
         let movie = Movie::parse(&redrawn).unwrap();
-        for id in [3500, 3700, 2600, 2100] {
+        let spec = std::env::var("LARP_OVERLAY_THEME").unwrap_or_default();
+        let [r, g, b] = larp_overlay::Theme::prompt_accent(&spec).0;
+        for id in [3400, 3500, 3600, 3700, 2500, 2100, 2200, 2300, 2400] {
             assert_eq!(movie.shape_look(id).unwrap().rgba, Some(BLACK), "{id}");
-            assert!(movie.shape_look(id + 1).unwrap().rgba.is_some(), "{id}");
+            let face = drawing(&redrawn, id + 1);
+            let styles = (5 + 4 * usize::from(face[0] >> 3)).div_ceil(8);
+            assert_eq!(
+                &face[styles..styles + 13],
+                &[2, 0, 255, 255, 255, 255, 0, r, g, b, 255, 0, 0x20],
+                "{id}"
+            );
         }
-        for label in ["LMB", "RMB", "MMB", "Space", "Mouse", "M\u{2191}", "M\u{2193}", "M\u{2190}", "M\u{2192}"] {
+        assert_eq!(movie.shape_look(2601).unwrap().rgba, Some(super::WHITE));
+        for label in [
+            "LMB", "RMB", "MMB", "M4", "M5", "Space", "Mouse",
+            "M\u{2191}", "M\u{2193}", "M\u{2190}", "M\u{2192}",
+        ] {
             let picture = super::picture::picture(label).unwrap();
             assert!(larp_formats::gfx::shape(1, BLACK, &picture.back).is_some(), "{label}");
             let fills: Vec<_> = picture.front.iter().map(|(c, p)| (*c, p.as_slice())).collect();
             assert!(larp_formats::gfx::shape_fills(1, &fills).is_some(), "{label}");
         }
-        assert!(super::picture::picture("M4").is_none(), "a side button keeps its name");
+        assert_eq!(key_label(0x05), Some("M4"));
+        assert_eq!(key_label(0x06), Some("M5"));
+        assert_ne!(drawing(&redrawn, 3401), drawing(&redrawn, 3601));
+        // Explicit directional bindings still take priority over mouse motion.
+        let mapped = [(PadControl::RightStickUp, vec![0x05])];
+        assert_eq!(labels_for(Some(&mapped), &[PadControl::RightStickUp]), Some(vec!["M4"]));
     }
 
     #[test]

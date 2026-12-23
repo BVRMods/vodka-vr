@@ -292,6 +292,7 @@ dependencies = [
  "larp-core",
  "larp-formats",
  "larp-loader",
+ "larp-overlay",
  "memchr",
  "thiserror",
  "tracing",

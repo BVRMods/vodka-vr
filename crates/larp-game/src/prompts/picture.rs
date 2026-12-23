@@ -3,13 +3,22 @@
 //! Space, Shift, Enter, Backspace and the arrow keys, and the keys of a
 //! stick's or pad's directions laid out as on a keyboard. The looks follow
 //! PengVIn's prompts (GPL-3.0-or-later). Original vector drawings by @xafters (PR #17).
+//! Mouse accent and side-button design proposed by @Lucas_M54 (issue #7).
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use larp_core::pad::PadControl;
 use larp_formats::gfx::{Contour, Edge, Point};
 
-use super::Glyph;
+use super::{Glyph, WHITE};
+
+// Resolve once on first use. The movie cache lives for the whole process.
+static ACCENT: LazyLock<[u8; 4]> = LazyLock::new(|| {
+    let spec = std::env::var("LARP_OVERLAY_THEME").unwrap_or_default();
+    let [r, g, b] = larp_overlay::Theme::prompt_accent(&spec).0;
+    [r, g, b, 0xff]
+});
 
 const GREY: [u8; 4] = [104, 104, 104, 0xFF];
 
@@ -24,9 +33,11 @@ pub(super) struct Picture {
 /// The picture for a key cap's label, when the label has one.
 pub(super) fn picture(label: &str) -> Option<Picture> {
     Some(match label {
-        "LMB" => buttons([super::WHITE, GREY, GREY]),
-        "RMB" => buttons([GREY, super::WHITE, GREY]),
-        "MMB" => buttons([GREY, GREY, super::WHITE]),
+        "LMB" => buttons(Button::Left),
+        "RMB" => buttons(Button::Right),
+        "MMB" => buttons(Button::Wheel),
+        "M4" => buttons(Button::Back),
+        "M5" => buttons(Button::Forward),
         "Space" => wide(vec![space_sign()]),
         "Shift" => wide(shift_sign(None)),
         "LShift" => wide(shift_sign(Some(Side::Left))),
@@ -34,11 +45,10 @@ pub(super) fn picture(label: &str) -> Option<Picture> {
         "\u{21B5}" => wide(vec![enter_sign()]),
         "\u{232B}" => wide(vec![backspace_sign()]),
         "Mouse" => still(),
-        "M\u{2191}" => moving([0, -1]),
-        "M\u{2193}" => moving([0, 1]),
-        "M\u{2190}" => moving([-1, 0]),
-        "M\u{2192}" => moving([1, 0]),
-        _ => arrow_key(arrow_direction(label)?),
+        _ => match label.strip_prefix('M') {
+            Some(key) => moving(arrow_direction(key)?),
+            None => arrow_key(arrow_direction(label)?),
+        },
     })
 }
 
@@ -153,22 +163,42 @@ fn wheel() -> Contour {
     }
 }
 
-/// The mouse with its left button, right button and wheel in these colours.
-fn buttons([left, right, middle]: [[u8; 4]; 3]) -> Picture {
-    let mut front = vec![(GREY, vec![palm()])];
-    for (colour, part) in [
-        (left, left_button()),
-        (right, right_button()),
-        (middle, wheel()),
-    ] {
-        match front.iter_mut().find(|(known, _)| *known == colour) {
-            Some((_, parts)) => parts.push(part),
-            None => front.push((colour, vec![part])),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Button {
+    Left,
+    Right,
+    Wheel,
+    Back,
+    Forward,
+}
+
+fn buttons(pressed: Button) -> Picture {
+    let mut back = vec![silhouette()];
+    let mut white = vec![palm()];
+    let mut active = Vec::new();
+    let mut add = |button, part| {
+        if button == pressed {
+            active.push(part);
+        } else {
+            white.push(part);
+        }
+    };
+    add(Button::Left, left_button());
+    add(Button::Right, right_button());
+    add(Button::Wheel, wheel());
+    if matches!(pressed, Button::Back | Button::Forward) {
+        // The thumb buttons meet the flat left edge of the shell. M5 is
+        // towards the nose, M4 towards the palm. The active one protrudes
+        // farther, so the silhouette also distinguishes them in greyscale.
+        for (button, top) in [(Button::Forward, 406), (Button::Back, 650)] {
+            let left = if pressed == button { 16 } else { 104 };
+            back.push(rounded([left, top, 256, top + 230], 48));
+            add(button, rounded([left + 40, top + 40, 216, top + 190], 30));
         }
     }
     Picture {
-        back: vec![silhouette()],
-        front,
+        back,
+        front: vec![(WHITE, white), (*ACCENT, active)],
     }
 }
 
@@ -177,23 +207,25 @@ fn buttons([left, right, middle]: [[u8; 4]; 3]) -> Picture {
 /// same place: at different sizes they showed as two mice.
 fn still() -> Picture {
     let small = |contour: Contour| {
-        contour.map(|p| point(640 + (p.x - 640) * 4 / 5, 640 + (p.y - 640) * 4 / 5))
+        contour.map(|p| point(640 + (p.x - 640) * 7 / 10, 640 + (p.y - 640) * 7 / 10))
     };
     let mouse = [left_button(), right_button(), wheel(), palm()];
     Picture {
         back: vec![small(silhouette())],
-        front: vec![(super::WHITE, mouse.into_iter().map(small).collect())],
+        front: vec![(WHITE, mouse.into_iter().map(small).collect())],
     }
 }
 
 /// [`still`] with an arrow beside it, pointing `[x, y]` (one of the four
 /// directions, y down).
-fn moving([x, y]: [i32; 2]) -> Picture {
+fn moving(direction: [i32; 2]) -> Picture {
     let mut picture = still();
-    picture.back.push(arrow([x, y], 638, 160, 495));
-    if let Some((_, parts)) = picture.front.first_mut() {
-        parts.push(arrow([x, y], 598, 90, 525));
-    }
+    // Leave a black rim around the accent, clear of the shared white mouse.
+    let base = if direction[0] == 0 { 444 } else { 320 };
+    picture.back.push(arrow(direction, 636, 212, base));
+    picture
+        .front
+        .push((*ACCENT, vec![arrow(direction, 580, 108, base + 38)]));
     picture
 }
 
@@ -247,7 +279,7 @@ fn wide(sign: Vec<Contour>) -> Picture {
     white.extend(sign);
     Picture {
         back: vec![rounded([37, 188, 1243, 1092], 196)],
-        front: vec![(super::WHITE, white)],
+        front: vec![(WHITE, white)],
     }
 }
 
@@ -371,7 +403,7 @@ pub(super) fn text_cap(label: &[Contour]) -> Picture {
     white.extend(label.iter().map(reversed));
     Picture {
         back: vec![rounded([50, 50, 1230, 1230], 220)],
-        front: vec![(super::WHITE, white)],
+        front: vec![(WHITE, white)],
     }
 }
 
@@ -380,7 +412,7 @@ fn arrow_key(direction: [i32; 2]) -> Picture {
     Picture {
         back: vec![rounded([40, 40, 1240, 1240], 246)],
         front: vec![(
-            super::WHITE,
+            WHITE,
             vec![
                 rounded([92, 92, 1188, 1188], 196),
                 reversed(&arrow(direction, 183, 256, -166)),
@@ -457,7 +489,7 @@ pub(super) fn cluster(
             None => grey.push(face),
         }
     }
-    let mut front = vec![(super::WHITE, white)];
+    let mut front = vec![(WHITE, white)];
     if !grey.is_empty() {
         front.push((GREY, grey));
     }
@@ -485,17 +517,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_pressed_mouse_button_is_white() {
+    fn only_the_pressed_mouse_button_has_the_accent() {
         for (key, lit) in [
             ("LMB", left_button()),
             ("RMB", right_button()),
             ("MMB", wheel()),
+            ("M4", rounded([56, 690, 216, 840], 30)),
+            ("M5", rounded([56, 446, 216, 596], 30)),
         ] {
             let mouse = picture(key).unwrap();
             assert_eq!(mouse.front.len(), 2);
-            assert_eq!(mouse.front[1], (super::super::WHITE, vec![lit]), "{key}");
-            assert_eq!(mouse.front[0].0, GREY);
-            assert_eq!(mouse.front[0].1.len(), 3);
+            assert_eq!(mouse.front[0].0, WHITE);
+            assert!(!mouse.front[0].1.contains(&lit));
+            assert_eq!(mouse.front[1], (*ACCENT, vec![lit]), "{key}");
+            let side = matches!(key, "M4" | "M5");
+            assert_eq!(mouse.front[0].1.len(), if side { 5 } else { 3 });
+            assert_eq!(mouse.back.len(), if side { 3 } else { 1 });
+            check_cell(&mouse);
+        }
+        assert_ne!(picture("M4").unwrap().back, picture("M5").unwrap().back);
+    }
+
+    fn check_cell(mouse: &Picture) {
+        let parts = mouse.front.iter().flat_map(|(_, parts)| parts);
+        for p in mouse.back.iter().chain(parts).flat_map(Contour::points) {
+            assert!(
+                (0..=1280).contains(&p.x) && (0..=1280).contains(&p.y),
+                "{p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_motion_arrow_is_coloured_and_the_neutral_mouse_stays_aligned() {
+        let neutral = picture("Mouse").unwrap();
+        assert_eq!(neutral.front.len(), 1);
+        assert_eq!(neutral.front[0].0, WHITE);
+        for (label, tip) in [
+            ("M\u{2191}", point(640, 60)),
+            ("M\u{2193}", point(640, 1220)),
+            ("M\u{2190}", point(60, 640)),
+            ("M\u{2192}", point(1220, 640)),
+        ] {
+            let motion = picture(label).unwrap();
+            assert_eq!(motion.back.len(), 2);
+            assert_eq!(motion.back[0], neutral.back[0]);
+            assert_eq!(motion.front.len(), 2);
+            assert_eq!(motion.front[0], neutral.front[0]);
+            assert_eq!(motion.front[1].0, *ACCENT);
+            assert_eq!(motion.front[1].1.len(), 1);
+            assert_eq!(motion.front[1].1[0].start, tip);
+            check_cell(&motion);
         }
     }
 }
