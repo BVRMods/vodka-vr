@@ -235,6 +235,8 @@ pub(super) struct Diagnostics {
     before_abort: Option<String>,
     /// The latest runtime fault header and any following title output.
     pub(super) fault: Vec<String>,
+    // Only the immediately following stderr line may complete the HRESULT.
+    pending_removal: bool,
     pub(super) stack: FaultStack,
     pub(super) terminal: Option<StartupError>,
     pub(super) image_error: Option<crash::ImageError>,
@@ -299,6 +301,7 @@ impl Diagnostics {
         let trimmed = lower.trim();
         let import_trap = kind == Kind::Play && trapped_import(&line.text).is_some();
         let gpu_failure = trimmed.starts_with("larp: host gpu failure:");
+        let continuation = std::mem::replace(&mut self.pending_removal, gpu_failure);
         // Keep the exception the title's crash reporter followed, not its
         // own breakpoint. The archive pair is still consumed once.
         let follows_fault = crash_reporter_breakpoint(trimmed)
@@ -359,6 +362,11 @@ impl Diagnostics {
             } else {
                 line.text.trim().trim_start_matches("larp: ").to_owned()
             });
+        } else if continuation
+            && let Some(header) = self.fault.first()
+            && removal_continuation(header, &line.text).is_some()
+        {
+            self.fault.push(line.text.clone());
         } else if !self.fault.is_empty()
             && self.fault.len() < 9
             && trimmed.starts_with("title said:")

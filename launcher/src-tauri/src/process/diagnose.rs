@@ -260,25 +260,73 @@ pub(super) fn loader_failure_header(tail: &str) -> Option<&str> {
 
 // hodenbaer (#1507). host::fail appends GetDeviceRemovedReason after the
 // operation and DRED, before any free-form debug message. Keep only the code.
-pub(super) fn removal_reason(header: &str) -> Option<&'static str> {
+fn removal_field(header: &str) -> Option<&str> {
     let failure = header.strip_prefix("larp: host GPU failure: ")?;
     let mut fields = failure.split("; ").skip(1).take_while(|field| {
         !field.starts_with("debug layer:") && !field.starts_with("no debug layer messages")
     });
     let reason = fields.find_map(|field| field.strip_prefix("device removed: "))?;
-    // Require one complete HRESULT in the final field, even on localized hosts.
+    // The reason must be the final field before any debug output.
     if fields.next().is_some() {
         return None;
     }
+    Some(reason)
+}
+
+// Windows can split the localized description across two lines. Only
+// continue an unfinished removal field, up to the host's debug delimiter.
+// A quoted message, another diagnostic or a second fault is not a reason.
+pub(super) fn removal_continuation(header: &str, next: &str) -> Option<String> {
+    let first = removal_field(header)?;
+    // An enabled debug layer with no messages omits the suffix entirely.
+    let text = match next.split_once("; ") {
+        Some((text, suffix))
+            if suffix.starts_with("no debug layer messages") || suffix.starts_with("debug layer:") => text,
+        Some(_) => return None,
+        None => next,
+    };
+    if first.trim().is_empty()
+        || !header.ends_with(first)
+        || header.contains("; debug layer:")
+        || header.contains("; no debug layer messages")
+        || first.contains("0x")
+        || first.contains("0X")
+        || text.contains(':')
+    {
+        return None;
+    }
+    removal_code(text)
+}
+
+pub(super) fn removal_reason(tail: &str) -> Option<String> {
+    if let Some(header) = loader_failure_header(tail) {
+        return removal_code(removal_field(header)?);
+    }
+    let (header, rest) = tail.split_once('\n')?;
+    removal_continuation(header, loader_failure_header(rest)?)
+}
+
+fn removal_code(reason: &str) -> Option<String> {
     let (description, code) = reason.rsplit_once(" (0x")?;
     if description.trim().is_empty() || description.contains("0x") || description.contains("0X") {
         return None;
     }
-    match code {
-        "887A0006)" => Some("DXGI_ERROR_DEVICE_HUNG (0x887A0006)"),
-        "887A0007)" => Some("DXGI_ERROR_DEVICE_RESET (0x887A0007)"),
-        _ => None,
+    let code = code.strip_suffix(')')?;
+    if code.len() != 8 || !code.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
     }
+    let code = u32::from_str_radix(code, 16).ok()?;
+    let name = match code {
+        0x887A_0001 => "DXGI_ERROR_INVALID_CALL",
+        0x887A_0005 => return None,
+        0x887A_0006 => "DXGI_ERROR_DEVICE_HUNG",
+        0x887A_0007 => "DXGI_ERROR_DEVICE_RESET",
+        0x887A_0020 => "DXGI_ERROR_DRIVER_INTERNAL_ERROR",
+        0x887A_002B => "DXGI_ERROR_ACCESS_DENIED",
+        _ if code >> 16 == 0x887A => "HRESULT",
+        _ => return None,
+    };
+    Some(format!("{name} (0x{code:08X})"))
 }
 
 pub(super) fn diagnose_run(
@@ -303,7 +351,7 @@ pub(super) fn diagnose_run(
     // device reported a more specific reason for this failure.
     if kind == Kind::Play
         && hex == 0x887A_0005
-        && let Some(reason) = loader_failure_header(crash_tail).and_then(removal_reason)
+        && let Some(reason) = removal_reason(crash_tail)
     {
         return format!("GPU failure (0x887A0005). {reason}.");
     }

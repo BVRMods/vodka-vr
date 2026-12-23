@@ -20,6 +20,9 @@ pub(crate) struct Crash {
     /// The unhandled exception this child reported before it ended with
     /// another status (0xC0000409 after an access violation), if any.
     exception_code: Option<u32>,
+    /// Canonical device reason, separate from the process exit and exception.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    removal_reason: Option<String>,
     faulting_module: Option<String>,
     faulting_offset: Option<u64>,
     likely_cause: &'static str,
@@ -202,6 +205,11 @@ pub(super) fn classify(
         id,
         exit_code,
         exception_code: primary.map(|(code, _)| code),
+        removal_reason: if id == "gpu" && hex == 0x887A_0005 {
+            super::removal_reason(tail)
+        } else {
+            None
+        },
         faulting_module: module.map(str::to_owned),
         faulting_offset: site.map(|(_, offset)| offset),
         likely_cause,
@@ -359,6 +367,22 @@ mod tests {
             assert_eq!(crash.faulting_module, None);
             assert!(!crash.next_steps.join(" ").contains("driver"));
         }
+    }
+
+    #[test]
+    fn play_card_keeps_the_device_reason_separate_from_the_exit() {
+        let lines = [
+            "larp: host GPU failure: relay fences; device removed: Access denied.",
+            "Read-only resource. (0x887A002B); no debug layer messages",
+        ];
+        let crash = card(0x887A_0005, &lines, None);
+        let json = serde_json::to_value(&crash).unwrap();
+        assert_eq!(json["id"], "gpu");
+        assert_eq!(json["exitCode"], 0x887A_0005_u32);
+        assert_eq!(json["removalReason"], "DXGI_ERROR_ACCESS_DENIED (0x887A002B)");
+        assert!(json["exceptionCode"].is_null());
+        assert!(card(0x887A_0007, &lines, None).removal_reason.is_none());
+        assert!(card(0x887A_0005, &lines[..1], None).removal_reason.is_none());
     }
 
     #[test]

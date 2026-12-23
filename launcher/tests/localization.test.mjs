@@ -1090,10 +1090,22 @@ test('GPU removal preserves the verified reason and reserves memory advice for V
   const prefix = 'GPU failure (0x887A0005). '
   const hung = 'DXGI_ERROR_DEVICE_HUNG (0x887A0006)'
   const reset = 'DXGI_ERROR_DEVICE_RESET (0x887A0007)'
+  const denied = 'DXGI_ERROR_ACCESS_DENIED (0x887A002B)'
+  const render = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'renderCrashCard')
+  const { renderCrashCard } = runInNewContext(launcherScript(render.getText().replace(/^export /, '') + '\n;({ renderCrashCard })'), {
+    t, tx: (...args) => esc(t(...args)), esc, icons: {},
+  })
+  const likelyCause = 'The graphics device stopped responding or became unavailable.'
   const details = launchFields.find(field => field.key === 'gpuCrashDiagnostics')
   for (const code of ['en', ...languages]) {
     await setLanguage(code, null)
-    for (const reason of [hung, reset]) {
+    for (const reason of [hung, reset, denied, 'DXGI_ERROR_INVALID_CALL (0x887A0001)',
+      'DXGI_ERROR_DRIVER_INTERNAL_ERROR (0x887A0020)', 'HRESULT (0x887A0042)']) {
+      const card = renderCrashCard({
+        id: 'gpu', exitCode: 0x887A0005, removalReason: reason, likelyCause, confidence: 'likely', nextSteps: [],
+      })
+      assert.ok(card.includes(esc(t(likelyCause))) && card.includes('0x887A0005 · ' + reason), code)
+      assert.doesNotMatch(card, /\uFFFD|\?{2,}/, code)
       const { text, actions } = notice(prefix + reason + '.')
       assert.ok(text.includes(t('GPU failure (0x{0})', '887A0005')) && text.includes(reason), code)
       assert.ok(text.includes(t(details.label)) && text.includes(t(details.description)), code)
@@ -1105,6 +1117,7 @@ test('GPU removal preserves the verified reason and reserves memory advice for V
   await setLanguage('en', null)
   state.config.launch.gpuCrashDiagnostics = true
   for (const suffix of ['Check the driver and see launcher.log for details.', 'debug layer: ' + hung + '.',
+    denied.replace('002B', '0007') + '.', 'HRESULT (0x887A0005).', 'HRESULT (0x887A002B).',
     hung.replace('0006', '0007') + '.', reset + '. ' + hung + '.']) {
     assert.equal(notice(prefix + suffix).text, 'GPU failure (0x887A0005)')
   }

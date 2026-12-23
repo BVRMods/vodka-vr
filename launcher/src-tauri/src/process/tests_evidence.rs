@@ -645,6 +645,61 @@ const HUNG_NOTICE: &str = "GPU failure (0x887A0005). DXGI_ERROR_DEVICE_HUNG (0x8
 const RESET_NOTICE: &str = "GPU failure (0x887A0005). DXGI_ERROR_DEVICE_RESET (0x887A0007).";
 
 #[test]
+fn device_removal_accepts_only_the_adjacent_windows_continuation() {
+    let code = Some(0x887A_0005_u32 as i32);
+    let first = "larp: host GPU failure: device removed while checking relay fences; \
+        device removed: The application does not have the required access privileges.";
+    let second = "Writing to a shared resource with read-only access. (0x887A002B); no debug layer messages";
+    let expected = "GPU failure (0x887A0005). DXGI_ERROR_ACCESS_DENIED (0x887A002B).";
+    let message = |d: Diagnostics| diagnose_run(Kind::Play, code, None, &d.fault.join("\n"));
+    let generic = message(Diagnostics::default());
+    assert_eq!(message(diagnostics(&[first, second])), expected);
+    let bare = second.split_once("; ").unwrap().0;
+    assert_eq!(message(diagnostics(&[first, bare])), expected);
+    let debug = format!("{first}; debug layer: unrelated");
+    assert_eq!(message(diagnostics(&[&debug, second])), generic);
+    let record = format!("unix time 19, process 42\r\n{first}\r\n{second}\r\n  title said: noise\r\n");
+    let tail = crash_record(&record, 42, 17).unwrap();
+    assert_eq!(diagnose_run(Kind::Play, code, None, &tail), expected);
+    assert!(crash_record(&record, 43, 17).is_none());
+    assert!(crash_record(&record, 42, 20).is_none());
+    for bad in [
+        format!("  title said: {second}"),
+        format!("debug layer: {second}"),
+        format!("larp: host GPU failure: {second}"),
+        format!("noise\n{second}"),
+        format!("unhandled exception 0xc0000005 at other.dll+0x1\n{second}"),
+        format!("\n{second}"),
+        second.replace("002B", "002B0"),
+        second.replace("887A002B", "80070005"),
+        second.replace("; no debug", "; extra; no debug"),
+    ] {
+        assert_eq!(message(diagnostics(&[GPU_HUNG, first, &bad])), generic, "{bad}");
+        assert_eq!(removal_reason(&format!("{first}\n{bad}")), None, "{bad}");
+    }
+    let mut d = diagnostics(&[first]);
+    let stdout = Line { source: "stdout", text: second.into() };
+    d.observe(Kind::Play, &stdout, &second.to_ascii_lowercase());
+    assert_eq!(message(d), generic);
+    assert_eq!(message(diagnostics(&[first, second, BREAK])), generic);
+    assert_eq!(message(diagnostics(&[first, second, GPU_HUNG])), HUNG_NOTICE);
+    for (hex, name) in [
+        ("0001", "DXGI_ERROR_INVALID_CALL"),
+        ("0006", "DXGI_ERROR_DEVICE_HUNG"),
+        ("0007", "DXGI_ERROR_DEVICE_RESET"),
+        ("0020", "DXGI_ERROR_DRIVER_INTERNAL_ERROR"),
+        ("002B", "DXGI_ERROR_ACCESS_DENIED"),
+        ("0042", "HRESULT"),
+    ] {
+        let line = GPU_HUNG.replace("Fehler (0x887A0006)", &format!("Erreur (0x887a{hex})"));
+        let expected = format!("GPU failure (0x887A0005). {name} (0x887A{hex}).");
+        assert_eq!(message(diagnostics(&[&line])), expected);
+        let next = format!("Accès refusé. (0x887A{hex}); debug layer: autre erreur (0x887A0007)");
+        assert_eq!(message(diagnostics(&[first, &next])), expected);
+    }
+}
+
+#[test]
 fn play_removal_preserves_only_the_terminal_device_reason() {
     let code = Some(0x887A_0005_u32 as i32);
     let diagnose = |d: Diagnostics| diagnose_run(Kind::Play, code, None, &d.fault.join("\n"));
