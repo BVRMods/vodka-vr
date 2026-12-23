@@ -31,6 +31,9 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod endpoint;
+mod engine_haptics;
 mod feedback;
 mod haptics;
 pub(crate) mod menumouse;
@@ -47,6 +50,21 @@ pub(crate) use feedback::set_feedback_strength;
 use feedback::{Feedback, Motors};
 pub(crate) use mnk::aim_settings;
 
+/// Whether headphones are in the connected DualSense's jack. Its first report
+/// comes a little after the pad, so while one is listed and has not said, this
+/// waits for it, at most `most`: not for a thread that must not.
+#[cfg(windows)]
+pub(crate) fn headphones_within(most: Duration) -> Option<bool> {
+    let began = Instant::now();
+    loop {
+        let said = speaker::headphones_now();
+        if said.is_some() || !playstation::connected_now() || began.elapsed() >= most {
+            return said;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// The connection where the menu does not say, as the setting's choices have it.
 pub(crate) fn connection_default() -> u8 {
     match playstation::default_link() {
@@ -58,7 +76,7 @@ pub(crate) fn connection_default() -> u8 {
 
 /// Vibration Strength where the menu does not say.
 pub(crate) fn vibration_strength_default() -> f32 {
-    haptics::usb::STRENGTH
+    haptics::bluetooth::strength()
 }
 
 /// The trigger strength (0-10) where the menu does not say: the launcher's.
@@ -88,6 +106,7 @@ pub(crate) fn f10_open() -> bool {
 }
 mod script;
 mod sdl;
+mod speaker;
 mod stats;
 
 /// The documented errors.
@@ -244,7 +263,7 @@ pub fn install_dualsense_triggers(hash: &str) {
     {
         let exact = hash == crate::mouselook::BUILD;
         playstation::install_hook(exact);
-        haptics::install();
+        haptics::install(exact);
     }
     #[cfg(not(windows))]
     let _ = hash;
@@ -454,7 +473,7 @@ pub(crate) fn keyboard_in_use() -> bool {
 
 /// Whether the PlayStation pad is not the one in use: the keyboard and mouse,
 /// or another pad that is still connected, was used last. It then gives
-/// nothing back (no vibration or trigger resistance) until it is
+/// nothing back (no haptics, trigger resistance or speaker) until it is
 /// pressed or moved again; its motors stop as [`follow_pad_in_use`] leaves it
 /// out.
 pub(crate) fn playstation_aside() -> bool {
@@ -484,7 +503,7 @@ fn the_playstation_pad_steps_aside_for_the_keyboard_and_another_pad_in_use() {
 /// Whether an Xbox or other pad, still connected, is the pad used last, also
 /// while the keyboard and mouse are used after it. A PlayStation pad that is
 /// connected too then has none of the PS5's ways with the title's rumble
-/// (`ps5_rumble`): the other pad gets the title's own.
+/// (`ps5_rumble`, `engine_haptics`): the other pad gets the title's own.
 pub(crate) fn other_pad_in_use() -> bool {
     other_pad_in_use_of(LastInput::from_code(LAST_PAD.load(Ordering::Relaxed)), HOST_OTHER_PAD.load(Ordering::Relaxed))
 }

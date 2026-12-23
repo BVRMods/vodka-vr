@@ -22,8 +22,11 @@
 //!     heavy one at `160 v + 40`; above 0.9 the light one at 250;
 //! - its copy `0x142234860`, with no delay, whose only caller (`0x140538ba0`)
 //!   plays the Xbox build's rumble tracks: envelopes some sounds carry for
-//!   its motors (engine, driving, burnout). These stay
-//!   on both kinds of pad.
+//!   its motors (engine, driving, burnout). The PS5 build reads none of
+//!   them for its motors (its control update has no such call; its pad
+//!   plays the sounds' haptics instead), so they are dropped while those
+//!   haptics play (`haptics::playing`); a pad without them, on Bluetooth
+//!   say, keeps the tracks.
 //!
 //! The title's Vibration & Haptics Strength `s` is a factor of the pad shakes,
 //! `(s / 10)^2` (set by its settings listener, `0x145c90750`). It is read here
@@ -206,6 +209,9 @@ extern "system" fn shake(duration: i32, intensity: f32, delay: i32) -> usize {
 
 /// In place of its copy, the rumble tracks' way to the motors.
 extern "system" fn tracks(duration: i32, intensity: f32) -> usize {
+    if active() && super::haptics::playing() {
+        return 0;
+    }
     submit(duration, xbox_shake(intensity * factor()), 0)
 }
 

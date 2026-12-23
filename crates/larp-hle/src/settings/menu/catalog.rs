@@ -61,6 +61,7 @@ pub(super) const FOR_PLAYSTATION: &str = "For PlayStation controllers.";
 const PLAYSTATION: &[Group] = &[
     group("Controller", &[
         Item::Option("controller_connection"), Item::Option("controller_vibration_strength"),
+        Item::Option("controller_haptics_boost"),
         Item::Option("controller_trigger_strength"), Item::Option("controller_trigger_aim"),
         Item::Option("controller_trigger_shoot"), Item::Option("controller_trigger_brake"),
         Item::Option("controller_trigger_gas"), Item::Option("controller_trigger_stiffness"),

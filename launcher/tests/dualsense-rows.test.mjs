@@ -26,6 +26,7 @@ const connection = { key: 'controller_connection', label: 'Controller connection
 const definitions = [
   connection,
   { key: 'controller_vibration_strength', label: 'Vibration strength', defaultDetail: '10', choices: ['off', ...strengths] },
+  { key: 'controller_haptics_boost', label: 'Haptics boost', defaultDetail: 'off', choices: ['off', 'low', 'medium', 'high', 'max'] },
   { key: 'controller_trigger_strength', label: 'Trigger strength', defaultDetail: '10', choices: strengths },
   { key: 'controller_trigger_aim', label: 'Aim trigger', defaultDetail: 'match trigger strength', choices: ['off', ...strengths] },
   { key: 'shadow_resolution', label: 'Shadow resolution', defaultDetail: '2048', choices: ['1024'] },
@@ -53,7 +54,7 @@ function fixture(values = {}) {
 
 test('DualSense rows say Default (...), the others Auto (...), in every language', async () => {
   const first = key => fixture()(key).options[0]
-  const expected = { controller_vibration_strength: 'Default (10)', controller_trigger_strength: 'Default (10)', controller_trigger_aim: 'Match trigger strength', shadow_resolution: 'Auto (2048)' }
+  const expected = { controller_vibration_strength: 'Default (10)', controller_haptics_boost: 'Default (Off)', controller_trigger_strength: 'Default (10)', controller_trigger_aim: 'Match trigger strength', shadow_resolution: 'Auto (2048)' }
   await setLanguage('en', null)
   // Only the text: what is saved is the default as before.
   for (const [key, text] of Object.entries(expected)) assert.deepEqual(first(key), { value: 'default', text, selected: true })
@@ -61,6 +62,8 @@ test('DualSense rows say Default (...), the others Auto (...), in every language
     await setLanguage(code, null)
     assert.equal(first('controller_vibration_strength').text, esc(t('Default ({0})', '10')), code)
     assert.notEqual(t('Default ({0})', '10'), 'Default (10)', code)
+    assert.notEqual(t('Haptics boost'), 'Haptics boost', code)
+    assert.deepEqual(fixture()('controller_haptics_boost').options.map(o => o.text).slice(1), ['Off', 'Low', 'Medium', 'High', 'Max'].map(w => esc(t(w))), code)
     assert.equal(first('shadow_resolution').text, esc(t('Auto ({0})', '2048')), code)
     assert.notEqual(t('Match trigger strength'), 'Match trigger strength', code)
   }

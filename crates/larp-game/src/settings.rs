@@ -194,6 +194,7 @@ impl Target {
             Target::FirstPersonFov => Some("game"),
             Target::Controller(ControllerOption::Connection) => Some("auto"),
             Target::Controller(ControllerOption::VibrationStrength) => Some("10"),
+            Target::Controller(ControllerOption::HapticsBoost) => Some("off"),
             Target::Controller(ControllerOption::Touchpad) => Some("map and swipes"),
             Target::Controller(ControllerOption::TouchInvert | ControllerOption::WantedStars | ControllerOption::SwipeHoldUp | ControllerOption::SwipeHoldDown | ControllerOption::SwipeHoldLeft | ControllerOption::SwipeHoldRight | ControllerOption::AlwaysOnStiffness) => Some("off"),
             Target::Controller(ControllerOption::TouchSpeed) => Some("5"),
@@ -282,13 +283,16 @@ impl Target {
 pub enum ControllerOption {
     /// The light bar shows the title's colours (police pursuit).
     LightBar,
-    /// How the pad is reached: 0 the cable while it is
+    /// How the pad's haptics and speaker reach it: 0 the cable while it is
     /// in, 1 Bluetooth, 2 the cable alone.
     Connection,
     /// How strong a DualSense vibrates (Vibration Strength), the same over USB
     /// and Bluetooth, as a part of a PS5's at its default: the default 10 is
     /// 1, 1 to 9 a tenth each, 0 off.
     VibrationStrength,
+    /// Times how much Vibration Strength goes (Haptics Boost): off 1, as on a
+    /// PS5, up to 10 at max, about an Xbox controller's.
+    HapticsBoost,
     /// What fingers on the touchpad do: 0 nothing, 1 the map, 2 the map and
     /// D-pad swipes (the default), 3 the swipes alone.
     Touchpad,
@@ -600,6 +604,12 @@ macro_rules! numbers {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+
+/// Haptics Boost's levels, times Vibration Strength: off is as on a PS5, max
+/// ten times that, as far as the controller goes without buzz or engine
+/// sound, and the others evenly between.
+pub const HAPTICS_BOOSTS: &[Choice] =
+    &[c("off", 1.0), c("low", 3.25), c("medium", 5.5), c("high", 7.75), c("max", 10.0)];
 
 /// The light bar colours a player can choose, in the menu's order.
 const LIGHT_BAR_COLORS: &[Choice] = &[
@@ -1653,6 +1663,16 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "controller_haptics_boost",
+        page: Page::Controller,
+        label: "Haptics boost",
+        about: "DualSense, USB and Bluetooth. Makes vibration stronger than on PS5, up to about Xbox strength at Max.",
+        target: Target::Controller(ControllerOption::HapticsBoost),
+        choices: HAPTICS_BOOSTS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "controller_trigger_strength",
         page: Page::Controller,
         label: "Trigger strength",
@@ -2173,6 +2193,15 @@ mod tests {
         assert_eq!((haptics.choices[1].text, haptics.choices[1].value), ("1", 0.1));
         assert_eq!((haptics.choices[10].text, haptics.choices[10].value), ("10", 1.0));
         assert_eq!(haptics.target.layer_default(), Some("10"));
+        // The boost times that: off, as on a PS5, by default, and evenly up
+        // to ten times at max.
+        let boost = defs.iter().find(|s| s.target == Target::Controller(ControllerOption::HapticsBoost)).unwrap();
+        let texts: Vec<_> = boost.choices.iter().map(|c| c.text).collect();
+        assert_eq!(texts, ["off", "low", "medium", "high", "max"]);
+        for (i, choice) in boost.choices.iter().enumerate() {
+            assert_eq!(choice.value, 1.0 + 2.25 * i as f64);
+        }
+        assert_eq!(boost.target.layer_default(), Some("off"));
         for (level, pair) in (1..).zip(haptics.choices.windows(2)) {
             assert_eq!(pair[1].text, level.to_string());
             assert!(pair[1].value > pair[0].value);
