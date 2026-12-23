@@ -170,6 +170,11 @@ export function renderSection(section: Section, filtering: boolean): string {
           return keys.length ? group(label, fields(keys)) : ''
         }).join('')
     }
+    case 'graphics':
+      // Presets sit above the list. Search still finds them as a row.
+      if (!filtering) return fields(['console']) +
+        groups.graphics!.slice(1).map(([label, keys]) => group(label, fields(keys))).join('')
+    // falls through
     default:
       return groups[section.id]!.map(([label, keys]) => group(label, fields(keys, filtering))).join('')
   }

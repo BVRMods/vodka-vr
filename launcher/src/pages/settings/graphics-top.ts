@@ -6,6 +6,7 @@ import { state } from '../../state'
 import { esc } from '../../ui'
 import { renderFitHint } from '../../vram-fit'
 import { settingCopy } from './copy'
+import { presetControls } from './presets'
 
 const customHint = 'Your own mix of the settings below.'
 
@@ -23,9 +24,10 @@ function verdict(fit: ConfigFit, preset?: string): string {
 }
 
 export function renderGraphicsTop(fit: ConfigFit): string {
-  const presets = graphicsPresets()
-  const current = presets.find(matchesPreset)
-  return `<div class="verdict"><h1>${esc(verdict(fit, current && t(current.label)))}</h1>${renderFitHint(fit)}</div>`
+  const { current, group, undo } = presetControls(false)
+  const label = fit.budget_gb ? `<div class="preset-label">${tx('Quality preset')}</div>` : ''
+  return `<div class="verdict"><h1>${esc(verdict(fit, current && t(current.label)))}</h1>${renderFitHint(fit)}${undo}</div>
+    ${label}${group}`
 }
 
 /** Describe a preset, or the player's own mix, in the side panel. */
@@ -42,9 +44,67 @@ export function showPreset(id?: string): void {
     ['texture_detail', formatChoiceLabel(textures === 'default' ? 'full' : textures)],
     ...['draw_scale', 'crowd_density', 'traffic_density'].map(key => [key, formatSliderReadout(key, value(key)).text] as [string, string]),
   ]
+  document.querySelector('.setting-row.focused')?.classList.remove('focused')
+  info.dataset.preset = preset?.id ?? 'custom'
   const hint = saved ? 'Restore custom settings' : preset?.hint ?? customHint
   info.innerHTML = `<h2>${tx(preset?.label ?? 'Custom')}</h2><p>${tx(hint)}</p>
     <dl class="costs">${facts.map(([key, text]) => `<div><dt>${tx(settingCopy[key].label)}</dt><dd>${esc(text)}</dd></div>`).join('')}</dl>`
+}
+
+// The logo, coarser or finer like the picture each preset gives.
+const letter = 'M622 644Q615 621 636 621H690Q708 621 715 640L766 780L825 655Q852 585 916 612Q929 619 922 632Q858 618 835 671Q882 637 907 666Q868 655 814 716Q865 681 893 696Q853 696 798 766Q830 734 875 732L818 841Q807 861 790 861H749Q721 861 708 831Z'
+
+function drawArt(): void {
+  const path = new Path2D(letter)
+  for (const canvas of document.querySelectorAll<HTMLCanvasElement>('.look canvas')) {
+    const context = canvas.getContext('2d')
+    const id = canvas.dataset.art!
+    const size = canvas.width
+    const grid = id === 'max-fps' ? 11 : id === 'performance' ? 20 : size
+    const source = document.createElement('canvas')
+    source.width = source.height = grid
+    const draw = source.getContext('2d', { willReadFrequently: grid < size })
+    if (!context || !draw) continue
+    const look = canvas.closest<HTMLElement>('.look')!
+    const color = getComputedStyle(look).color
+    const alpha = look.getAttribute('aria-checked') === 'true' ? 0.24 : 0.15
+    draw.scale(grid / 330, grid / 330)
+    draw.translate(-604, -575)
+    draw.fillStyle = draw.strokeStyle = color
+    draw.fill(path)
+    if (id === 'quality') {
+      draw.save()
+      draw.clip(path)
+      draw.globalCompositeOperation = 'destination-out'
+      draw.lineWidth = 5
+      draw.beginPath()
+      for (let x = -40; x < 60; x++) {
+        draw.moveTo(560 + x * 15, 900)
+        draw.lineTo(640 + x * 15, 560)
+      }
+      draw.stroke()
+      draw.restore()
+      draw.lineWidth = 7
+      draw.stroke(path)
+    }
+    context.clearRect(0, 0, size, size)
+    context.globalAlpha = alpha
+    if (grid === size) {
+      context.drawImage(source, 0, 0)
+      continue
+    }
+    const pixels = draw.getImageData(0, 0, grid, grid).data
+    const step = size / grid
+    context.fillStyle = color
+    for (let x = 0; x < grid; x++) {
+      for (let y = 0; y < grid; y++) {
+        const cover = pixels[(y * grid + x) * 4 + 3] / 255
+        if (cover <= 0.12) continue
+        context.globalAlpha = alpha * cover
+        context.fillRect(x * step + 0.5, y * step + 0.5, step - 1.5, step - 1.5)
+      }
+    }
+  }
 }
 
 export function drawGraphicsTop(fit: ConfigFit, show: boolean): void {
@@ -52,4 +112,5 @@ export function drawGraphicsTop(fit: ConfigFit, show: boolean): void {
   if (!host) return
   host.hidden = !show
   replaceContent(host, show ? renderGraphicsTop(fit) : '')
+  if (show) drawArt()
 }

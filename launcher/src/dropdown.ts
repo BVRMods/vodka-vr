@@ -18,13 +18,6 @@ type Menu = Control & {
 }
 
 const controls = new WeakMap<Element, Control>()
-// Preview a highlighted option without changing the selection or firing change.
-const previews = new WeakMap<HTMLSelectElement, (value?: string) => void>()
-
-export function previewDropdown(select: HTMLSelectElement, preview: (value?: string) => void): void {
-  previews.set(select, preview)
-}
-
 let current: Menu | undefined
 let serial = 0
 
@@ -128,14 +121,13 @@ export function syncDropdowns(root: ParentNode): void {
 
 export function closeDropdown(root?: ParentNode): void {
   if (!current || (root && !root.contains(current.trigger))) return
-  const { trigger, list, events, select } = current
+  const { trigger, list, events } = current
   current = undefined
   events.abort()
   list.remove()
   trigger.setAttribute('aria-expanded', 'false')
   trigger.removeAttribute('aria-controls')
   trigger.removeAttribute('aria-activedescendant')
-  if (select.isConnected) previews.get(select)?.()
 }
 
 function placement(rect: DOMRect, width: number, height: number, viewportWidth: number, viewportHeight: number, rtl: boolean, zoom: number) {
@@ -176,7 +168,6 @@ function activate(menu: Menu, index: number): void {
   rows[menu.active]?.classList.remove('active')
   menu.active = index
   row.classList.add('active')
-  previews.get(menu.select)?.(menu.select.options[index].value)
   trigger.setAttribute('aria-activedescendant', row.id)
   // scrollIntoView can scroll the launching pane and dismiss its own menu.
   const bottom = row.offsetTop + row.offsetHeight + 5
@@ -231,9 +222,6 @@ function openDropdown(control: Control): void {
     row.setAttribute('aria-selected', String(option.selected))
     row.setAttribute('aria-disabled', String(!optionAvailable(option)))
     if (option.title) row.title = option.title
-    if (previews.has(select) && optionAvailable(option)) {
-      row.addEventListener('pointerenter', () => activate(menu, index))
-    }
     const label = document.createElement('bdi')
     labelValue(label, option)
     if (option.selected) row.innerHTML = icons.check

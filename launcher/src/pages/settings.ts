@@ -18,7 +18,7 @@ import { state } from '../state'
 import type { LaunchOptions, SettingsTab } from '../types'
 import { esc } from '../ui'
 import { type Page, views } from '../views'
-import { drawGraphicsTop } from './settings/graphics-top'
+import { drawGraphicsTop, showPreset } from './settings/graphics-top'
 import { watchPadLook } from './remap'
 import { renderDlssRuntimeCallouts } from './settings/presets'
 import { renderSection } from './settings/rows'
@@ -265,6 +265,8 @@ function focusRow(event: Event): void {
   for (const part of document.querySelectorAll<HTMLElement>('.fit-track [data-segment]')) {
     part.classList.toggle('hot', part.dataset.segment === use)
   }
+  const look = target.closest<HTMLElement>('.look')?.dataset.profile
+  if (look && el('row-info')?.dataset.preset !== look) showPreset(look)
   const row = target.closest<HTMLElement>('.setting-row')
   if (row && !row.classList.contains('focused')) showRow(row)
 }
@@ -396,7 +398,9 @@ function drawSettingsTabContent(): void {
   drawGraphicsTop(fit, top)
   const selected = replaceSettingsRows(host, fragment, fallback)
   syncSettingsCounts()
-  showRow(selected)
+  // Start on the current mix and follow keyboard focus through preset changes.
+  if (top && !prevRow) showPreset(document.activeElement?.closest<HTMLElement>('.look')?.dataset.profile)
+  else showRow(selected)
   drawVramCard()
   const notes = el('inspector-notes')
   if (notes) notes.innerHTML = renderInspectorNotes(filtering, host)
@@ -432,7 +436,7 @@ export function selectSettingsSection(section: SettingsTab, selectTab: (tab: 'Se
   if (canvas) canvas.scrollTop = 0
   el('settings-scroll')?.scrollTo(0, 0)
   if (path) focusPath(path)
-  else document.querySelector<HTMLElement>('.setting-row.focused, .version-view button')?.focus({ preventScroll: true })
+  else document.querySelector<HTMLElement>('.setting-row.focused, .version-view button, .look[tabindex="0"]')?.focus({ preventScroll: true })
 }
 
 export function handleSettingsShortcut(event: KeyboardEvent): boolean {
