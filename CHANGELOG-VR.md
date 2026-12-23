@@ -2,6 +2,11 @@
 
 VR changes in this fork. A release `X.Y.Z-vr.N` is VODKA X.Y.Z with these changes; VODKA's own changes are in [CHANGELOG.md](CHANGELOG.md).
 
+## 0.9.2-vr.1 (2026-12-23) - VR on VODKA 0.9.2
+
+- Built on VODKA 0.9.2; the changes of VODKA 0.9.0, 0.9.1 and 0.9.2 are in [CHANGELOG.md](CHANGELOG.md).
+- The VR settings are translated into Vietnamese, the language VODKA 0.9.2 adds.
+
 ## 0.8.1-vr.1 (2026-12-19) - VR on VODKA 0.8.1
 
 - Built on VODKA 0.8.1; the changes of VODKA 0.8.0 and 0.8.1 are in [CHANGELOG.md](CHANGELOG.md).
