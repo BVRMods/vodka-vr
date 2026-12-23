@@ -3625,15 +3625,74 @@ fn stall_removal_text(s: u64, frame: u64) -> String {
     )
 }
 
-/// Ends the run with `text` if the device is removed, with the lists of the
+/// MAX proves removal even if the driver never returns a more specific reason.
+enum Removal {
+    Fence,
+    Driver(windows::core::Error),
+}
+
+fn check_removal(completed: [u64; 2], query: impl FnOnce() -> windows::core::Result<()>) -> Option<Removal> {
+    if completed.contains(&u64::MAX) {
+        Some(Removal::Fence)
+    } else {
+        // Some runtimes leave fences at their last good value after removal.
+        query().err().map(Removal::Driver)
+    }
+}
+
+fn removal_check(host: &Host) -> ([u64; 2], Option<Removal>) {
+    // SAFETY: plain queries on the published fences and device.
+    let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+    let removed = check_removal(completed, || unsafe { host.device.GetDeviceRemovedReason() });
+    (completed, removed)
+}
+
+/// Save CPU-side evidence before any more driver calls. Keep the full DRED
+/// report's budget intact if the driver does return.
+#[cold]
+fn saved_reason(
+    claim: &mut ending::Claim, removed: Removal, pipelines: impl Iterator<Item = Option<Names>>,
+    query: impl FnOnce() -> windows::core::Result<()>,
+) -> windows::core::Error {
+    use std::fmt::Write;
+    const LIMIT: usize = 12 << 10;
+    let mut report = claim.saved.clone();
+    for (i, names) in pipelines.take(LISTS_NAMED).enumerate() {
+        let _ = write!(report, "; list {i} pipelines {}", describe_pipelines(names.as_ref()));
+        if report.len() > LIMIT {
+            report.truncate(char_floor(&report, LIMIT));
+            report.push_str(" (cut)");
+            break;
+        }
+    }
+    if report != claim.saved {
+        save_failure(&report);
+        claim.saved = report;
+    }
+    match removed {
+        Removal::Driver(reason) => reason,
+        Removal::Fence => query().err().unwrap_or_else(|| windows::core::Error::from_hresult(DXGI_ERROR_DEVICE_REMOVED)),
+    }
+}
+
+#[cold]
+fn report_removal(host: &Host, claim: &mut ending::Claim, removed: Removal, runs: &[&HostList]) -> windows::core::Error {
+    saved_reason(claim, removed, runs.iter().map(|run| run.record.try_pipelines()), || {
+        // SAFETY: a plain query, now bounded by the failure deadline.
+        unsafe { host.device.GetDeviceRemovedReason() }
+    })
+}
+
+/// Ends the run with the supplied text if the device is removed, with the lists of the
 /// flights in the line and `own`, those of a submission the caller waits
 /// for, so that the report names what the card stood in.
-fn fail_if_removed(host: &Host, own: &[&HostList], text: impl FnOnce() -> String) {
-    // SAFETY: a plain query.
-    if let Err(reason) = unsafe { host.device.GetDeviceRemovedReason() } {
+fn fail_if_removed(host: &Host, own: &[&HostList], text: impl FnOnce() -> String) -> [u64; 2] {
+    let (completed, removed) = removal_check(host);
+    if let Some(reason) = removed {
         let text = text();
         fail_in_flight(ending::claim(&text), host, text, Some(reason), own);
     }
+    completed
 }
 
 /// Ends the run on a failure found by a thread that waits: the flights are
@@ -3641,12 +3700,13 @@ fn fail_if_removed(host: &Host, own: &[&HostList], text: impl FnOnce() -> String
 /// `reason` the card did not finish in time ([`Failure::stuck`]).
 #[cold]
 fn fail_in_flight(
-    claim: ending::Claim, host: &Host, text: String, reason: Option<windows::core::Error>, own: &[&HostList],
+    mut claim: ending::Claim, host: &Host, text: String, reason: Option<Removal>, own: &[&HostList],
 ) -> ! {
     let items = take_line();
     let flights = items.as_deref().map(flights_of).unwrap_or_default();
     let mut runs = own.to_vec();
     runs.extend(flight_runs(&flights));
+    let reason = reason.map(|r| report_removal(host, &mut claim, r, &runs));
     let stuck = reason.is_none();
     let line = match items {
         Some(_) => "in the line at the failure",
@@ -12693,9 +12753,7 @@ fn relay_worker() {
                     drop(line);
                     let text = format!("device removed while checking relay fences ({completed:?})");
                     let claim = ending::claim(&text);
-                    // SAFETY: a plain query. MAX alone already proves removal.
-                    let status = unsafe { host.device.GetDeviceRemovedReason() };
-                    fail_in_flight(claim, host, text, removal_reason(status, DXGI_ERROR_DEVICE_REMOVED), &[]);
+                    fail_in_flight(claim, host, text, Some(Removal::Fence), &[]);
                 };
                 if n == 0 {
                     // The first thing is a flight the card has not run.
@@ -16276,8 +16334,7 @@ impl Host {
         {
             let flights = flights_of(&items);
             if !flights.is_empty() {
-                // SAFETY: a plain query.
-                if let Err(reason) = unsafe { self.device.GetDeviceRemovedReason() } {
+                if let (_, Some(removed)) = removal_check(self) {
                     // A removed device's fences read as reached (vkd3d-proton
                     // with its fault report and breadcrumbs off), so these are
                     // every flight the line held, the ones the card finished
@@ -16290,7 +16347,8 @@ impl Host {
                         "host GPU device removed after {} submissions sent ahead of {} lists",
                         flights.len(), runs.len()
                     );
-                    let claim = ending::claim(&text);
+                    let mut claim = ending::claim(&text);
+                    let reason = report_removal(self, &mut claim, removed, &runs);
                     let flights = ("landing at the removal", flight_snapshot(&flights, 3));
                     finish_failure(claim, Some(self), Failure { flights, ..failure_details(text, Some(reason), &runs) });
                 }
@@ -18103,12 +18161,12 @@ impl Host {
                 .collect();
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "host submission: slow, over 250 ms");
         }
-        // SAFETY: a plain query.
-        if let Err(reason) = unsafe { self.device.GetDeviceRemovedReason() } {
+        if let (_, Some(removed)) = removal_check(self) {
             // Flights sent ahead were settled before this submission was
             // sent: the card stood in one of these lists.
             let text = format!("host GPU device removed after a submission of {} lists", runs.len());
-            let claim = ending::claim(&text);
+            let mut claim = ending::claim(&text);
+            let reason = report_removal(self, &mut claim, removed, runs);
             let lists = runs.iter().enumerate().map(|(n, run)| ListReport {
                 index: n, order: n,
                 pipelines: run.record.try_pipelines(),
@@ -24333,6 +24391,58 @@ mod removal_tests {
         }
         assert_eq!(dred_mode_of(Some("HW ")), DredMode::Hardware);
         assert_eq!(dred_mode_of(Some("1")), DredMode::Full);
+    }
+
+    #[test]
+    fn either_removed_fence_defers_the_query_and_ordinary_fences_still_probe() {
+        for completed in [[u64::MAX, 1], [1, u64::MAX], [u64::MAX; 2]] {
+            assert!(matches!(check_removal(completed, || panic!("early query")), Some(Removal::Fence)));
+        }
+        assert!(check_removal([1, 2], || Ok(())).is_none());
+        let error = windows::core::Error::from_hresult(DXGI_ERROR_DEVICE_HUNG);
+        assert!(matches!(check_removal([1, 2], || Err(error)), Some(Removal::Driver(_))));
+    }
+
+    #[test]
+    fn stuck_removal_query_keeps_pipelines_and_exits_on_deadline() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        const CHILD: &str = "LARP_TEST_STUCK_REMOVAL_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            ending::prepare_test_deadline();
+            on_failure(|line| {
+                use std::io::Write;
+                writeln!(std::io::stdout(), "saved: {line}").unwrap();
+            }, |_| panic!("unexpected normal exit"));
+            let removed = check_removal([0, u64::MAX], || panic!("early query")).unwrap();
+            let mut claim = ending::claim("relay fences");
+            let names = Names { first: vec!["test-pipeline".into()], all: 1 };
+            let _ = saved_reason(&mut claim, removed, [Some(names)].into_iter(), || {
+                use std::io::Write;
+                writeln!(std::io::stdout(), "query entered").unwrap();
+                loop { std::thread::park(); }
+            });
+            unreachable!();
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "host::removal_tests::stuck_removal_query_keeps_pipelines_and_exits_on_deadline"])
+            .env(CHILD, "1")
+            .stdout(Stdio::piped())
+            .spawn().unwrap();
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(8) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("stuck removal report outlived the deadline");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let out = child.wait_with_output().unwrap();
+        let log = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(DXGI_ERROR_DEVICE_REMOVED.0), "{log}");
+        let (saved, _) = log.split_once("query entered").expect("the fake query ran");
+        assert!(saved.contains("saved: relay fences; list 0 pipelines [\"test-pipeline\"]"), "{log}");
     }
 
     #[test]
