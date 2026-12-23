@@ -73,7 +73,9 @@ const PLAYSTATION: &[Group] = &[
         Item::Option("controller_trigger_gas"), Item::Option("controller_trigger_stiffness"),
     ]),
     group("Sound and light", &[
-        Item::Option("controller_light_bar"),
+        Item::Option("controller_speaker"), Item::Option("controller_speaker_volume"),
+        Item::Option("controller_mute_button"), Item::Option("controller_speaker_phone"),
+        Item::Option("controller_cop_scanner"), Item::Option("controller_light_bar"),
         Item::Option("controller_light_bar_color"), Item::Option("controller_light_bar_jason"),
         Item::Option("controller_light_bar_lucia"), Item::Option("controller_wanted_stars"),
     ]),
@@ -731,6 +733,8 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
             "4" => "1/16",
             _ => shift,
         },
+        ("controller_speaker", "on") => "Controller only",
+        ("controller_speaker", "both") => "Controller and main output",
         ("resolution", _) => return text.replace('x', "×").into(),
         ("hdr_peak_brightness" | "hdr_paper_white", _) => return format!("{text} nits").into(),
         ("first_person_fov" | "frame_warp_reach", _) => return format!("{text}°").into(),
@@ -890,8 +894,8 @@ mod tests {
     }
 
     /// What a PS4 controller has too says so, and nothing else does: read from
-    /// the code that uses each. It has no adaptive triggers or haptics
-    /// here.
+    /// the code that uses each. It has no adaptive triggers, speaker route or
+    /// haptics here.
     #[test]
     fn the_settings_a_ps4_controller_can_use_say_so() {
         for def in definitions().filter(|d| d.page == Page::Controller && !buttons(d)) {
@@ -935,6 +939,9 @@ mod tests {
         assert_eq!(moved, [(fly, "Yaw left", 4), (fly, "Yaw right", 5), (fly, "Fire", 0)]);
         assert_eq!(groups(Tab::Controller).iter().map(|g| g.title).collect::<Vec<_>>(),
             ["On foot", "Combat", "Driving", "Flying", "Boats and swimming", "Phone and menus", "DualSense Edge", "Defaults"]);
+        assert_eq!(choice("controller_speaker", "on"), "Controller only");
+        assert_eq!(choice("controller_speaker", "both"), "Controller and main output");
+        assert_eq!(choice("controller_speaker", "off"), "Off");
         assert_eq!(choice("controller_edge_left_fn", "d-pad up"), "D-pad up");
         assert_eq!(choice("controller_edge_left_fn", "off"), "Off");
     }

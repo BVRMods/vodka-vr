@@ -1334,7 +1334,7 @@ mod tests {
             let choice = def.choices.iter().find(|c| Some(c.text) != default).unwrap();
             text.push_str(&format!("{} = {}\n", def.key, choice.text));
         }
-        assert!(text.contains("controller_remap_fly_cross = ") && text.contains("controller_light_bar = off"));
+        assert!(text.contains("controller_remap_fly_cross = ") && text.contains("controller_speaker = off"));
         text
     }
 
@@ -1378,14 +1378,14 @@ mod tests {
         let file = base.join("Theirs.json");
         fs::write(
             &file,
-            r#"{"name":"Theirs","launch":{},"settings":{"frame_rate":"30","controller_remap_cross":"triangle / Y","controller_light_bar":"loud"}}"#,
+            r#"{"name":"Theirs","launch":{},"settings":{"frame_rate":"30","controller_remap_cross":"triangle / Y","controller_speaker":"loud"}}"#,
         )
         .unwrap();
         let read = read_profile(&file).unwrap();
         assert_eq!(read.settings, Values::from([("frame_rate".into(), "30".into())]));
         let mut unknown = config.clone();
         unknown.profiles.values_mut().for_each(|p| {
-            p.settings.insert("controller_light_bar".into(), "off".into());
+            p.settings.insert("controller_speaker".into(), "both".into());
         });
         assert!(unknown.profiles.values_mut().all(|p| p.store_defaults() && !p.store_defaults()));
         edit(base, Config::load(base).unwrap(), Action::Delete).unwrap();

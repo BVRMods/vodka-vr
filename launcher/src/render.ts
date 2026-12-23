@@ -408,6 +408,7 @@ function isAutoDefault(def: Definition | undefined, value: string): boolean {
 function defaultChoiceLabel(def: Definition): string {
   if (!def.defaultDetail || isAutoDefault(def, def.defaultDetail)) return t('Auto')
   if (def.defaultDetail === 'match trigger strength') return t('Match trigger strength')
+  if (def.key === 'controller_speaker') return t('Default ({0})', t('Controller only'))
   return t(def.key.startsWith('controller_') ? 'Default ({0})' : 'Auto ({0})', formatChoiceLabel(def.defaultDetail))
 }
 
@@ -605,7 +606,10 @@ function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
 }
 
 function renderTitleSettingRow(def: Definition): string {
-  const decoration = def.key === 'decoration_resolution_shift' ? decorationResolution : undefined
+  const decoration = def.key === 'decoration_resolution_shift' ? decorationResolution
+    // As F10 has them.
+    : def.key === 'controller_speaker' ? { label: def.label, choices: { on: 'Controller only', both: 'Controller and main output' } as Values }
+    : undefined
   const label = decoration?.label ?? def.label
   const isRes = def.launchOnly && def.key === 'resolution'
   const current = isRes ? state.config.launch.resolution : displayChoice(def.key)

@@ -3317,6 +3317,29 @@ mod tests {
     }
 
     #[test]
+    fn a_new_speaker_volume_is_sent_over_both_connections() {
+        use super::super::{options, speaker::Audio};
+        use larp_game::settings::ControllerOption;
+        let sent = super::PadAudio::new(Audio::Speaker, false, None);
+        assert_eq!(sent.volume, 0x64);
+        let silent = super::PadAudio::new(Audio::Untouched, false, None);
+        options::set(ControllerOption::SpeakerVolume, Some(80.0));
+        let next = super::PadAudio::new(Audio::Speaker, false, None);
+        // No report for it while the speaker does not play.
+        let still = super::PadAudio::new(Audio::Untouched, false, None) == silent;
+        options::set(ControllerOption::SpeakerVolume, None);
+        assert!(next != sent && still);
+        for (bluetooth, length, shared) in [(false, 48, 1), (true, 547, 3)] {
+            let mut report = rumble_report(Sony::DualSense, bluetooth, length, 0, 0, Triggers::default());
+            super::set_audio(Sony::DualSense, bluetooth, &mut report, next);
+            assert_eq!((report[shared] & 0x20, report[shared + 5]), (0x20, 80));
+            if bluetooth {
+                assert_eq!(report[74..78], crc32(&[&[0xA2], &report[..74]]).to_le_bytes());
+            }
+        }
+    }
+
+    #[test]
     fn the_motors_follow_the_strength_alike_over_usb_and_bluetooth() {
         let off = Triggers::default();
         let sent = |pad, bluetooth, (low, high)| {

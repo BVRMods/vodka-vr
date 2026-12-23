@@ -197,9 +197,9 @@ impl Target {
             Target::Controller(ControllerOption::VibrationStrength) => Some("10"),
             Target::Controller(ControllerOption::HapticsBoost) => Some("off"),
             Target::Controller(ControllerOption::Touchpad) => Some("map and swipes"),
-            Target::Controller(ControllerOption::TouchInvert | ControllerOption::WantedStars | ControllerOption::SwipeHoldUp | ControllerOption::SwipeHoldDown | ControllerOption::SwipeHoldLeft | ControllerOption::SwipeHoldRight | ControllerOption::AlwaysOnStiffness) => Some("off"),
+            Target::Controller(ControllerOption::TouchInvert | ControllerOption::MuteButton | ControllerOption::WantedStars | ControllerOption::SwipeHoldUp | ControllerOption::SwipeHoldDown | ControllerOption::SwipeHoldLeft | ControllerOption::SwipeHoldRight | ControllerOption::AlwaysOnStiffness) => Some("off"),
             Target::Controller(ControllerOption::TouchSpeed) => Some("5"),
-            Target::Controller(ControllerOption::TriggerStrength) => Some("10"),
+            Target::Controller(ControllerOption::SpeakerVolume | ControllerOption::TriggerStrength) => Some("10"),
             Target::Controller(ControllerOption::LightBarColor) => Some("controller's own"),
             Target::Controller(ControllerOption::JasonLightBar | ControllerOption::LuciaLightBar) => Some("light bar color"),
             Target::Controller(ControllerOption::AimTrigger | ControllerOption::ShootTrigger | ControllerOption::BrakeTrigger | ControllerOption::GasTrigger) => Some("match trigger strength"),
@@ -302,6 +302,11 @@ impl Target {
 pub enum ControllerOption {
     /// The light bar shows the title's colours (police pursuit).
     LightBar,
+    /// Phone, calls, GPS and police radio play on the controller's speaker:
+    /// 0 off, 1 there alone, 2 on the normal output too.
+    Speaker,
+    /// The police radio among them.
+    CopScanner,
     /// How the pad's haptics and speaker reach it: 0 the cable while it is
     /// in, 1 Bluetooth, 2 the cable alone.
     Connection,
@@ -321,12 +326,20 @@ pub enum ControllerOption {
     /// How far the touchpad moves the map and how short a swipe may be: 1 unless
     /// chosen.
     TouchSpeed,
+    /// The volume of the controller's speaker, as its report carries it: the
+    /// PS5's own, the loudest there is, unless chosen.
+    SpeakerVolume,
+    /// What a press of the mute button mutes: 0 nothing, 1 the controller's
+    /// speaker. Nothing unless chosen.
+    MuteButton,
     /// How strong the adaptive triggers are: 10 as the title has them, 0 off.
     /// The launcher's choice, else 10, unless chosen.
     TriggerStrength,
     /// The light bar's colour while the title does not light it: 1 to 7, in the
     /// menu's order. The controller's own, or the launcher's, unless chosen.
     LightBarColor,
+    /// The phone's sounds, calls and the GPS among the speaker's.
+    PhoneSpeaker,
     /// What a swipe on the touchpad presses during gameplay: 0 nothing, 1 to 16
     /// in the menu's order. Its D-pad direction unless chosen.
     SwipeUp,
@@ -1772,6 +1785,59 @@ pub const SETTINGS: &[Setting] = &[
         label: "Wanted stars on player lights",
         about: "DualSense only, not on PS5. Player lights show wanted stars like PS5 player numbers. All off with none, all five blink at six.",
         target: Target::Controller(ControllerOption::WantedStars),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_speaker",
+        page: Page::Controller,
+        label: "Controller speaker",
+        about: "DualSense: phone, calls, GPS and police radio on its speaker, or on your normal output too. Off with headphones in the controller.",
+        target: Target::Controller(ControllerOption::Speaker),
+        choices: &[c("off", 0.0), c("on", 1.0), c("both", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_speaker_volume",
+        page: Page::Controller,
+        label: "Controller speaker volume",
+        about: "DualSense: how loud its speaker is, 1 to 10. Needs Controller speaker on.",
+        target: Target::Controller(ControllerOption::SpeakerVolume),
+        choices: &[
+            c("1", 64.0), c("2", 68.0), c("3", 72.0), c("4", 76.0), c("5", 80.0), c("6", 84.0), c("7", 88.0),
+            c("8", 92.0), c("9", 96.0), c("10", 100.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_mute_button",
+        page: Page::Controller,
+        label: "Mute button",
+        about: "DualSense: a press moves its speaker's sounds to the normal output, or back. Lit while muted.",
+        target: Target::Controller(ControllerOption::MuteButton),
+        choices: &[c("off", 0.0), c("controller speaker", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_speaker_phone",
+        page: Page::Controller,
+        label: "Controller phone and GPS",
+        about: "DualSense: phone, calls and GPS play on the controller. Needs Controller speaker on.",
+        target: Target::Controller(ControllerOption::PhoneSpeaker),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "controller_cop_scanner",
+        page: Page::Controller,
+        label: "Controller cop scanner",
+        about: "DualSense: the cop scanner plays on the controller. Needs Controller speaker on.",
+        target: Target::Controller(ControllerOption::CopScanner),
         choices: SWITCH,
         when: When::Now,
         env: None,

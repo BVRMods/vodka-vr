@@ -16,9 +16,9 @@
 //! that group's two channels into a ring; a thread of ours plays the ring on
 //! channels 3 and 4 (the actuators) of the controller's 4-channel USB audio
 //! endpoint, "Speakers (DualSense Wireless Controller)", through WASAPI in
-//! shared mode. Channel 2 is the pad's speaker (`speaker`); channel 1 stays
-//! silent. When the group has nothing to play the title skips it, and the
-//! endpoint plays silence.
+//! shared mode. Channel 2 is the pad's speaker, which gets the PS5's `Pad`
+//! group (`speaker`); channel 1 stays silent. When the groups have nothing to
+//! play the title skips them, and the endpoint plays silence.
 //!
 //! Gain: the title's audio settings give the group `Haptics_PS5_Gain`
 //! (+20 dB) on the PS5 and `Haptics_XBOX_Gain` (0 dB) on the Xbox; the read of
@@ -712,6 +712,17 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
             }
         }
     }
+    if super::speaker::armed() {
+        // SAFETY: the mapped image and a live group, on the title's mixer
+        // thread, before any other group reads this one.
+        unsafe {
+            if super::speaker::is_pad(group) {
+                super::speaker::take(group);
+            } else if let Some(bus) = super::speaker::bus(IMAGE.load(Ordering::Relaxed), group) {
+                super::speaker::take_bus(group, bus);
+            }
+        }
+    }
     let original = TRAMPOLINE.load(Ordering::Relaxed);
     // SAFETY: our trampoline executes the displaced prologue and jumps back.
     unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> usize>(original)(group) }
@@ -1065,7 +1076,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize, exact: bool) {
         // SAFETY: as this function's contract.
         unsafe { install_parts(base, size) };
     } else {
-        tracing::warn!("haptics: the gain and the engine settings are not placed, the title is another build");
+        tracing::warn!("haptics: the gain, the engine settings and the controller's speaker are not placed, the title is another build");
     }
     #[cfg(feature = "diagnostics")]
     cadence::on_hook(Ok(()));
@@ -1092,6 +1103,13 @@ unsafe fn install_parts(base: usize, size: usize) {
             Ok(()) => tracing::info!("haptics: {what}: as on the PS5"),
             Err(why) => tracing::warn!("haptics: {what}: not placed: {why}"),
         }
+    }
+    // SAFETY: as this function's contract.
+    match unsafe { super::speaker::install(base, size) } {
+        Ok(()) => tracing::info!(
+            "controller speaker: ready (phone, calls and police radio play on a DualSense; LARP_DS_SPEAKER=both adds the main output, 0 disables)"
+        ),
+        Err(why) => tracing::warn!("controller speaker: not installed: {why}"),
     }
 }
 

@@ -27,6 +27,9 @@ pub(super) fn on(option: ControllerOption) -> bool {
 /// Sets `option`, at once.
 pub fn set(option: ControllerOption, value: Option<f32>) {
     CHOSEN[option as usize].store(value.filter(|v| v.is_finite()).map_or(NONE, f32::to_bits), Ordering::Relaxed);
+    if option == ControllerOption::MuteButton && value != Some(1.0) {
+        super::speaker::unmute();
+    }
 }
 
 #[cfg(test)]
@@ -37,7 +40,7 @@ mod tests {
     fn options_are_on_until_turned_off_and_apart() {
         assert!(on(ControllerOption::LightBar));
         set(ControllerOption::LightBar, Some(0.0));
-        assert!(!on(ControllerOption::LightBar) && on(ControllerOption::Touchpad));
+        assert!(!on(ControllerOption::LightBar) && on(ControllerOption::CopScanner));
         set(ControllerOption::LightBar, Some(1.0));
         assert!(on(ControllerOption::LightBar));
         set(ControllerOption::LightBar, None);

@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### DualSense and controllers
+All of this is by twinsticks, on top of [dualsense-ps5-parity](https://github.com/Chris346logo/dualsense-ps5-parity) by Chris346logo.
+
+- **Controller speaker.** Phone calls, GPS and police radio play on the DualSense's own speaker, over USB and Bluetooth. **F10 → DualSense** has three choices: **Controller only** (default), **Controller and main output**, and **Off**. Headphones in the controller turn its speaker off.
+- **Haptics.** The title's haptic sounds play on the DualSense over USB and Bluetooth, with rumble, engine and trigger effects as on the console. The game's own vibration setting applies to all of them: off there is off here. VODKA does not touch the controller's volume in Windows, and a low one makes USB haptics weaker.
+- **Button remapping.** Give each button another job in **F10 → Controller** or the launcher, apart for on foot, driving, boats, aircraft and drones. **Aircraft bumper yaw** follows the remapped buttons. The back buttons of a DualSense Edge can be set too, but have not been tested on one.
+- **Light bar, touchpad and Create** have their own settings and keep their 0.9.1 behavior by default.
+- **Profiles** do not carry controller settings. They stay in this PC's `settings.ini` when you switch, import or export a profile, and 0.9.1 can still read exported profiles.
+- **Button prompts** follow the device you last used. Clicks and map marks with the mouse land where the pointer is.
+- **Low memory addresses.** VODKA reserves the addresses the game needs before anything else can take them, and the launcher explains the crash when something already has.
+
+**Known limits.** The game picks its sound output when it starts or when Windows changes the default device, so choose the controller as the output first to hear the game on headphones plugged into it. Rumble stops while you use the mouse. Plugging in a USB cable ends that controller's Bluetooth link.
+
 ## 0.9.1 - Raw reflections, faster driving streaming, road and shadow fixes
 
 ⚠️ AMD Radeon support is experimental (RDNA 2 or newer). Even high-end GPUs may crash, show missing textures or fail to start. Start with FSR and frame generation off.
