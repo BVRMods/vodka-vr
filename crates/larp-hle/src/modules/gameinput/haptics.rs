@@ -1168,6 +1168,9 @@ unsafe fn install_parts(base: usize, size: usize) {
     }
 }
 
+#[cfg(all(windows, test))]
+pub(super) use player::{playable, select_endpoint};
+
 /// Plays the ring on the controller's audio endpoint.
 #[cfg(windows)]
 mod player {
@@ -1335,7 +1338,7 @@ mod player {
     /// Picks the first of the controllers' endpoints whose probed channel count
     /// is 4, skipping any whose probe fails (e.g. a stale or asleep Bluetooth
     /// "Wireless Controller" endpoint).
-    pub(super) fn select_endpoint<D, E, I, F>(candidates: I, mut probe_channels: F) -> Option<(D, String)>
+    pub(in super::super) fn select_endpoint<D, E, I, F>(candidates: I, mut probe_channels: F) -> Option<(D, String)>
     where
         I: IntoIterator<Item = (D, String)>,
         F: FnMut(&D, &str) -> Result<u16, E>,
@@ -1355,8 +1358,16 @@ mod player {
         None
     }
 
-    /// An output and the physical device it is a part of, where Windows says.
-    type Output = (IMMDevice, Option<Container>);
+    /// An output and the physical device it is a part of.
+    type Output = (IMMDevice, Container);
+
+    /// `container`, if a DualSense's output that is a part of it may be played
+    /// on: only that of a pad open on a cable now ([`playstation::on_cable`]).
+    /// One that Windows names no device for may be left by a pad that is gone,
+    /// so it never is, whatever else there is.
+    pub(in super::super) fn playable(container: Option<Container>) -> Option<Container> {
+        container.filter(|&container| playstation::on_cable(container))
+    }
 
     /// The endpoint, with 4 channels, of a DualSense ([`dualsense`]) that is
     /// open on a cable now.
@@ -1390,10 +1401,10 @@ mod player {
                     continue;
                 }
                 let container = container(&device);
-                if playstation::on_cable(container) {
+                if let Some(container) = playable(container) {
                     candidates.push(((device, container), name));
                 } else {
-                    tracing::debug!(name, ?container, "haptics: skipping the output of a controller that is not open on a cable");
+                    tracing::debug!(name, ?container, "haptics: skipping an output that is not known to be that of a controller open on a cable");
                 }
             }
             Ok(select_endpoint(candidates, |(device, _), _| {
@@ -1442,7 +1453,7 @@ mod player {
         }
     }
 
-    unsafe fn play(device: &IMMDevice, name: &str, container: Option<Container>) -> windows::core::Result<()> {
+    unsafe fn play(device: &IMMDevice, name: &str, container: Container) -> windows::core::Result<()> {
         // SAFETY: COM calls with parameters built here; the render buffer is
         // written only between `GetBuffer` and `ReleaseBuffer`.
         unsafe {
@@ -1550,9 +1561,8 @@ mod player {
                     break;
                 }
                 // Each turn: the pad's reader, or the title's group, may come
-                // after its output. The speaker's sounds go only to an output
-                // that is known to be the pad's.
-                let Ok(pad) = bound.turn(container.and_then(speaker::usb_owner)) else {
+                // after its output.
+                let Ok(pad) = bound.turn(speaker::usb_owner(container)) else {
                     break;
                 };
                 speaker::route(pad);

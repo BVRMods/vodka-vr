@@ -2196,24 +2196,19 @@ mod host {
         Some((pad.id, Some(pad.container?)))
     }
 
-    /// The devices that the DualSenses on cables are, as far as known.
-    fn cabled_of(pads: &[Pad]) -> Vec<Option<Container>> {
-        pads.iter().filter(|pad| is_dualsense(pad) && !pad.bluetooth).map(|pad| pad.container).collect()
+    /// The devices that the DualSenses on cables are. One whose device is not
+    /// known has no sound output that is known as its.
+    fn cabled_of(pads: &[Pad]) -> Vec<Container> {
+        pads.iter().filter(|pad| is_dualsense(pad) && !pad.bluetooth).filter_map(|pad| pad.container).collect()
     }
 
-    /// Whether the DualSense sound output of the device `output` may be that of
-    /// one of `cabled`. Where Windows (Wine, say) does not tell the one or the
-    /// other it may: that is enough for the haptics, not for the speaker.
-    fn output_of_one(cabled: &[Option<Container>], output: Option<Container>) -> bool {
-        cabled.iter().any(|&pad| pad.is_none() || output.is_none() || pad == output)
+    /// Whether the sound output of the device `output` is that of a DualSense
+    /// open on a cable now.
+    pub(in super::super) fn on_cable(output: Container) -> bool {
+        CABLED.lock().unwrap_or_else(PoisonError::into_inner).contains(&output)
     }
 
-    /// [`output_of_one`] of the DualSenses open now.
-    pub(in super::super) fn on_cable(output: Option<Container>) -> bool {
-        output_of_one(&CABLED.lock().unwrap_or_else(PoisonError::into_inner), output)
-    }
-
-    static CABLED: Mutex<Vec<Option<Container>>> = Mutex::new(Vec::new());
+    static CABLED: Mutex<Vec<Container>> = Mutex::new(Vec::new());
 
     /// Notes who of the pads open now has the haptics and the speaker, and
     /// tells both when it changed: at once, before the pads' lock is let go.
@@ -2402,13 +2397,13 @@ mod host {
         assert_eq!(speaker_pad_of(&[dualshock, edge], Link::Auto), Some((6, wired)));
         let dualshock = path(7, r"\\?\hid#vid_054c&pid_09cc&mi_03#d");
         assert_eq!(speaker_pad_of(std::slice::from_ref(&dualshock), Link::Auto), None);
-        // Which outputs the haptics may be played on: a DualSense's that is on
-        // a cable now, not one left by another; any where Windows does not say.
-        let may = |pads: &[Pad]| [wired, Container::new(2), None].map(|output| output_of_one(&cabled_of(pads), output));
-        assert_eq!(may(&[]), [false; 3]);
-        assert_eq!(may(&[on(3, true), dualshock]), [false; 3]);
-        assert_eq!(may(&[on(3, true), on(4, false)]), [true, false, true]);
-        assert_eq!(may(&[unknown(4)]), [true; 3]);
+        // Whose outputs the haptics may be played on: the DualSenses' that are
+        // on a cable now and known, and nobody's for one that is not known.
+        assert_eq!(cabled_of(&[]), []);
+        assert_eq!(cabled_of(&[on(3, true), dualshock]), []);
+        assert_eq!(cabled_of(&[on(3, true), on(4, false)]), [wired.unwrap()]);
+        assert_eq!(cabled_of(&[unknown(4)]), []);
+        assert_eq!(cabled_of(&[unknown(4), on(5, false)]), [wired.unwrap()]);
     }
 
     /// Opens the pads not open yet, each with a reader thread.
@@ -2536,7 +2531,7 @@ mod host {
             };
             tracing::info!(path = %lower, pad = name, bluetooth, "PlayStation pad connected");
             if pad == Sony::DualSense && !bluetooth && container.is_none() {
-                tracing::warn!("PlayStation pad: Windows does not say which sound output is this controller's; its speaker stays off, and headphones in it are not noticed");
+                tracing::warn!("PlayStation pad: Windows does not say which sound output is this controller's; it gets plain rumble instead of haptics, its speaker stays off, and headphones in it are not noticed");
             }
             // Before its reader: what that sends the pad first (the speaker's
             // path) is for the connection that stays.
@@ -3819,7 +3814,7 @@ mod tests {
         let turn = |output| {
             let owner = speaker::usb_owner(output);
             speaker::route(owner);
-            (on_cable(Some(output)), owner, speaker::armed())
+            (on_cable(output), owner, speaker::armed())
         };
         const NOBODYS: (bool, Option<u64>, bool) = (false, None, false);
         // No pad; a DualShock 4 alone.
@@ -3843,13 +3838,23 @@ mod tests {
         host::on_pad_disconnected(9203);
         assert!(!speaker::armed(), "at once");
         assert_eq!([first, second].map(turn), [NOBODYS; 2]);
-        // Connected again; then one Windows says nothing of, which has the
-        // haptics on what may be its output and no speaker.
+        // Connected again; then one Windows says nothing of: no output is
+        // known as its.
         host::insert_test_pad_at(9204, true, USB, Some(first));
         assert_eq!(turn(first), (true, Some(9204), true));
+        // Outputs left by others are listed first, one of them without a
+        // device: the haptics go to the pad's own, and to none without it.
+        let pick = |outputs: &[Option<super::super::endpoint::Container>]| {
+            let candidates = outputs.iter().filter_map(|&output| super::super::haptics::playable(output)).map(|output| (output, String::new()));
+            super::super::haptics::select_endpoint(candidates, |_, _| Ok::<_, String>(4)).map(|(output, _)| output)
+        };
+        assert_eq!(pick(&[None, Some(second), Some(first)]), Some(first));
+        assert_eq!(pick(&[None, Some(second)]), None);
         host::on_pad_disconnected(9204);
+        assert_eq!(pick(&[None, Some(second), Some(first)]), None);
         host::insert_test_pad_at(9205, true, USB, None);
-        assert_eq!(turn(first), (true, None, false));
+        assert_eq!(turn(first), NOBODYS);
+        assert_eq!(pick(&[None, Some(first)]), None);
         host::on_pad_disconnected(9205);
         host::on_pad_disconnected(9201);
         assert_eq!(turn(first), NOBODYS);
