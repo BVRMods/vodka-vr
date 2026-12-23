@@ -2237,4 +2237,11 @@ export default {
   "Report saved.": "보고서를 저장했습니다.",
   "Prepare shaders before benchmarking: otherwise VIrage measures shader compilation, not the game.": "벤치마크 전에 셰이더를 준비하세요. 그렇지 않으면 VIrage가 게임이 아니라 셰이더 컴파일을 측정합니다.",
   "Wait for shader preparation to finish.": "셰이더 준비가 끝날 때까지 기다리세요.",
+  "Game display": "게임 디스플레이",
+  "Last used": "마지막으로 사용한 디스플레이",
+  "Primary display": "주 디스플레이",
+  "Display {0}": "디스플레이 {0}",
+  "{0} (disconnected)": "{0}(연결 끊김)",
+  "Unknown display": "알 수 없는 디스플레이",
+  "If the chosen display is disconnected, the game opens on the primary display.": "선택한 디스플레이의 연결이 끊겨 있으면 게임이 주 디스플레이에서 열립니다.",
 } satisfies Record<string, string>

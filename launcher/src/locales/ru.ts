@@ -2275,4 +2275,11 @@ export default {
   "Report saved.": "Отчёт сохранён.",
   "Prepare shaders before benchmarking: otherwise VIrage measures shader compilation, not the game.": "Подготовьте шейдеры перед тестом: иначе VIrage измерит компиляцию шейдеров, а не игру.",
   "Wait for shader preparation to finish.": "Дождитесь окончания подготовки шейдеров.",
+  "Game display": "Экран для игры",
+  "Last used": "Последний использованный",
+  "Primary display": "Основной экран",
+  "Display {0}": "Экран {0}",
+  "{0} (disconnected)": "{0} (отключён)",
+  "Unknown display": "Неизвестный экран",
+  "If the chosen display is disconnected, the game opens on the primary display.": "Если выбранный экран отключён, игра откроется на основном.",
 } satisfies Record<string, string>

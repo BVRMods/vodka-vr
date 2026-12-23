@@ -441,6 +441,7 @@ fn main() -> Result<()> {
         } => {
             // Mods load before the title is mapped and started, as LarpCity's do.
             if execute {
+                run::remember_window(&exe);
                 mods::start_ultrawide(exe.parent());
                 mods::load_mods();
             }

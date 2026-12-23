@@ -2033,4 +2033,11 @@ export default {
   "Report saved.": "Rapor kaydedildi.",
   "Prepare shaders before benchmarking: otherwise VIrage measures shader compilation, not the game.": "Kıyaslamadan önce gölgelendiricileri hazırlayın: aksi halde VIrage oyunu değil, gölgelendirici derlemesini ölçer.",
   "Wait for shader preparation to finish.": "Gölgelendirici hazırlığının bitmesini bekleyin.",
+  "Game display": "Oyun ekranı",
+  "Last used": "Son kullanılan",
+  "Primary display": "Birincil ekran",
+  "Display {0}": "Ekran {0}",
+  "{0} (disconnected)": "{0} (bağlı değil)",
+  "Unknown display": "Bilinmeyen ekran",
+  "If the chosen display is disconnected, the game opens on the primary display.": "Seçilen ekran bağlı değilse oyun birincil ekranda açılır.",
 } satisfies Record<string, string>

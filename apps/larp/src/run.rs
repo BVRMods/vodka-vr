@@ -51,6 +51,28 @@ pub(crate) fn load_title(
     title
 }
 
+/// `game-window.json` of the title in `dir`, if its manifest tells the id.
+/// Makes no folder.
+fn window_file(data_dir: &Path, dir: &Path) -> Option<std::path::PathBuf> {
+    let title = Title::from_manifest(&fs::read_to_string(find_title_manifest(dir)?).ok()?);
+    let storage = data_dir.join(format!("{:08X}", title.id)).join("storage");
+    (title.id != 0).then(|| Title { storage, ..title }.window_file())
+}
+
+/// Reads where the game window was last before [`run`] does: Ultrawide takes
+/// its size from that display and starts first. Without a title id here, [`run`]
+/// still reads it for the window itself.
+pub fn remember_window(exe: &Path) {
+    // The old process writes the file until it is gone.
+    larp_hle::modules::lifecycle::wait_for_previous();
+    let dir = exe.parent().unwrap_or(Path::new("."));
+    if let Ok(cfg) = larp_core::Config::load()
+        && let Some(file) = window_file(&cfg.data_dir, dir)
+    {
+        larp_gpu::windowplace::remember_in(file);
+    }
+}
+
 #[cfg(feature = "pgo-flush")]
 fn start_pgo_flusher() {
     unsafe extern "C" {
@@ -319,6 +341,7 @@ pub fn run(
     let settings = larp_hle::runtime::title().settings_file();
     let evidence = crate::evidence::begin(&settings, false)?;
     larp_hle::settings::load(settings);
+    larp_gpu::windowplace::remember_in(larp_hle::runtime::title().window_file());
     larp_loader::report_crashes();
     if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|value| value == "1") {
         if larp_loader::enable_parachute_guard(&hash, image.base()) {
@@ -786,6 +809,21 @@ mod tests {
         assert_eq!(load_title(&f.0, || None).id, 0x1234);
         f.write("mICROSOFTgAME.Config", "<Game><TitleId>abcd</TitleId></Game>");
         assert_eq!(load_title(&f.0, || panic!("valid ID needs no fallback")).id, 0xabcd);
+    }
+
+    #[test]
+    fn the_window_file_is_known_before_the_title_is_set() {
+        let f = Fixture::new();
+        let data = f.0.join("data");
+        assert_eq!(window_file(&data, &f.0), None);
+        f.write("MicrosoftGame.config", "<Game><StoreId>abc</StoreId></Game>");
+        assert_eq!(window_file(&data, &f.0), None);
+        f.write("MicrosoftGame.config", "<Game><TitleId>7952987a</TitleId></Game>");
+        // The same file `run` finds through the title's storage folder.
+        let storage = data.join(format!("{ID:08X}/storage"));
+        let title = Title { storage, ..load_title(&f.0, || None) };
+        assert_eq!(window_file(&data, &f.0), Some(title.window_file()));
+        assert!(!data.exists());
     }
 
     #[test]

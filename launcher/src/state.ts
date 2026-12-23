@@ -8,6 +8,7 @@ import {
   type Bootstrap,
   type Config,
   type Definition,
+  type GameDisplay,
   type Hardware,
   type LiveTelemetry,
   type LogFilter,
@@ -36,6 +37,8 @@ class LauncherState {
   subTab = ''
   hardware: Hardware | undefined
   hardwarePending = true
+  /** Connected displays, once listed. */
+  displays: GameDisplay[] | undefined
   settingsLoaded = false
   vramObserved?: import('./budget').VramObserved
   values: Values = {}

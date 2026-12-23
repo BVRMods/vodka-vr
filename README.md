@@ -68,6 +68,10 @@ To watch the opening videos, turn off **Settings → Game → Skip intro videos*
 
 **Rain fix** is on by default on game version 1.0.2.1. It restores missing rain in free roam and leaves mission and cutscene weather alone. Turn it off under **Settings → Game → Fixes** in the launcher or set `LARP_RAIN_FIX=0` for direct launches. **F10 → Graphics → Effects → Rain fix** overrides that choice immediately. Reset it to default to follow the launcher or environment again.
 
+**Game display** (Windows) selects the display the game opens on. **Last used** is the default. Choose **Primary display** or a connected display under **Settings → Display → Screen** in the launcher. **Auto** resolution, **Ultrawide options** and HDR follow it. For direct launches, set `LARP_DISPLAY` to `primary` or to a display's device name, such as `\\.\DISPLAY2`.
+
+The game remembers the last display and, on Windows, the position and size of a window you move or resize. A different output aspect ratio keeps the position and fits the new size. On Wine and Proton only the display is remembered. Set `LARP_WINDOW_MEMORY=0` to skip reading and saving placement. An explicit `LARP_DISPLAY` still applies. HDR is selected at startup, so restart after moving to a different HDR or SDR display.
+
 **Smooth frame pacing** keeps frames evenly spaced when the game runs below the frame rate limit. It is on by default and may add a little input delay. Change it under **F10 → Graphics → Smoothness and response** or **Settings → Display → Screen** in the launcher. Direct `vodka.exe` launches also accept `LARP_FRAME_PACING=0`, which overrides `frame_pacing` in `settings.ini`. On Windows, the launcher clears this variable.
 
 Find these settings under **F10 → Display → Overlays**. The launcher also offers the overlay key, size and alerts under **Settings → Display → Overlays**.

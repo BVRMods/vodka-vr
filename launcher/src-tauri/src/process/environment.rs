@@ -105,6 +105,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MIP_BIAS",
     "LARP_KEPT_MIPS_MB",
     "LARP_DSTORAGE_CACHE_GB",
+    "LARP_DISPLAY",
 ];
 
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
@@ -570,6 +571,12 @@ fn build_for_adapter(
 
     if kind == Kind::Shaders {
         return Ok(child);
+    }
+    // The Linux launcher cannot list the displays, so it has no such choice.
+    if cfg!(windows)
+        && let Some(display) = crate::displays::launch_value(&launch.game_display)
+    {
+        child.env("LARP_DISPLAY", display);
     }
     ctx.play(&mut child, config);
     child.args(["--console", &launch.console]);

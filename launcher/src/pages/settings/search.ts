@@ -36,6 +36,7 @@ export function searchAliases(key: string, def?: Definition): string[] {
   ]
   if (key.startsWith('runner-')) parts.push('Launch overrides', 'Inherit')
   if (key.startsWith('neural_rendering')) parts.push('DLSS5', 'DLSS 5')
+  if (key === 'gameDisplay') parts.push('Monitor')
   if (key === 'importSaves') parts.push('Import saves')
   if (key === 'version') parts.push('Other versions', 'Previous versions')
   if (key === 'desktopShortcut') parts.push('Desktop shortcut', 'Create shortcut', 'Remove shortcut')

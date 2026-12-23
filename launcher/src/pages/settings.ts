@@ -6,6 +6,7 @@ import { pinKeys } from '../runner-settings'
 import { int8Advice, presetAdvice, suggestInt8 } from '../budget'
 import { fitBadges, icons, launchFields, resolutionChoices, resolutionForAspect, settingsTabs } from '../controls'
 import { currentFit, renderFitBar } from '../vram-fit'
+import { chosenDisplay, gameDisplayOptions, refreshDisplays } from '../displays'
 import { setNotice, updateSyncPill } from '../feedback'
 import { t } from '../i18n'
 import { saveConfig, saveTitleSetting } from '../persistence'
@@ -81,10 +82,15 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
     const after = selectedFrameGenProvider()
     if (before !== after && after !== 'none') state.config.launch.useMfgUnlocker = after === 'unlocker'
   }
+  if (key === 'gameDisplay') {
+    state.config.launch.gameDisplayName = chosenDisplay()?.name ?? ''
+    void refreshDisplays()
+  }
   const field = launchFields.find(f => f.key === key)
   const label = key === 'resolution' ? t('Resolution') : t(field?.label ?? key)
   const choice = field?.choices?.find(([id]) => id === String(value))
-  const valStr = choice ? launchChoiceLabel(choice[1])
+  const valStr = key === 'gameDisplay' ? gameDisplayOptions().find(([id]) => id === value)?.[1] ?? ''
+    : choice ? launchChoiceLabel(choice[1])
     : typeof value === 'boolean' ? (value ? t('On') : t('Off'))
     : value == null ? t('Default') : formatChoiceLabel(String(value))
   void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
@@ -419,8 +425,10 @@ export function selectSettingsSection(section: SettingsTab, selectTab: (tab: 'Se
   state.changedOnly = false
   state.settingsTab = path ? 'launcher' : section
   el('settings-content')?.querySelector('.focused')?.classList.remove('focused')
-  if (state.tab === 'Settings') drawSettingsTabContent()
-  else selectTab('Settings')
+  if (state.tab === 'Settings') {
+    drawSettingsTabContent()
+    if (state.settingsTab === 'display') void refreshDisplays()
+  } else selectTab('Settings')
   const canvas = el('canvas')
   if (canvas) canvas.scrollTop = 0
   el('settings-scroll')?.scrollTo(0, 0)

@@ -26,6 +26,7 @@ import {
   type LaunchFieldMeta,
   type SegmentedOption,
 } from './controls'
+import { gameDisplayOptions } from './displays'
 import { getLanguage, t } from './i18n'
 import { frameGenProvider, launchHook, runtimePlan, vendor, warnNeuralRendering } from './runtimePlan'
 import { state } from './state'
@@ -733,10 +734,12 @@ function renderLaunchFieldRow(field: LaunchFieldMeta, customControl?: string): s
     )
   } else if (field.control === 'select' && field.choices) {
     cellClass += ' wide'
+    const options = field.key === 'gameDisplay' ? gameDisplayOptions()
+      : field.choices.map(([v, l]) => [v, launchChoiceLabel(l)])
     controlHtml = `
       <div class="select-wrap">
         <select id="${id}" class="select-native" data-option="${esc(field.key)}"${dim.disabled ? ' disabled' : ''}>
-          ${field.choices.map(([v, l]) => `<option value="${esc(v)}"${String(val) === v ? ' selected' : ''}>${esc(launchChoiceLabel(l))}</option>`).join('')}
+          ${options.map(([v, l]) => `<option value="${esc(v)}"${String(val) === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}
         </select>
         <span class="select-chevron">${icons.chevron}</span>
       </div>`
@@ -827,6 +830,8 @@ function renderPathSettingRow(key: keyof Paths): string {
 
 function renderFieldByKey(key: string): string {
   if (key === 'aspectRatio') return renderAspectRatioRow()
+  // The Linux launcher cannot list displays.
+  if (key === 'gameDisplay' && state.config.linux) return ''
   const def = state.definitions.get(key)
   if (def) return renderTitleSettingRow(def)
   const lf = launchFields.find(f => f.key === key)

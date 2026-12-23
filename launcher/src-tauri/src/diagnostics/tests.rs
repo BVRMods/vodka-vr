@@ -223,6 +223,8 @@ fn report_uses_validated_settings_and_verified_release_stamp_without_running_it(
     paths.game_dir = base.join("game");
     paths.larp_exe = base.join("vodka.exe");
     config.launch.mfg_unlocker = base.join("private-dll-name.dll");
+    config.launch.game_display = r"\\?\DISPLAY#private#uid1".into();
+    config.launch.game_display_name = "private monitor".into();
     let settings = settings::path(&paths.data_dir);
     fs::create_dir_all(settings.parent().unwrap()).unwrap();
     fs::write(
@@ -256,6 +258,7 @@ fn report_uses_validated_settings_and_verified_release_stamp_without_running_it(
         "series-s",
         "upscaler_mode",
         "native",
+        "\"gameDisplay\":\"specific\"",
         "missing",
         "<GAME>",
         "<DATA>",

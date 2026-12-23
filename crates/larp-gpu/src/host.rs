@@ -23358,6 +23358,7 @@ impl Host {
                 (u64::from(width) << 32) | u64::from(height),
                 Ordering::Release,
             );
+            crate::windowplace::begin(hwnd, is_borderless(hwnd));
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
             // Apply startup window mode asynchronously via PostMessageW to the
             // window thread so we never deadlock the Win32 message loop from
@@ -23487,7 +23488,7 @@ enum WindowCandidate {
 
 /// The smallest client area a window not made by the title must have to be
 /// presented to.
-const MIN_FOREIGN_WINDOW: (i32, i32) = (320, 200);
+pub(crate) const MIN_FOREIGN_WINDOW: (i32, i32) = (320, 200);
 
 fn window_candidate(hooked: bool, ex_style: u32, width: i32, height: i32) -> WindowCandidate {
     if hooked {
@@ -24947,13 +24948,13 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     }
     if message == WM_APP_BORDERLESS && hwnd as usize == shown {
         if wparam == REFIT {
-            refit_borderless(HWND(hwnd));
+            crate::windowplace::placing(HWND(hwnd), refit_borderless, is_borderless);
             return true;
         }
         let is_borderless = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         let want_windowed = wparam == usize::from(ASKED_WINDOWED);
         if is_borderless == want_windowed {
-            switch_borderless(HWND(hwnd));
+            crate::windowplace::placing(HWND(hwnd), switch_borderless, self::is_borderless);
         }
         return true;
     }
@@ -24962,6 +24963,7 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         WM_ACTIVATE | WM_SIZE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_WINDOWPOSCHANGED
     );
     if shown != 0 && hwnd as usize == shown {
+        crate::windowplace::message(HWND(hwnd), message, is_borderless);
         if matches!(message, WM_DISPLAYCHANGE | WM_DPICHANGED) {
             crate::outputrate::display_changed();
         } else if message == WM_WINDOWPOSCHANGED {
@@ -25085,7 +25087,7 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         return false;
     }
     if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
-        switch_borderless(HWND(hwnd));
+        crate::windowplace::placing(HWND(hwnd), switch_borderless, is_borderless);
     }
     true
 }
@@ -25108,6 +25110,12 @@ struct Windowed {
 unsafe impl Send for Windowed {}
 
 static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
+
+fn is_borderless(hwnd: HWND) -> bool {
+    let windowed = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+    windowed.as_ref().is_some_and(|w| w.hwnd == hwnd.0 as usize)
+}
+
 /// Packed swapchain dimensions `(width << 32) | height` for borderless aspect fitting.
 static SWAPCHAIN_SIZE: AtomicU64 = AtomicU64::new(0);
 /// Full-monitor black backdrop window behind a letterboxed borderless game window.
@@ -25493,15 +25501,18 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        let (x, y, w, h) =
+            crate::windowplace::restore_own(w, h).unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT, w, h));
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
             w!("VODKA"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
+            x,
+            y,
+            w,
+            h,
             None,
             None,
             Some(instance.into()),

@@ -7,6 +7,7 @@ import { clearTrimUndo, handleFitAction } from './vram-fit'
 import { setPlayWhenDone } from './preparation'
 import { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, positionUpdateMenu, showPreviousVersions, showUpdate, updateLocksClose } from './updates'
 import { icons, pathsReady } from './controls'
+import { refreshDisplays } from './displays'
 import { flashCopied, renderNotice, setNotice, updateSyncPill } from './feedback'
 import { setLanguage, t } from './i18n'
 import { updateCrashCard } from './pages/crash-card'
@@ -642,6 +643,7 @@ function selectTab(destination: string, focus = false): void {
     const canvas = el('canvas')
     if (canvas) canvas.scrollTop = 0
     if (state.tab === 'Settings' || state.tab === 'Play') void refreshSettings()
+    if (state.tab === 'Settings' && state.settingsTab === 'display') void refreshDisplays()
     if (state.tab === 'System') {
       void refreshPcChecks().then(updateSystemBadge)
       if (!state.runtimeBusy && !state.runtimeAuto?.active) void refreshRuntimes()

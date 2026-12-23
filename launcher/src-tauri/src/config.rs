@@ -125,11 +125,23 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
+    /// `last`, `primary` or the id of a display ([`crate::displays`]).
+    #[serde(deserialize_with = "text_or_empty")]
+    pub game_display: String,
+    /// That display's own name, to show while it is disconnected.
+    #[serde(deserialize_with = "text_or_empty")]
+    pub game_display_name: String,
+}
+
+/// Anything but a string reads as empty instead of failing the whole file.
+fn text_or_empty<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_str().unwrap_or_default().to_owned())
 }
 
 impl LaunchOptions {
     /// Strips machine- and user-local fields (DLL path, DLC entitlements,
-    /// language, mod/debug/window preferences) so shared profiles carry only
+    /// language, mod/debug/window preferences, the display) so shared profiles carry only
     /// portable graphics and input tuning.
     pub(crate) fn portable(&self) -> Self {
         let defaults = Self::default();
@@ -144,6 +156,8 @@ impl LaunchOptions {
             auto_runtimes: defaults.auto_runtimes,
             gpu_crash_diagnostics: defaults.gpu_crash_diagnostics,
             gpu_crash_auto: defaults.gpu_crash_auto,
+            game_display: defaults.game_display,
+            game_display_name: defaults.game_display_name,
             ..self.clone()
         }
     }
@@ -163,6 +177,8 @@ impl LaunchOptions {
             auto_runtimes: local.auto_runtimes,
             gpu_crash_diagnostics: local.gpu_crash_diagnostics,
             gpu_crash_auto: local.gpu_crash_auto,
+            game_display: local.game_display.clone(),
+            game_display_name: local.game_display_name.clone(),
             ..self.clone()
         }
     }
@@ -210,6 +226,8 @@ impl Default for LaunchOptions {
             dstorage_cache_gb: None,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
+            game_display: crate::displays::LAST.into(),
+            game_display_name: String::new(),
         }
     }
 }
@@ -442,6 +460,17 @@ impl Config {
                 launch.rt
             );
             launch.rt = "hardware".into();
+            dirty = true;
+        }
+        let display = crate::displays::normalized(&launch.game_display);
+        if launch.game_display != display {
+            eprintln!("Repaired invalid launcher config ({scope}): game_display -> {:?}", crate::displays::kind(&display));
+            launch.game_display = display;
+            dirty = true;
+        }
+        if launch.game_display_name.chars().count() > 128 || launch.game_display_name.contains(char::is_control) {
+            eprintln!("Repaired invalid launcher config ({scope}): game_display_name -> \"\"");
+            launch.game_display_name.clear();
             dirty = true;
         }
         if !SUPPORTED_GAME_LANGUAGES.contains(&launch.game_language.as_str()) {
@@ -1009,6 +1038,35 @@ mod tests {
         let mut restored: Config = serde_json::from_value(saved).unwrap();
         assert!(!restored.launch.auto_runtimes);
         assert!(!restored.migrate_profiles());
+    }
+
+    #[test]
+    fn game_display_round_trips_and_bad_values_fall_back_to_last_used() {
+        const ID: &str = r"\\?\DISPLAY#DEL41A8#uid1";
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("launcher-config.json");
+        let load = |launch: serde_json::Value| {
+            fs::write(&file, serde_json::json!({ "launch": launch }).to_string()).unwrap();
+            Config::load(dir.path()).unwrap()
+        };
+        for value in [ID, "primary", "last"] {
+            let config = load(serde_json::json!({"gameDisplay": value, "gameDisplayName": "DELL U2720Q"}));
+            assert_eq!(config.launch.game_display, value);
+            assert_eq!(config.launch.game_display_name, "DELL U2720Q");
+            assert_eq!(serde_json::to_value(&config).unwrap()["launch"]["gameDisplay"], value);
+        }
+        // Other choices in the file survive each of these.
+        for bad in [serde_json::Value::Null, 2.into(), "".into(), "DISPLAY2".into(), serde_json::json!({"id": ID})] {
+            let config = load(serde_json::json!({"vsync": true, "gameDisplay": bad, "gameDisplayName": bad}));
+            assert_eq!(config.launch.game_display, "last", "{bad}");
+            assert!(config.launch.vsync);
+            // Straight from the window, before any repair.
+            let launch = serde_json::from_value(serde_json::json!({"gameDisplay": bad})).unwrap();
+            Config { launch, ..Config::default() }.validate().unwrap();
+        }
+        let long = load(serde_json::json!({"gameDisplay": ID, "gameDisplayName": "x".repeat(4096)}));
+        assert_eq!((long.launch.game_display.as_str(), long.launch.game_display_name.as_str()), (ID, ""));
+        assert_eq!(load(serde_json::json!({})).launch.game_display, "last");
     }
 
     #[test]

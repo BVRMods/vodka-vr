@@ -2,6 +2,7 @@ import { editRunner, resolvePendingImport, runRunnerAction } from './runner-acti
 import type { DiagnosticLogLine, DiagnosticStatus } from './api/diagnostics'
 import { listenForProcessStatus } from './api/launcherShell'
 import { fovSetting, hdrSliderFields, percentageKeys, titleSwitchOff } from './controls'
+import { refreshDisplays } from './displays'
 import { dropdownTarget, installDropdowns } from './dropdown'
 import { setNotice } from './feedback'
 import { setLanguage, t } from './i18n'
@@ -492,6 +493,7 @@ function wireEvents(): void {
   window.addEventListener('focus', () => {
     if (state.tab === 'Mods') void refreshMods()
     void refreshSettings()
+    void refreshDisplays()
   })
 
   window.setInterval(() => {
@@ -637,6 +639,7 @@ async function main(): Promise<void> {
 async function detectHardware(): Promise<void> {
   try {
     state.hardware = await invoke<Hardware>('hardware_info')
+    await refreshDisplays()
   } finally {
     state.hardwarePending = false
     if (state.tab === 'Play') {

@@ -74,6 +74,9 @@ export interface LaunchOptions {
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string
+  /** 'last', 'primary' or the id of a display. */
+  gameDisplay: string
+  gameDisplayName: string
 }
 
 export interface Theme {
@@ -184,7 +187,18 @@ export interface UpdateProgress {
   total: number | null
 }
 
+export interface GameDisplay {
+  id: string
+  device: string
+  name: string
+  width: number
+  height: number
+  primary: boolean
+  number: number
+}
+
 export interface Hardware {
+  /** Of the display the game opens on. */
   displayWidth?: number
   displayHeight?: number
   arch: 'turing' | 'ampere' | 'ada' | 'blackwell' | 'rdna2' | 'rdna3' | 'rdna4' | 'arc' | 'unknown'

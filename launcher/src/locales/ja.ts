@@ -2189,4 +2189,11 @@ export default {
   "Report saved.": "レポートを保存しました。",
   "Prepare shaders before benchmarking: otherwise VIrage measures shader compilation, not the game.": "ベンチマークの前にシェーダーを準備してください。準備しないと、VIrage はゲームではなくシェーダーのコンパイルを計測します。",
   "Wait for shader preparation to finish.": "シェーダーの準備が終わるまでお待ちください。",
+  "Game display": "ゲームを表示するディスプレイ",
+  "Last used": "前回使用したディスプレイ",
+  "Primary display": "メインディスプレイ",
+  "Display {0}": "ディスプレイ {0}",
+  "{0} (disconnected)": "{0}（未接続）",
+  "Unknown display": "不明なディスプレイ",
+  "If the chosen display is disconnected, the game opens on the primary display.": "選択したディスプレイが未接続の場合、ゲームはメインディスプレイで開きます。",
 } satisfies Record<string, string>

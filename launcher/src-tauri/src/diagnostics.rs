@@ -413,6 +413,7 @@ fn launch_values(opt: &config::LaunchOptions) -> serde_json::Map<String, serde_j
         "vsync": opt.vsync, "allowTearing": opt.allow_tearing, "ultrawide": opt.ultrawide,
         "mipBias": opt.mip_bias, "streamBudget": opt.stream_budget, "cardBudget": opt.card_budget,
         "keptMipsMb": opt.kept_mips_mb, "subrenderWorkers": opt.subrender_workers,
+        "gameDisplay": crate::displays::kind(&opt.game_display),
     }) else {
         unreachable!("an object literal")
     };
@@ -434,12 +435,14 @@ pub(crate) async fn build_diagnostics(
     let base = state.base.clone();
     let history = state.runner.history.lock().unwrap().clone();
     async_runtime::spawn_blocking(move || {
+        let mut hw = hardware::for_diagnostics();
+        (hw.display_width, hw.display_height) = crate::displays::output(&config).unzip();
         report(
             &config,
             &base,
             &history,
             lines_per_source.unwrap_or(40),
-            &hardware::for_diagnostics(),
+            &hw,
         )
     })
     .await

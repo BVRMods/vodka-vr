@@ -152,6 +152,8 @@ fn portable_launch(json: &str) -> Result<LaunchOptions> {
         "autoRuntimes",
         "gpuCrashDiagnostics",
         "gpuCrashAuto",
+        "gameDisplay",
+        "gameDisplayName",
     ] {
         fields.remove(local_key);
     }
@@ -485,9 +487,9 @@ pub(crate) fn export(config: Config, path: &Path) -> Result<()> {
         launch: profile.launch,
         settings: profile.settings,
     })?;
-    // This PC's own, so only defaults here, and 0.9.0 refuses names it does not know.
+    // Older launchers reject unknown keys even when set to local defaults.
     if let Some(launch) = file["launch"].as_object_mut() {
-        for key in ["steadierSound", "gpuCrashAuto"] {
+        for key in ["steadierSound", "gpuCrashAuto", "gameDisplay", "gameDisplayName"] {
             launch.remove(key);
         }
     }
@@ -809,7 +811,7 @@ mod tests {
         let file: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(file["name"], "Default");
         let mut launch = serde_json::to_value(crate::config::LaunchOptions::default()).unwrap();
-        for key in ["steadierSound", "gpuCrashAuto"] {
+        for key in ["steadierSound", "gpuCrashAuto", "gameDisplay", "gameDisplayName"] {
             assert!(launch.as_object_mut().unwrap().remove(key).is_some());
         }
         assert_eq!(file["launch"], launch);
@@ -899,12 +901,19 @@ mod tests {
         config.launch.auto_runtimes = false;
         config.launch.gpu_crash_diagnostics = true;
         config.launch.gpu_crash_auto = false;
+        let display = r"\\?\DISPLAY#PRIVATE#uid1";
+        config.launch.game_display = display.into();
+        config.launch.game_display_name = "Private monitor".into();
+        let on_display = |config: &Config| {
+            config.launch.game_display == display && config.launch.game_display_name == "Private monitor"
+        };
         let (mut config, _) = edit(base, config, Action::Create("Mine".into())).unwrap();
         config.launch.mip_bias = Some(-0.5);
         let path = base.join("Shared.json");
         export(config.clone(), &path).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("private.dll"));
+        assert!(!text.contains("PRIVATE") && !text.contains("Private monitor"));
         let mut shared: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(shared["launch"]["mfgUnlocker"], "");
         assert_eq!(shared["launch"]["ultimateEdition"], false);
@@ -917,6 +926,8 @@ mod tests {
         assert_eq!(shared["launch"]["autoRuntimes"], true);
         assert_eq!(shared["launch"]["gpuCrashDiagnostics"], false);
         assert_eq!(shared["launch"].get("gpuCrashAuto"), None);
+        assert_eq!(shared["launch"].get("gameDisplay"), None);
+        assert_eq!(shared["launch"].get("gameDisplayName"), None);
         shared["launch"]["mfgUnlocker"] = serde_json::json!("Z:\\untrusted.dll");
         shared["launch"]["ultimateEdition"] = false.into();
         shared["launch"]["viceCityPack"] = false.into();
@@ -924,10 +935,13 @@ mod tests {
         shared["launch"]["disableNativeMods"] = false.into();
         shared["launch"]["autoMinimize"] = true.into();
         shared["launch"]["gpuCrashDiagnostics"] = false.into();
+        shared["launch"]["gameDisplay"] = "primary".into();
+        shared["launch"]["gameDisplayName"] = 7.into();
         shared["launch"]["vsync"] = true.into();
         fs::write(&path, shared.to_string()).unwrap();
         let (mut config, _) = edit(base, config, Action::Import(path)).unwrap();
         assert!(config.launch.vsync);
+        assert!(on_display(&config));
         assert_eq!(config.launch.mfg_unlocker, local);
         assert!(config.launch.ultimate_edition && config.launch.vice_city_pack);
         assert_eq!(config.launch.game_language, "fr-FR");
@@ -941,14 +955,17 @@ mod tests {
                 .as_os_str()
                 .is_empty()
         );
+        assert_eq!(config.profiles["Mine"].launch.game_display, "last");
         config.profiles.get_mut("Mine").unwrap().launch.mfg_unlocker = "stale.dll".into();
         let (config, _) = edit(base, config, Action::Select("Mine".into())).unwrap();
         assert!(!config.launch.vsync);
         assert_eq!(config.launch.mip_bias, Some(-0.5));
+        assert!(on_display(&config));
         assert_eq!(config.launch.mfg_unlocker, local);
         assert!(config.launch.ultimate_edition && config.launch.vice_city_pack);
         assert_eq!(config.launch.game_language, "fr-FR");
         let (config, _) = edit(base, config, Action::Delete).unwrap();
+        assert!(on_display(&config));
         assert_eq!(config.launch.mfg_unlocker, local);
         assert!(config.launch.ultimate_edition && config.launch.vice_city_pack);
         assert_eq!(config.launch.game_language, "fr-FR");

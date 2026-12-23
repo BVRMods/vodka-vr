@@ -146,6 +146,10 @@ export const settingCopy: Record<string, SettingCopy> = {
   neural_rendering_auto_mask: { label: 'Neural Rendering auto mask' },
   neural_rendering_preset: { label: 'Neural Rendering preset' },
   display_mode: { label: 'Display mode', description: 'Alt+Enter switches between them in game.' },
+  gameDisplay: {
+    label: 'Game display',
+    description: 'If the chosen display is disconnected, the game opens on the primary display.',
+  },
   aspectRatio: { label: 'Aspect ratio' },
   resolution: { label: 'Resolution', impact: { GPU: 3, VRAM: 2 } },
   ultrawide: {

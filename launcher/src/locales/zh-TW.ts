@@ -2262,4 +2262,11 @@ export default {
   "Report saved.": "報告已儲存。",
   "Prepare shaders before benchmarking: otherwise VIrage measures shader compilation, not the game.": "請先準備著色器再進行基準測試，否則 VIrage 量測的是著色器編譯，而不是遊戲。",
   "Wait for shader preparation to finish.": "請等待著色器準備完成。",
+  "Game display": "遊戲顯示器",
+  "Last used": "上次使用的顯示器",
+  "Primary display": "主顯示器",
+  "Display {0}": "顯示器 {0}",
+  "{0} (disconnected)": "{0}（未連接）",
+  "Unknown display": "未知的顯示器",
+  "If the chosen display is disconnected, the game opens on the primary display.": "如果所選顯示器未連接，遊戲會在主顯示器上開啟。",
 } satisfies Record<string, string>

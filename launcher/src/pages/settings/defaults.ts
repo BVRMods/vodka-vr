@@ -1,4 +1,5 @@
 import { pinKeys, type Pin } from '../../runner-settings'
+import { refreshDisplays } from '../../displays'
 import { flashSaved } from '../../feedback'
 import { activeConsoleProfile, consoleProfileEdit } from '../../graphics-presets'
 import { clearTrimUndo } from '../../vram-fit'
@@ -33,6 +34,8 @@ export function changedSettings(sections: Section[]): Set<string> {
       } else if (key === 'bindings' || key === 'shaderReplace') {
         // Required install paths have no factory value. Optional overrides do.
         if (state.config.paths[key]) changed.add(key)
+      } else if (key === 'gameDisplay' && state.config.linux) {
+        continue // Not offered there.
       } else if ((state.definitions.has(key) || Object.hasOwn(state.boot.defaultLaunch, key)) && isFieldModified(key)) {
         changed.add(key)
       }
@@ -122,6 +125,7 @@ export async function resetActiveSettingsTab(hooks: ResetHooks): Promise<void> {
   const label = t('{0} reset', t(section.label))
   const writes: Promise<void>[] = [flushSettingWrites(label)]
   if (launchChanged) writes.push(saveConfig(label))
+  if (keys.includes('gameDisplay')) void refreshDisplays()
   if (bindingsChanged) writes.push(persistBindings(label))
   views.drawSettingsTabContent()
   await Promise.all(writes)

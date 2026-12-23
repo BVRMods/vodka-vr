@@ -33,7 +33,7 @@ pub struct Hardware {
 }
 
 /// The display size that Ultrawide fills when Resolution is Auto. Without a
-/// requested size the game reads the primary display itself, accepting the
+/// requested size the game reads the display it opens on itself, accepting the
 /// range of `auto_res` in larp-ultrawide's options.rs.
 pub(crate) fn ultrawide_display(ultrawide: bool, display: Option<(u32, u32)>) -> Option<(u32, u32)> {
     display.filter(|(width, height)| {

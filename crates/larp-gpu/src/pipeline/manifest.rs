@@ -455,6 +455,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TURN_LIMIT",
     // Recovery from faults in the title's scripts (`larp-loader`).
     "LARP_SCRIPT_GUARD",
+    // Window placement only. Resolution and HDR still count separately.
+    "LARP_DISPLAY",
+    "LARP_WINDOW_MEMORY",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -1460,6 +1463,7 @@ mod tests {
             "LARP_SNAPSHOT_WIPE", "LARP_SNAPSHOT_SCATTER",
             "LARP_INSTANCE_LIST_GUARD", "LARP_WINDOW_FENCE", "LARP_RECORD_POOL", "LARP_NR_DIRECT_LEGACY",
             "LARP_LIGHTING_SPLIT", "LARP_P11_SPLIT", "LARP_FRAME_CATCH_UP", "LARP_PSO_FIRST_BIND_LOCK",
+            "LARP_DISPLAY", "LARP_WINDOW_MEMORY",
             "LARP_PANEL_POSITION", "LARP_MENU_SCALE", "LARP_OVERLAY_OPACITY",
             "LARP_FRAME_PACING", "LARP_PSO_ACTIVITY",
             "LARP_FRAME_WAITABLE_TIMER",

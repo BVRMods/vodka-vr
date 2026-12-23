@@ -213,6 +213,14 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'gameDisplay',
+    label: 'Game display',
+    description: 'If the chosen display is disconnected, the game opens on the primary display.',
+    control: 'select',
+    // The connected displays follow (gameDisplayOptions).
+    choices: [['last', 'Last used'], ['primary', 'Primary display']],
+  },
+  {
     key: 'skipIntro',
     label: 'Skip Intro Movies',
     description: '',
@@ -488,6 +496,7 @@ export const keybindGroups: KeybindGroupMeta[] = [
 export const graphicsTabFields: string[] = [
   'console',
   'display_mode',
+  'gameDisplay',
   'hdr',
   'hdr_peak_brightness',
   'hdr_black_level',

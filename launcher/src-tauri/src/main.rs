@@ -6,6 +6,7 @@ mod budget;
 mod config;
 mod cpu;
 mod diagnostics;
+mod displays;
 mod first_run;
 mod hardware;
 mod instance;
@@ -1052,6 +1053,7 @@ fn main() {
             platform::install_compiler_ipc,
             platform::import_launcher_settings,
             hardware_info,
+            displays::game_displays,
             check_path,
             is_bundled_shader_dir,
             check_bundled_shaders,

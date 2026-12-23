@@ -92,7 +92,8 @@ fn empty_config_has_the_windows_wire_defaults() {
             "gpuCrashAuto": true,
             "dsInput": "auto", "dsTriggers": true, "dsTriggerStrength": "strong",
             "dsLightbar": "dynamic", "dsHaptics": true, "dstorageCacheGb": null,
-            "useMfgUnlocker": true, "mfgUnlocker": ""
+            "useMfgUnlocker": true, "mfgUnlocker": "",
+            "gameDisplay": "last", "gameDisplayName": ""
         }
     }"#,
     )
