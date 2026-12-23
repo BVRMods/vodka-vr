@@ -2870,9 +2870,9 @@ fn eval_pad(
 
     if driving {
         // W / S are gas / brake, Shift / Ctrl lean (left stick Y).
-        // VehicleAim is handled separately from the brake. Cinematic cameras
-        // keep the original triggers for the speed prompts.
-        if cinematic {
+        // Speed prompts and radial categories use literal LT/RT. Keep W/S
+        // available in both contexts without converting mouse clicks to fire.
+        if cinematic || radial_wheel {
             if vehicle_actions != 0 {
                 let (mapped, _, _) = gameplay_controls.route(vehicle_actions, 0.0, 0.0);
                 buttons |= mapped;
@@ -2887,10 +2887,10 @@ fn eval_pad(
             });
             let gas = b.axes[1].iter().copied().any(|vk| !is_mouse_button(vk) && vehicle_held(vk));
             let firing = b.axes[1].iter().copied().any(|vk| is_mouse_button(vk) && vehicle_held(vk));
-            if !radial_wheel && firing {
+            if firing {
                 vehicle_actions |= RIGHT_SHOULDER;
             }
-            // Keep explicit pad keys in other contexts (radial / quick nav).
+            // Keep explicit pad keys during Quick Navigation.
             if driving_shortcuts {
                 vehicle_actions |= buttons & (Y | RIGHT_SHOULDER);
                 buttons &= !(Y | RIGHT_SHOULDER);
@@ -5401,8 +5401,19 @@ pub(crate) mod tests {
                 assert_eq!((wheel.buttons, wheel.left_y, wheel.right_trigger), (button, 0.0, 1.0));
                 assert_eq!(sample(seat, false, UiMode::Menu, &[vk]).buttons, button);
             }
-            let released = sample(seat, true, UiMode::None, &[b'N', 1]);
-            assert_eq!((released.buttons, released.right_trigger), (0, 0.0));
+            for (held, lt, rt) in [
+                (&[b'N', 1][..], 0.0, 1.0),
+                (&[2][..], 1.0, 0.0),
+                (&[1, 2][..], 1.0, 1.0),
+                (&[b'S', 1][..], 1.0, 1.0),
+                (&[b'W', 2][..], 1.0, 1.0),
+                (&[][..], 0.0, 0.0),
+            ] {
+                let wheel = sample(seat, true, UiMode::None, held);
+                assert_eq!((wheel.buttons, wheel.left_trigger, wheel.right_trigger), (0, lt, rt));
+            }
+            let aim = sample(seat, false, UiMode::None, &[2]);
+            assert_eq!((aim.buttons, aim.left_trigger, aim.right_trigger), (0, 0.0, 0.0));
             let driving = sample(seat, false, UiMode::None, &[b'N', 1, 0xA0, 0x20]);
             let space = if seat == Seat::Driver { A } else { X };
             assert_eq!(driving.buttons, LEFT_STICK | RIGHT_SHOULDER | space);
@@ -5788,7 +5799,7 @@ pub(crate) mod tests {
 
         // Radial wheel suppresses LMB -> RB.
         let wheel = eval_pad(&b, |vk| vk == 1, &[], Seat::Driver, false, true, UiMode::None, PadState::default(), 0, [0.0; 2], GameplayControls::default());
-        assert_eq!(wheel.buttons, 0);
+        assert_eq!((wheel.buttons, wheel.right_trigger), (0, 1.0));
 
         // Cinematic Camera: Space yields back to X (Auto Drive), LMB/RMB stay RT/LT.
         let cin = eval_pad(
