@@ -1288,6 +1288,7 @@ export default {
   "Keyboard Right Stick left fallback (J by default).": "Commande de secours au clavier pour orienter le joystick droit vers la gauche (J par défaut).",
   "Keyboard Right Stick right fallback (L by default).": "Commande de secours au clavier pour orienter le joystick droit vers la droite (L par défaut).",
   "Keyboard Right Stick up fallback (I by default).": "Commande de secours au clavier pour orienter le joystick droit vers le haut (I par défaut).",
+  "Turn this off for controller-only play. After you restart the game, it ignores keyboard and mouse input and leaves the cursor free for other apps.": "Désactivez cette option pour jouer uniquement à la manette. Au prochain démarrage, le jeu ignorera le clavier et la souris et laissera le curseur libre pour les autres applications.",
   "Keyboard and mouse": "Clavier et souris",
   "LMB": "LMB",
   "Textures and distance": "Textures et distance d’affichage",

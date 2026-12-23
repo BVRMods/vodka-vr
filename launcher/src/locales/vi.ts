@@ -1178,6 +1178,7 @@ export default {
   "Keyboard Right Stick left fallback (J by default).": "Phím dự phòng cần phải bàn phím: trái (mặc định là J).",
   "Keyboard Right Stick right fallback (L by default).": "Phím dự phòng cần phải bàn phím: phải (mặc định là L).",
   "Keyboard Right Stick up fallback (I by default).": "Phím dự phòng cần phải bàn phím: lên (mặc định là I).",
+  "Turn this off for controller-only play. After you restart the game, it ignores keyboard and mouse input and leaves the cursor free for other apps.": "Tắt tùy chọn này để chỉ chơi bằng tay cầm. Sau khi khởi động lại, trò chơi sẽ bỏ qua mọi thao tác bàn phím và chuột, đồng thời để bạn tự do dùng con trỏ trong các ứng dụng khác.",
   "Keyboard and mouse": "Bàn phím và chuột",
   "LMB": "Chuột trái",
   "Textures and distance": "Texture và khoảng cách",

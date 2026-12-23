@@ -1255,6 +1255,7 @@ export default {
   "Keyboard Right Stick left fallback (J by default).": "키보드 우스틱 왼쪽 예비 키 (기본값 J).",
   "Keyboard Right Stick right fallback (L by default).": "키보드 우스틱 오른쪽 예비 키 (기본값 L).",
   "Keyboard Right Stick up fallback (I by default).": "키보드 우스틱 위 예비 키 (기본값 I).",
+  "Turn this off for controller-only play. After you restart the game, it ignores keyboard and mouse input and leaves the cursor free for other apps.": "컨트롤러로만 플레이하려면 이 옵션을 끄세요. 게임을 다시 시작하면 키보드와 마우스 입력이 무시되며 다른 앱에서 커서를 자유롭게 사용할 수 있습니다.",
   "Keyboard and mouse": "키보드 및 마우스",
   "LMB": "좌클릭",
   "Textures and distance": "텍스처 및 가시거리",

@@ -1212,6 +1212,7 @@ export default {
   "Keyboard Right Stick left fallback (J by default).": "Zastępuje wychylenie prawego drążka w lewo (domyślnie J).",
   "Keyboard Right Stick right fallback (L by default).": "Zastępuje wychylenie prawego drążka w prawo (domyślnie L).",
   "Keyboard Right Stick up fallback (I by default).": "Zastępuje wychylenie prawego drążka w górę (domyślnie I).",
+  "Turn this off for controller-only play. After you restart the game, it ignores keyboard and mouse input and leaves the cursor free for other apps.": "Wyłącz tę opcję, aby grać tylko na padzie. Po ponownym uruchomieniu gra będzie ignorować klawiaturę i mysz, a kursor pozostanie dostępny w innych aplikacjach.",
   "Keyboard and mouse": "Klawiatura i mysz",
   "LMB": "LMB",
   "Textures and distance": "Tekstury i zasięg rysowania",

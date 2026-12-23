@@ -1247,6 +1247,7 @@ export default {
   "Keyboard Right Stick left fallback (J by default).": "键盘模拟右摇杆向左（默认 J）。",
   "Keyboard Right Stick right fallback (L by default).": "键盘模拟右摇杆向右（默认 L）。",
   "Keyboard Right Stick up fallback (I by default).": "键盘模拟右摇杆向上（默认 I）。",
+  "Turn this off for controller-only play. After you restart the game, it ignores keyboard and mouse input and leaves the cursor free for other apps.": "若要仅用手柄游玩，请关闭此选项。重启游戏后，游戏将忽略所有键盘和鼠标输入，你可以在其他应用中自由使用鼠标指针。",
   "Keyboard and mouse": "键盘和鼠标",
   "LMB": "鼠标左键",
   "Textures and distance": "纹理与绘制距离",

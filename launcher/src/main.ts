@@ -311,9 +311,12 @@ function wireEvents(): void {
     } else if (target.dataset.option) {
       handleLaunchInput(target, target.dataset.option as keyof LaunchOptions | 'aspectRatio')
     } else if (handleBindingChange(target)) {
-      if (target.dataset.kbBool === 'nativeAim') drawSettingsTabContent()
-      else syncSettingsCounts()
-      if (state.changedOnly && !target.closest('.is-modified')) drawSettingsTabContent()
+      if (target.dataset.kbBool === 'enabled' || target.dataset.kbBool === 'nativeAim') {
+        drawSettingsTabContent()
+      } else {
+        syncSettingsCounts()
+        if (state.changedOnly && !target.closest('.is-modified')) drawSettingsTabContent()
+      }
       return
     } else if (target.dataset.swatchHex) {
       const token = target.dataset.swatchHex

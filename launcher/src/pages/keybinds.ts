@@ -1,3 +1,4 @@
+import { settingCopy } from './settings/copy'
 import { renderSubviewLink } from './settings/links'
 import { bindingConflicts, bindingKeyId, shortcutConflict } from './settings/bindings'
 import { backendText } from '../backend-text'
@@ -444,7 +445,14 @@ function renderKeybindsTab(bindingsOnly = true): string {
 
     ${groupsHtml}`
 
-  return `${disabledNotice}<div class="adv-section">
+  return `<div class="adv-section">
+      <h3 class="adv-section-title">${tx('General')}</h3>
+      <div class="flat-rows">
+        ${renderBindingSwitch('enabled', settingCopy.enabled.label, settingCopy.enabled.description)}
+      </div>
+      ${disabledNotice}
+    </div>
+    <div class="adv-section">
       <h3 class="adv-section-title">${tx('Mouse')}</h3>
       <div class="flat-rows">
         ${renderBindingSwitch('nativeAim', 'Raw mouse aim',
@@ -591,6 +599,7 @@ function handleBindingClick(button: HTMLButtonElement): boolean {
 function handleBindingChange(target: HTMLInputElement | HTMLSelectElement): boolean {
   if (target.dataset.kbBool && state.bindingsState) {
     const key = target.dataset.kbBool as
+      | 'enabled'
       | 'nativeAim'
       | 'invertY'
       | 'menuMouse'

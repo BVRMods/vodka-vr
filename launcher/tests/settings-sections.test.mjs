@@ -4,6 +4,7 @@ import { registerHooks } from 'node:module'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
+import { settingCopy } from '../src/pages/settings/copy.ts'
 import * as controls from '../src/controls.ts'
 import { launcherScript, statements } from './launcher-source.mjs'
 import {
@@ -149,7 +150,7 @@ test('each editable launcher, title, path and binding setting has exactly one se
   assert.deepEqual(Object.keys(actionContexts).sort(), actions.sort())
   assert.deepEqual([...startOnly].sort(), [
     ...regular.filter(m => m[3] === 'Start').map(m => m[1]),
-    ...raw.filter(m => m[2] === 'Start').map(m => m[1]), 'prompts',
+    ...raw.filter(m => m[2] === 'Start').map(m => m[1]), 'enabled', 'prompts',
   ].sort())
 })
 
@@ -321,14 +322,14 @@ test('both DLSS 5 spellings find every neural rendering control in every languag
   }
 })
 
-test('binding row defaults exactly match Rust, with the non-editable enabled flag left untouched', () => {
+test('binding row defaults match Rust and resetting individual keys preserves the input switch', () => {
   const defaults = bindings.split('impl Default for Bindings')[1].split('fn default_path')[0]
   const expected = Object.fromEntries([...defaults.matchAll(/\("(\w+)", &(\[[^\]]*\])\[\.\.\]\)/g)].map(m => [m[1], JSON.parse(m[2])]))
   assert.deepEqual(defaultKeys, expected)
   const props = Object.fromEntries([...defaults.matchAll(/^\s+(\w+): ("[^"]+"|true|false|[\d.]+)(?:\.to_owned\(\))?,/gm)]
     .map(m => [m[1].replace(/_(.)/g, (_, c) => c.toUpperCase()), JSON.parse(m[2])]))
-  assert.deepEqual({ enabled: true, ...bindingDefaults }, props)
-  const b = { enabled: false, ...bindingDefaults, keys: structuredClone(defaultKeys) }
+  assert.deepEqual(bindingDefaults, props)
+  const b = { ...bindingDefaults, enabled: false, keys: structuredClone(defaultKeys) }
   b.keys.A.reverse()
   b.invertY = true
   for (const key of ['A', 'invertY']) {
@@ -337,12 +338,15 @@ test('binding row defaults exactly match Rust, with the non-editable enabled fla
     assert.equal(bindingChanged(b, key), false)
   }
   assert.equal(b.enabled, false)
+  assert.equal(bindingChanged(b, 'enabled'), true)
+  resetBinding(b, 'enabled')
+  assert.equal(b.enabled, true)
   assert.notEqual(b.keys.A, defaultKeys.A)
 })
 
 test('aim sensitivity accepts its default and Controls and Keybinds both flag disabled native input', () => {
   const s = {
-    bindingsState: { ...bindingDefaults, enabled: false, keys: {} },
+    settingCopy, bindingsState: { ...bindingDefaults, enabled: false, keys: {} },
     boot: { singleKeyActions: [] }, bindingConflicts, keybindGroups: [], autoPadLayoutControl, icons: {},
     t, tx: t, esc: String, renderSubviewLink: () => '', renderBindingSwitch: () => '', renderChoices: () => '',
     autoCenterOptions: [], promptStyleOptions: [], sprintModeOptions, gasRampChoices, nearestGasRamp,

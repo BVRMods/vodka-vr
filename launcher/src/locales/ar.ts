@@ -1192,6 +1192,7 @@ export default {
   "Keyboard Right Stick left fallback (J by default).": "مفتاح بديل لتحريك العصا اليمنى لليسار (J افتراضيًا).",
   "Keyboard Right Stick right fallback (L by default).": "مفتاح بديل لتحريك العصا اليمنى لليمين (L افتراضيًا).",
   "Keyboard Right Stick up fallback (I by default).": "مفتاح بديل لتحريك العصا اليمنى لأعلى (I افتراضيًا).",
+  "Turn this off for controller-only play. After you restart the game, it ignores keyboard and mouse input and leaves the cursor free for other apps.": "أوقف هذا الخيار للعب بوحدة التحكم فقط. بعد إعادة تشغيل اللعبة، ستتجاهل إدخال لوحة المفاتيح والفأرة وسيبقى المؤشر حرًا لاستخدام التطبيقات الأخرى.",
   "Keyboard and mouse": "لوحة المفاتيح والفأرة",
   "LMB": "LMB",
   "Textures and distance": "الخامات ومسافة العرض",

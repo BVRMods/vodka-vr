@@ -111,7 +111,6 @@ pub struct BindingsPayload {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Bindings {
-    /// The Keybinds tab has no master switch. Preserve the user's INI setting.
     pub enabled: bool,
     pub sensitivity: f32,
     pub native_aim: bool,
@@ -951,14 +950,25 @@ pub fn edit(path: &Path, expected: &Source, bindings: Option<Bindings>) -> Resul
     // arbitrary INI lines as writable fields in the frontend payload.
     let mut extras = String::new();
     let clean = if let Some(bindings) = bindings {
-        let mut clean = validate_and_normalize(bindings)?;
         if !original.is_empty() {
-            clean.enabled = parse_with_extras(std::str::from_utf8(original)?, |line| {
+            let text = std::str::from_utf8(original)?;
+            let mut current = parse_with_extras(text, |line| {
                 extras.push_str(line);
                 extras.push('\n');
-            })?.enabled;
+            })?;
+            // A switch-only edit must leave custom maps and comments intact.
+            // Reparse because a file with no actions recovers defaults when enabled.
+            if current.enabled != bindings.enabled {
+                current.enabled = bindings.enabled;
+                let ini = set_enabled(text, bindings.enabled);
+                let updated = parse(&ini)?;
+                // A queued second toggle may already carry the restored defaults.
+                if current == bindings || updated == bindings {
+                    return persist_ini(path, updated, &ini, expected.digest.as_deref());
+                }
+            }
         }
-        clean
+        validate_and_normalize(bindings)?
     } else {
         // Reset keeps the on-disk switch even if other settings do not parse.
         let mut defaults = Bindings::default();
@@ -970,6 +980,28 @@ pub fn edit(path: &Path, expected: &Source, bindings: Option<Bindings>) -> Resul
     write_bindings(path, clean, &extras, expected.digest.as_deref())
 }
 
+fn set_enabled(text: &str, enabled: bool) -> String {
+    let setting = format!("Enabled = {}", u8::from(enabled));
+    let body = text.trim_start_matches('\u{FEFF}');
+    let (bom, _) = text.split_at(text.len() - body.len());
+    let mut out = String::from(bom);
+    let mut found = false;
+    for line in body.split_inclusive('\n') {
+        let entry = line.split('#').next().unwrap_or("").trim();
+        if entry.split_once('=').is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("Enabled")) {
+            out.push_str(&line.replacen(entry, &setting, 1));
+            found = true;
+        } else {
+            out.push_str(line);
+        }
+    }
+    if !found {
+        let newline = if body.contains("\r\n") { "\r\n" } else { "\n" };
+        out.insert_str(bom.len(), &format!("{setting}{newline}"));
+    }
+    out
+}
+
 pub fn create_defaults(path: &Path) -> Result<()> {
     write_bindings(path, Bindings::default(), "", None).map(|_| ())
 }
@@ -977,6 +1009,10 @@ pub fn create_defaults(path: &Path) -> Result<()> {
 fn write_bindings(path: &Path, clean: Bindings, extras: &str, expected: Option<&str>) -> Result<BindingsPayload> {
     let mut ini = format_ini(&clean);
     ini.push_str(extras);
+    persist_ini(path, clean, &ini, expected)
+}
+
+fn persist_ini(path: &Path, clean: Bindings, ini: &str, expected: Option<&str>) -> Result<BindingsPayload> {
     let staged = settings::stage_write(path, ini.as_bytes())?;
     if let Some(expected) = expected {
         // F10 writes from another process, outside the launcher's settings lock.
@@ -1134,6 +1170,49 @@ mod tests {
             assert!(!parse(&format!("{custom}\nAutoPadLayout = 0")).unwrap().auto_pad_layout);
             assert!(parse(&format!("{custom}\nauto_pad_layout = 1")).unwrap().auto_pad_layout);
         }
+    }
+
+    #[test]
+    fn toggling_enabled_creates_the_file_and_round_trips_both_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bindings.ini");
+        for enabled in [false, true, false] {
+            let loaded = load(&path).unwrap();
+            let mut bindings = loaded.bindings.unwrap();
+            assert_ne!(bindings.enabled, enabled);
+            bindings.enabled = enabled;
+            let saved = edit(&path, &loaded.source, Some(bindings.clone())).unwrap();
+            let ini = fs::read_to_string(&path).unwrap();
+            assert!(ini.lines().any(|line| line == format!("Enabled = {}", u8::from(enabled))));
+            assert_eq!(saved.bindings, Some(bindings));
+            assert_eq!(load(&path).unwrap().bindings, saved.bindings);
+        }
+    }
+
+    #[test]
+    fn toggling_enabled_preserves_custom_ini_and_recovers_actionless_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bindings.ini");
+        let body = "# Enabled = 1\r\nA = Enter # custom\r\n[Plugin]\r\nCustom = 42";
+        let bom = "\u{FEFF}";
+        fs::write(&path, format!("{bom}{body}")).unwrap();
+        let mut bindings = load(&path).unwrap().bindings.unwrap();
+        bindings.enabled = false;
+        save(&path, bindings).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{bom}Enabled = 0\r\n{body}"));
+
+        fs::write(&path, format!("{bom}enabled=off # keep\r\n  ENABLED = 0")).unwrap();
+        let mut bindings = load(&path).unwrap().bindings.unwrap();
+        bindings.enabled = true;
+        let saved = save(&path, bindings.clone()).unwrap().bindings.unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{bom}Enabled = 1 # keep\r\n  Enabled = 1"));
+        assert_eq!(saved.keys, Bindings::default().keys);
+        assert_eq!(load(&path).unwrap().bindings.unwrap(), saved);
+
+        // Toggling again before the first reply arrives sends the original map.
+        bindings.enabled = false;
+        save(&path, bindings).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{bom}Enabled = 0 # keep\r\n  Enabled = 0"));
     }
 
     #[test]
@@ -1454,10 +1533,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bindings.ini");
         fs::write(&path, "[Controls]\nA = Comma\n").unwrap();
-        let mut edited = load(&path).unwrap().bindings.unwrap();
-        edited.keys.insert("A".to_owned(), vec!["Enter".to_owned()]);
+        let loaded = load(&path).unwrap();
         let updated = "[Controls]\nEnabled = 0\nA = Comma\n[Plugin]\nCustom = 42 # keep\n";
         fs::write(&path, updated).unwrap();
+        assert_eq!(edit(&path, &loaded.source, loaded.bindings).unwrap_err().to_string(), CHANGED);
+        let mut edited = load(&path).unwrap().bindings.unwrap();
+        edited.keys.insert("A".to_owned(), vec!["Enter".to_owned()]);
         for _ in 0..2 {
             edited = save(&path, edited).unwrap().bindings.unwrap();
             assert!(!edited.enabled);

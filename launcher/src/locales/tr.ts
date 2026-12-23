@@ -1192,6 +1192,7 @@ export default {
   "Keyboard Right Stick left fallback (J by default).": "Sağ çubuğu sola yönlendiren alternatif klavye tuşu (varsayılan: J).",
   "Keyboard Right Stick right fallback (L by default).": "Sağ çubuğu sağa yönlendiren alternatif klavye tuşu (varsayılan: L).",
   "Keyboard Right Stick up fallback (I by default).": "Sağ çubuğu yukarı yönlendiren alternatif klavye tuşu (varsayılan: I).",
+  "Turn this off for controller-only play. After you restart the game, it ignores keyboard and mouse input and leaves the cursor free for other apps.": "Yalnızca kumandayla oynamak için bu seçeneği kapatın. Oyunu yeniden başlattığınızda oyun klavye ve fare girişlerini yok sayar ve imleci diğer uygulamalarda serbestçe kullanabilirsiniz.",
   "Keyboard and mouse": "Klavye ve fare",
   "LMB": "LMB",
   "Textures and distance": "Dokular ve çizim mesafesi",

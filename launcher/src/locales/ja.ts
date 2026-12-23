@@ -1936,6 +1936,7 @@ export default {
   "Intel XeSS 3.0.2 Runtime Required": "Intel XeSS 3.0.2 ランタイムが必要です",
   "Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).": "Intel XeSS は NVIDIA/AMD では 2× で動作します (3×/4× には Intel Arc が必要です)。",
   "Jump, climb, boat jump, or Cinematic Auto Drive.": "ジャンプ、よじ登る、ボートジャンプ、シネマティック自動運転。",
+  "Turn this off for controller-only play. After you restart the game, it ignores keyboard and mouse input and leaves the cursor free for other apps.": "コントローラーだけでプレイするにはオフにします。ゲームを再起動すると、キーボードとマウスの入力が無視され、他のアプリでカーソルを自由に使えます。",
   "Keyboard and mouse": "キーボードとマウス",
   "LarpCity saves": "LarpCity のセーブデータ",
   "Last run failed": "前回の実行に失敗しました",

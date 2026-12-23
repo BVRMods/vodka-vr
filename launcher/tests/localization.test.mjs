@@ -1208,7 +1208,7 @@ function keyboardFixture() {
     ts.isFunctionDeclaration(node) && ['renderBindingSwitch', 'renderKeybindsTab'].includes(node.name?.text))
   const state = {
     bindingsLoading: false, bindingsSource: undefined, bindingsState: { keys: {}, aimSensitivity: 0.0015, sensitivity: 0.135 },
-    bindingConflicts, autoPadLayoutControl, keybindGroups, boot: { singleKeyActions: [] }, capturingBind: null, lookKeysOpen: false,
+    settingCopy, bindingConflicts, autoPadLayoutControl, keybindGroups, boot: { singleKeyActions: [] }, capturingBind: null, lookKeysOpen: false,
     promptStyleOptions, autoCenterOptions, sprintModeOptions, gasRampChoices, nearestGasRamp, icons: {}, dualsenseFields: [], renderFieldByKey: () => '',
     t, tx: (...args) => esc(t(...args)), esc, renderSwitch, renderChoices,
   }
@@ -1242,6 +1242,36 @@ test('Map / View stays rebindable and explains the camera shortcuts in every lan
     }
     assert.match(t(view.description), /Space/, code)
     assert.match(t(down.description), /Space/, code)
+  }
+})
+
+test('Keyboard and mouse is the first Controls switch and reflects both states in every locale', async () => {
+  const state = keyboardFixture()
+  state.renderSubviewLink = () => ''
+  const { label, description } = settingCopy.enabled
+  assert.equal(languages.length, 14)
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    if (code !== 'en') {
+      const catalog = (await import('../src/locales/' + code + '.ts')).default
+      for (const key of [label, description]) {
+        assert.ok(catalog[key]?.trim(), code + ' missing ' + key)
+        assert.notEqual(catalog[key], key, code)
+        assert.doesNotMatch(catalog[key], /[?\ufffd\u2014]/u, code)
+      }
+    }
+    for (const enabled of [true, false, true]) {
+      state.bindingsState.enabled = enabled
+      const html = state.renderKeybindsTab(false)
+      assert.equal(html.match(/data-row-key="([^"]+)"/)[1], 'enabled', code)
+      const inputs = html.match(/<input [^>]*data-kb-bool="enabled"[^>]*>/g)
+      assert.equal(inputs?.length, 1, code)
+      assert.equal(inputs[0].includes(' checked'), enabled, code)
+      assert.doesNotMatch(inputs[0], / disabled/, code)
+      assert.ok(inputs[0].includes(esc(t(label))), code)
+      assert.ok(html.includes(esc(t(description))), code)
+      assert.equal(html.includes('Enabled = 0'), !enabled, code)
+    }
   }
 })
 

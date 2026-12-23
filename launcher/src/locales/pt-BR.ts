@@ -1212,6 +1212,7 @@ export default {
   "Keyboard Right Stick left fallback (J by default).": "Alternativa no teclado para mover o analógico direito para a esquerda (J por padrão).",
   "Keyboard Right Stick right fallback (L by default).": "Alternativa no teclado para mover o analógico direito para a direita (L por padrão).",
   "Keyboard Right Stick up fallback (I by default).": "Alternativa no teclado para mover o analógico direito para cima (I por padrão).",
+  "Turn this off for controller-only play. After you restart the game, it ignores keyboard and mouse input and leaves the cursor free for other apps.": "Desative esta opção para jogar só com o controle. Ao reiniciar o jogo, ele vai ignorar o teclado e o mouse e deixar o cursor livre para usar outros aplicativos.",
   "Keyboard and mouse": "Teclado e mouse",
   "LMB": "LMB",
   "Textures and distance": "Texturas e distância de renderização",

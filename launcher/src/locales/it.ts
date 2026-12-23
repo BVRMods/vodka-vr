@@ -1212,6 +1212,7 @@ export default {
   "Keyboard Right Stick left fallback (J by default).": "Tasto alternativo per la levetta destra verso sinistra (J di default).",
   "Keyboard Right Stick right fallback (L by default).": "Tasto alternativo per la levetta destra verso destra (L di default).",
   "Keyboard Right Stick up fallback (I by default).": "Tasto alternativo per la levetta destra verso l’alto (I di default).",
+  "Turn this off for controller-only play. After you restart the game, it ignores keyboard and mouse input and leaves the cursor free for other apps.": "Disattiva questa opzione per giocare solo con il controller. Al riavvio, il gioco ignorerà tastiera e mouse e lascerà libero il cursore per le altre app.",
   "Keyboard and mouse": "Tastiera e mouse",
   "LMB": "LMB",
   "Textures and distance": "Texture e distanza di visualizzazione",

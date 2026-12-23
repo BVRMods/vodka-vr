@@ -197,6 +197,10 @@ export const settingCopy: Record<string, SettingCopy> = {
     label: 'Shader progress bar',
     description: 'Shows progress while the game compiles shaders in the background.',
   },
+  enabled: {
+    label: 'Keyboard and mouse',
+    description: 'Turn this off for controller-only play. After you restart the game, it ignores keyboard and mouse input and leaves the cursor free for other apps.',
+  },
   nativeAim: {
     label: 'Raw mouse aim',
     description: 'Aims with direct mouse input, without controller-style acceleration.',

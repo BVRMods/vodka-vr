@@ -1212,6 +1212,7 @@ export default {
   "Keyboard Right Stick left fallback (J by default).": "Rechter Stick nach links per Tastatur (Standard: J).",
   "Keyboard Right Stick right fallback (L by default).": "Rechter Stick nach rechts per Tastatur (Standard: L).",
   "Keyboard Right Stick up fallback (I by default).": "Rechter Stick nach oben per Tastatur (Standard: I).",
+  "Turn this off for controller-only play. After you restart the game, it ignores keyboard and mouse input and leaves the cursor free for other apps.": "Schalte diese Option aus, um nur mit dem Controller zu spielen. Nach dem Neustart ignoriert das Spiel Tastatur und Maus und lässt den Mauszeiger für andere Apps frei.",
   "Keyboard and mouse": "Tastatur und Maus",
   "LMB": "LMB",
   "Textures and distance": "Texturen und Sichtweite",

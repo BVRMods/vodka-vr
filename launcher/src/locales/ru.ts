@@ -1269,6 +1269,7 @@ export default {
   "Keyboard Right Stick left fallback (J by default).": "Правый стик влево с клавиатуры (по умолчанию J).",
   "Keyboard Right Stick right fallback (L by default).": "Правый стик вправо с клавиатуры (по умолчанию L).",
   "Keyboard Right Stick up fallback (I by default).": "Правый стик вверх с клавиатуры (по умолчанию I).",
+  "Turn this off for controller-only play. After you restart the game, it ignores keyboard and mouse input and leaves the cursor free for other apps.": "Отключите эту настройку, чтобы играть только на геймпаде. После перезапуска игра будет игнорировать ввод с клавиатуры и мыши, а курсор можно будет свободно использовать в других приложениях.",
   "Keyboard and mouse": "Клавиатура и мышь",
   "LMB": "ЛКМ",
   "Textures and distance": "Текстуры и дальность прорисовки",
