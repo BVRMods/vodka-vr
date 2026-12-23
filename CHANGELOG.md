@@ -13,7 +13,7 @@ All of this is by twinsticks, on top of [dualsense-ps5-parity](https://github.co
 - **Button prompts** follow the device you last used. Clicks and map marks with the mouse land where the pointer is.
 - **Low memory addresses.** VODKA reserves the addresses the game needs before anything else can take them, and the launcher explains the crash when something already has.
 
-**Known limits.** The game picks its sound output when it starts or when Windows changes the default device, so choose the controller as the output first to hear the game on headphones plugged into it. Rumble stops while you use the mouse. Plugging in a USB cable ends that controller's Bluetooth link.
+**Known limits.** The game picks its sound output when it starts or when Windows changes the default device, so choose the controller as the output first to hear the game on headphones plugged into it. Rumble stops while you use the mouse. Plugging in a USB cable ends that controller's Bluetooth link. With two DualSense controllers on USB cables, the controller speaker stays off.
 
 ## 0.9.1 - Raw reflections, faster driving streaming, road and shadow fixes
 

@@ -25,16 +25,53 @@ fn is_pad(path: Option<&str>, name: &str) -> bool {
     }
 }
 
+/// The two with actuators and a speaker on their sound output.
+const DUALSENSES: [u16; 2] = [0x0ce6, 0x0df2];
+
+/// Whether the output is a DualSense's or a DualSense Edge's, and which of the
+/// two; `Some(None)` where only its name says so. Narrower than [`is_pad`],
+/// which is what the game's own sound keeps off.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn dualsense_of(path: Option<&str>, name: &str) -> Option<Option<u16>> {
+    match path.map(str::to_ascii_lowercase) {
+        Some(path) if path.contains("vid_") => {
+            let product = |id: &u16| path.contains("vid_054c") && path.contains(&format!("pid_{id:04x}"));
+            DUALSENSES.into_iter().find(product).map(Some)
+        }
+        _ => is_pad_name(name).then_some(None),
+    }
+}
+
 /// Whether the output `device`, called `name`, is a PlayStation controller's.
 ///
 /// # Safety
 /// COM is up on this thread.
 #[cfg(windows)]
 pub(crate) unsafe fn is_controller(device: &windows::Win32::Media::Audio::IMMDevice, name: &str) -> bool {
+    // SAFETY: the caller's.
+    is_pad(unsafe { behind(device) }.as_deref(), name)
+}
+
+/// [`dualsense_of`] of the output `device`, called `name`.
+///
+/// # Safety
+/// As [`is_controller`].
+#[cfg(windows)]
+pub(crate) unsafe fn dualsense(device: &windows::Win32::Media::Audio::IMMDevice, name: &str) -> Option<Option<u16>> {
+    // SAFETY: the caller's.
+    dualsense_of(unsafe { behind(device) }.as_deref(), name)
+}
+
+/// The path of the device behind an output, where Windows says.
+///
+/// # Safety
+/// As [`is_controller`].
+#[cfg(windows)]
+unsafe fn behind(device: &windows::Win32::Media::Audio::IMMDevice) -> Option<String> {
     use windows::Win32::Media::Audio::IDeviceTopology;
     use windows::Win32::System::Com::{CLSCTX_ALL, CoTaskMemFree};
     // SAFETY: COM calls on the endpoint; the string is ours to free.
-    let path = unsafe {
+    unsafe {
         device
             .Activate::<IDeviceTopology>(CLSCTX_ALL, None)
             .and_then(|topology| topology.GetConnector(0))
@@ -45,8 +82,7 @@ pub(crate) unsafe fn is_controller(device: &windows::Win32::Media::Audio::IMMDev
                 CoTaskMemFree(Some(id.0 as *const _));
                 text
             })
-    };
-    is_pad(path.as_deref(), name)
+    }
 }
 
 #[cfg(test)]
@@ -70,6 +106,19 @@ mod tests {
         ] {
             assert_eq!(is_pad(Some(&path(ids)), name), wanted, "{ids} {name}");
         }
+    }
+
+    /// The actuators and the speaker are a DualSense's and an Edge's alone.
+    #[test]
+    fn only_a_dualsense_or_an_edge_is_played_on() {
+        let of = |ids: &str| dualsense_of(Some(&format!(r"{{2}}.\\?\usb#{ids}&mi_00#7&1&0&0000")), "Speakers (Wireless Controller)");
+        assert_eq!(of("VID_054C&PID_0CE6"), Some(Some(0x0ce6)));
+        assert_eq!(of("vid_054c&pid_0df2"), Some(Some(0x0df2)));
+        for other in ["vid_054c&pid_05c4", "vid_054c&pid_09cc", "vid_054c&pid_0ba0", "vid_054c&pid_0d58", "vid_1532&pid_0ce6"] {
+            assert_eq!(of(other), None, "{other}");
+        }
+        assert_eq!(dualsense_of(None, "Speakers (DualSense Wireless Controller)"), Some(None));
+        assert_eq!(dualsense_of(None, "Speakers (Realtek(R) Audio)"), None);
     }
 
     #[test]

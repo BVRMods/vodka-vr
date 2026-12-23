@@ -250,7 +250,7 @@ mod stream {
     use std::time::{Duration, Instant};
 
     use super::super::super::{playstation, speaker};
-    use super::super::{Band, GAIN, LOG, PLAYING, STOPPING, lock, rumble, usb};
+    use super::super::{Band, GAIN, LOG, STOPPING, lock, rumble, set_playing, usb};
     use super::{
         Adapter, BLOCK, BLOCK_BYTES, LEVELS, Level, OPUS_BYTES, PAIR_SIZE, PERIOD, SPARE, Voice, haptics_report, pack, pair_report, starts, strength,
         surplus, usb_id,
@@ -344,12 +344,14 @@ mod stream {
             None => 0,
         };
         let _priority = Highest::set();
-        PLAYING.store(true, Ordering::Release);
-        stream(level, asked_depth, || playstation::media_pad() == Some(id), |report| out.write(report))
+        set_playing(true);
+        stream(id, level, asked_depth, || playstation::media_pad() == Some(id), |report| out.write(report))
     }
 
-    /// Sends the stream's reports with `write` while the pad is there.
+    /// Sends the stream's reports with `write` while the pad, connection
+    /// `id`, is there.
     pub(super) fn stream(
+        id: u64,
         mut level: usize,
         asked_depth: Option<u8>,
         there: impl Fn() -> bool,
@@ -381,7 +383,7 @@ mod stream {
             if STOPPING.load(Ordering::Acquire) || last && felt == 0 {
                 return Ok(());
             }
-            speaker::route(voice_depth.is_some());
+            speaker::route((!last && voice_depth.is_some()).then_some(id));
             match next {
                 Some(at) => {
                     let now = Instant::now();
@@ -799,7 +801,7 @@ mod tests {
             }
         });
         let mut sent: Vec<(Duration, Vec<u8>)> = Vec::new();
-        stream::stream(0, None, || began.elapsed() < Duration::from_millis(5500), |report| {
+        stream::stream(0, 0, None, || began.elapsed() < Duration::from_millis(5500), |report| {
             sent.push((began.elapsed(), report.to_vec()));
             true
         })
@@ -859,7 +861,7 @@ mod tests {
             lock().as_mut().unwrap().push(&[0.5; 2048], &[0.5; 2048]);
             let mut sent = Vec::new();
             let count = std::cell::Cell::new(0);
-            let ended = stream::stream(0, None, || count.get() < 3, |report| {
+            let ended = stream::stream(0, 0, None, || count.get() < 3, |report| {
                 count.set(count.get() + 1);
                 sent.push(report.to_vec());
                 goes
@@ -874,6 +876,6 @@ mod tests {
 
         // A pad that takes nothing: given up on.
         lock().as_mut().unwrap().push(&[0.5; 2048], &[0.5; 2048]);
-        assert!(stream::stream(0, None, || true, |_| false).is_err());
+        assert!(stream::stream(0, 0, None, || true, |_| false).is_err());
     }
 }

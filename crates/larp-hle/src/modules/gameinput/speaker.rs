@@ -23,17 +23,21 @@
 //!   the pad's output path set to its speaker (`set_report`).
 //!
 //! The sites are patched before the title runs, as they cannot be changed
-//! safely under its audio threads. Without a DualSense playing, a gate in
-//! assembly ([`ARMED`]) goes straight back to the title's own code.
+//! safely under its audio threads. The group too can only be made in the
+//! title's one audio set-up, so [`make_groups`] runs there once whether or not
+//! a pad is there: one that is plugged in later then has it. From then on,
+//! without a DualSense playing, a gate in assembly ([`ARMED`]) goes straight
+//! back to the title's own code: it reads its own flag and no more.
 //!
-//! While the pad has confirmed its output path ([`path_set`]) the sound is the
+//! The speaker belongs to one connection of one DualSense ([`own`]): only that
+//! pad's reader says what is in its jack and whether it took the report that
+//! sets its output path. Sounds move to `Pad` once both are known, and are the
 //! pad's alone. The setting's "both" also sends the voice to the main output
 //! as it goes there without the speaker: the routing's send for its group
 //! (`0x144de7060`: the group, the voice's gain, its pan from the routing's
-//! frame, its sends). That send is made too while the path is not confirmed,
-//! and with the speaker off, not playing or not there selector 6 goes to the
-//! main output alone, so a call is never lost. `LARP_DS_SPEAKER=0` leaves the
-//! hooks out.
+//! frame, its sends). While anything of this is not known, and with the
+//! speaker off, not playing or not there, selector 6 goes to the main output
+//! alone, so a call is never lost. `LARP_DS_SPEAKER=0` leaves the hooks out.
 
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
@@ -56,6 +60,11 @@ const REGISTER_GROUP: usize = 0x58f_baa0;
 const GROUP_ROOM: usize = 0x10;
 const REGISTERED: usize = 0x12d0;
 const REGISTER_ROOM: u32 = 18;
+/// The groups the title makes and registers from here to the end of its
+/// set-up: `PadHaptics`, and two more in the next call (`0x145cb3030`). Its
+/// maker and registration do not check for room: past the last place the
+/// registration writes over its own count.
+const TITLES_OWN: u32 = 3;
 
 /// The routing's fallback, `mov edi, 2` (the voice's selector 6 made 2).
 const FALLBACK: usize = 0x4de_69cf;
@@ -101,10 +110,12 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 /// title's "no group" and must not pass for it in [`selector_6`].
 static GROUP: AtomicUsize = AtomicUsize::new(0);
 static GROUP_ID: AtomicI32 = AtomicI32::new(i32::MIN);
+/// The title's audio set-up came by [`make_groups`].
+static SET_UP: AtomicBool = AtomicBool::new(false);
 /// 1 while a DualSense's audio runs and the speaker is not turned off. Every
 /// hook tests it first: while it is 0 no code of ours follows voices or lines.
-static ARMED: AtomicU32 = AtomicU32::new(0);
-/// Whether the pad's speaker plays.
+pub(super) static ARMED: AtomicU32 = AtomicU32::new(0);
+/// Whether the pad's speaker plays: its output path is confirmed.
 static ROUTED: AtomicU32 = AtomicU32::new(0);
 /// Read by the fallback's stub: 1 while selector 6, the phone's own sounds and
 /// the GPS, goes to `Pad`, and the voices from the phone to the pad as well.
@@ -146,23 +157,95 @@ fn both() -> bool {
     }
 }
 
-/// Whether a pad took the report that turns its speaker on.
-static PATH_SET: AtomicBool = AtomicBool::new(false);
+/// The connection whose speaker plays, and what its own reader has said of it.
+/// The hooks never take its lock: they read what [`Owner::publish`] stores.
+struct Owner {
+    /// The connection's id; `None` without a DualSense, or with two on cables,
+    /// whose sound outputs cannot be told apart.
+    id: Option<u64>,
+    /// Its USB product, over the cable.
+    wired: Option<u16>,
+    /// Whether headphones are in its jack, once it has said.
+    jack: Option<bool>,
+    /// Whether its reports are to turn its speaker on.
+    asked: bool,
+    /// Whether it took the last report that did.
+    path: bool,
+}
 
-/// The pad's reader: whether its speaker is on.
-pub(super) fn path_set(on: bool) {
-    PATH_SET.store(on, Ordering::Relaxed);
-    follow_path();
+static OWNER: Mutex<Owner> = Mutex::new(Owner::none());
+
+impl Owner {
+    const fn none() -> Owner {
+        Owner { id: None, wired: None, jack: None, asked: false, path: false }
+    }
+
+    /// Lets the hooks move sounds to the pad, or not any more. They do only
+    /// while the pad's output path is confirmed to be its speaker.
+    fn publish(&self) {
+        let on = self.asked && self.path;
+        MAIN_TOO.store(u32::from(!pad_only(both(), self.path)), Ordering::Release);
+        // Its sounds that already go to `Pad` still end there.
+        PHONE_ROUTED.store(u32::from(on && options::on(ControllerOption::PhoneSpeaker)), Ordering::Release);
+        let was = ROUTED.swap(u32::from(on), Ordering::AcqRel) != 0;
+        if was != on {
+            for ring in [&RING, &SCANNER, &HANDSET] {
+                lock(ring).clear();
+            }
+            if on {
+                tracing::info!("controller speaker: phone, calls and police radio go to the pad");
+            }
+        }
+    }
+}
+
+/// The pads open now: `id` is the connection whose speaker is used, over the
+/// cable when `wired` (its USB product). Another one than before starts with
+/// nothing known, and nothing moves to it until it has said its own; with
+/// `None` the hooks are the title's own code again when this returns.
+pub(super) fn own(id: Option<u64>, wired: Option<u16>) {
+    let mut owner = lock(&OWNER);
+    if (owner.id, owner.wired) == (id, wired) {
+        return;
+    }
+    *owner = Owner { id, wired, ..Owner::none() };
+    owner.publish();
+    ARMED.store(0, Ordering::Release);
+}
+
+/// Whether the speaker is that of connection `id`.
+pub(super) fn owned_by(id: u64) -> bool {
+    lock(&OWNER).id == Some(id)
+}
+
+/// The connection whose USB sound output is the one of USB product `product`
+/// (`None`: Windows does not say).
+pub(super) fn usb_owner(product: Option<u16>) -> Option<u64> {
+    let owner = lock(&OWNER);
+    owner.id.filter(|_| owner.wired.is_some_and(|wired| product.is_none_or(|product| product == wired)))
+}
+
+/// Whether headphones are in the jack of that one, once it has said.
+pub(super) fn usb_headphones(product: Option<u16>) -> Option<bool> {
+    let id = usb_owner(product)?;
+    let owner = lock(&OWNER);
+    owner.jack.filter(|_| owner.id == Some(id))
+}
+
+/// The reader of connection `id`: whether the pad's speaker is on, as far as
+/// the pad confirmed. Another's than the owner's says nothing.
+pub(super) fn path_set(id: u64, on: bool) {
+    let mut owner = lock(&OWNER);
+    if owner.id == Some(id) && owner.path != on {
+        owner.path = on;
+        owner.publish();
+        tracing::info!(on, "controller speaker: output path set");
+    }
 }
 
 /// Whether a voice for the pad's speaker skips the main output.
 fn pad_only(both: bool, path_set: bool) -> bool {
     path_set && !both
-}
-
-fn follow_path() {
-    let alone = pad_only(both(), PATH_SET.load(Ordering::Relaxed));
-    MAIN_TOO.store(u32::from(!alone), Ordering::Release);
 }
 
 /// Places the hooks.
@@ -246,31 +329,77 @@ fn fallback_stub() -> Vec<u8> {
 extern "system" fn make_groups() {
     let base = BASE.load(Ordering::Acquire);
     // SAFETY: the title's mix manager, during its audio set-up, on its
-    // thread; its own maker and registration.
+    // thread; its own makers and registration.
     unsafe {
-        let manager = *((base + MANAGER) as *const usize);
-        if manager != 0 {
-            let room = *((manager + GROUP_ROOM) as *const u32);
-            let made = *((manager + GROUP_COUNT) as *const u32);
-            let registered = *((manager + REGISTERED) as *const u32);
-            if made < room && registered < REGISTER_ROOM {
-                let make: extern "system" fn(usize, *const u8, u32, u8, u8, i32) -> usize =
-                    std::mem::transmute(base + MAKE_GROUP);
-                let register: extern "system" fn(usize, usize) = std::mem::transmute(base + REGISTER_GROUP);
-                let group = make(manager, c"Pad".as_ptr().cast(), 1, 1, 0, -1);
-                let groups = *((manager + GROUPS) as *const usize);
-                if let Some(id) = index(group, groups) {
-                    register(manager, group);
-                    GROUP.store(group, Ordering::Release);
-                    GROUP_ID.store(id, Ordering::Release);
-                    tracing::info!(group = id, "controller speaker: the Pad group is made");
-                }
-            } else {
-                tracing::warn!(made, room, registered, "controller speaker: no room for the Pad group; selector 6 stays on the main output");
-            }
+        // Not with only some of the hooks placed.
+        let manager = INSTALLED.load(Ordering::Acquire).then(|| *((base + MANAGER) as *const usize));
+        make_pad_and(
+            manager,
+            std::mem::transmute::<usize, MakeGroup>(base + MAKE_GROUP),
+            std::mem::transmute::<usize, RegisterGroup>(base + REGISTER_GROUP),
+            std::mem::transmute::<usize, extern "system" fn()>(base + PAD_HAPTICS_MAKER),
+        );
+    }
+}
+
+/// [`make_pad`] in the mix manager, if one is given, and in any case what the
+/// title calls here.
+///
+/// # Safety
+/// As [`make_pad`].
+unsafe fn make_pad_and(manager: Option<usize>, make: MakeGroup, register: RegisterGroup, titles: extern "system" fn()) {
+    if let Some(manager) = manager {
+        // SAFETY: the caller's.
+        unsafe { make_pad(manager, make, register) };
+        SET_UP.store(true, Ordering::Release);
+    }
+    titles();
+}
+
+type MakeGroup = extern "system" fn(usize, *const u8, u32, u8, u8, i32) -> usize;
+type RegisterGroup = extern "system" fn(usize, usize);
+
+/// Whether `Pad` fits beside the groups the title still makes.
+fn has_room(made: u32, room: u32, registered: u32) -> bool {
+    let after = |count: u32| count.saturating_add(1 + TITLES_OWN);
+    after(made) <= room && after(registered) <= REGISTER_ROOM
+}
+
+/// Makes and registers `Pad` with the title's `make` and `register`, if there
+/// is room. It says nothing here, on the title's thread: [`tell_group`] does.
+///
+/// # Safety
+/// `manager` is the title's mix manager, or 0.
+unsafe fn make_pad(manager: usize, make: MakeGroup, register: RegisterGroup) {
+    if manager == 0 {
+        return;
+    }
+    // SAFETY: the manager's fields.
+    unsafe {
+        let count = |at: usize| *((manager + at) as *const u32);
+        if !has_room(count(GROUP_COUNT), count(GROUP_ROOM), count(REGISTERED)) {
+            return;
         }
-        let original: extern "system" fn() = std::mem::transmute(base + PAD_HAPTICS_MAKER);
-        original();
+        let group = make(manager, c"Pad".as_ptr().cast(), 1, 1, 0, -1);
+        if let Some(id) = index(group, *((manager + GROUPS) as *const usize)) {
+            register(manager, group);
+            GROUP.store(group, Ordering::Release);
+            GROUP_ID.store(id, Ordering::Release);
+        }
+    }
+}
+
+/// Says in the log, once, whether the title has the group: on the player's
+/// thread, with a pad there.
+fn tell_group() {
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    if SET_UP.load(Ordering::Acquire) && !TOLD.swap(true, Ordering::Relaxed) {
+        let group = GROUP_ID.load(Ordering::Acquire);
+        if group >= 0 {
+            tracing::info!(group, "controller speaker: the Pad group is made");
+        } else {
+            tracing::warn!("controller speaker: no room for the Pad group; its sounds stay on the main output");
+        }
     }
 }
 
@@ -374,67 +503,50 @@ pub(super) fn armed() -> bool {
     ARMED.load(Ordering::Relaxed) != 0
 }
 
-/// Whether selector 6 goes to `Pad` now, and the report's audio fields.
-/// `streaming`: the player has the pad's USB or Bluetooth audio open. Called
-/// by the player with every turn while it plays, and once when it stops.
-pub(super) fn route(streaming: bool) {
-    let armed = streaming && available() && options::on(ControllerOption::Speaker);
-    let on = armed
-        && !muted()
-        && headphones_now() != Some(true)
-        // The keyboard and mouse or another pad in use: the sounds stay on
-        // the main output.
-        && !super::playstation_aside();
+/// Whether the pad's speaker is to play now. `stream`: the connection whose
+/// USB or Bluetooth audio the player has open, `None` for none that is known.
+/// Called by the player with every turn while it plays, and once when it stops.
+pub(super) fn route(stream: Option<u64>) {
+    let aside = super::playstation_aside();
+    if stream.is_some() {
+        tell_group();
+    }
+    let mut owner = lock(&OWNER);
+    let armed = stream.is_some() && stream == owner.id && available() && options::on(ControllerOption::Speaker);
+    // Headphones: the PS5 then leaves the speaker off, and the sounds stay on
+    // the main output. So they do until the pad has said there are none, and
+    // while the keyboard and mouse or another pad is in use.
+    owner.asked = armed && owner.jack == Some(false) && !muted() && !aside;
     if armed && !self::armed() {
         // Nothing made ready before counts as a call.
         phone::reset();
     }
-    // Its sounds that already go to `Pad` still end there.
-    let phone = on && options::on(ControllerOption::PhoneSpeaker);
-    follow_path();
     if armed {
         // The gate opens before any sound moves.
         ARMED.store(1, Ordering::Release);
     }
-    PHONE_ROUTED.store(u32::from(phone), Ordering::Release);
-    let was = ROUTED.swap(u32::from(on), Ordering::AcqRel) != 0;
+    owner.publish();
     if !armed {
         // And closes after the last one stopped moving.
         ARMED.store(0, Ordering::Release);
     }
-    if was != on {
-        if on {
-            tracing::info!("controller speaker: phone, calls and police radio go to the pad (and stay on the main output until its speaker is on)");
-        } else {
-            lock(&RING).clear();
-            lock(&SCANNER).clear();
-            lock(&HANDSET).clear();
-        }
-    }
 }
 
-/// Whether headphones are in the pad's jack: the PS5 then leaves its speaker
-/// off, and the sounds stay on the main output.
-/// 0: not known (no report of the pad's yet), 1: none, 2: plugged in.
-static HEADPHONES: AtomicU8 = AtomicU8::new(0);
-
-/// Whether headphones are in the pad's jack, once the pad has said.
-pub(super) fn headphones_now() -> Option<bool> {
-    match HEADPHONES.load(Ordering::Acquire) {
-        1 => Some(false),
-        2 => Some(true),
-        _ => None,
+/// The reader of connection `id`: whether headphones are in the pad's jack.
+/// The speaker stops at once when they are plugged in.
+pub(super) fn headphones(id: u64, plugged: bool) {
+    let mut owner = lock(&OWNER);
+    if owner.id != Some(id) || owner.jack == Some(plugged) {
+        return;
     }
-}
-
-/// The pad's reader: whether headphones are in its jack; `None` once the pad
-/// is gone.
-pub(super) fn headphones(plugged: Option<bool>) {
-    let state = plugged.map_or(0, |plugged| 1 + u8::from(plugged));
-    let before = HEADPHONES.swap(state, Ordering::AcqRel);
+    let before = owner.jack.replace(plugged);
+    if plugged {
+        owner.asked = false;
+        owner.publish();
+    }
     // Told when they are plugged in or out, not for every pad without them.
-    if before != state && (before == 2 || state == 2) {
-        tracing::info!(plugged = state == 2, "controller speaker: headphones in the controller (its speaker is off while they are)");
+    if plugged || before.is_some() {
+        tracing::info!(plugged, "controller speaker: headphones in the controller (its speaker is off while they are)");
     }
 }
 
@@ -471,7 +583,7 @@ pub(super) fn mute_light(before: Option<bool>, muted: bool) -> Option<bool> {
     if muted { Some(true) } else { (before == Some(true)).then_some(false) }
 }
 
-/// Whether the speaker is playing (the report then carries its fields).
+/// Whether the speaker is playing.
 pub(super) fn routed() -> bool {
     ROUTED.load(Ordering::Relaxed) != 0
 }
@@ -488,11 +600,15 @@ pub(super) enum Audio {
     Restored,
 }
 
-/// The report's audio for now, after `before`: the speaker while it plays,
-/// its path given back once when it stops (or on the way out, `ending`), and
-/// otherwise nothing.
-pub(super) fn audio(before: Audio, ending: bool) -> Audio {
-    if !ending && routed() {
+/// The report's audio for now of connection `id`, after `before`: the speaker
+/// while it is to play, its path given back when it stops (or on the way out,
+/// `ending`) or is another pad's, and otherwise nothing.
+pub(super) fn audio(id: u64, before: Audio, ending: bool) -> Audio {
+    let asked = || {
+        let owner = lock(&OWNER);
+        owner.asked && owner.id == Some(id)
+    };
+    if !ending && asked() {
         Audio::Speaker
     } else if before == Audio::Speaker {
         Audio::Restored
@@ -665,13 +781,13 @@ pub(super) fn tell_first_sounds() {
 
 /// Takes a bus's frame for the pad's speaker, at the gain the title's send to
 /// `Pad` has (2), and leaves silence for the groups that read the bus after
-/// this step: the main output. Only while the pad has confirmed its speaker
-/// is on; the setting's "both" leaves the bus as it is.
+/// this step: the main output. Only while [`routed`]; the setting's "both"
+/// leaves the bus as it is.
 ///
 /// # Safety
 /// `group` is the bus `which`, in its output step.
 pub(super) unsafe fn take_bus(group: usize, which: Bus) {
-    if !routed() || !PATH_SET.load(Ordering::Relaxed) {
+    if !routed() {
         return;
     }
     let phone = || PHONE_ROUTED.load(Ordering::Relaxed) != 0;
@@ -890,8 +1006,12 @@ pub(super) fn available() -> bool {
 #[cfg(test)]
 static TESTED: AtomicBool = AtomicBool::new(false);
 
+/// Held by the tests of any module that own the speaker or route to it.
 #[cfg(test)]
-fn test(on: bool) {
+pub(super) static ROUTING: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(super) fn test(on: bool) {
     TESTED.store(on, Ordering::Release);
 }
 
@@ -1296,8 +1416,36 @@ mod activity {
 mod tests {
     use super::*;
 
-    /// Held by the tests that set ROUTED or need it unset.
-    static ROUTING: Mutex<()> = Mutex::new(());
+    /// One wired DualSense with nothing in its jack that took its report, or
+    /// what of it is asked for: until dropped, with nothing else routing.
+    struct Pad(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    impl Pad {
+        const ID: u64 = 70;
+
+        fn new(jack: Option<bool>, path: bool) -> Pad {
+            let pad = Pad(lock(&ROUTING));
+            test(true);
+            own(Some(Self::ID), Some(0x0ce6));
+            if let Some(jack) = jack {
+                headphones(Self::ID, jack);
+            }
+            path_set(Self::ID, path);
+            pad
+        }
+    }
+
+    impl Drop for Pad {
+        fn drop(&mut self) {
+            route(None);
+            own(None, None);
+            test(false);
+        }
+    }
+
+    fn hooks() -> [u32; 3] {
+        [&ARMED, &ROUTED, &PHONE_ROUTED].map(|flag| flag.load(Ordering::Relaxed))
+    }
 
     #[test]
     fn the_sites_line_up() {
@@ -1555,7 +1703,7 @@ mod tests {
 
     #[test]
     fn the_police_radio_bus_is_silenced_only_while_the_pad_plays_it() {
-        let _routed = ROUTING.lock();
+        let _pad = Pad::new(Some(false), false);
         // A stand-in image: a manager with three groups, the third the bus.
         let mut samples = vec![0.25f32; FRAME];
         let mut groups = vec![0u8; GROUP_SIZE * 3];
@@ -1568,14 +1716,12 @@ mod tests {
             // Not routed: left to the normal output.
             take_bus(bus, Bus::Radio);
             assert!(samples.iter().all(|&s| s == 0.25));
-            ROUTED.store(1, Ordering::Relaxed);
+            route(Some(Pad::ID));
             take_bus(bus, Bus::Radio);
             assert!(samples.iter().all(|&s| s == 0.25), "the speaker is not confirmed on");
-            path_set(true);
+            path_set(Pad::ID, true);
             take_bus(bus, Bus::Radio);
         }
-        ROUTED.store(0, Ordering::Relaxed);
-        path_set(false);
         assert!(samples.iter().all(|&s| s == 0.0));
         let taken: Vec<f32> = lock(&SCANNER).drain(..).collect();
         assert_eq!(taken.len(), FRAME);
@@ -1584,7 +1730,7 @@ mod tests {
 
     #[test]
     fn the_phone_and_the_radio_are_switched_apart() {
-        let _routed = ROUTING.lock();
+        let _pad = Pad::new(Some(false), true);
         let mut samples = vec![0.25f32; FRAME];
         let mut bus = vec![0u8; GROUP_SIZE];
         let at = bus.as_mut_ptr() as usize;
@@ -1593,12 +1739,10 @@ mod tests {
             ((at + GROUP_CHANNELS) as *mut u32).write_unaligned(1);
             ((at + GROUP_BUFFERS) as *mut usize).write_unaligned(samples.as_mut_ptr() as usize);
         }
-        test(true);
-        path_set(true);
         for (phone, radio) in [(None, None), (Some(0.0), None), (None, Some(0.0)), (Some(0.0), Some(0.0)), (Some(1.0), Some(1.0))] {
             options::set(ControllerOption::PhoneSpeaker, phone);
             options::set(ControllerOption::CopScanner, radio);
-            route(true);
+            route(Some(Pad::ID));
             assert!(routed(), "the speaker itself stays on");
             for (which, on) in [(Bus::Handset, phone != Some(0.0)), (Bus::Radio, radio != Some(0.0))] {
                 samples.fill(0.25);
@@ -1609,12 +1753,9 @@ mod tests {
         }
         options::set(ControllerOption::PhoneSpeaker, None);
         options::set(ControllerOption::CopScanner, None);
-        route(false);
-        assert_eq!(PHONE_ROUTED.load(Ordering::Relaxed), 0);
-        test(false);
-        path_set(false);
-        lock(&SCANNER).clear();
-        lock(&HANDSET).clear();
+        route(None);
+        assert_eq!(hooks(), [0; 3]);
+        assert_eq!(queued(), 0);
     }
 
     #[test]
@@ -1650,51 +1791,184 @@ mod tests {
 
     #[test]
     fn the_hooks_are_armed_while_a_pad_streams_and_the_speaker_is_on() {
-        let _routed = ROUTING.lock();
-        test(true);
-        for (streaming, choice, wanted) in [
-            (true, None, true),
-            (false, None, false),
-            (true, Some(1.0), true),
-            (true, Some(2.0), true),
-            (true, Some(0.0), false),
+        let _pad = Pad::new(Some(false), true);
+        for (stream, choice, wanted) in [
+            (Some(Pad::ID), None, true),
+            (None, None, false),
+            (Some(Pad::ID), Some(1.0), true),
+            (Some(Pad::ID), Some(2.0), true),
+            (Some(Pad::ID), Some(0.0), false),
+            // The sound output of another pad.
+            (Some(Pad::ID + 1), None, false),
         ] {
             options::set(ControllerOption::Speaker, choice);
-            route(streaming);
-            assert_eq!((armed(), routed()), (wanted, wanted), "{streaming} {choice:?}");
+            route(stream);
+            assert_eq!(hooks(), [u32::from(wanted); 3], "{stream:?} {choice:?}");
         }
         options::set(ControllerOption::Speaker, None);
-        // Headphones: still armed, and nothing moves. Not known is not plugged.
-        for (jack, on) in [(Some(true), false), (Some(false), true), (None, true)] {
-            headphones(jack);
-            route(true);
-            assert_eq!((armed(), routed(), headphones_now()), (true, on, jack));
-        }
-        route(false);
+        // Headphones: nothing moves, at once and not with the player's next
+        // turn.
+        route(Some(Pad::ID));
+        headphones(Pad::ID, true);
+        assert_eq!(hooks(), [1, 0, 0]);
+        route(Some(Pad::ID));
+        assert_eq!(hooks(), [1, 0, 0]);
+        headphones(Pad::ID, false);
+        route(Some(Pad::ID));
+        assert_eq!(hooks(), [1; 3]);
+    }
+
+    /// The pad's sound output is open before its first report, and its first
+    /// report comes before it took ours: the main output has it until then.
+    #[test]
+    fn nothing_moves_until_the_pad_has_said_its_jack_and_taken_the_path() {
+        let _pad = Pad::new(None, false);
+        let asked = || audio(Pad::ID, Audio::Untouched, false) == Audio::Speaker;
+        route(Some(Pad::ID));
+        assert_eq!((asked(), hooks()), (false, [1, 0, 0]));
+        headphones(Pad::ID, false);
+        route(Some(Pad::ID));
+        assert_eq!((asked(), hooks()), (true, [1, 0, 0]));
+        assert_eq!(MAIN_TOO.load(Ordering::Relaxed), 1);
+        // The report failed.
+        path_set(Pad::ID, false);
+        assert_eq!(hooks(), [1, 0, 0]);
+        path_set(Pad::ID, true);
+        assert_eq!((hooks(), MAIN_TOO.load(Ordering::Relaxed)), ([1; 3], 0));
+    }
+
+    /// The hooks are the title's own code when the pad is gone, with its
+    /// sound output still open, and come back with the next connection.
+    #[test]
+    fn a_pad_that_goes_disarms_the_hooks_at_once() {
+        let _pad = Pad::new(Some(false), true);
+        route(Some(Pad::ID));
+        assert_eq!(hooks(), [1; 3]);
+        push_for_test(&[0.5; 8]);
+        own(None, None);
+        assert_eq!((hooks(), queued()), ([0; 3], 0));
+        // The player's next turns, its output not ended yet.
+        route(Some(Pad::ID));
+        assert_eq!(hooks(), [0; 3]);
+        assert_eq!(usb_owner(Some(0x0ce6)), None);
+        // Again, as another connection: nothing of the first is kept.
+        own(Some(Pad::ID + 1), Some(0x0ce6));
+        route(Some(Pad::ID + 1));
+        assert_eq!(hooks(), [1, 0, 0]);
+        headphones(Pad::ID + 1, false);
+        path_set(Pad::ID + 1, true);
+        route(Some(Pad::ID + 1));
+        assert_eq!(hooks(), [1; 3]);
+    }
+
+    /// Another pad's reader, or one of a connection that was replaced and is
+    /// still on its way out.
+    #[test]
+    fn only_the_owners_reader_is_heard() {
+        let _pad = Pad::new(Some(false), true);
+        route(Some(Pad::ID));
+        let other = Pad::ID + 5;
+        headphones(other, true);
+        path_set(other, false);
+        route(Some(Pad::ID));
+        assert_eq!(hooks(), [1; 3]);
+        assert_eq!(usb_headphones(Some(0x0ce6)), Some(false));
+        assert_eq!(audio(other, Audio::Speaker, false), Audio::Restored);
+        // Bluetooth takes over: the cable's reader has no say in it, and the
+        // USB output is nobody's.
+        own(Some(other), None);
+        path_set(Pad::ID, true);
+        headphones(Pad::ID, false);
+        route(Some(other));
+        assert_eq!(hooks(), [1, 0, 0]);
+        assert_eq!((usb_owner(None), usb_headphones(None)), (None, None));
+        assert_eq!(audio(Pad::ID, Audio::Speaker, false), Audio::Restored);
+        // Of the two products only the one there is.
+        own(Some(Pad::ID), Some(0x0df2));
+        assert_eq!([Some(0x0ce6), Some(0x0df2), None].map(usb_owner), [None, Some(Pad::ID), Some(Pad::ID)]);
+    }
+
+    /// The hooks were not all placed, or the title has no group.
+    #[test]
+    fn without_the_group_nothing_is_armed() {
+        let _pad = Pad::new(Some(false), true);
         test(false);
+        assert!(!available());
+        route(Some(Pad::ID));
+        assert_eq!(hooks(), [0; 3]);
+        test(true);
+    }
+
+    /// `Pad` leaves the title its own three, and never more than one less than
+    /// the places there are.
+    #[test]
+    fn the_group_is_made_only_beside_the_titles_own() {
+        use std::sync::atomic::AtomicUsize;
+        for (made, room, registered, wanted) in [
+            (10, 64, 10, true),
+            (60, 64, 14, true),
+            // One short, of either.
+            (61, 64, 10, false),
+            (10, 64, 15, false),
+            (63, 64, 10, false),
+            (10, 64, 17, false),
+            (64, 64, 18, false),
+            (u32::MAX, 64, u32::MAX, false),
+        ] {
+            assert_eq!(has_room(made, room, registered), wanted, "{made} {room} {registered}");
+        }
+        assert_eq!((MAKERS_CALL + 5, TITLES_OWN), (0x1d2_dda2, 3));
+
+        static MADE: AtomicUsize = AtomicUsize::new(0);
+        extern "system" fn make(manager: usize, _: *const u8, _: u32, _: u8, _: u8, _: i32) -> usize {
+            MADE.fetch_add(1, Ordering::Relaxed);
+            // Not one of the manager's groups: nothing is kept of it.
+            manager
+        }
+        extern "system" fn register(_: usize, _: usize) {
+            unreachable!("not the manager's");
+        }
+        static TITLES: AtomicUsize = AtomicUsize::new(0);
+        extern "system" fn titles() {
+            TITLES.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut manager = vec![0u64; 0x1300 / 8];
+        let at = manager.as_mut_ptr() as usize;
+        // The title's own is made once whatever becomes of `Pad`: no room,
+        // room, no manager, and hooks that were not all placed.
+        for (n, (made, manager, calls)) in
+            [(61u32, Some(at), 0), (60, Some(at), 1), (60, Some(0), 1), (60, None, 1)].into_iter().enumerate()
+        {
+            // SAFETY: inside our own buffer.
+            unsafe {
+                ((at + GROUP_ROOM) as *mut u32).write(64);
+                ((at + GROUP_COUNT) as *mut u32).write(made);
+                make_pad_and(manager, make, register, titles);
+            }
+            assert_eq!((MADE.load(Ordering::Relaxed), TITLES.load(Ordering::Relaxed)), (calls, n + 1));
+        }
     }
 
     #[test]
     fn both_is_the_menus_choice_and_keeps_the_main_output() {
-        let _routed = ROUTING.lock();
-        path_set(true);
+        let _pad = Pad::new(Some(false), true);
         for (choice, main_too) in [(Some(1.0), 0), (Some(2.0), 1)] {
             options::set(ControllerOption::Speaker, choice);
-            route(false);
+            route(None);
             assert_eq!(MAIN_TOO.load(Ordering::Relaxed), main_too);
         }
         options::set(ControllerOption::Speaker, None);
-        path_set(false);
+        path_set(Pad::ID, false);
         assert_eq!(MAIN_TOO.load(Ordering::Relaxed), 1);
     }
 
     #[test]
     fn the_path_is_given_back_once() {
         // Not routed: untouched, unless the speaker played in the last report.
-        let _routed = ROUTING.lock();
-        assert_eq!(audio(Audio::Untouched, false), Audio::Untouched);
-        assert_eq!(audio(Audio::Speaker, false), Audio::Restored);
-        assert_eq!(audio(Audio::Restored, false), Audio::Untouched);
+        let _pad = Pad::new(None, false);
+        assert_eq!(audio(Pad::ID, Audio::Untouched, false), Audio::Untouched);
+        assert_eq!(audio(Pad::ID, Audio::Speaker, false), Audio::Restored);
+        assert_eq!(audio(Pad::ID, Audio::Restored, false), Audio::Untouched);
     }
 
     #[test]

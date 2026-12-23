@@ -101,6 +101,13 @@ static IMAGE: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static HOOKED: AtomicBool = AtomicBool::new(false);
 static PLAYER_STARTED: AtomicBool = AtomicBool::new(false);
+/// Whether the haptics are on: the player runs, and nobody switched them off.
+static WANTED: AtomicBool = AtomicBool::new(false);
+/// Whether the last DualSense went away while an output was open.
+static LOST: AtomicBool = AtomicBool::new(false);
+/// Whether the mixer hook takes the haptics, read by [`mixer_gate`]: they are
+/// wanted, a DualSense's output is open, and it is not [`LOST`]. Only
+/// [`follow_pad`] sets it.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static LIVE_DISABLED: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
@@ -520,6 +527,35 @@ fn excess(queued: usize, padding: u32) -> usize {
 /// Whether the pad's endpoint is open.
 static PLAYING: AtomicBool = AtomicBool::new(false);
 
+/// Changes what [`ACTIVE`] follows, then it. Off, what is in the ring goes.
+fn follow_pad(change: impl FnOnce()) {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    change();
+    let on = WANTED.load(Ordering::Acquire) && PLAYING.load(Ordering::Acquire) && !LOST.load(Ordering::Acquire);
+    if ACTIVE.swap(on, Ordering::AcqRel) && !on {
+        clear_pending();
+    }
+}
+
+/// The player: whether it has a DualSense's output open. Windows (or the
+/// Bluetooth link) just gave it, so its pad is there.
+fn set_playing(on: bool) {
+    follow_pad(|| {
+        PLAYING.store(on, Ordering::Release);
+        if on {
+            LOST.store(false, Ordering::Release);
+        }
+    });
+}
+
+/// The HID pads: whether any DualSense is open. Without one the mixer is the
+/// title's own again when this returns, however long Windows keeps the pad's
+/// output.
+pub(super) fn dualsense_open(any: bool) {
+    follow_pad(|| LOST.store(!any, Ordering::Release));
+}
+
 /// Whether the haptics go to the pad: the PS5's behaviour that goes with
 /// them (`engine_haptics`, `ps5_rumble`) is on only then. Not while another
 /// pad is the one in use: that one gets the title's own rumble.
@@ -695,8 +731,37 @@ unsafe fn pad_haptics_group(base: usize) -> Option<usize> {
     }
 }
 
-/// In front of the mixer's per-group output step.
+/// In front of the mixer's per-group output step: [`output_step`] while a
+/// DualSense plays the haptics or the speaker's sounds, and otherwise the
+/// title's own step after these two flags are read.
+#[unsafe(naked)]
+extern "system" fn mixer_gate() {
+    core::arch::naked_asm!(
+        "cmp byte ptr [rip + {active}], 0",
+        "jne {hook}",
+        "cmp dword ptr [rip + {armed}], 0",
+        "jne {hook}",
+        "jmp qword ptr [rip + {title}]",
+        active = sym ACTIVE,
+        armed = sym super::speaker::ARMED,
+        hook = sym output_step,
+        title = sym TRAMPOLINE,
+    )
+}
+
+/// What the mixer's output step is sent to. The diagnostics build times every
+/// frame, with a pad or without.
+fn mixer_hook() -> usize {
+    if cfg!(feature = "diagnostics") { output_step as *const () as usize } else { mixer_gate as *const () as usize }
+}
+
+/// How often the tests came to [`output_step`].
+#[cfg(test)]
+static STEPS: AtomicU32 = AtomicU32::new(0);
+
 unsafe extern "system" fn output_step(group: usize) -> usize {
+    #[cfg(test)]
+    STEPS.fetch_add(1, Ordering::Relaxed);
     #[cfg(all(windows, feature = "diagnostics"))]
     // SAFETY: the displaced prologue reads this live group's output object.
     unsafe {
@@ -767,21 +832,21 @@ unsafe fn take(group: usize, feedback: super::Feedback) {
     }
 }
 
-/// Starts the WASAPI player thread and enables ring capture once (at startup
-/// when a PlayStation pad is present or `LARP_DS_HAPTICS=1`, or later when a
-/// PlayStation pad connects after launch).
+/// Starts the WASAPI player thread once (at startup when a DualSense is
+/// present or `LARP_DS_HAPTICS=1`, or later when one connects after launch).
+/// The mixer's frames are taken only once it has an output open.
 #[cfg(windows)]
 fn start_player() {
     if STOPPING.load(Ordering::Acquire) || PLAYER_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
     *lock() = Some(Ring::new(RING));
-    ACTIVE.store(true, Ordering::Release);
+    follow_pad(|| WANTED.store(true, Ordering::Release));
     if let Err(e) = std::thread::Builder::new()
         .name("larp-haptics".into())
         .spawn(player::run)
     {
-        ACTIVE.store(false, Ordering::Release);
+        follow_pad(|| WANTED.store(false, Ordering::Release));
         PLAYER_STARTED.store(false, Ordering::Release);
         tracing::warn!(error = %e, "haptics: the player thread did not start");
         return;
@@ -827,17 +892,18 @@ fn wait_for_retry(since_seq: u64, timeout: std::time::Duration) {
     });
 }
 
-/// Called by [`super::playstation`] when a PlayStation pad connects after
+/// Called by [`super::playstation`] when a DualSense connects after
 /// launch so USB PadHaptics starts automatically even if the pad was asleep or
 /// unplugged at startup, and wakes an already-running player thread immediately
 /// on USB replug instead of waiting out the 3-second retry sleep.
 #[cfg(windows)]
-pub(super) fn on_playstation_connected() {
+pub(super) fn on_dualsense_connected() {
     if HOOKED.load(Ordering::Acquire)
         && !STOPPING.load(Ordering::Acquire)
         && !LIVE_DISABLED.load(Ordering::Acquire)
     {
         start_player();
+        follow_pad(|| WANTED.store(true, Ordering::Release));
         wake_player();
     }
 }
@@ -869,33 +935,20 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
     match parse_haptics_setting(Some(mode)) {
         HapticsSetting::Off => {
             LIVE_DISABLED.store(true, Ordering::Release);
-            ACTIVE.store(false, Ordering::Release);
-            if let Some(ring) = lock().as_mut() {
-                ring.clear();
-            }
+            follow_pad(|| WANTED.store(false, Ordering::Release));
         }
         HapticsSetting::ForceOn => {
             LIVE_DISABLED.store(false, Ordering::Release);
-            if PLAYER_STARTED.load(Ordering::Acquire) {
-                ACTIVE.store(true, Ordering::Release);
-            } else {
-                start_player();
-            }
+            start_player();
+            follow_pad(|| WANTED.store(true, Ordering::Release));
         }
         HapticsSetting::Auto => {
             LIVE_DISABLED.store(false, Ordering::Release);
-            if super::playstation::present() {
-                if PLAYER_STARTED.load(Ordering::Acquire) {
-                    ACTIVE.store(true, Ordering::Release);
-                } else {
-                    start_player();
-                }
-            } else {
-                ACTIVE.store(false, Ordering::Release);
-                if let Some(ring) = lock().as_mut() {
-                    ring.clear();
-                }
+            let there = super::playstation::dualsense_present();
+            if there {
+                start_player();
             }
+            follow_pad(|| WANTED.store(there, Ordering::Release));
         }
     }
     true
@@ -914,7 +967,7 @@ pub(super) fn clear_pending() {
 #[cfg(windows)]
 pub(super) fn stop() {
     STOPPING.store(true, Ordering::Release);
-    ACTIVE.store(false, Ordering::Release);
+    follow_pad(|| WANTED.store(false, Ordering::Release));
     clear_pending();
     wake_player();
 }
@@ -927,7 +980,11 @@ pub(super) fn player_started_for_test() -> bool {
 #[cfg(all(windows, test))]
 pub(super) fn reset_for_test() {
     STOPPING.store(false, Ordering::Release);
-    ACTIVE.store(false, Ordering::Release);
+    follow_pad(|| {
+        WANTED.store(false, Ordering::Release);
+        PLAYING.store(false, Ordering::Release);
+        LOST.store(false, Ordering::Release);
+    });
     LIVE_DISABLED.store(false, Ordering::Release);
 }
 
@@ -968,7 +1025,7 @@ unsafe fn patch_gain(base: usize, size: usize) -> Result<(), String> {
 }
 
 /// Puts the hook in front of the mixer's output step and starts the player
-/// when enabled (on by default when a PlayStation controller is detected or
+/// when enabled (on by default when a DualSense is detected or
 /// connects later; `LARP_DS_HAPTICS=0` disables it). `exact`: the whole image
 /// is the build all of it was read in.
 ///
@@ -1050,9 +1107,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize, exact: bool) {
     TRAMPOLINE.store(trampoline as usize, Ordering::Relaxed);
     IMAGE.store(base, Ordering::Relaxed);
     let mut patch = [0x90u8; OUTPUT_PROLOGUE.len()];
-    patch[..14].copy_from_slice(&jump(
-        output_step as unsafe extern "system" fn(usize) -> usize as usize,
-    ));
+    patch[..14].copy_from_slice(&jump(mixer_hook()));
     let mut old = 0;
     // SAFETY: the title's function head (checked above), made writable for the write and put back.
     unsafe {
@@ -1080,11 +1135,11 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize, exact: bool) {
     }
     #[cfg(feature = "diagnostics")]
     cadence::on_hook(Ok(()));
-    if setting == HapticsSetting::ForceOn || super::playstation::present() {
+    if setting == HapticsSetting::ForceOn || super::playstation::dualsense_present() {
         start_player();
     } else {
         tracing::info!(
-            "haptics: mixer hook ready in standby (will start automatically when a PlayStation pad connects; LARP_DS_HAPTICS=0 disables)"
+            "haptics: mixer hook ready in standby (will start automatically when a DualSense connects; LARP_DS_HAPTICS=0 disables)"
         );
     }
 }
@@ -1116,10 +1171,10 @@ unsafe fn install_parts(base: usize, size: usize) {
 /// Plays the ring on the controller's audio endpoint.
 #[cfg(windows)]
 mod player {
-    use super::super::endpoint::is_controller;
+    use super::super::endpoint::dualsense;
     use super::super::{playstation, speaker};
     use super::{
-        Band, GAIN, LOG, LOW, PLAYING, RATE, STOPPING, Stream, TARGET, TOP_UP, excess, interleave, lock, usb,
+        Band, GAIN, LOG, LOW, RATE, STOPPING, Stream, TARGET, TOP_UP, excess, interleave, lock, set_playing, usb,
     };
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
@@ -1198,8 +1253,8 @@ mod player {
                     let played = super::bluetooth::play(id);
                     let pause = again;
                     again = next_wait(again, began.elapsed());
-                    speaker::route(false);
-                    PLAYING.store(false, Ordering::Release);
+                    speaker::route(None);
+                    set_playing(false);
                     if let Err(why) = played {
                         given_up = Some(id);
                         tracing::warn!(why, "haptics: this Bluetooth link does not carry them; plain rumble, and the speaker's sounds on the main output, until the pad reconnects");
@@ -1214,17 +1269,17 @@ mod player {
             }
             // SAFETY: COM calls with parameters built here.
             match unsafe { find() } {
-                Ok(Some((device, name))) => {
+                Ok(Some(((device, product), name, only))) => {
                     announced = false;
                     let began = Instant::now();
                     // SAFETY: as above.
-                    let played = unsafe { play(&device, &name) };
+                    let played = unsafe { play(&device, &name, product, Bound::new(only)) };
                     // One that played is there again soon, as a rule.
                     if began.elapsed() >= Duration::from_secs(5) {
                         soon = 10;
                     }
-                    speaker::route(false);
-                    PLAYING.store(false, Ordering::Release);
+                    speaker::route(None);
+                    set_playing(false);
                     if let Err(e) = played {
                         stops += 1;
                         // Said again and again by one that does not come back.
@@ -1258,18 +1313,48 @@ mod player {
         }
     }
 
+    /// The pad an open USB output plays the speaker's sounds for: the one
+    /// connection there was while it was open, and none while its output is one
+    /// of several.
+    pub(super) struct Bound {
+        id: Option<u64>,
+        only: bool,
+    }
+
+    impl Bound {
+        pub(super) fn new(only: bool) -> Bound {
+            Bound { id: None, only }
+        }
+
+        /// The connection to play for, `owner` being the one with the speaker
+        /// now. `Err`: that is another than before, so this output may be the
+        /// old one's and is to be looked for again.
+        pub(super) fn turn(&mut self, owner: Option<u64>) -> Result<Option<u64>, ()> {
+            if let Some(now) = owner
+                && *self.id.get_or_insert(now) != now
+            {
+                return Err(());
+            }
+            Ok(owner.filter(|_| self.only))
+        }
+    }
+
     /// Picks the first of the controllers' endpoints whose probed channel count
     /// is 4, skipping any whose probe fails (e.g. a stale or asleep Bluetooth
-    /// "Wireless Controller" endpoint).
-    pub(super) fn select_endpoint<D, E, I, F>(candidates: I, mut probe_channels: F) -> Option<(D, String)>
+    /// "Wireless Controller" endpoint); and whether it is the only such one.
+    pub(super) fn select_endpoint<D, E, I, F>(candidates: I, mut probe_channels: F) -> Option<(D, String, bool)>
     where
         I: IntoIterator<Item = (D, String)>,
         F: FnMut(&D, &str) -> Result<u16, E>,
         E: std::fmt::Display,
     {
+        let mut picked: Option<(D, String, bool)> = None;
         for (device, name) in candidates {
             match probe_channels(&device, &name) {
-                Ok(4) => return Some((device, name)),
+                Ok(4) => match &mut picked {
+                    None => picked = Some((device, name, true)),
+                    Some((.., only)) => *only = false,
+                },
                 Ok(channels) => {
                     tracing::debug!(name, channels, "haptics: skipping non-4-channel controller endpoint");
                 }
@@ -1278,11 +1363,15 @@ mod player {
                 }
             }
         }
-        None
+        picked
     }
 
-    /// The controller's endpoint ([`is_controller`]), with 4 channels.
-    unsafe fn find() -> windows::core::Result<Option<(IMMDevice, String)>> {
+    /// An output and the USB product behind it, where Windows says.
+    type Output = (IMMDevice, Option<u16>);
+
+    /// The DualSense's endpoint ([`dualsense`]), with 4 channels, and whether
+    /// there is no other.
+    unsafe fn find() -> windows::core::Result<Option<(Output, String, bool)>> {
         // SAFETY: COM calls with parameters built here; the property and the
         // mix format are read, then freed.
         unsafe {
@@ -1308,11 +1397,11 @@ mod player {
                     String::new()
                 };
                 let _ = PropVariantClear(&mut value);
-                if is_controller(&device, &name) {
-                    candidates.push((device, name));
+                if let Some(product) = dualsense(&device, &name) {
+                    candidates.push(((device, product), name));
                 }
             }
-            Ok(select_endpoint(candidates, |device, _| {
+            Ok(select_endpoint(candidates, |(device, _), _| {
                 let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
                 let format = client.GetMixFormat()?;
                 if format.is_null() {
@@ -1358,7 +1447,7 @@ mod player {
         }
     }
 
-    unsafe fn play(device: &IMMDevice, name: &str) -> windows::core::Result<()> {
+    unsafe fn play(device: &IMMDevice, name: &str, product: Option<u16>, mut bound: Bound) -> windows::core::Result<()> {
         // SAFETY: COM calls with parameters built here; the render buffer is
         // written only between `GetBuffer` and `ReleaseBuffer`.
         unsafe {
@@ -1403,7 +1492,7 @@ mod player {
             let size = client.GetBufferSize()?;
             let render: IAudioRenderClient = client.GetService()?;
             client.Start()?;
-            PLAYING.store(true, Ordering::Release);
+            set_playing(true);
             let (mut haptics, mut voice) = (Stream::default(), Stream::default());
             let mut band = Band::new();
             let (mut rise, mut settle, mut strength) = (usb::Rise::default(), usb::Rise::default(), usb::Strength::new(usb::strength()));
@@ -1460,8 +1549,12 @@ mod player {
                     }
                     break;
                 }
-                // Made by the title after the endpoint may have opened.
-                speaker::route(true);
+                // Each turn: the pad's reader, or the title's group, may come
+                // after its output, and the pad may go before it.
+                let Ok(pad) = bound.turn(speaker::usb_owner(product)) else {
+                    break;
+                };
+                speaker::route(pad);
                 if LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5) {
                     let secs = logged.elapsed().as_secs_f32();
                     if let Some(ring) = lock().as_mut() {
@@ -1590,6 +1683,85 @@ pub(super) fn install(exact: bool) {
 mod tests {
     use super::*;
 
+    /// The mixer comes to the title's own step unless a DualSense plays, and
+    /// what of a pad that is gone still runs does not change that.
+    #[test]
+    fn the_mixer_is_the_titles_own_without_a_dualsense() {
+        use super::super::speaker;
+        extern "system" fn titles(group: usize) -> usize {
+            group + 1
+        }
+        let _routing = speaker::ROUTING.lock().unwrap_or_else(|e| e.into_inner());
+        TRAMPOLINE.store(titles as *const () as usize, Ordering::Release);
+        // A stand-in for the one global that the hook reads: no mix manager.
+        let manager = 0usize;
+        IMAGE.store((&raw const manager as usize).wrapping_sub(MANAGER), Ordering::Release);
+        // SAFETY: the gate has the output step's signature.
+        let gate: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(mixer_gate as *const ()) };
+        // Whether the frame came to the hook; the title has it either way.
+        let hooked = || {
+            let before = STEPS.load(Ordering::Relaxed);
+            assert_eq!(gate(0x1000), 0x1001);
+            STEPS.load(Ordering::Relaxed) != before
+        };
+        let want = |on| follow_pad(|| WANTED.store(on, Ordering::Release));
+        *lock() = Some(Ring::new(8));
+        // Nothing yet; then turned on without a pad (`LARP_DS_HAPTICS=1`).
+        assert!(!hooked());
+        want(true);
+        assert!(!hooked() && !playing());
+        // A pad, and its output open.
+        dualsense_open(true);
+        assert!(!hooked());
+        set_playing(true);
+        assert!(hooked());
+        // It goes, and Windows keeps its output for a while.
+        lock().as_mut().unwrap().push(&[1.0], &[1.0]);
+        dualsense_open(false);
+        assert!(!hooked() && !playing());
+        assert_eq!(lock().as_ref().unwrap().len, 0);
+        // It is there again, on the same output or another.
+        dualsense_open(true);
+        assert!(hooked());
+        dualsense_open(false);
+        set_playing(false);
+        assert!(!hooked());
+        set_playing(true);
+        assert!(hooked(), "an output just opened has its pad");
+        want(false);
+        assert!(!hooked());
+        set_playing(false);
+        // The speaker alone, with the haptics off.
+        speaker::test(true);
+        speaker::own(Some(60), None);
+        assert!(!hooked());
+        speaker::route(Some(60));
+        assert!(hooked());
+        speaker::own(None, None);
+        assert!(!hooked());
+        speaker::test(false);
+        *lock() = None;
+        IMAGE.store(0, Ordering::Release);
+        TRAMPOLINE.store(0, Ordering::Release);
+        assert_eq!(mixer_hook() == mixer_gate as *const () as usize, !cfg!(feature = "diagnostics"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_output_is_played_on_for_the_pad_it_was_opened_with() {
+        use player::Bound;
+        let mut bound = Bound::new(true);
+        // Its reader comes late, goes, and comes back as another.
+        assert_eq!([None, Some(1), Some(1), None, Some(1)].map(|owner| bound.turn(owner)), [Ok(None), Ok(Some(1)), Ok(Some(1)), Ok(None), Ok(Some(1))]);
+        assert_eq!(bound.turn(Some(2)), Err(()));
+        // One of two outputs: whose it is is not known.
+        let mut either = Bound::new(false);
+        assert_eq!([None, Some(1)].map(|owner| either.turn(owner)), [Ok(None); 2]);
+        let two = [(1u32, "a".to_owned()), (2, "b".to_owned()), (3, "c".to_owned())];
+        let picked = player::select_endpoint(two, |&id, _| Ok::<_, String>(if id == 1 { 2 } else { 4 }));
+        assert_eq!(picked, Some((2, "b".to_owned(), false)));
+    }
+
     #[test]
     fn title_slider_mutes_all_feedback_and_discards_pending_data() {
         use super::super::{Feedback, playstation};
@@ -1709,7 +1881,7 @@ mod tests {
         });
         assert_eq!(
             picked,
-            Some((3u32, "Speakers (DualSense Wireless Controller)".to_owned()))
+            Some((3u32, "Speakers (DualSense Wireless Controller)".to_owned(), true))
         );
 
         // When every matching candidate fails or is non-4-channel, returns None cleanly.
