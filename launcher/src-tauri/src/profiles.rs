@@ -110,6 +110,7 @@ fn launch_hint(key: &str, default: &Value) -> String {
         "console" => choices(config::CONSOLES),
         "resolution" => setting_choices("resolution").unwrap_or_default(),
         "dlssPreset" => choices(config::DLSS_PRESETS),
+        "rrPreset" => choices(config::RR_PRESETS),
         "dlssInt8" => choices(config::DLSS_INT8_MODES),
         "rt" => choices(&["hardware"]),
         "prepareMode" => choices(config::PREPARE_MODES),
@@ -156,6 +157,12 @@ fn portable_launch(json: &str) -> Result<LaunchOptions> {
         "gameDisplayName",
     ] {
         fields.remove(local_key);
+    }
+    // Migrate old SR hints before both validation and per-field error reporting.
+    if let Some(raw) = fields.get("dlssPreset")
+        && matches!(serde_json::from_str::<String>(raw).as_deref(), Ok("A" | "B" | "C" | "D" | "E"))
+    {
+        fields.remove("dlssPreset");
     }
     let mut schema = serde_json::to_value(LaunchOptions::default())?;
     schema["perfOverlay"] = Value::Bool(false);
@@ -492,6 +499,9 @@ pub(crate) fn export(config: Config, path: &Path) -> Result<()> {
         for key in ["steadierSound", "gpuCrashAuto", "gameDisplay", "gameDisplayName"] {
             launch.remove(key);
         }
+        if launch.get("rrPreset").and_then(Value::as_str) == Some("auto") {
+            launch.remove("rrPreset");
+        }
     }
     let mut json = serde_json::to_vec_pretty(&file)?;
     json.push(b'\n');
@@ -813,6 +823,10 @@ mod tests {
         let mut launch = serde_json::to_value(crate::config::LaunchOptions::default()).unwrap();
         for key in ["steadierSound", "gpuCrashAuto", "gameDisplay", "gameDisplayName"] {
             assert!(launch.as_object_mut().unwrap().remove(key).is_some());
+        }
+        assert_eq!(launch.as_object_mut().unwrap().remove("rrPreset").unwrap(), "auto");
+        for key in ["rrPreset", "fgPreset"] {
+            assert!(file["launch"].get(key).is_none(), "older launchers reject {key}");
         }
         assert_eq!(file["launch"], launch);
         assert_eq!(file["settings"], serde_json::json!({}));
@@ -1219,6 +1233,35 @@ mod tests {
             "invalid-profile"
         );
         assert!(!root.path().join("launcher-config.json").exists());
+    }
+
+    #[test]
+    fn explicit_rr_hint_survives_profile_export() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("model.json");
+        let mut config = Config::default();
+        config.launch.rr_preset = "E".into();
+        export(config, &path).unwrap();
+        let file: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(file["launch"]["rrPreset"], "E");
+        assert!(file["launch"].get("fgPreset").is_none());
+        assert_eq!(portable_launch(&file["launch"].to_string()).unwrap().rr_preset, "E");
+    }
+
+    #[test]
+    fn dlss_profile_hints_are_independent_and_legacy_sr_migrates() {
+        for preset in ["auto", "F", "E", "D", "default"] {
+            let input = serde_json::json!({"dlssPreset": "K", "rrPreset": preset});
+            let launch = portable_launch(&input.to_string()).unwrap();
+            assert_eq!(launch.rr_preset, preset);
+            assert_eq!(launch.dlss_preset, "K");
+        }
+        let old = portable_launch(r#"{"dlssPreset":"E"}"#).unwrap();
+        assert_eq!(old.dlss_preset, "default");
+        assert_eq!(old.rr_preset, "auto");
+        let error = portable_launch(r#"{"dlssPreset":"E","rrPreset":"K"}"#).unwrap_err();
+        assert!(error.to_string().contains("launch.rrPreset"), "{error}");
+        assert!(portable_launch(r#"{"dlssPreset":"F"}"#).is_err());
     }
 
     #[test]

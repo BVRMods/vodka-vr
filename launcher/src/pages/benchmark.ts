@@ -44,7 +44,9 @@ const SAVED: [string, string][] = [
   ['vsync', 'VSync'],
   ['frame_pacing', 'Smooth frame pacing'],
   ['reflex', 'NVIDIA Reflex'],
-  ['dlss_preset', 'DLSS model preset'],
+  ['dlss_preset', 'DLSS SR preset'],
+  ['ray_reconstruction', 'Ray Reconstruction'],
+  ['rr_preset', 'DLSS RR preset'],
   ['hdr', 'HDR'],
 ]
 const STATUS: Record<string, string> = {
@@ -140,6 +142,7 @@ function trackName(track: string): string {
 }
 
 function displayValue(key: string, value: string): string {
+  if (key === 'rr_preset' && value === 'default') return t('NVIDIA default')
   if (key === 'profile') return { 'series-s': 'Series S', 'series-x': 'Series X' }[value] ?? value
   if (key === 'frame_rate' && value === 'unlimited') return t('Unlimited')
   return formatChoiceLabel(value)

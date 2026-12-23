@@ -346,8 +346,11 @@ export function showRow(row?: HTMLElement): void {
   }
   for (const extra of row.querySelectorAll('.quick-hint, .setting-desc ~ .setting-desc'))
     info.append(extra.cloneNode(true))
-  const reset = el('row-reset')
-  if (reset) info.append(reset)
+  const reset = el<HTMLButtonElement>('row-reset')
+  if (reset) {
+    reset.disabled = !!row.querySelector('.revert-btn:disabled')
+    info.append(reset)
+  }
 }
 
 export function rowShortcut(event: KeyboardEvent): boolean {

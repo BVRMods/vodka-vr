@@ -15,7 +15,7 @@ registerHooks({
 const { evaluateConfigFit, fitHardware, fitSignature, trimEdits, presetAdvice, int8Advice, suggestInt8 } = await import('../src/budget.ts')
 const cases = JSON.parse(readFileSync(new URL('budget-cases.json', import.meta.url)))
 const config = (launch = {}) => ({
-  launch: { console: 'series-s', resolution: 'default', dlssPreset: 'default', dlssInt8: 'off', ...launch },
+  launch: { console: 'series-s', resolution: 'default', dlssPreset: 'default', rrPreset: 'auto', dlssInt8: 'off', ...launch },
   paths: { dataDir: 'data' },
 })
 const ampere = { arch: 'ampere', vendorId: 0x10de, vramBytes: 8 * 2 ** 30 }
@@ -78,6 +78,19 @@ test('trim and undo contain only affected controls and skip inactive features an
   assert.deepEqual(fallback, evaluateConfigFit(ampere, config({ resolution: '3840x2160' }), { upscaler_mode: 'quality' }))
   const disabled = evaluateConfigFit(ampere, cfg, { ...values, frame_generator: 'fsr' })
   assert.ok(!disabled.segments.some(s => s.id === 'frame_warp'))
+})
+
+test('VRAM observations follow the requested RR model and treat old observations as Auto', () => {
+  const hw = { ...ampere, gpu: 'RTX 3070', driverVersion: '1.2' }
+  const saved = { ray_reconstruction: 'on' }
+  const fields = JSON.parse(fitSignature(hw, config({ rrPreset: 'F' }), saved)).at(-1)
+  const observed = { ...fields, schema: 1, gpu: hw.gpu, driverVersion: hw.driverVersion, windows: 3 }
+  const match = rrPreset => evaluateConfigFit(hw, config({ rrPreset }), saved, observed).observed
+  assert.equal(match('F'), observed)
+  assert.equal(match('D'), undefined)
+  delete observed.rrPreset
+  assert.equal(match('auto'), observed)
+  assert.equal(match('F'), undefined)
 })
 
 test('Radeon estimates imported DLSS multi-frame settings as FSR 2x and preserves the observation signature', () => {

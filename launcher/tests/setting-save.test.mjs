@@ -3,7 +3,7 @@ import { createContext, Script } from 'node:vm'
 import test from 'node:test'
 import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
-import { fovSlider, friendlyDescriptions, hdrSliderFields, percentageKeys, segmentedTitleControls, titleSwitchOff } from '../src/controls.ts'
+import { launchFields, fovSlider, friendlyDescriptions, hdrSliderFields, percentageKeys, segmentedTitleControls, titleSwitchOff } from '../src/controls.ts'
 import { bindingKeyId, shortcutConflict } from '../src/pages/settings/bindings.ts'
 import { settingCopy } from '../src/pages/settings/copy.ts'
 import { vendor } from '../src/runtimePlan.ts'
@@ -13,7 +13,7 @@ const names = [
   'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu', 'neuralRenderingGpu',
   'detectHardware', 'compactGpuName', 'getFieldDimState', 'renderTitleSettingRow', 'refreshSettings',
   'formatSliderReadout', 'selectedFrameGenProvider', 'frameGenProvider', 'launchHook', 'selectedLaunchHook', 'unlockerRelevant', 'warnNeuralRendering', 'neuralRenderingWarning',
-  'saveSegmentedSetting', 'setLaunchOptionValue',
+  'saveSegmentedSetting', 'setLaunchOptionValue', 'decorateRow',
 ]
 const variables = ['TITLE_CASE']
 const launcherState = statements.find(node => ts.isClassDeclaration(node) && node.name.text === 'LauncherState')
@@ -84,6 +84,46 @@ test('the camera hint advertises F7 only while it switches views', () => {
 })
 
 const intel = { vendorId: 0x8086 }, amd = { vendorId: 0x1002 }, nvidia = { vendorId: 0x10de }
+
+test('DLSS model selectors follow RR without losing the SR fallback', () => {
+  const app = launcher(nvidia, { upscaler: 'dlss', ray_reconstruction: 'on' })
+  app.config = { launch: { dlssPreset: 'K', rrPreset: 'F' } }
+  const locked = key => app.getFieldDimState(key).disabled
+  for (const up of ['dlss', 'default', 'off', 'fsr', 'xess']) {
+    app.values.upscaler = up
+    const available = ['dlss', 'default'].includes(up)
+    for (const rr of ['on', 'off', 'default']) {
+      app.values.ray_reconstruction = rr
+      assert.equal(locked('dlssPreset'), !available || rr === 'on')
+      assert.equal(locked('rrPreset'), !available || rr !== 'on')
+    }
+  }
+  app.hardware = amd
+  app.values.upscaler = 'default'
+  app.values.ray_reconstruction = 'on'
+  assert.ok(locked('rrPreset') && locked('dlssPreset'))
+  assert.deepEqual(app.config.launch, { dlssPreset: 'K', rrPreset: 'F' })
+})
+
+test('the per-row reset shortcut cannot clear a locked DLSS choice', () => {
+  const app = launcher(nvidia, { upscaler: 'dlss', ray_reconstruction: 'on' })
+  for (const key of ['dlssPreset', 'rrPreset']) {
+    const revert = { disabled: true }
+    const row = { querySelector: () => ({ querySelector: () => revert }) }
+    app.decorateRow(row, key)
+    assert.equal(revert.disabled, true)
+  }
+})
+
+test('DLSS model choices match NGX 310.9.16', () => {
+  const options = key => Object.fromEntries(launchFields.find(field => field.key === key).choices)
+  assert.deepEqual(options('rrPreset'), {
+    auto: 'Auto', F: 'F · Transformer Gen 2', E: 'E · Transformer Gen 1', D: 'D · Transformer Gen 1', default: 'NVIDIA default',
+  })
+  assert.deepEqual(options('dlssPreset'), {
+    default: 'Auto', M: 'M · Transformer Gen 2', L: 'L · Transformer Gen 2', K: 'K · Transformer Gen 1', J: 'J · Transformer Gen 1',
+  })
+})
 
 function detecting(tab, saved) {
   const app = launcher(undefined, saved)

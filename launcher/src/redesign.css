@@ -791,6 +791,13 @@
   max-width: 100%;
   min-width: 0;
 }
+/* Keep the model generation visible even when the other pickers shrink. */
+#settings-content :is(#row-rrPreset, #row-dlssPreset) .picker {
+  width: 264px;
+}
+:is(#row-rrPreset, #row-dlssPreset) .choice {
+  font-size: 14px;
+}
 .picker {
   position: relative;
   display: flex;

@@ -310,7 +310,7 @@ export const settingCopy: Record<string, SettingCopy> = {
     description: 'Optional. Leave empty to use the bindings set in Controls.',
   },
   dlssPreset: {
-    label: 'DLSS preset',
+    label: 'DLSS SR preset',
     description: 'Selects the DLSS AI model. Each preset trades sharpness against stability differently.',
   },
   dlssInt8: {

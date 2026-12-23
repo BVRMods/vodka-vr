@@ -352,7 +352,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     }
     if (isNrChild && !enabled) return { disabled: true, offHint: t('Turn on {0} first.', t('Neural Rendering')) }
   }
-  if (!isNvidiaGpu() && ['dlssPreset', 'dlssInt8', 'ray_reconstruction', 'raw_reflections', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
+  if (!isNvidiaGpu() && ['dlssPreset', 'rrPreset', 'dlssInt8', 'ray_reconstruction', 'raw_reflections', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
     return { disabled: true, offHint: t('DLSS needs an RTX card. FSR works on most GPUs.') }
   }
   if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
@@ -360,9 +360,16 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   }
   // INT8 can supply DLSS frame generation independently of the upscaler.
   if (key === 'dlssInt8' && frameGenProvider(state.hardware?.arch, true, fg, gen) === 'int8') return { disabled: false }
-  if (['dlssPreset', 'ray_reconstruction', 'raw_reflections', 'dlssInt8'].includes(key)) {
+  if (['dlssPreset', 'rrPreset', 'ray_reconstruction', 'raw_reflections', 'dlssInt8'].includes(key)) {
     if (up === 'off' || up === 'fsr' || up === 'xess') {
       return { disabled: true, offHint: t('Only when Upscaler is set to DLSS or Auto.') }
+    }
+    const rr = settingValue('ray_reconstruction') === 'on'
+    if (key === 'dlssPreset' && rr) {
+      return { disabled: true, offHint: t('Ray Reconstruction uses its own preset. Your SR choice is saved.') }
+    }
+    if (key === 'rrPreset' && !rr) {
+      return { disabled: true, offHint: t('Turn on {0} first.', t('Ray Reconstruction')) }
     }
   }
   if (key === 'raw_reflections' && settingValue('ray_reconstruction') !== 'on') {

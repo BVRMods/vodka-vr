@@ -81,6 +81,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_XESS_FG",
     "LARP_MFG_UNLOCKER",
     "LARP_DLSS_PRESET",
+    "LARP_RR_PRESET",
     "LARP_DLSS_INT8",
     "LARP_DLSS_INT8_DIR",
     "LARP_DLSS_INT8_FG",
@@ -494,6 +495,11 @@ fn build_for_adapter(
         return Ok(child);
     }
 
+    // Keep both hints for F10 toggles and frames where RR falls back to SR.
+    // Auto leaves the runtime's driver-aware choice intact. "default" asks NGX.
+    if launch.rr_preset != "auto" {
+        child.env("LARP_RR_PRESET", &launch.rr_preset);
+    }
     if launch.dlss_preset != DEFAULT {
         child.env("LARP_DLSS_PRESET", &launch.dlss_preset);
     }

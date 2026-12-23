@@ -801,7 +801,7 @@ test('DLSS choices preserve model letters, precision and sparsity in every langu
   const technical = label => (label.match(/(?<!\p{L})(?:[A-Z]|FP16|INT8|2:4)(?!\p{L})/gu) ?? []).sort()
   for (const code of languages) {
     await setLanguage(code, null)
-    for (const key of ['dlssInt8', 'dlssPreset']) {
+    for (const key of ['dlssInt8', 'dlssPreset', 'rrPreset']) {
       const { choices } = launchFields.find(field => field.key === key)
       for (const [, label] of choices) assert.deepEqual(technical(t(label)), technical(label), code + ' ' + label)
     }

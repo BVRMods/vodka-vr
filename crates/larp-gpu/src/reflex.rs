@@ -1244,10 +1244,14 @@ pub(crate) fn interface() -> Result<Query, String> {
     static QUERY: OnceLock<Result<Query, String>> = OnceLock::new();
     QUERY
         .get_or_init(|| {
-            use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+            use windows_sys::Win32::System::LibraryLoader::{
+                GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+            };
             let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
-            // SAFETY: a terminated name.
-            let module = unsafe { LoadLibraryW(name.as_ptr()) };
+            // The profile helper can be elevated. Only Wine uses a local DXVK-NVAPI shim.
+            let flags = if crate::vendor::runs_under_wine() { 0 } else { LOAD_LIBRARY_SEARCH_SYSTEM32 };
+            // SAFETY: a terminated name and a null reserved handle.
+            let module = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), flags) };
             if module.is_null() {
                 return Err("no nvapi64.dll: the card's driver is not NVIDIA's".into());
             }

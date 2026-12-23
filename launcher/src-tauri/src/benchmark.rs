@@ -63,6 +63,7 @@ const SNAPSHOT: &[&str] = &[
     "frame_pacing",
     "reflex",
     "frame_generator",
+    "ray_reconstruction",
     "hdr",
 ];
 
@@ -521,6 +522,7 @@ fn settings_for_run(
         snapshot.insert(key.to_owned(), effective);
     }
     snapshot.insert("dlss_preset".into(), config.launch.dlss_preset.clone());
+    snapshot.insert("rr_preset".into(), config.launch.rr_preset.clone());
     snapshot
 }
 

@@ -284,10 +284,29 @@ export const launchFields: LaunchFieldMeta[] = [
   },
   {
     key: 'dlssPreset',
-    label: 'DLSS model preset',
+    label: 'DLSS SR preset',
     description: 'Changes how DLSS rebuilds the image. Leave on Auto if unsure.',
     control: 'select',
-    choices: [['default', 'Auto'], ...pairChoices('M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A')],
+    choices: [
+      ['default', 'Auto'],
+      ['M', 'M · Transformer Gen 2'],
+      ['L', 'L · Transformer Gen 2'],
+      ['K', 'K · Transformer Gen 1'],
+      ['J', 'J · Transformer Gen 1'],
+    ],
+  },
+  {
+    key: 'rrPreset',
+    label: 'DLSS RR preset',
+    description: 'Ray Reconstruction replaces Super Resolution. Auto requests F and falls back to E on older drivers.',
+    control: 'select',
+    choices: [
+      ['auto', 'Auto'],
+      ['F', 'F · Transformer Gen 2'],
+      ['E', 'E · Transformer Gen 1'],
+      ['D', 'D · Transformer Gen 1'],
+      ['default', 'NVIDIA default'],
+    ],
   },
   {
     key: 'dlssInt8',
@@ -568,6 +587,8 @@ export const upscalingTabFields: string[] = [
   'upscaler_mode',
   'ray_reconstruction',
   'raw_reflections',
+  'rrPreset',
+  'dlssPreset',
   ...neuralRenderingFields,
   'upscaler_sharpening',
   'frame_generation',
@@ -585,7 +606,6 @@ export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir'
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
 export const advancedEngineFields: string[] = [
   'rain_fix',
-  'dlssPreset',
   'dlssInt8',
   'upscaler_sharpener',
   'asyncCompute',

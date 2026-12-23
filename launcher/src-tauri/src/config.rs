@@ -88,6 +88,7 @@ pub struct LaunchOptions {
     pub ultimate_edition: bool,
     pub vice_city_pack: bool,
     pub dlss_preset: String,
+    pub rr_preset: String,
     pub dlss_int8: String,
     pub rt: String,
     pub mip_bias: Option<f32>,
@@ -196,6 +197,7 @@ impl Default for LaunchOptions {
             ultimate_edition: false,
             vice_city_pack: false,
             dlss_preset: DEFAULT.into(),
+            rr_preset: "auto".into(),
             dlss_int8: "off".into(),
             rt: "hardware".into(),
             mip_bias: None,
@@ -255,7 +257,8 @@ fn default_language() -> String {
 
 // Shared with the importer's validation hints.
 pub(crate) const CONSOLES: &[&str] = &["series-x", "series-s"];
-pub(crate) const DLSS_PRESETS: &[&str] = &["default", "M", "L", "K", "J", "E", "D", "C", "B", "A"];
+pub(crate) const DLSS_PRESETS: &[&str] = &["default", "M", "L", "K", "J"];
+pub(crate) const RR_PRESETS: &[&str] = &["auto", "F", "E", "D", "default"];
 pub(crate) const DLSS_INT8_MODES: &[&str] = &[
     "off", "auto-precision", "auto-performance", "m-int8", "m-perf", "l-int8", "l-perf",
 ];
@@ -505,6 +508,14 @@ impl Config {
             launch.dlss_preset = DEFAULT.into();
             dirty = true;
         }
+        if !RR_PRESETS.contains(&launch.rr_preset.as_str()) {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): rr_preset {:?} -> {:?}",
+                launch.rr_preset, defaults.rr_preset
+            );
+            launch.rr_preset = defaults.rr_preset;
+            dirty = true;
+        }
         if !DLSS_INT8_MODES.contains(&launch.dlss_int8.as_str()) {
             eprintln!(
                 "Repaired invalid launcher config ({scope}): dlss_int8 {:?} -> {:?}",
@@ -666,6 +677,10 @@ impl Config {
         ensure!(
             DLSS_PRESETS.contains(&options.dlss_preset.as_str()),
             "Choose a supported DLSS preset"
+        );
+        ensure!(
+            RR_PRESETS.contains(&options.rr_preset.as_str()),
+            "Choose a supported DLSS RR preset"
         );
         ensure!(
             DLSS_INT8_MODES.contains(&options.dlss_int8.as_str()),

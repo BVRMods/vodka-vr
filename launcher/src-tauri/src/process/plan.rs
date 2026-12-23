@@ -61,6 +61,7 @@ pub(super) fn configure_for_vendor(
         config.launch.use_mfg_unlocker = false;
         config.launch.dlss_int8 = "off".into();
         config.launch.dlss_preset = DEFAULT.into();
+        config.launch.rr_preset = "auto".into();
     }
     Ok(nvidia)
 }

@@ -247,6 +247,8 @@ function decorateRow(row: HTMLElement, key: string): void {
   if (!cell || ['aspectRatio', 'palette', 'version', 'desktopShortcut', 'playtime', 'keybinds', 'experimental', 'driverProfile', 'preset'].includes(key)) return
   const existing = cell.querySelector<HTMLButtonElement>('.revert-btn')
   if (existing) {
+    // A locked model is still the saved fallback, including for the R shortcut.
+    if (key === 'dlssPreset' || key === 'rrPreset') return
     // A disabled dependency can still have an explicit preference to clear.
     if (key !== 'frame_generator' || !state.hardwarePending) existing.disabled = false
     return
