@@ -3,6 +3,7 @@
 //! queue present, even if that call subsequently skips the swap chain.
 
 use super::{Clock, FLIP, FrameClock, Pacing, Plan, S_OK, clock, interval_of, wait_for_deadline};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,19 @@ const MIN: Duration = Duration::from_millis(1);
 const MAX: Duration = Duration::from_millis(6);
 const MARGIN: Duration = Duration::from_micros(300);
 const INITIAL: Duration = Duration::from_millis(4);
-const WAKE_TOLERANCE: Duration = Duration::from_micros(100);
+// Keep gate_overruns comparable with earlier logs, even for recoverable jitter.
+const REPORT_OVERRUN: Duration = Duration::from_micros(100);
+
+fn wake_tolerance(interval: Duration) -> Duration {
+    let tolerance = (interval / 20).min(Duration::from_micros(1_500));
+    // At 30 FPS even the first punctual wake after a late one must leave
+    // at least 32 ms between entries.
+    if interval == interval_of(30) {
+        tolerance.min(precise_period(interval) - Duration::from_millis(32))
+    } else {
+        tolerance
+    }
+}
 
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -65,9 +78,8 @@ impl Cadence {
             self.peak = INITIAL;
             self.generated = generated;
         }
-        // Even at 120 Hz absorb a 4 ms copy while leaving nearly half of
-        // the interval outside the presenter. Never hold a whole period.
-        Some((self.peak + MARGIN).clamp(MIN, MAX.min(interval * 55 / 100)))
+        // Leave at least three quarters of each frame outside the presenter.
+        Some((self.peak + MARGIN).clamp(MIN, MAX.min(interval / 4)))
     }
 
     fn observe(&mut self, work: Duration, at: Instant) {
@@ -132,10 +144,12 @@ impl FrameClock {
             && self.last[FLIP as usize] == gate.plan.tick
     }
 
-    pub(super) fn arm_gate(&mut self, gate: Gate) {
-        if self.owns(&gate) {
-            self.timer.as_mut().unwrap().cadence.pending = Some(gate);
+    pub(super) fn arm_gate(&mut self, gate: Gate) -> bool {
+        if !self.owns(&gate) {
+            return false;
         }
+        self.timer.as_mut().unwrap().cadence.pending = Some(gate);
+        true
     }
 
     fn finish_gate(&mut self, gate: &Gate, ready: Instant, entry: Instant) {
@@ -144,7 +158,7 @@ impl FrameClock {
         }
         let timer = self.timer.as_mut().unwrap();
         timer.clocks[FLIP as usize] = Clock {
-            start: gate.anchor(ready, entry),
+            start: gate.anchor(ready, entry, timer.interval),
             first: gate.plan.tick,
         };
         if entry.saturating_duration_since(gate.released) > GAP {
@@ -169,18 +183,24 @@ impl FrameClock {
     }
 }
 
+// Only a fast negative check. CLOCK serializes all writes to this flag
+// and owns the gate itself, including across live cap changes.
+pub(super) static GATE_ARMED: AtomicBool = AtomicBool::new(false);
+
 pub(crate) fn take_gate() -> Option<Gate> {
-    if !enabled() {
+    if !GATE_ARMED.load(Ordering::Relaxed) {
         return None;
     }
-    clock().timer.as_mut()?.cadence.pending.take()
+    let mut clock = clock();
+    GATE_ARMED.store(false, Ordering::Relaxed);
+    clock.timer.as_mut()?.cadence.pending.take()
 }
 
 impl Gate {
-    fn anchor(&self, ready: Instant, entry: Instant) -> Instant {
-        // Keep phase only for tiny timer/marker error on a frame that was
-        // ready on time. A late arrival or oversleep gets a full new period.
-        if ready <= self.deadline && entry.saturating_duration_since(self.deadline) <= WAKE_TOLERANCE {
+    fn anchor(&self, ready: Instant, entry: Instant, interval: Duration) -> Instant {
+        // Bounded wake jitter stays on the original grid. Late work and
+        // larger oversleeps start a fresh period with no catch-up credit.
+        if ready <= self.deadline && entry.saturating_duration_since(self.deadline) <= wake_tolerance(interval) {
             self.deadline
         } else {
             entry
@@ -191,7 +211,9 @@ impl Gate {
         if !clock().owns(&self) {
             return None;
         }
-        Some(self.wait_at(order, Instant::now(), wait_for_deadline))
+        Some(self.wait_at(order, Instant::now(), |deadline| {
+            wait_for_deadline(deadline, super::WaitMode::Precise)
+        }))
     }
 
     fn wait_at(
@@ -240,7 +262,7 @@ impl Arrival {
         stats.held += usize::from(ready < gate.deadline);
         stats.late += usize::from(ready > gate.deadline);
         stats.overruns +=
-            usize::from(ready <= gate.deadline && entry.saturating_duration_since(gate.deadline) > WAKE_TOLERANCE);
+            usize::from(ready <= gate.deadline && entry.saturating_duration_since(gate.deadline) > REPORT_OVERRUN);
         stats.reserve = gate.reserve;
     }
 }
@@ -280,7 +302,7 @@ impl GateStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::{TIMEOUT, Timer};
+    use crate::frame::{TIMEOUT, Timer, apply_live_fps, wait};
     use std::sync::Mutex;
 
     const PACED: Pacing = Pacing {
@@ -336,19 +358,56 @@ mod tests {
     }
 
     #[test]
-    fn variable_copy_work_disappears_at_present_for_ten_minutes() {
+    fn only_copy_work_beyond_the_reserve_delays_present_over_ten_minutes() {
         for fps in [20, 30, 40, 60, 120] {
             let start = Instant::now();
             let mut clock = at(start, fps);
             let period = precise_period(interval_of(fps));
+            let reserve_cap = MAX.min(interval_of(fps) / 4);
+            let mut missed = Duration::ZERO;
             let mut prev = start;
             for i in 0..fps * 600 {
                 let work = Duration::from_micros([500, 4000, 1030, 2075, 3300, 700][i as usize % 6]);
+                // The 4 ms and 3.3 ms copies exceed the new 120 FPS budget.
+                // Charge just the excess, with no catch-up on the next frame.
+                let excess = work.saturating_sub(reserve_cap);
+                missed += excess;
                 let entry = present(&mut clock, prev + MS(2), work, Duration::ZERO);
-                assert_eq!(entry - prev, period, "fps={fps}, frame={i}");
+                assert_eq!(entry - prev, period + excess, "fps={fps}, frame={i}");
                 prev = entry;
             }
-            assert!((prev - start).abs_diff(Duration::from_secs(600)) < Duration::from_micros(30));
+            assert!((prev - start - missed).abs_diff(Duration::from_secs(600)) < Duration::from_micros(30));
+        }
+    }
+
+    #[test]
+    fn steady_coarse_wakes_hold_thirty_fps_without_short_frames() {
+        let start = Instant::now();
+        let mut clock = at(start, 30);
+        let jitter = Duration::from_micros(800);
+        let first = present(&mut clock, start, MS(1), jitter);
+        let mut prev = first;
+        let frames = 30 * 600;
+        for _ in 0..frames {
+            let entry = present(&mut clock, prev + MS(1), MS(1), jitter);
+            assert!(entry - prev >= MS(32));
+            prev = entry;
+        }
+        let fps = f64::from(frames) / (prev - first).as_secs_f64();
+        assert!((fps - 30.0).abs() < 0.00001, "average {fps} FPS");
+        let on_time = present(&mut clock, prev + MS(1), MS(1), Duration::ZERO);
+        assert_eq!(on_time - prev, precise_period(interval_of(30)) - jitter);
+        assert!(on_time - prev >= MS(32));
+    }
+
+    #[test]
+    fn reserve_never_exceeds_a_quarter_frame_or_six_ms() {
+        let now = Instant::now();
+        for fps in [30, 40, 60, 120] {
+            let mut c = Cadence::default();
+            let interval = interval_of(fps);
+            c.observe(MS(20), now);
+            assert_eq!(c.begin(now, interval, true, 0), Some(MAX.min(interval / 4)));
         }
     }
 
@@ -389,7 +448,28 @@ mod tests {
         let (_, gate) = flip(&mut clock, prev + MS(1), true);
         let gate = gate.unwrap();
         let late = gate.deadline + noise;
-        assert_eq!(gate.anchor(late, late), late);
+        assert_eq!(gate.anchor(late, late, interval_of(30)), late);
+    }
+
+    #[test]
+    fn only_bounded_wake_jitter_can_shorten_the_next_interval() {
+        for (fps, bound) in [
+            (20, 1_500_000),
+            (30, 1_333_333),
+            (40, 1_250_000),
+            (60, 833_350),
+            (120, 416_650),
+        ] {
+            let start = Instant::now();
+            let mut clock = at(start, fps);
+            let period = precise_period(interval_of(fps));
+            let tolerance = Duration::from_nanos(bound);
+            let late = present(&mut clock, start, MS(1), tolerance);
+            let next = present(&mut clock, late, MS(1), Duration::ZERO);
+            assert_eq!(next - late, period - tolerance);
+            let missed = present(&mut clock, next, MS(1), tolerance + Duration::from_nanos(1));
+            assert_eq!(present(&mut clock, missed, MS(1), Duration::ZERO) - missed, period);
+        }
     }
 
     #[test]
@@ -437,6 +517,46 @@ mod tests {
             }
             gate = next;
         }
+    }
+
+    #[test]
+    fn flip_poll_preserves_the_gate_and_uncapping_disarms_it() {
+        if crate::descriptor::stage::run_isolated_with(
+            "frame::cadence::tests::flip_poll_preserves_the_gate_and_uncapping_disarms_it",
+            |cmd| {
+                cmd.env("LARP_PRESENT_GATE", "1").env_remove("LARP_FRAME_CATCH_UP");
+            },
+        ) {
+            return;
+        }
+        let flip_wait = |timeout| {
+            wait(
+                std::ptr::null(),
+                FLIP,
+                timeout,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        apply_live_fps(Some(30));
+        assert_eq!(flip_wait(100), S_OK);
+        assert!(GATE_ARMED.load(Ordering::Relaxed));
+        assert_eq!(flip_wait(0), TIMEOUT);
+        let gate = take_gate().expect("poll discarded the gate");
+        assert!(clock().owns(&gate));
+        assert!(!GATE_ARMED.load(Ordering::Relaxed));
+        assert!(take_gate().is_none());
+
+        assert_eq!(flip_wait(100), S_OK);
+        assert!(GATE_ARMED.load(Ordering::Relaxed));
+        apply_live_fps(Some(1000));
+        assert!(!GATE_ARMED.load(Ordering::Relaxed));
+        assert_eq!(flip_wait(100), S_OK);
+        assert!(!GATE_ARMED.load(Ordering::Relaxed));
+        // Already holding CLOCK: taking it again would deadlock this child.
+        let _clock = clock();
+        assert!(take_gate().is_none());
     }
 
     #[test]

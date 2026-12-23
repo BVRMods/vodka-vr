@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
 mod cadence;
-pub(crate) use cadence::{Gate, GateStats, enabled as present_gate_enabled, take_gate};
+pub(crate) use cadence::{Gate, GateStats, take_gate};
 mod framepace;
 pub mod mip_limits;
 
@@ -156,20 +156,23 @@ fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
     }
 }
 
-/// Measure actual blocking against the original target, including coarse overshoot.
-fn wait_until(deadline: Instant, now: impl FnMut() -> Instant, sleep: impl FnOnce(Duration)) -> (Duration, Duration) {
-    wait_with_timer(deadline, now, sleep, None::<fn(Instant) -> bool>)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitMode {
+    Coarse,
+    Precise,
 }
 
+/// Measure actual blocking against the original target, including coarse overshoot.
 fn wait_with_timer(
-    deadline: Instant, mut now: impl FnMut() -> Instant, sleep: impl FnOnce(Duration),
+    deadline: Instant, mode: WaitMode, mut now: impl FnMut() -> Instant, sleep: impl FnOnce(Duration),
     timer: Option<impl FnOnce(Instant) -> bool>,
 ) -> (Duration, Duration) {
     let began = now();
+    let margin = if mode == WaitMode::Precise { TIMER_MARGIN } else { Duration::ZERO };
     let fallback = match timer {
         None => Some(began),
         Some(wait) => {
-            if deadline.saturating_duration_since(began) <= TIMER_MARGIN || wait(deadline - TIMER_MARGIN) {
+            if deadline.saturating_duration_since(began) <= margin || wait(deadline - margin) {
                 None
             } else {
                 // Never restart a relative sleep after a failed arm or wait.
@@ -178,7 +181,8 @@ fn wait_with_timer(
         }
     };
     if let Some(start) = fallback {
-        let (coarse, _) = sleep_spin_split(deadline.saturating_duration_since(start));
+        let remaining = deadline.saturating_duration_since(start);
+        let coarse = if mode == WaitMode::Precise { sleep_spin_split(remaining).0 } else { remaining };
         if !coarse.is_zero() {
             sleep(coarse);
         }
@@ -186,7 +190,7 @@ fn wait_with_timer(
     let mut end = began;
     if end < deadline {
         end = now();
-        while end < deadline {
+        while mode == WaitMode::Precise && end < deadline {
             std::hint::spin_loop();
             end = now();
         }
@@ -194,12 +198,12 @@ fn wait_with_timer(
     (end.saturating_duration_since(began), end.saturating_duration_since(deadline))
 }
 
-fn wait_for_deadline(deadline: Instant) -> (Duration, Duration) {
+fn wait_for_deadline(deadline: Instant, mode: WaitMode) -> (Duration, Duration) {
     #[cfg(windows)]
     if waitable::enabled() {
-        return wait_with_timer(deadline, Instant::now, std::thread::sleep, Some(waitable::sleep_until));
+        return wait_with_timer(deadline, mode, Instant::now, std::thread::sleep, Some(waitable::sleep_until));
     }
-    wait_until(deadline, Instant::now, std::thread::sleep)
+    wait_with_timer(deadline, mode, Instant::now, std::thread::sleep, None::<fn(Instant) -> bool>)
 }
 
 #[derive(Clone, Copy)]
@@ -456,6 +460,7 @@ fn change_cap<T>(change: impl FnOnce(&mut FrameClock) -> T) -> T {
     let generation = clock.timer.as_ref().map(|timer| timer.generation);
     let result = change(&mut clock);
     if generation != clock.timer.as_ref().map(|timer| timer.generation) {
+        cadence::GATE_ARMED.store(false, Ordering::Relaxed);
         if let Some(timer) = &clock.timer {
             INTERVAL_US.store(timer.interval.as_micros() as u32, Ordering::Relaxed);
         }
@@ -790,7 +795,10 @@ pub(crate) extern "system" fn wait(
         let period = timer.event_interval(kind, previous, hold_ns);
         // Only direct base presents come back through Host::present. FSR
         // owns both picture deadlines on its own path.
-        let reserve = if kind == FLIP {
+        // A poll belongs to neither stage. Leave the preceding blocking
+        // flip's gate intact until Present consumes it.
+        let reserve = if kind == FLIP && limit >= interval {
+            cadence::GATE_ARMED.store(false, Ordering::Relaxed);
             let fsr = generating && (crate::dlssfg::fsr_wanted()
                 || crate::dlssfg::running() == Some(crate::dlssfg::Generator::Fsr));
             let direct = gate_enabled && hold_ns == 0 && !fsr;
@@ -803,7 +811,7 @@ pub(crate) extern "system" fn wait(
         };
         let c = &mut timer.clocks[index];
         let start = c.start;
-        let plan = if reserve.is_some() && limit >= interval {
+        let plan = if reserve.is_some() {
             c.plan_gated(now, period, previous, limit, pacing)
         } else {
             c.plan_with_rebase(now, period, previous, limit, pacing)
@@ -835,7 +843,12 @@ pub(crate) extern "system" fn wait(
         if kind != ORIGIN && !poll {
             crate::reflex::submit_end_before_pace();
         }
-        wait_for_deadline(split.as_ref().map_or(deadline, |s| s.release_at))
+        // Only the final deadline needs a spin tail. A zero reserve (e.g.
+        // while occluded) leaves the entire precision wait at the flip.
+        match &split {
+            Some(s) if s.release_at < deadline => wait_for_deadline(s.release_at, WaitMode::Coarse),
+            _ => wait_for_deadline(deadline, WaitMode::Precise),
+        }
     } else {
         hr = TIMEOUT;
         (Duration::ZERO, Duration::ZERO)
@@ -848,7 +861,9 @@ pub(crate) extern "system" fn wait(
         clock.complete(index, generation, &plan, now);
         if let Some(split) = split {
             // Credit only the adaptive portion left in the first wait.
-            clock.arm_gate(split.released(generation, &mut plan, Instant::now()));
+            if clock.arm_gate(split.released(generation, &mut plan, Instant::now())) {
+                cadence::GATE_ARMED.store(true, Ordering::Relaxed);
+            }
         }
     }
     plan.report_cap_wait(kind, blocked, late);
@@ -906,6 +921,10 @@ pub(crate) extern "system" fn statistics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wait_until(deadline: Instant, now: impl FnMut() -> Instant, sleep: impl FnOnce(Duration)) -> (Duration, Duration) {
+        wait_with_timer(deadline, WaitMode::Precise, now, sleep, None::<fn(Instant) -> bool>)
+    }
 
     const PACED: Pacing = Pacing { replay: false, rebase: true, catch_up: false, adaptive: false };
     const ADAPTIVE: Pacing = Pacing { adaptive: true, ..PACED };
@@ -1361,6 +1380,23 @@ mod tests {
     }
 
     #[test]
+    fn coarse_release_sleeps_to_the_target_without_spinning_on_an_early_wake() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(4);
+        let early = deadline - Duration::from_micros(50);
+        for available in [true, false] {
+            let mut times = [start, early].into_iter();
+            let sleep = |remaining| assert_eq!(remaining, deadline - start);
+            let timer = |wake| {
+                assert_eq!(wake, deadline);
+                true
+            };
+            let actual = wait_with_timer(deadline, WaitMode::Coarse, || times.next().unwrap(), sleep, available.then_some(timer));
+            assert_eq!(actual, (early - start, Duration::ZERO));
+        }
+    }
+
+    #[test]
     fn a_waitable_timer_uses_the_original_deadline_and_measures_overshoot() {
         let epoch = Instant::now();
         let us = Duration::from_micros;
@@ -1377,7 +1413,7 @@ mod tests {
                 time.set(wake + us(jitter));
                 true
             };
-            let actual = wait_with_timer(deadline, now, |_| unreachable!(), Some(precise));
+            let actual = wait_with_timer(deadline, WaitMode::Precise, now, |_| unreachable!(), Some(precise));
             assert_eq!(actual, (us(8_333 + late), us(late)));
         }
     }
@@ -1405,7 +1441,7 @@ mod tests {
                 slept = Some(d);
                 time.set(time.get() + d);
             };
-            let actual = wait_with_timer(deadline, now, sleep, Some(failed));
+            let actual = wait_with_timer(deadline, WaitMode::Precise, now, sleep, Some(failed));
             assert_eq!(slept, (fallback != 0).then_some(us(fallback)));
             assert_eq!(actual, (us(spent.max(8_000)), us(spent.saturating_sub(8_000))));
         }
@@ -1422,7 +1458,7 @@ mod tests {
                 t += us(1);
                 instant
             };
-            let actual = wait_with_timer(epoch + TIMER_MARGIN, now, |_| unreachable!(), Some(|_| unreachable!()));
+            let actual = wait_with_timer(epoch + TIMER_MARGIN, WaitMode::Precise, now, |_| unreachable!(), Some(|_| unreachable!()));
             assert_eq!(actual, (TIMER_MARGIN.saturating_sub(us(offset)), us(offset).saturating_sub(TIMER_MARGIN)));
         }
     }

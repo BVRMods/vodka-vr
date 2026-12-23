@@ -339,7 +339,7 @@ enum Limit {
 fn parse_limit(value: &str) -> Limit {
     match value.trim() {
         "" | "0" | "off" => Limit::Off,
-        "base" => Limit::Base,
+        "1" | "base" => Limit::Base,
         "output" => Limit::Output,
         other => match other.parse::<u32>() {
             Ok(us @ 1_000..=200_000) => Limit::Fixed(us),
@@ -366,9 +366,8 @@ fn sl_limit_us(limit: Limit, on: bool, interval_us: u32, generated_each: u32) ->
 fn limit_now(wanted: u8) -> u32 {
     static LIMIT: OnceLock<Limit> = OnceLock::new();
     let limit = *LIMIT.get_or_init(|| parse_limit(&std::env::var("LARP_SL_REFLEX_LIMIT").unwrap_or_default()));
-    // A Streamline interval would also force its sleep back on under
-    // generation. Keep the explicit legacy experiment behind the opt-out.
-    if limit == Limit::Off || crate::frame::present_gate_enabled() {
+    // The Present gate never requests a Streamline limit on its own.
+    if limit == Limit::Off {
         return 0;
     }
     let generated_each = if limit == Limit::Output
@@ -1720,11 +1719,27 @@ mod tests {
         for value in ["", "0", "off", "999", "200001", "-1000", "4294967296", "other"] {
             assert_eq!(parse_limit(value), Limit::Off, "{value}");
         }
+        assert_eq!(parse_limit("1"), Limit::Base);
         assert_eq!(parse_limit("base"), Limit::Base);
         assert_eq!(parse_limit("output"), Limit::Output);
         for us in [1_000, 16_667, 200_000] {
             assert_eq!(parse_limit(&us.to_string()), Limit::Fixed(us));
         }
+    }
+
+    #[test]
+    fn explicit_streamline_limit_works_with_the_present_gate_enabled() {
+        if crate::descriptor::stage::run_isolated_with(
+            "reflex::tests::explicit_streamline_limit_works_with_the_present_gate_enabled",
+            |cmd| {
+                cmd.env("LARP_PRESENT_GATE", "1").env("LARP_SL_REFLEX_LIMIT", "1");
+            },
+        ) {
+            return;
+        }
+        crate::frame::apply_live_fps(Some(30));
+        assert_eq!(limit_now(Mode::On as u8), 33_333);
+        assert_eq!(limit_now(Mode::Off as u8), 0);
     }
 
     #[test]
