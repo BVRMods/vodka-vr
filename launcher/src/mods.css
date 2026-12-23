@@ -4,6 +4,30 @@
   min-width: 0;
   grid-template-columns: minmax(0, 1fr);
 }
+.mods-page .mod-profiles { min-width: 0; }
+.mod-profile-buttons {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-block: 10px 6px;
+}
+.mod-profile-buttons .btn {
+  max-width: 100%;
+  height: auto;
+  min-height: 36px;
+  padding: 6px 18px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.mod-profile-buttons .btn[aria-pressed=true] {
+  color: var(--bg);
+  background: var(--fg);
+  font-weight: 700;
+}
+.mod-profile-buttons .ghost { padding: 6px 9px; }
+.mod-profile-buttons #mods-new { background: transparent; border: 1px solid var(--fg-muted); }
+.mod-profile-buttons #mods-new:hover { background: var(--surface-hover); }
 .mods-page .card { min-width: 0; }
 .mod-head, .mod-row, .mod-folder, .mod-buttons {
   display: flex;

@@ -899,6 +899,24 @@ fn change_mod<T>(state: &Launcher, change: impl FnOnce() -> Result<T>) -> Reply<
 }
 
 #[tauri::command]
+fn list_mod_profiles(state: State<'_, Launcher>) -> Reply<mods::profiles::Summary> {
+    reply(mods::profiles::summary(&state.base))
+}
+
+#[tauri::command]
+fn edit_mod_profile(
+    state: State<'_, Launcher>,
+    config: Config,
+    action: mods::profiles::Action,
+    active: String,
+) -> Reply<Config> {
+    change_mod(&state, || {
+        platform::ready(&state.base)?;
+        mods::profiles::edit_checked(&state.base, config, action, &active)
+    })
+}
+
+#[tauri::command]
 fn check_mods_dir(config: Config, path: PathBuf) -> Reply<PathBuf> {
     reply(mods::validate_extra_dir(&config, &path))
 }
@@ -1095,6 +1113,8 @@ fn main() {
             open_logs,
             open_cache,
             list_mods,
+            list_mod_profiles,
+            edit_mod_profile,
             check_mods_dir,
             toggle_mod,
             open_mods_folder,

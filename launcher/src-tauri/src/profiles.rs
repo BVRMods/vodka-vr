@@ -291,7 +291,7 @@ fn has_visible_name(name: &str) -> bool {
     VISIBLE.is_match(name)
 }
 
-fn valid_name(name: &str) -> Result<()> {
+pub(crate) fn valid_name(name: &str) -> Result<()> {
     ensure!(
         has_visible_name(name) && name.chars().count() <= 40 && !name.contains(char::is_control),
         "profile-name"

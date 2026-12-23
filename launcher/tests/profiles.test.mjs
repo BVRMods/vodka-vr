@@ -7,7 +7,7 @@ import { launcherScript, statements } from './launcher-source.mjs'
 const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && [
   'profileLabel', 'profileEditBlocked', 'profileError', 'isBusyProcess', 'editProfile', 'runProfileAction',
   'flushPendingWrites', 'forkDefaultProfile', 'saveConfig', 'isLaunchModified', 'flushSettingWrites',
-  'reportSaveFailure',
+  'reportSaveFailure', 'manageProfile', 'editModProfile',
 ].includes(node.name.text))
 const script = launcherScript(handlers.map(node => node.getText()).join('\n'))
 
@@ -168,4 +168,39 @@ test('a profile swap waits for a machine-local DLL path still being validated on
   await swap
   assert.equal(path, 'new-local.dll')
   assert.equal(app.config.activeProfile, 'Next')
+})
+
+test('mod switches queue behind saves, require delete confirmation and preserve config on rollback', async () => {
+  const app = fixture()
+  app.mods = { profiles: { active: 'Default', saved: ['Patrol'] } }
+  app.modsLocked = () => false
+  app.changeMods = async action => action()
+  app.profileText = app.t
+  app.config.launch.disableNativeMods = false
+  app.configQueue = Promise.resolve().then(() => app.calls.push('saved'))
+  app.invoke = async (command, { active, action, config }) => {
+    assert.equal(command, 'edit_mod_profile')
+    assert.equal(active, app.mods.profiles.active)
+    assert.equal(app.editingProfile, true)
+    assert.ok(!Object.hasOwn(config, 'modProfiles'))
+    app.calls.push(action.kind)
+    if (action.kind === 'select' && action.name === 'Default') throw Error('rollback')
+    return { launch: { disableNativeMods: action.kind !== 'delete' }, activeProfile: 'stale' }
+  }
+  await app.manageProfile('mods-select', 'Patrol')
+  assert.deepEqual(app.calls, ['saved', 'select'])
+  assert.equal(app.config.launch.disableNativeMods, true)
+  assert.equal(app.config.activeProfile, 'Default')
+  app.mods.profiles = { active: 'Patrol', saved: ['Default'] }
+  await assert.rejects(app.manageProfile('mods-select', 'Default'), /rollback/)
+  assert.equal(app.config.launch.disableNativeMods, true)
+  assert.equal(app.editingProfile, false)
+  app.confirmAction = async () => false
+  await app.manageProfile('mods-delete')
+  assert.deepEqual(app.calls, ['saved', 'select', 'select'])
+  app.confirmAction = async () => true
+  await app.manageProfile('mods-delete')
+  assert.equal(app.calls.at(-1), 'delete')
+  assert.equal(app.config.launch.disableNativeMods, false)
+  assert.equal(app.editingProfile, false)
 })

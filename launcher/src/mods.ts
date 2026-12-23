@@ -9,6 +9,7 @@ type Vise = {
   watch: boolean; plugins: ModFile[]; scripts: ModFile[]
 }
 export interface ModList {
+  profiles?: ModProfiles | null
   folders: { path: string; exists: boolean; default: boolean; fromEnv: boolean }[]
   mods: NativeMod[]
   noMods: boolean
@@ -71,9 +72,9 @@ export function renderMods(list: ModList | undefined, extra: string, nativeOff: 
     </section>` : ''
   const on = list.mods.filter(file => file.enabled && !file.conflict && !file.shadowed).length
   return `<div class="mods-page">
+    ${profileBar(list.profiles, busy)}
     <div class="page-head">
-      <div><h1>${esc(!list.mods.length ? t('No native mods found.') : disabled ? t('Mods are off') : t('{0} of {1} mods are on', on, list.mods.length))}</h1>
-        <p>${esc(t('Changes apply the next time you play.'))}</p></div>
+      <p>${esc(!list.mods.length ? t('No native mods found.') : disabled ? t('Mods are off') : t('{0} of {1} mods are on', on, list.mods.length))}</p>
       ${row(t('Native mods'), { kind: 'native' }, !disabled, list.noMods ? 'LARP_NO_MODS=1' : '', list.noMods)}
     </div>
     <div class="page-cols"><div class="page-main mod-list">
@@ -103,5 +104,33 @@ export function renderMods(list: ModList | undefined, extra: string, nativeOff: 
       ${list.folders.some(dir => dir.default) ? openButton('default', t('Open mods folder')) : ''}
       ${refresh}
     </aside></div>
+  </div>`
+}
+
+export type ModProfiles = { active: string; saved: string[]; pending: boolean }
+
+function profileBar(profiles: ModProfiles | null | undefined, busy: boolean) {
+  const active = profiles?.active ?? 'Default'
+  const names = [...new Set([active, ...(profiles?.saved ?? [])])]
+  const disabled = busy ? 'disabled' : ''
+  if (profiles === null) return `<p role="alert">${esc(t('Could not open the profile.'))} (mod-profiles.json)</p>`
+  if (profiles?.pending) return `<div role="alert">
+    <p>${esc(t('A mod profile switch was interrupted. Restore the previous selection.'))}</p>
+    <button type="button" class="btn" data-action="mods-restore" ${disabled}>${esc(t('Restore mod profile'))}</button></div>`
+  const buttons = ['Default', ...names.filter(n => n !== 'Default').sort((a, b) => a.localeCompare(b))]
+    .map((name, index) => `<button type="button" class="btn" id="mod-profile-${index}" data-action="mods-select"
+      data-name="${esc(name)}" aria-pressed="${name === active}" ${disabled}><bdi>${esc(name === 'Default' ? t('Default') : name)}</bdi></button>`)
+  const manage = active === 'Default' ? '' : ['rename', 'delete'].map(kind => {
+    const label = esc(kind === 'rename' ? t('Rename profile') : t('Delete profile'))
+    return `<button type="button" class="btn ghost" data-action="mods-${kind}" aria-label="${label}" title="${label}" ${disabled}>
+      ${kind === 'rename' ? icons.edit : icons.trash}</button>`
+  }).join('')
+  return `<div class="mod-profiles">
+    <h1 id="mod-profile-title">${esc(t('Mod profiles'))}</h1>
+    <div class="mod-profile-buttons" role="group" aria-labelledby="mod-profile-title">
+      ${buttons.join('')}
+      <button type="button" class="btn" id="mods-new" data-action="mods-new" ${disabled}>+ ${esc(t('New profile'))}</button>${manage}
+    </div>
+    <p>${esc(t('Toggles save to this profile automatically. Changes apply next launch.'))}</p>
   </div>`
 }

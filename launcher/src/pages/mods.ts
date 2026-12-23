@@ -1,14 +1,19 @@
 import { setNotice } from '../feedback'
 import { renderMods, type ModChange, type ModList } from '../mods'
 import { saveConfig } from '../persistence'
-import { el, isBusyProcess } from '../render'
+import { el, profileEditBlocked, tx } from '../render'
 import { state } from '../state'
 import { type Page, views } from '../views'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
+import { confirmAction } from '../confirm'
+import { flushPendingWrites } from '../flush'
+import { t as profileText } from '../i18n'
+import type { Config } from '../types'
+import type { ModProfiles } from '../mods'
 
 function modsLocked(): boolean {
-  return state.modsBusy || isBusyProcess() || state.stopping || state.runtimeBusy || state.updateInstalling
+  return profileEditBlocked()
 }
 
 async function refreshMods(): Promise<void> {
@@ -16,7 +21,11 @@ async function refreshMods(): Promise<void> {
   const root = state.config.paths.larpExe
   const extra = state.config.paths.modsDir
   try {
-    const next = await invoke<ModList>('list_mods', { config: state.config })
+    const [next, profiles] = await Promise.all([
+      invoke<ModList>('list_mods', { config: state.config }),
+      invoke<ModProfiles>('list_mod_profiles').catch(() => null),
+    ])
+    next.profiles = profiles
     if (id !== state.modsRequest || root !== state.config.paths.larpExe || extra !== state.config.paths.modsDir) return
     state.mods = next
     if (state.tab === 'Mods') views.renderPane()
@@ -64,6 +73,73 @@ async function setMod(change: ModChange, enabled: boolean): Promise<void> {
   }
 }
 
+type ProfileAction = { kind: 'create' | 'rename' | 'select'; name: string } | { kind: 'delete' | 'restore' }
+
+async function editModProfile(action: ProfileAction): Promise<void> {
+  await changeMods(async () => {
+    state.editingProfile = true
+    views.updateChrome()
+    try {
+      if (state.pendingPaths?.size && (await Promise.all(state.pendingPaths)).includes(false)) return
+      await flushPendingWrites()
+      if (state.saveError) throw profileText('Save failed')
+      const run = state.configQueue.then(async () => {
+        const active = state.mods?.profiles?.active
+        if (!active) throw 'profile-missing'
+        const next = await invoke<Config>('edit_mod_profile', { config: state.config, action, active })
+        // Only the local native flag belongs in config. Preserve newer, unrelated edits.
+        state.config.launch.disableNativeMods = next.launch.disableNativeMods
+      })
+      state.configQueue = run.then(() => undefined, () => undefined)
+      await run
+      setNotice()
+    } catch (error) {
+      if (error === 'profile-name') throw profileText('Use a profile name of 1 to 40 characters.')
+      if (error === 'profile-duplicate') throw profileText('A profile with that name already exists.')
+      if (error === 'profile-missing') throw profileText('Could not open the profile.') + ' ' + profileText('Refresh')
+      if (error === 'profile-recovery') throw profileText('A mod profile switch was interrupted. Restore the previous selection.')
+      throw profileText('Could not save the profile.') + ' ' + String(error)
+    } finally {
+      state.editingProfile = false
+      views.updateChrome()
+    }
+  })
+}
+
+async function manageProfile(action: string, selected?: string): Promise<void> {
+  if (modsLocked()) return
+  const active = state.mods?.profiles?.active ?? 'Default'
+  if (action === 'mods-restore') return editModProfile({ kind: 'restore' })
+  if (action === 'mods-select') {
+    if (selected && selected !== active) await editModProfile({ kind: 'select', name: selected })
+    return
+  }
+  if (action === 'mods-delete') {
+    if (await confirmAction(profileText('Delete profile'), tx('Delete “{0}” and switch to the Default mod profile?', active),
+      profileText('Delete profile')) && active === state.mods?.profiles?.active) await editModProfile({ kind: 'delete' })
+    return
+  }
+  const rename = action === 'mods-rename'
+  const prompt = confirmAction(rename ? profileText('Rename profile') : profileText('New profile'),
+    `${rename ? '' : `<p>${tx('New profiles start with all mods and loaders off.')}</p>`}
+    <input class="input" id="mod-profile-name" maxlength="40" autocomplete="off" dir="auto"
+      aria-label="${tx('Profile name')}" placeholder="${tx('Profile name')}">`, profileText('Save profile'))
+  const input = el<HTMLInputElement>('mod-profile-name')
+  if (!input) return
+  if (rename) input.value = active
+  input.focus()
+  input.select()
+  input.onkeydown = event => {
+    if (event.key === 'Enter' && !event.isComposing) {
+      event.preventDefault()
+      input.closest('dialog')?.close('confirm')
+    }
+  }
+  if (await prompt && active === (state.mods?.profiles?.active ?? 'Default')) {
+    await editModProfile({ kind: rename ? 'rename' : 'create', name: input.value.trim() })
+  }
+}
+
 async function chooseModFolder(clear: boolean): Promise<void> {
   const old = state.config.paths.modsDir
   const selected = clear ? '' : await open({ directory: true, multiple: false, defaultPath: old || undefined })
@@ -108,6 +184,13 @@ async function runModAction(name: string, triggerBtn?: HTMLButtonElement): Promi
     case 'mods-clear':
     case 'mods-browse':
       await changeMods(() => chooseModFolder(name === 'mods-clear'))
+      break
+    case 'mods-restore':
+    case 'mods-new':
+    case 'mods-select':
+    case 'mods-rename':
+    case 'mods-delete':
+      await manageProfile(name, triggerBtn?.dataset.name)
       break
   }
 }

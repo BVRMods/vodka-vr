@@ -51,7 +51,8 @@ test('the active headline excludes shadowed duplicates and conflicting native mo
   list.noMods = false
   list.mods.push({ name: '<x>&.asi', enabled: true, path: 'other/<x>&.asi', folder: 'other' })
   const html = renderMods(list, 'other', false, false)
-  assert.match(html, /<h1>1 of 3 mods are on<\/h1>/)
+  assert.match(html, /<h1[^>]*>Mod profiles<\/h1>/)
+  assert.match(html, /1 of 3 mods are on/)
   assert.match(html, /Duplicate name/)
 })
 
@@ -64,6 +65,23 @@ test('busy state prevents changes but leaves browsing and refresh available', ()
   assert.match(html, /data-action="mods-browse" disabled/)
   assert.match(html, /data-action="mods-refresh">/)
   assert.match(renderMods({ ...list, vise: null, mods: [] }, '', false, false), /No native mods found/)
+})
+
+test('mod profile buttons escape names, highlight one selection and respect locks', () => {
+  const profiles = { active: 'Free "Roam" <x>', saved: ['Default', 'Patrol'], pending: false }
+  const html = renderMods({ ...fixture(), profiles }, '', false, false)
+  assert.equal((html.match(/aria-pressed="true"/g) ?? []).length, 1)
+  assert.ok(html.indexOf('>Default<') < html.indexOf('>Patrol<'))
+  assert.match(html, /data-name="Free &quot;Roam&quot; &lt;x&gt;"/)
+  assert.doesNotMatch(html, /<x>/)
+  assert.match(html, /data-action="mods-rename"/)
+  assert.match(html, /data-action="mods-delete"/)
+  const buttons = renderMods({ ...fixture(), profiles }, '', false, true)
+    .match(/<button[^>]*data-action="mods-(?:select|new|rename|delete)"[^>]*>/g)
+  assert.equal(buttons.length, 6)
+  assert.ok(buttons.every(b => b.includes('disabled')))
+  const empty = renderMods({ ...fixture(), mods: [] }, '', false, false)
+  assert.doesNotMatch(empty, /mods-delete|mods-rename/)
 })
 
 const packages = ['agility', 'sdl', 'dlss', 'dlss-int8', 'dlss-rr', 'dlss-latewarp', 'streamline', 'mfg', 'fsr', 'xess']
@@ -176,4 +194,13 @@ test('DLSS frame generation alone does not install the DLSS upscaling package', 
     assert.equal(ids.includes('streamline'), true)
     assert.equal(ids.includes('dlss'), ['dlss', 'default'].includes(upscaler))
   }
+})
+
+test('interrupted switches offer recovery instead of overwriting either profile', () => {
+  const profiles = { active: 'Patrol', saved: ['Default'], pending: true }
+  const html = renderMods({ ...fixture(), profiles }, '', true, false)
+  assert.match(html, /data-action="mods-restore"/)
+  assert.doesNotMatch(html, /data-action="mods-(delete|select|new)"/)
+  const deleted = renderMods({ ...fixture(), profiles: { active: 'Default', saved: [] } }, '', false, false)
+  assert.doesNotMatch(deleted, /Patrol|data-action="mods-delete"/)
 })

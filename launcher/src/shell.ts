@@ -733,6 +733,11 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'mods-open':
     case 'mods-clear':
     case 'mods-browse':
+    case 'mods-select':
+    case 'mods-new':
+    case 'mods-rename':
+    case 'mods-delete':
+    case 'mods-restore':
       await runModAction(name, triggerBtn)
       break
     case 'dismiss-shader-result':
