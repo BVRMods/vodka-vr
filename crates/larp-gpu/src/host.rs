@@ -3527,7 +3527,11 @@ pub(crate) const HITCH_PSO_WAIT: usize = 9;
 /// Aggregate CPU residency fence waits, charged to the frame where each completes.
 pub(crate) const HITCH_RESIDENCY: usize = 10;
 pub(crate) const HITCH_ADAPTIVE_WAIT: usize = 11;
-static HITCH_US: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+pub(crate) const HITCH_FG_LOCK: usize = 12;
+pub(crate) const HITCH_FG_SUBMIT: usize = 13;
+pub(crate) const HITCH_FG_PRESENT: usize = 14;
+const HITCH_SLOTS: usize = HITCH_FG_PRESENT + 1;
+static HITCH_US: [AtomicU64; HITCH_SLOTS] = [const { AtomicU64::new(0) }; HITCH_SLOTS];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static HITCH_CARD_COPIES_PREV: AtomicU64 = AtomicU64::new(0);
 static HITCH_CARD_BARRIERS_PREV: AtomicU64 = AtomicU64::new(0);
@@ -3552,6 +3556,17 @@ pub(crate) fn note_hitch_us(slot: usize, us: u64) {
     if us > 0 {
         HITCH_US[slot].fetch_add(us, Ordering::Relaxed);
     }
+}
+
+#[inline]
+pub(crate) fn time_hitch<T>(slot: usize, work: impl FnOnce() -> T) -> T {
+    if hitch_threshold_us() == 0 {
+        return work();
+    }
+    let start = std::time::Instant::now();
+    let result = work();
+    note_hitch_us(slot, start.elapsed().as_micros() as u64);
+    result
 }
 
 fn hitch_threshold_us() -> u64 {
@@ -22442,6 +22457,9 @@ impl Meter {
                     copies_mb = format_args!("{:.2}", copies[1] as f64 / 1e6),
                     copyback_ms = format_args!("{:.1}", back[0] as f64 / 1e3),
                     copyback_mb = format_args!("{:.2}", back[1] as f64 / 1e6),
+                    fg_lock_ms = format_args!("{:.1}", h_us[HITCH_FG_LOCK] as f64 / 1e3),
+                    fg_submit_ms = format_args!("{:.1}", h_us[HITCH_FG_SUBMIT] as f64 / 1e3),
+                    fg_present_ms = format_args!("{:.1}", h_us[HITCH_FG_PRESENT] as f64 / 1e3),
                     draws = frame_draws,
                     card_copies = frame_card_copies,
                     card_barriers = frame_card_barriers,

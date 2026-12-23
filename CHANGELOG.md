@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Frame generation hitch reports now separate presenter state lock waits, command submission and presentation. The presentation time includes waiting for the swap chain lock. (@timsan [#26](https://git.vodka.build/skuza/vodka/pulls/26))
+
 ## 0.9.1 - Raw reflections, faster driving streaming, road and shadow fixes
 
 ⚠️ AMD Radeon support is experimental (RDNA 2 or newer). Even high-end GPUs may crash, show missing textures or fail to start. Start with FSR and frame generation off.
