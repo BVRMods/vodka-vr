@@ -25,6 +25,7 @@ pub struct Definition {
     default_detail: Option<&'static str>,
     advanced: bool,
     launch_only: bool,
+    in_profiles: bool,
 }
 
 fn launcher_settings() -> impl Iterator<Item = &'static title::Setting> {
@@ -41,6 +42,7 @@ pub fn definitions() -> Vec<Definition> {
             default_detail: def.target.layer_default(),
             advanced: def.page == Page::Untested,
             launch_only: def.at_launch(),
+            in_profiles: def.in_profiles(),
         })
         .collect()
 }
@@ -419,6 +421,16 @@ fn save_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_is_told_which_settings_profiles_carry() {
+        let told = serde_json::to_value(definitions()).unwrap();
+        let of = |key: &str| told.as_array().unwrap().iter().find(|def| def["key"] == key).unwrap()["inProfiles"].clone();
+        assert_eq!((of("frame_rate"), of("controller_speaker"), of("controller_remap_cross")), (true.into(), false.into(), false.into()));
+        for def in told.as_array().unwrap() {
+            assert_eq!(def["inProfiles"], in_profiles(def["key"].as_str().unwrap()), "{}", def["key"]);
+        }
+    }
 
     #[test]
     fn reads_and_rewrites_bom_prefixed_first_ini_key() {

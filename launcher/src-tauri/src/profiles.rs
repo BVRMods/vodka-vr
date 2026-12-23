@@ -1392,6 +1392,40 @@ mod tests {
         assert_eq!(kept(), controller.trim_end());
     }
 
+    /// The launcher's own write, or F10's: with nothing but the controller's
+    /// settings Default is still what is chosen, at the next start too.
+    #[test]
+    fn controller_settings_alone_leave_default_chosen() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let mut config = Config::default();
+        config.paths.data_dir = base.join("data");
+        let data = config.paths.data_dir.clone();
+        let ini = settings::path(&data);
+        config.save(base).unwrap();
+        let file = base.join("launcher-config.json");
+        let before = fs::read(&file).unwrap();
+
+        settings::save(&data, &Values::from([("controller_speaker".into(), "both".into())])).unwrap();
+        assert_eq!(Config::load(base).unwrap().active_profile, "Default");
+        let controller = controller_section();
+        settings::atomic_write(&ini, controller.as_bytes()).unwrap();
+        assert_eq!(Config::load(base).unwrap().active_profile, "Default");
+        assert_eq!(fs::read(&file).unwrap(), before, "the config is not written again");
+
+        // With a setting that profiles carry it is a profile, and Default
+        // chosen again after that stays, with the controller's as they were.
+        settings::atomic_write(&ini, format!("[picture]\nframe_rate = 60\n\n{controller}").as_bytes()).unwrap();
+        let config = Config::load(base).unwrap();
+        assert_eq!(config.active_profile, "Profile 1");
+        edit(base, config, Action::Select("Default".into())).unwrap();
+        for _ in 0..2 {
+            assert_eq!(Config::load(base).unwrap().active_profile, "Default");
+        }
+        let text = fs::read_to_string(&ini).unwrap();
+        assert!(text.contains(controller.trim_end()) && !text.contains("frame_rate = 60"), "{text}");
+    }
+
     /// 0.9.1 refuses a profile with a key that is not on this list. A setting
     /// added since must stay out of profiles, or out of them at its default
     /// (`SettingsProfile::store_defaults`), before it is added here.

@@ -136,6 +136,8 @@ export interface Definition {
   defaultDetail: string | null
   advanced: boolean
   launchOnly: boolean
+  /** Whether profiles carry it; the controller's settings stay on this PC. */
+  inProfiles: boolean
 }
 
 export interface CoreMismatch {

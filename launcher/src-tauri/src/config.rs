@@ -389,10 +389,13 @@ impl Config {
             return false;
         }
         // Do not rewrite an untouched legacy config just to add profile metadata.
+        // Settings that no profile carries do not make one either: Default
+        // stays chosen beside them.
         let data = &self.paths.data_dir;
         let customized = self.launch.portable() != LaunchOptions::default()
             || (!data.as_os_str().is_empty()
-                && settings::load(data).map_or(true, |values| !values.is_empty()));
+                && settings::load(data)
+                    .map_or(true, |values| values.keys().any(|key| settings::in_profiles(key))));
         if customized {
             self.active_profile = (1..)
                 .map(|index| format!("Profile {index}"))
