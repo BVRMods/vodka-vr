@@ -2244,7 +2244,7 @@ export default {
   "Measure frame rates with VIrage and compare runs.": "VIrage로 프레임 속도를 측정하고 실행 결과를 비교합니다.",
   "Choose the game, VODKA and data folders in Settings first.": "먼저 설정에서 게임, VODKA, 데이터 폴더를 선택하세요.",
   "Close the game before starting VIrage.": "VIrage를 시작하기 전에 게임을 닫으세요.",
-  "First run downloads VIrage (~6.4 MB) from GitHub.": "처음 실행할 때 GitHub에서 VIrage(약 6.4MB)를 다운로드합니다.",
+  "First run downloads VIrage (~6.4 MB) from GTA Hub.": "처음 실행할 때 GTA Hub에서 VIrage(약 6.4MB)를 다운로드합니다.",
   "Downloading VIrage…": "VIrage 다운로드 중…",
   "Delete": "삭제",
   "Delete this run and its files?": "이 실행 결과와 관련 파일을 삭제하시겠습니까?",

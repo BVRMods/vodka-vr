@@ -41,6 +41,7 @@
 - **Mod profiles** save mod and loader selections independently of settings profiles. New profiles start with everything off. Failed switches roll back, and interrupted switches offer recovery. (@Skila [#48](https://git.vodka.build/skuza/vodka/pulls/48))
 - **Mod updates** can check public release metadata on demand from GitHub, VODKA Git or Codeberg. Link a repository and optionally enter your installed version. The launcher never installs an update from these links and explains HTTP 451 responses. (@mkipp77-labs [#35](https://git.vodka.build/skuza/vodka/pulls/35))
 - **Tiếng Việt** is available in the launcher and selected automatically on Vietnamese systems. The game language stays separate. (@anlegame [gtahub #152](https://git.gtahub.st/skuza/vodka/pulls/152))
+- **GTA Hub downloads.** Launcher self-updates, rollback history, and the VIrage benchmark package now download exclusively from GTA Hub (`git.gtahub.st`) with SHA-256 verification.
 
 ### Linux & crash diagnostics
 
