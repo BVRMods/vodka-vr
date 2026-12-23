@@ -359,9 +359,11 @@ Before each game tick, the first rule that matches decides whether Reflex may de
 1. **Reflex is off:** there is no delay and there are no markers. DLSS Frame Generation turns Reflex on when it is set to off. XeSS Frame Generation pauses Reflex unless `LARP_REFLEX_WITH_XEFG=1` is set.
 2. **Reflex runs through Streamline:** the log shows `Reflex: through Streamline`. `LARP_REFLEX_CPU_SLEEP` has no effect.
    1. `LARP_SL_REFLEX_SLEEP=1` always allows the delay and `LARP_SL_REFLEX_SLEEP=0` always skips it.
-   2. A frame limit set by `LARP_SL_REFLEX_LIMIT` keeps the delay.
+   2. The Streamline limiter is off by default. Set `LARP_SL_REFLEX_LIMIT=1` or `base` to keep the delay at the game's base frame interval, even with the Present gate enabled. Use `output` for the output interval with DLSS Frame Generation, or specify a fixed interval in microseconds (`1000` to `200000`).
    3. The delay is skipped while DLSS Frame Generation runs with MFG Unlocker or DLSS INT8. It stays on in all other cases, including native DLSS Frame Generation.
 3. **Reflex runs directly through the NVIDIA driver:** frame generation that is requested or running keeps the delay, whatever `LARP_REFLEX_CPU_SLEEP` says. Otherwise `always`, `never` or `auto` decides. `LARP_SL_REFLEX_SLEEP` and `LARP_SL_REFLEX_LIMIT` have no effect.
+
+By default, capped direct presents split the wait between the game's blocking flip and the final call to Present. Set `LARP_PRESENT_GATE=0` to keep the whole wait at the flip. This setting is independent of the Streamline limiter.
 
 Scheduling, pipeline retention and long-frame diagnostics incorporate work from [recompdev/Tequila v0.1.0](https://github.com/recompdev/tequila/tree/b1bafc74a939a183e36f98b175cb277c15a50b1f) under the GNU GPL.
 

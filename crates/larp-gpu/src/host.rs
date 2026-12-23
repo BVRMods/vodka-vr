@@ -22386,6 +22386,7 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    gate: crate::frame::GateStats,
     adaptive_wait_us: u64,
     prep_copies: HitchCopies,
     back_copies: HitchCopies,
@@ -22415,6 +22416,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            gate: Default::default(),
             adaptive_wait_us: 0,
             prep_copies: HitchCopies::default(),
             back_copies: HitchCopies::default(),
@@ -22424,12 +22426,13 @@ impl Meter {
     }
 
     /// The line of the times between the title's presents since the last
-    /// such line, each taken where the present call returned: how even
-    /// the frames reach the screen, which the frame line's average does
-    /// not say. The title moves its world by the time its frame before took,
+    /// such line. For direct presents, sample at DXGI entry so driver
+    /// blocking does not move the measured frame boundary.
+    /// The title moves its world by the time its frame before took,
     /// so what shows as uneven motion is the change from
     /// one time to the next.
     fn intervals_line(&mut self) {
+        self.gate.report();
         let mut times = std::mem::take(&mut self.intervals);
         let adaptive_wait_us = std::mem::take(&mut self.adaptive_wait_us);
         if times.len() >= 2 {
@@ -22461,8 +22464,7 @@ impl Meter {
     }
 
     /// Counts a presented frame.
-    fn frame(&mut self, hwnd: HWND) {
-        let now = std::time::Instant::now();
+    fn frame(&mut self, hwnd: HWND, now: std::time::Instant) {
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
         let paced_us = crate::frame::take_paced_us(h_us[HITCH_FRAME_WAIT]);
         #[cfg(feature = "diagnostics")]
@@ -22576,8 +22578,8 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         self.plots.frame();
-        crate::list::thin_frame(now);
-        crate::overlay::perf::frame();
+        crate::list::thin_frame(std::time::Instant::now());
+        crate::overlay::perf::frame(now);
         crate::cardzones::frame();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
@@ -22975,6 +22977,8 @@ impl Host {
         shown: &crate::resource::HostTexture,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
+        mut gate: Option<crate::frame::Gate>,
+        order: &mut Option<std::sync::MutexGuard<'_, ()>>,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
         let texture = &shown.texture;
@@ -23016,6 +23020,9 @@ impl Host {
             }
         }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        // Guest order may end before DXGI. Keep Reflex ownership serialized
+        // by the presenter itself through every early return.
+        let _reflex = crate::reflex::present_prepare();
         if WINDOW_LOST.load(Ordering::Acquire) {
             return None;
         }
@@ -23042,6 +23049,7 @@ impl Host {
             }
         }
         if (p.width, p.height, p.format) != (width, height, format) {
+            gate = None;
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             // Advance the target-view epoch strictly before `ResizeBuffers`
@@ -23108,7 +23116,7 @@ impl Host {
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
             crate::frame::hold_to_vblanks(None);
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, std::time::Instant::now());
             return Some(false);
         }
         // SAFETY: our swap chain, list and a live source texture.
@@ -23268,27 +23276,36 @@ impl Host {
                 let hdr_paper_white = crate::hdr::hdr_active().then(crate::hdr::paper_white);
                 let _ = photo.send(crate::capture::photo::PhotoFrame { buffer, footprint, hdr_paper_white });
             }
+            let entry;
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
-                let called = std::time::Instant::now();
                 #[cfg(windows)]
                 leave_dxgi_fullscreen(&p.swap_chain);
-                if xefg {
-                    crate::xefg::before_present();
-                }
                 let (base, flags) = present_params();
                 let held = present_vblanks(p.hwnd, base, flags, xefg);
                 let sync_interval = vblanks::effective_sync(base, held);
+                // execute_own/execute have released submitted and the flight
+                // list. Drop guest order before sleeping. The presenter only
+                // protects the swap chain and its buffers, never submission.
+                let arrival = gate.filter(|_| held <= 1).and_then(|g| g.wait(order));
+                let called = std::time::Instant::now();
+                if xefg {
+                    crate::xefg::before_present();
+                }
                 let reflex_frame = crate::reflex::presenting_frame();
                 let present_t0 = std::time::Instant::now();
                 crate::reflex::present_call_begin(reflex_frame);
                 let hr = {
                     let _guard = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    entry = std::time::Instant::now();
                     p.swap_chain.Present(sync_interval, flags)
                 };
                 crate::reflex::present_call_end(reflex_frame);
                 presented(hr);
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
+                if let Some(arrival) = arrival {
+                    arrival.finish(entry, hr.0 == 0, &mut p.meter.gate);
+                }
                 if held > 1 && hr.0 == 0 && !crate::frame::adaptive_holding() {
                     drain_flips(&p.swap_chain, held);
                 }
@@ -23299,7 +23316,7 @@ impl Host {
                     present_ahead(flown, air, called.elapsed());
                 }
             }
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, entry);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
