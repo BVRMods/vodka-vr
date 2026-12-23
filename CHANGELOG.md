@@ -4,6 +4,8 @@
 
 - Frame generation hitch reports now separate presenter state lock waits, command submission and presentation. The presentation time includes waiting for the swap chain lock. (@timsan [#26](https://git.vodka.build/skuza/vodka/pulls/26))
 
+- Keep physical page contents visible to concurrent readers when a neighbouring mapping changes under Wine or Proton. Set `LARP_WINE_RESERVED_PAGES=0` to restore the previous mapping behavior. Adapted from [jfm1894’s LarpCity fix](https://github.com/larpcity/larp/pull/6330). (@timsan [#23](https://git.vodka.build/skuza/vodka/pulls/23))
+
 ## 0.9.1 - Raw reflections, faster driving streaming, road and shadow fixes
 
 ⚠️ AMD Radeon support is experimental (RDNA 2 or newer). Even high-end GPUs may crash, show missing textures or fail to start. Start with FSR and frame generation off.
