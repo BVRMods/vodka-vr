@@ -963,7 +963,7 @@ pub(crate) fn dispatched(
         )]);
     }
     list.hold(Box::new(copy.clone()));
-    let camera = crate::dlssfg::camera_now();
+    let camera = crate::dlssfg::title_camera();
     if let Some(camera) = &camera {
         head::title_camera(&camera.matrix);
         fov::seen(camera.fov_degrees);

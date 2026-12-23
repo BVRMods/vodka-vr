@@ -3,11 +3,39 @@ use super::*;
 /// The loader appends one timestamped record per panic or fault. A stack alone
 /// can exceed 24 lines, and the previous run can be just seconds old.
 pub(super) fn latest_crash_record(text: &str, pid: u32, started: u64) -> Option<&str> {
+    let mut records = child_records(text, pid, started);
+    let latest = records.next()?;
+    if !crash_reporter_breakpoint(latest.lines().next().unwrap_or_default()) {
+        return Some(latest);
+    }
+    // The title's crash reporter writes its own record right after the
+    // fault it reports, once or more. Prefer that fault when this child
+    // recorded it.
+    let header = |record: &str| record.lines().next().unwrap_or_default().to_owned();
+    let fault = records
+        .find(|record| !crash_reporter_breakpoint(&header(record)))
+        .filter(|record| header(record).starts_with("larp: unhandled exception "));
+    Some(fault.unwrap_or(latest))
+}
+
+/// [`latest_crash_record`] with the crash reporter's own header behind the
+/// fault where it came last, as stderr's evidence has it.
+pub(super) fn crash_record(text: &str, pid: u32, started: u64) -> Option<String> {
+    let record = latest_crash_record(text, pid, started)?;
+    let last = child_records(text, pid, started).next()?;
+    Some(match last.lines().find(|line| crash_reporter_breakpoint(line)) {
+        Some(reporter) if last != record => format!("{record}\n{reporter}"),
+        _ => record.to_owned(),
+    })
+}
+
+/// This child's records, newest first.
+fn child_records(text: &str, pid: u32, started: u64) -> impl Iterator<Item = &str> {
     // A title line may itself quote a timestamp. Only a complete header at
     // the start of a line can end the previous report.
     let mut end = text.len();
     text.rmatch_indices("unix time ")
-        .find_map(|(start, marker)| {
+        .filter_map(move |(start, marker)| {
             if start != 0 && !text[..start].ends_with('\n') {
                 return None;
             }
@@ -33,31 +61,68 @@ fn crash_file(report: &RunReport, root: &Path, data_dir: &Path) -> String {
             file.seek(SeekFrom::Start(start)).ok()?;
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes).ok()?;
-            latest_crash_record(&String::from_utf8_lossy(&bytes), report.pid, report.started)
-                .map(str::to_owned)
+            crash_record(&String::from_utf8_lossy(&bytes), report.pid, report.started)
         })
         .unwrap_or_default()
 }
 
-fn crash_evidence(report: &RunReport, root: &Path, data_dir: &Path) -> (String, FaultStack) {
+/// The game's 32-bit memory did not fit below 4 GB. Nothing is wrong with the
+/// game files. Only says what to look at: Windows settings are the user's.
+pub(super) const LOW_MEMORY: &str = if crate::platform::WRAPPED {
+    "Something is using memory the game needs, so the game could not start. Try again without mods."
+} else {
+    "Something is using memory the game needs, so the game could not start. Check that Bottom-up ASLR and High-entropy ASLR are on in Windows Exploit protection, restart Windows, and try without mods."
+};
+
+pub(super) fn crash_evidence(report: &RunReport, root: &Path, data_dir: &Path) -> (String, FaultStack) {
     let diagnostics = &report.diagnostics;
-    let tail = diagnostics.fault.join("\n");
+    let mut tail = diagnostics.fault.join("\n");
     let stack = &diagnostics.stack;
+    let reporter = |text: &str| text.lines().find(|line| crash_reporter_breakpoint(line)).map(str::to_owned);
     // Stderr wins. A truncated stack can only be completed by the same
     // child's record, with the same fault header and the same frame prefix.
-    if !tail.is_empty() && (!tail.starts_with("unhandled exception ") || stack.frames.len() == FaultStack::LIMIT) {
+    // That record also has the half of a fault and its crash reporter that
+    // stderr lost, however many frames either has.
+    let only_reporter = tail.lines().next().is_some_and(crash_reporter_breakpoint);
+    let unexplained = report.exit.code() == Some(BREAKPOINT as i32) && reporter(&tail).is_none();
+    let whole = stack.frames.len() == FaultStack::LIMIT && !only_reporter && !unexplained;
+    if !tail.is_empty() && (!tail.starts_with("unhandled exception ") || whole) {
         return (tail, stack.clone());
     }
-    let record = crash_file(report, root, data_dir);
+    let mut record = crash_file(report, root, data_dir);
     let (header, file_stack) = FaultStack::from_record(&record);
+    let joined = |text: &mut String, other: &str| {
+        if reporter(text).is_none()
+            && let Some(line) = reporter(other)
+        {
+            text.push('\n');
+            text.push_str(&line);
+        }
+    };
     if tail.is_empty() {
         (record, file_stack)
-    } else if header == tail.lines().next() && file_stack.frames.starts_with(&stack.frames) {
-        (tail, file_stack)
+    } else if only_reporter && header.is_some_and(|header| !crash_reporter_breakpoint(header)) {
+        joined(&mut record, &tail);
+        (record, file_stack)
     } else {
-        (tail, stack.clone())
+        let same = header == tail.lines().next();
+        // Of another fault in the file, the reporter may be that one's.
+        if same || header.is_some_and(crash_reporter_breakpoint) {
+            joined(&mut tail, &record);
+        }
+        // Stderr can lose this line as well.
+        if same
+            && card_wait_at_fault(&tail).is_none()
+            && let Some(s) = card_wait_at_fault(&record)
+        {
+            tail.push_str(&format!("\ncard wait under way: {s} s"));
+        }
+        let longer = same && file_stack.frames.starts_with(&stack.frames);
+        (tail, if longer { file_stack } else { stack.clone() })
     }
 }
+
+const BREAKPOINT: u32 = 0x8000_0003;
 
 pub(super) fn diagnose_exit(
     kind: Kind,
@@ -107,7 +172,11 @@ pub(super) fn diagnose_exit(
     // Use the same rule for the Play card and the launcher log, before
     // falling back to generic access violation or paging file advice.
     let message = match &crash {
-        Some(card) if card.id == "rtss-dlss-fg" => crash::rtss_message(),
+        Some(card) if matches!(card.id, "rtss-dlss-fg" | "gpu-wait" | "gpu-waited" | "watchdog" | "nvidia-driver") => {
+            card.message()
+        }
+        // Keep the original diagnosis in launcher.log even when the UI offers recovery.
+        _ if diagnostics.low_memory_crash(kind, code, &tail) => LOW_MEMORY.to_owned(),
         _ => diagnose_run(kind, code, diagnostics.panic.as_deref(), &tail),
     };
     (message, startup, crash)
@@ -130,17 +199,23 @@ pub(super) fn diagnose_panic(kind: Kind, code: Option<i32>, panic: &str) -> Stri
     )
 }
 
-/// The last unhandled exception header: its code and, when it names one,
+/// The last unhandled exception header (the one before it where that is the
+/// title's crash reporter): its code and, when it names one,
 /// its site `(module, offset)`. Never a caller, a first-chance exception or
 /// a quoted line. The loader prints optional details after the site, and
 /// registers, frames and title output after the header.
 pub(super) fn last_unhandled(lower: &str) -> Option<(u32, Option<(&str, u64)>)> {
-    let header = lower.lines().rev().find_map(|line| {
+    let mut headers = lower.lines().rev().filter_map(|line| {
         let line = line.trim();
-        line.strip_prefix("larp: ")
-            .unwrap_or(line)
-            .strip_prefix("unhandled exception ")
-    })?;
+        let line = line.strip_prefix("larp: ").unwrap_or(line);
+        Some((line, line.strip_prefix("unhandled exception ")?))
+    });
+    let (line, mut header) = headers.next()?;
+    if crash_reporter_breakpoint(line)
+        && let Some((_, fault)) = headers.find(|(line, _)| !crash_reporter_breakpoint(line))
+    {
+        header = fault;
+    }
     let (reported, location) = header.split_once(" at ")?;
     let code = u32::from_str_radix(reported.strip_prefix("0x")?, 16).ok()?;
     let site = location.split_whitespace().next().and_then(|token| {
@@ -162,12 +237,16 @@ pub(super) fn fault_site(lower: &str, code: u32) -> Option<(&str, u64)> {
     }
 }
 
-/// A child that ends with 0xC0000409 (a fail-fast) after reporting an
-/// unhandled exception of another kind: that exception is the primary
-/// fault, the exit status only how the process ended. `lower` holds only
-/// this child's evidence (its stderr fault, or its own crash record).
+/// A child that ends with 0xC0000409 (a fail-fast), or with 0x80000003 from
+/// the title's crash reporter ([`crash_reporter_breakpoint`]), after
+/// reporting an unhandled exception of another kind: that exception is the
+/// primary fault, the exit status only how the process ended. `lower` holds
+/// only this child's evidence (its stderr fault, or its own crash record).
 pub(super) fn primary_exception(exit: u32, lower: &str) -> Option<(u32, Option<(&str, u64)>)> {
-    if exit != 0xC000_0409 {
+    // A breakpoint that nothing reported may be any: the fault before it
+    // explains only the crash reporter's.
+    let follows = exit == 0xC000_0409 || exit == BREAKPOINT && lower.lines().any(crash_reporter_breakpoint);
+    if !follows {
         return None;
     }
     last_unhandled(lower).filter(|&(code, _)| code != exit)
@@ -191,25 +270,73 @@ pub(super) fn loader_failure_header(tail: &str) -> Option<&str> {
 
 // hodenbaer (#1507). host::fail appends GetDeviceRemovedReason after the
 // operation and DRED, before any free-form debug message. Keep only the code.
-pub(super) fn removal_reason(header: &str) -> Option<&'static str> {
+fn removal_field(header: &str) -> Option<&str> {
     let failure = header.strip_prefix("larp: host GPU failure: ")?;
     let mut fields = failure.split("; ").skip(1).take_while(|field| {
         !field.starts_with("debug layer:") && !field.starts_with("no debug layer messages")
     });
     let reason = fields.find_map(|field| field.strip_prefix("device removed: "))?;
-    // Require one complete HRESULT in the final field, even on localized hosts.
+    // The reason must be the final field before any debug output.
     if fields.next().is_some() {
         return None;
     }
+    Some(reason)
+}
+
+// Windows can split the localized description across two lines. Only
+// continue an unfinished removal field, up to the host's debug delimiter.
+// A quoted message, another diagnostic or a second fault is not a reason.
+pub(super) fn removal_continuation(header: &str, next: &str) -> Option<String> {
+    let first = removal_field(header)?;
+    // An enabled debug layer with no messages omits the suffix entirely.
+    let text = match next.split_once("; ") {
+        Some((text, suffix))
+            if suffix.starts_with("no debug layer messages") || suffix.starts_with("debug layer:") => text,
+        Some(_) => return None,
+        None => next,
+    };
+    if first.trim().is_empty()
+        || !header.ends_with(first)
+        || header.contains("; debug layer:")
+        || header.contains("; no debug layer messages")
+        || first.contains("0x")
+        || first.contains("0X")
+        || text.contains(':')
+    {
+        return None;
+    }
+    removal_code(text)
+}
+
+pub(super) fn removal_reason(tail: &str) -> Option<String> {
+    if let Some(header) = loader_failure_header(tail) {
+        return removal_code(removal_field(header)?);
+    }
+    let (header, rest) = tail.split_once('\n')?;
+    removal_continuation(header, loader_failure_header(rest)?)
+}
+
+fn removal_code(reason: &str) -> Option<String> {
     let (description, code) = reason.rsplit_once(" (0x")?;
     if description.trim().is_empty() || description.contains("0x") || description.contains("0X") {
         return None;
     }
-    match code {
-        "887A0006)" => Some("DXGI_ERROR_DEVICE_HUNG (0x887A0006)"),
-        "887A0007)" => Some("DXGI_ERROR_DEVICE_RESET (0x887A0007)"),
-        _ => None,
+    let code = code.strip_suffix(')')?;
+    if code.len() != 8 || !code.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
     }
+    let code = u32::from_str_radix(code, 16).ok()?;
+    let name = match code {
+        0x887A_0001 => "DXGI_ERROR_INVALID_CALL",
+        0x887A_0005 => return None,
+        0x887A_0006 => "DXGI_ERROR_DEVICE_HUNG",
+        0x887A_0007 => "DXGI_ERROR_DEVICE_RESET",
+        0x887A_0020 => "DXGI_ERROR_DRIVER_INTERNAL_ERROR",
+        0x887A_002B => "DXGI_ERROR_ACCESS_DENIED",
+        _ if code >> 16 == 0x887A => "HRESULT",
+        _ => return None,
+    };
+    Some(format!("{name} (0x{code:08X})"))
 }
 
 pub(super) fn diagnose_run(
@@ -234,7 +361,7 @@ pub(super) fn diagnose_run(
     // device reported a more specific reason for this failure.
     if kind == Kind::Play
         && hex == 0x887A_0005
-        && let Some(reason) = loader_failure_header(crash_tail).and_then(removal_reason)
+        && let Some(reason) = removal_reason(crash_tail)
     {
         return format!("GPU failure (0x887A0005). {reason}.");
     }
@@ -312,6 +439,8 @@ pub(super) fn diagnose_run(
                 "30-Second Hang Watchdog (0xC0000005): A game frame or shader/pipeline compile stalled for over 30s. Click Play again — compiled shaders are already saved. If it happens mid-game, close heavy background apps and check crashes.log.".into()
             } else if module == "amdxc64.dll" {
                 "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.".into()
+            } else if module == "amd_fidelityfx_framegeneration_dx12.dll" {
+                "Access violation in FidelityFX Frame Generation (0xC0000005). Check launcher.log for an earlier GPU device error. If frame generation is enabled, retry with it off. If already off, share the matching crash record and GPU crash details.".into()
             } else if matches!(module, "nvwgf2umx.dll" | "sl.interposer.dll") || module.contains("mfgunlocker") {
                 "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Settings → Graphics → Frame generation → Unlock frame generation or Frame Generation, and update your NVIDIA driver.".into()
             } else if game_offset.is_some() {
@@ -337,6 +466,9 @@ pub(super) fn diagnose_run(
             format!("{} stopped unexpectedly (0xC0000409). This code alone does not identify the cause. Check launcher.log for the last error (System → Logs → Open Logs Folder).", kind.label())
         }
         0x8000_0003 => {
+            if let Some((primary, _)) = primary_exception(hex, &lower) {
+                return diagnose_run(kind, Some(primary as i32), panic, crash_tail);
+            }
             if game_offset == Some(0x3e42541) {
                 "Game Assertion (0x80000003): Missing data\\ttdb\\graphics\\ttdb_graphics.ttpf in your game folder. Re-verify your game dump.".into()
             } else if matches!(game_offset, Some(0x2237178 | 0x2237320)) {
@@ -434,12 +566,23 @@ pub(super) fn cpp_specific_hint(lower: &str) -> Option<&'static str> {
 }
 
 fn guest_code(tail: &str) -> Option<i32> {
-    if !crate::platform::WRAPPED {
-        return None;
+    crate::platform::WRAPPED.then(|| reported_code(tail)).flatten()
+}
+
+/// Whether the child ended with `full`. A Linux runner passes on only the
+/// low byte of the guest's status.
+pub(super) fn exited_with(code: Option<i32>, full: u32, wrapped: bool) -> bool {
+    code.is_some_and(|code| code as u32 == full || wrapped && code as u32 == full & 0xff)
+}
+
+/// The status the guest ended with, by its own report.
+fn reported_code(tail: &str) -> Option<i32> {
+    let header = tail.lines().next()?;
+    // d3d12x::host_gpu_failed always exits with DEVICE_REMOVED.
+    if header.starts_with("larp: host GPU failure: ") {
+        return Some(0x887A_0005_u32 as i32);
     }
-    let token = tail
-        .lines()
-        .next()?
+    let token = header
         .strip_prefix("unhandled exception 0x")?
         .split_whitespace()
         .next()?;
@@ -449,8 +592,45 @@ fn guest_code(tail: &str) -> Option<i32> {
 }
 
 #[cfg(test)]
+mod fidelityfx_tests {
+    use super::*;
+
+    #[test]
+    fn identify_frame_generation_by_fault_site_only() {
+        let code = Some(0xC000_0005u32 as i32);
+        let fault = "larp: unhandled exception 0xc0000005 at amd_fidelityfx_framegeneration_dx12.dll+0x29ae (read 0x0)";
+        let message = diagnose_run(Kind::Play, code, None, fault);
+        assert!(message.contains("FidelityFX Frame Generation"));
+        assert!(!message.contains("MFG-Unlocker"));
+        let stack = "larp: unhandled exception 0xc0000005 at other.dll+0x10\n#1 amd_fidelityfx_framegeneration_dx12.dll+0x29ae";
+        assert!(!diagnose_run(Kind::Play, code, None, stack).contains("FidelityFX"));
+    }
+}
+
+#[cfg(test)]
 mod primary_tests {
     use super::*;
+
+    #[test]
+    fn a_gpu_failure_behind_a_linux_runner_keeps_its_code() {
+        let tail = "larp: host GPU failure: device removed while checking relay fences; device removed: 0x887A0005; no debug layer messages";
+        let code = reported_code(tail);
+        assert_eq!(code, Some(0x887A_0005_u32 as i32));
+        // It used to read "Play ended with exit code 5 (0x00000005)".
+        assert!(diagnose_run(Kind::Play, code, None, tail).starts_with("GPU failure (0x887A0005)"));
+        assert_eq!(
+            reported_code("unhandled exception 0xc0000005 at a.dll+0x1"),
+            Some(0xC000_0005_u32 as i32)
+        );
+        assert_eq!(reported_code("title said: larp: host GPU failure: x"), None);
+        assert_eq!(reported_code(""), None);
+
+        const BREAK: u32 = 0x8000_0003;
+        assert!(exited_with(Some(BREAK as i32), BREAK, false));
+        assert!(exited_with(Some(3), BREAK, true));
+        assert!(!exited_with(Some(3), BREAK, false));
+        assert!(!exited_with(Some(5), BREAK, true) && !exited_with(None, BREAK, true));
+    }
 
     #[test]
     fn primary_exception_reads_only_the_last_unhandled_header() {

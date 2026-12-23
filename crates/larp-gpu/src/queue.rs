@@ -1395,6 +1395,12 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
+/// `frames` more were presented. Only in a test that has a process of its own.
+#[cfg(test)]
+pub(crate) fn present_for_test(frames: u64) {
+    FRAMES.fetch_add(frames, Ordering::Relaxed);
+}
+
 /// Shows the planes' first resources in our window, the later planes laid
 /// over the first (`crate::planes`).
 ///
@@ -1410,7 +1416,9 @@ extern "system" fn present(
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
-    let order = guest_order(this);
+    let mut order = guest_order(this);
+    // Consume even on a skipped frame. No later present may inherit this flip.
+    let gate = crate::frame::take_gate();
     crate::submitahead::drain(crate::submitahead::Drain::Present);
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
@@ -1508,9 +1516,7 @@ extern "system" fn present(
                         .flatten()
                 })
                 .collect();
-            let reflex = crate::reflex::present_prepare();
-            let shown = host.present(&texture, &over, frame);
-            crate::reflex::present_finish(reflex);
+            let shown = host.present(&texture, &over, frame, gate, &mut order);
             #[cfg(feature = "diagnostics")]
             blinks(frame, resource, shown, total_draws);
             #[cfg(not(feature = "diagnostics"))]

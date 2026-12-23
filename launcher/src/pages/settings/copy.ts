@@ -41,6 +41,13 @@ export const settingCopy: Record<string, SettingCopy> = {
     impact: { GPU: 2, VRAM: 2 },
     tag: 'Beta',
   },
+  raw_reflections: {
+    label: 'Raw reflections',
+    description:
+      'Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on while raw reflections run. If a fault ends them early, most of the FPS cost stays until you restart the game. Restart required.',
+    impact: { GPU: 2, VRAM: 1 },
+    tag: 'Beta',
+  },
   frame_generation: {
     label: 'Frame generation',
     description:
@@ -55,7 +62,7 @@ export const settingCopy: Record<string, SettingCopy> = {
   useMfgUnlocker: {
     label: 'Unlock frame generation',
     description:
-      'Enables DLSS Frame Generation on RTX 20 and 30 series, and 3× and 4× on RTX 40 series. RTX 50 series doesn’t need it. On RTX 20 and 30 series it loads with the game, so you can turn on DLSS Frame Generation in F10 without a restart. If openNR (DLSS 5) is on, it loads only when DLSS Frame Generation is already selected. Otherwise, switching to DLSS Frame Generation needs a restart.',
+      'Enables DLSS Frame Generation on RTX 20/30 when DLSS INT8 is off and unlocks 3×/4× Multi Frame Generation on RTX 40. RTX 40 at 2× and all RTX 50 modes work without it.',
   },
   reflex: {
     label: 'NVIDIA Reflex',
@@ -139,6 +146,10 @@ export const settingCopy: Record<string, SettingCopy> = {
   neural_rendering_auto_mask: { label: 'Neural Rendering auto mask' },
   neural_rendering_preset: { label: 'Neural Rendering preset' },
   display_mode: { label: 'Display mode', description: 'Alt+Enter switches between them in game.' },
+  gameDisplay: {
+    label: 'Game display',
+    description: 'If the chosen display is disconnected, the game opens on the primary display.',
+  },
   aspectRatio: { label: 'Aspect ratio' },
   resolution: { label: 'Resolution', impact: { GPU: 3, VRAM: 2 } },
   ultrawide: {
@@ -176,13 +187,19 @@ export const settingCopy: Record<string, SettingCopy> = {
     description: 'Lower for deeper blacks. Raise if dark areas lose detail.',
   },
   hdr_brightness: { label: 'Picture brightness', description: 'Overall picture brightness in HDR.' },
-  perfOverlay: { label: 'Performance overlay' },
+  perf_overlay: { label: 'Performance overlay' },
   panel_scale: { label: 'Performance overlay size' },
+  menu_key: { label: 'Settings menu key' },
+  first_person_key: { label: 'First-person key' },
   panel_key: { label: 'Performance overlay key' },
   perf_alerts: { label: 'Performance alerts' },
   hidePipelineBanner: {
     label: 'Shader progress bar',
     description: 'Shows progress while the game compiles shaders in the background.',
+  },
+  enabled: {
+    label: 'Keyboard and mouse',
+    description: 'Turn this off for controller-only play. After you restart the game, it ignores keyboard and mouse input and leaves the cursor free for other apps.',
   },
   nativeAim: {
     label: 'Raw mouse aim',
@@ -197,6 +214,7 @@ export const settingCopy: Record<string, SettingCopy> = {
   menuMouse: { label: 'Mouse cursor in menus', description: 'Click menus and drag the map with the mouse.' },
   wheelWeaponSwitch: { label: 'Scroll wheel switches weapons' },
   keybinds: { label: 'Key bindings' },
+  buttons: { label: 'Controller buttons' },
   prompts: { label: 'Button icons', description: 'Which button icons the game shows.' },
   nativeActions: { label: 'Extra PC keys' },
   autoPadLayout: {
@@ -253,9 +271,13 @@ export const settingCopy: Record<string, SettingCopy> = {
     description: 'Plays on foot and in vehicles from first person. F7 switches views in game.',
   },
   first_person_fov: { label: 'First-person field of view' },
+  steadierSound: {
+    label: 'Steadier sound',
+    description: 'Decodes sound up to 150 ms ahead and uses Windows audio scheduling to reduce crackling. Custom settings take priority.',
+  },
   weatherFix: {
     label: 'Dynamic weather fix',
-    description: 'Turn on if the weather stops changing.',
+    description: 'Try this if the weather stops changing. Turn it off for the hurricane mission or the mission may stop progressing.',
     tag: 'Beta',
   },
   rain_fix: {
@@ -275,6 +297,10 @@ export const settingCopy: Record<string, SettingCopy> = {
   theme: { label: 'Theme' },
   autoMinimize: { label: 'While playing', description: 'The launcher comes back when you quit the game.' },
   rememberWindowState: { label: 'Remember window size' },
+  playtime: {
+    label: 'Total playtime',
+    description: 'Counts time in games started here, including menus and pauses.',
+  },
   desktopShortcut: {
     label: 'Desktop shortcut',
     description: 'Starts the game directly, without opening the launcher.',
@@ -289,7 +315,7 @@ export const settingCopy: Record<string, SettingCopy> = {
     description: 'Optional. Leave empty to use the bindings set in Controls.',
   },
   dlssPreset: {
-    label: 'DLSS preset',
+    label: 'DLSS SR preset',
     description: 'Selects the DLSS AI model. Each preset trades sharpness against stability differently.',
   },
   dlssInt8: {
@@ -332,6 +358,10 @@ export const settingCopy: Record<string, SettingCopy> = {
   gpuCrashDiagnostics: {
     label: 'GPU crash diagnostics',
     description: 'Records extra detail for crash reports. Slightly lowers the frame rate.',
+  },
+  gpuCrashAuto: {
+    label: 'Crash details after a graphics failure',
+    description: 'After a graphics failure, the next runs record light crash details. This stops after three clean runs.',
   },
   cardBudget: { label: 'VRAM limit', description: 'VRAM budget cap in MB (minimum 512, e.g. 8192 for 8 GB). Leave blank for Default.' },
   streamBudget: {

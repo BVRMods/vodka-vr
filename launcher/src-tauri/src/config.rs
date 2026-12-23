@@ -88,6 +88,7 @@ pub struct LaunchOptions {
     pub ultimate_edition: bool,
     pub vice_city_pack: bool,
     pub dlss_preset: String,
+    pub rr_preset: String,
     pub dlss_int8: String,
     pub rt: String,
     pub mip_bias: Option<f32>,
@@ -95,7 +96,9 @@ pub struct LaunchOptions {
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
     pub prepare_mode: String,
-    pub perf_overlay: bool,
+    // Older profiles encode Full here. Only settings.ini controls the active mode.
+    #[serde(rename = "perfOverlay", skip_serializing_if = "Option::is_none")]
+    pub legacy_perf_overlay: Option<bool>,
     pub hide_pipeline_banner: bool,
     pub auto_minimize: bool,
     pub auto_runtimes: bool,
@@ -107,10 +110,13 @@ pub struct LaunchOptions {
     pub allow_tearing: bool,
     pub vsync: bool,
     pub async_compute: bool,
+    pub steadier_sound: bool,
     pub weather_fix: bool,
     /// Restore missing rainfall during free roam.
     pub rain_fix: bool,
     pub gpu_crash_diagnostics: bool,
+    /// Light details for the runs after a graphics failure.
+    pub gpu_crash_auto: bool,
     #[serde(flatten, with = "ds_input")]
     pub ds_input: PlayStationInput,
     pub ds_triggers: bool,
@@ -140,11 +146,23 @@ pub struct LaunchOptions {
     pub vr_screen_width: f64,
     pub vr_curved: bool,
     pub vr_follow: bool,
+    /// `last`, `primary` or the id of a display ([`crate::displays`]).
+    #[serde(deserialize_with = "text_or_empty")]
+    pub game_display: String,
+    /// That display's own name, to show while it is disconnected.
+    #[serde(deserialize_with = "text_or_empty")]
+    pub game_display_name: String,
+}
+
+/// Anything but a string reads as empty instead of failing the whole file.
+fn text_or_empty<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_str().unwrap_or_default().to_owned())
 }
 
 impl LaunchOptions {
     /// Strips machine- and user-local fields (DLL path, DLC entitlements,
-    /// language, mod/debug/window preferences) so shared profiles carry only
+    /// language, mod/debug/window preferences, the display) so shared profiles carry only
     /// portable graphics and input tuning.
     pub(crate) fn portable(&self) -> Self {
         let defaults = Self::default();
@@ -155,9 +173,13 @@ impl LaunchOptions {
             game_language: defaults.game_language,
             disable_native_mods: defaults.disable_native_mods,
             auto_minimize: defaults.auto_minimize,
+            steadier_sound: defaults.steadier_sound,
             auto_runtimes: defaults.auto_runtimes,
             gpu_crash_diagnostics: defaults.gpu_crash_diagnostics,
             vr_settings_moved: defaults.vr_settings_moved,
+            gpu_crash_auto: defaults.gpu_crash_auto,
+            game_display: defaults.game_display,
+            game_display_name: defaults.game_display_name,
             ..self.clone()
         }
     }
@@ -173,9 +195,13 @@ impl LaunchOptions {
             game_language: local.game_language.clone(),
             disable_native_mods: local.disable_native_mods,
             auto_minimize: local.auto_minimize,
+            steadier_sound: local.steadier_sound,
             auto_runtimes: local.auto_runtimes,
             gpu_crash_diagnostics: local.gpu_crash_diagnostics,
             vr_settings_moved: local.vr_settings_moved,
+            gpu_crash_auto: local.gpu_crash_auto,
+            game_display: local.game_display.clone(),
+            game_display_name: local.game_display_name.clone(),
             ..self.clone()
         }
     }
@@ -193,13 +219,14 @@ impl Default for LaunchOptions {
             ultimate_edition: false,
             vice_city_pack: false,
             dlss_preset: DEFAULT.into(),
+            rr_preset: "auto".into(),
             dlss_int8: "off".into(),
             rt: "hardware".into(),
             mip_bias: None,
             subrender_workers: 0,
             lazy_pipelines: false,
             prepare_mode: "full".into(),
-            perf_overlay: false,
+            legacy_perf_overlay: None,
             hide_pipeline_banner: false,
             auto_minimize: true,
             auto_runtimes: true,
@@ -210,9 +237,11 @@ impl Default for LaunchOptions {
             allow_tearing: true,
             vsync: false,
             async_compute: true,
+            steadier_sound: false,
             weather_fix: false,
             rain_fix: true,
             gpu_crash_diagnostics: false,
+            gpu_crash_auto: true,
             ds_input: PlayStationInput::Auto,
             ds_triggers: true,
             ds_trigger_strength: "strong".into(),
@@ -240,6 +269,8 @@ impl Default for LaunchOptions {
             vr_screen_width: 4.0,
             vr_curved: true,
             vr_follow: false,
+            game_display: crate::displays::LAST.into(),
+            game_display_name: String::new(),
         }
     }
 }
@@ -267,7 +298,8 @@ fn default_language() -> String {
 
 // Shared with the importer's validation hints.
 pub(crate) const CONSOLES: &[&str] = &["series-x", "series-s"];
-pub(crate) const DLSS_PRESETS: &[&str] = &["default", "M", "L", "K", "J", "E", "D", "C", "B", "A"];
+pub(crate) const DLSS_PRESETS: &[&str] = &["default", "M", "L", "K", "J"];
+pub(crate) const RR_PRESETS: &[&str] = &["auto", "F", "E", "D", "default"];
 pub(crate) const DLSS_INT8_MODES: &[&str] = &[
     "off", "auto-precision", "auto-performance", "m-int8", "m-perf", "l-int8", "l-perf",
 ];
@@ -277,7 +309,7 @@ pub(crate) const MAX_BUDGET_MB: u64 = u64::MAX >> 20;
 pub(crate) const MAX_CACHE_GB: u64 = u64::MAX >> 30;
 
 pub const SUPPORTED_LANGUAGES: &[&str] = &[
-    "auto", "ar", "en", "zh-CN", "zh-TW", "es", "pt-BR", "fr", "de", "ru", "it", "pl", "tr", "ja", "ko",
+    "auto", "ar", "en", "zh-CN", "zh-TW", "es", "pt-BR", "fr", "de", "ru", "it", "pl", "tr", "ja", "ko", "vi",
 ];
 
 pub const SUPPORTED_GAME_LANGUAGES: &[&str] = &[
@@ -292,6 +324,37 @@ pub(crate) const LIGHTBAR_MODES: &[&str] = &["dynamic", "off", "blue", "red", "a
 pub struct SettingsProfile {
     pub launch: LaunchOptions,
     pub settings: settings::Values,
+}
+
+impl SettingsProfile {
+    // Keep one representation per snapshot. Full fits the old launcher flag
+    // exactly and Off is the default. Other choices stay in the settings map.
+    pub(crate) fn store_overlay(&mut self) -> bool {
+        if self.settings.get("perf_overlay").is_some_and(|v| v == "off") {
+            self.settings.remove("perf_overlay");
+            self.launch.legacy_perf_overlay = None;
+            return true;
+        }
+        if self.settings.get("perf_overlay").is_some_and(|v| v == "full") {
+            self.settings.remove("perf_overlay");
+            self.launch.legacy_perf_overlay = Some(true);
+            return true;
+        }
+        if self.settings.contains_key("perf_overlay") || self.launch.legacy_perf_overlay == Some(false) {
+            return self.launch.legacy_perf_overlay.take().is_some();
+        }
+        false
+    }
+
+    // Older launchers refuse profiles carrying keys they do not know. The
+    // controller's options are this PC's own and never go into one; of the
+    // others, Off is the default of raw reflections, which 0.9.0 lacks.
+    pub(crate) fn store_defaults(&mut self) -> bool {
+        let before = self.settings.len();
+        self.settings
+            .retain(|key, value| crate::settings::in_profiles(key) && !(key == "raw_reflections" && value == "off"));
+        self.settings.len() != before
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -366,15 +429,35 @@ impl Config {
         true
     }
 
+    pub(crate) fn migrate_overlay(&mut self) -> bool {
+        let mut dirty = false;
+        for profile in self.profiles.values_mut() {
+            dirty |= profile.store_overlay();
+        }
+        if let Some(on) = self.launch.legacy_perf_overlay {
+            if on && let Err(error) = data_dir(&self.paths.data_dir).and_then(|dir| settings::migrate_overlay(&dir)) {
+                // Keep the old input for retry if the data folder is unavailable.
+                eprintln!("Could not migrate the performance overlay: {error:#}");
+                return dirty;
+            }
+            self.launch.legacy_perf_overlay = None;
+            dirty = true;
+        }
+        dirty
+    }
+
     pub(crate) fn migrate_profiles(&mut self) -> bool {
         if self.active_profile != "Default" {
             return false;
         }
         // Do not rewrite an untouched legacy config just to add profile metadata.
+        // Settings that no profile carries do not make one either: Default
+        // stays chosen beside them.
         let data = &self.paths.data_dir;
         let customized = self.launch.portable() != LaunchOptions::default()
             || (!data.as_os_str().is_empty()
-                && settings::load(data).map_or(true, |values| !values.is_empty()));
+                && settings::load(data)
+                    .map_or(true, |values| values.keys().any(|key| settings::in_profiles(key))));
         if customized {
             self.active_profile = (1..)
                 .map(|index| format!("Profile {index}"))
@@ -427,6 +510,17 @@ impl Config {
             launch.rt = "hardware".into();
             dirty = true;
         }
+        let display = crate::displays::normalized(&launch.game_display);
+        if launch.game_display != display {
+            eprintln!("Repaired invalid launcher config ({scope}): game_display -> {:?}", crate::displays::kind(&display));
+            launch.game_display = display;
+            dirty = true;
+        }
+        if launch.game_display_name.chars().count() > 128 || launch.game_display_name.contains(char::is_control) {
+            eprintln!("Repaired invalid launcher config ({scope}): game_display_name -> \"\"");
+            launch.game_display_name.clear();
+            dirty = true;
+        }
         if !SUPPORTED_GAME_LANGUAGES.contains(&launch.game_language.as_str()) {
             eprintln!(
                 "Repaired invalid launcher config ({scope}): game_language {:?} -> \"auto\"",
@@ -457,6 +551,14 @@ impl Config {
                 launch.dlss_preset, DEFAULT
             );
             launch.dlss_preset = DEFAULT.into();
+            dirty = true;
+        }
+        if !RR_PRESETS.contains(&launch.rr_preset.as_str()) {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): rr_preset {:?} -> {:?}",
+                launch.rr_preset, defaults.rr_preset
+            );
+            launch.rr_preset = defaults.rr_preset;
             dirty = true;
         }
         if !DLSS_INT8_MODES.contains(&launch.dlss_int8.as_str()) {
@@ -554,8 +656,10 @@ impl Config {
                 }
                 dirty |= config.normalize_memory_budgets();
                 dirty |= config.migrate_rain_fix();
+                dirty |= config.migrate_overlay();
                 dirty |= Self::repair_launch_options(&mut config.launch, "active");
                 for (name, profile) in &mut config.profiles {
+                    dirty |= profile.store_defaults();
                     dirty |= Self::repair_launch_options(&mut profile.launch, name);
                 }
                 match crate::vr_settings::migrate(&mut config.launch, &config.paths.data_dir) {
@@ -622,6 +726,10 @@ impl Config {
         ensure!(
             DLSS_PRESETS.contains(&options.dlss_preset.as_str()),
             "Choose a supported DLSS preset"
+        );
+        ensure!(
+            RR_PRESETS.contains(&options.rr_preset.as_str()),
+            "Choose a supported DLSS RR preset"
         );
         ensure!(
             DLSS_INT8_MODES.contains(&options.dlss_int8.as_str()),
@@ -997,6 +1105,35 @@ mod tests {
     }
 
     #[test]
+    fn game_display_round_trips_and_bad_values_fall_back_to_last_used() {
+        const ID: &str = r"\\?\DISPLAY#DEL41A8#uid1";
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("launcher-config.json");
+        let load = |launch: serde_json::Value| {
+            fs::write(&file, serde_json::json!({ "launch": launch }).to_string()).unwrap();
+            Config::load(dir.path()).unwrap()
+        };
+        for value in [ID, "primary", "last"] {
+            let config = load(serde_json::json!({"gameDisplay": value, "gameDisplayName": "DELL U2720Q"}));
+            assert_eq!(config.launch.game_display, value);
+            assert_eq!(config.launch.game_display_name, "DELL U2720Q");
+            assert_eq!(serde_json::to_value(&config).unwrap()["launch"]["gameDisplay"], value);
+        }
+        // Other choices in the file survive each of these.
+        for bad in [serde_json::Value::Null, 2.into(), "".into(), "DISPLAY2".into(), serde_json::json!({"id": ID})] {
+            let config = load(serde_json::json!({"vsync": true, "gameDisplay": bad, "gameDisplayName": bad}));
+            assert_eq!(config.launch.game_display, "last", "{bad}");
+            assert!(config.launch.vsync);
+            // Straight from the window, before any repair.
+            let launch = serde_json::from_value(serde_json::json!({"gameDisplay": bad})).unwrap();
+            Config { launch, ..Config::default() }.validate().unwrap();
+        }
+        let long = load(serde_json::json!({"gameDisplay": ID, "gameDisplayName": "x".repeat(4096)}));
+        assert_eq!((long.launch.game_display.as_str(), long.launch.game_display_name.as_str()), (ID, ""));
+        assert_eq!(load(serde_json::json!({})).launch.game_display, "last");
+    }
+
+    #[test]
     fn runner_check_uses_both_selected_and_resolved_names() {
         let alias = Path::new("custom-runner.exe");
         let game = Path::new(GAME_EXE);
@@ -1124,6 +1261,7 @@ mod tests {
             (r#"{"language":"en"}"#, "en"),
             (r#"{"language":"ar"}"#, "ar"),
             (r#"{"language":"ja"}"#, "ja"),
+            (r#"{"language":"vi"}"#, "vi"),
             (r#"{"language":"unknown"}"#, "auto"),
         ] {
             fs::write(&path, json).unwrap();
@@ -1132,6 +1270,32 @@ mod tests {
             assert_eq!(config.launch.game_language, "auto");
             config.validate().unwrap();
         }
+    }
+
+    #[test]
+    fn overlay_migrates_once_and_respects_active_and_inactive_ini_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.data_dir = dir.path().join("data");
+        config.launch.legacy_perf_overlay = Some(true);
+        let mut old = SettingsProfile::default();
+        old.launch.legacy_perf_overlay = Some(true);
+        config.profiles.insert("Old".into(), old.clone());
+        old.settings.insert("perf_overlay".into(), "simple".into());
+        config.profiles.insert("New".into(), old);
+        assert!(config.migrate_overlay());
+        assert_eq!(settings::load(&config.paths.data_dir).unwrap()["perf_overlay"], "full");
+        assert_eq!(config.launch.legacy_perf_overlay, None);
+        assert_eq!(config.profiles["Old"].launch.legacy_perf_overlay, Some(true));
+        assert!(!config.profiles["Old"].settings.contains_key("perf_overlay"));
+        assert_eq!(config.profiles["New"].settings["perf_overlay"], "simple");
+        assert_eq!(config.profiles["New"].launch.legacy_perf_overlay, None);
+        assert!(!config.migrate_overlay());
+        config.launch.legacy_perf_overlay = Some(true);
+        let path = settings::path(&config.paths.data_dir);
+        fs::write(&path, "perf_overlay = off ; manual\n").unwrap();
+        assert!(config.migrate_overlay());
+        assert_eq!(fs::read_to_string(path).unwrap(), "perf_overlay = off ; manual\n");
     }
 
     #[test]

@@ -51,6 +51,28 @@ pub(crate) fn load_title(
     title
 }
 
+/// `game-window.json` of the title in `dir`, if its manifest tells the id.
+/// Makes no folder.
+fn window_file(data_dir: &Path, dir: &Path) -> Option<std::path::PathBuf> {
+    let title = Title::from_manifest(&fs::read_to_string(find_title_manifest(dir)?).ok()?);
+    let storage = data_dir.join(format!("{:08X}", title.id)).join("storage");
+    (title.id != 0).then(|| Title { storage, ..title }.window_file())
+}
+
+/// Reads where the game window was last before [`run`] does: Ultrawide takes
+/// its size from that display and starts first. Without a title id here, [`run`]
+/// still reads it for the window itself.
+pub fn remember_window(exe: &Path) {
+    // The old process writes the file until it is gone.
+    larp_hle::modules::lifecycle::wait_for_previous();
+    let dir = exe.parent().unwrap_or(Path::new("."));
+    if let Ok(cfg) = larp_core::Config::load()
+        && let Some(file) = window_file(&cfg.data_dir, dir)
+    {
+        larp_gpu::windowplace::remember_in(file);
+    }
+}
+
 #[cfg(feature = "pgo-flush")]
 fn start_pgo_flusher() {
     unsafe extern "C" {
@@ -201,7 +223,8 @@ pub fn run(
     larp_gpu::dlss::nr::begin_run(temp.with_file_name("nr-session.lock"), crate::BUILD_ID);
     // Host device creation (including upscaler setup) can map driver caches
     // before the title has a chance to reserve its 32-bit graphics heap.
-    larp_hle::modules::xmem::reserve_low4g_cushion();
+    // `main` reserved its place first of all: this is the second try.
+    larp_hle::modules::xmem::reserve_low4g_cushion().log("before device creation");
     // Issue #121 / #96: prevent Windows display sleep and screensavers while playing
     // (especially on gamepad / cutscenes where no mouse/keyboard events arrive).
     struct SleepInhibitGuard;
@@ -232,7 +255,7 @@ pub fn run(
     };
     // On-screen button prompts (PC keyboard key caps, PlayStation, or stock Xbox):
     //   LARP_PROMPTS env var overrides; otherwise `Prompts` in `bindings.ini`
-    //   (`auto` selects PC keyboard key caps whenever `bindings.ini` is active).
+    //   Auto follows real input, using connected pads until the first activity.
     {
         use larp_game::prompts::Style;
         use larp_hle::modules::gameinput::mnk::{self, PromptMode};
@@ -253,25 +276,12 @@ pub fn run(
         if let Some(b) = larp_game::identify(&hash) {
             match selected {
                 SelectedPrompts::Auto => {
-                    // The VR headset's controllers, when they are the game's
-                    // gamepad (`LARP_VR_CONTROLLERS`), are an Xbox pad's controls.
-                    let at_start = if larp_hle::modules::gameinput::playstation::connected() {
-                        Some(Style::PlayStation)
-                    } else if larp_hle::vr::pad::wanted() || larp_hle::modules::gameinput::xinput_connected() {
-                        None
-                    } else if mnk::enabled() {
-                        Some(Style::KeyCaps)
-                    } else {
-                        None
-                    };
-                    let pick: larp_game::prompts::hook::Pick = Box::new(move || {
-                        use larp_hle::modules::gameinput::LastInput;
-                        match larp_hle::modules::gameinput::last_input() {
-                            None => at_start,
-                            Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
-                            Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
-                            Some(LastInput::Pad) => None,
-                        }
+                    use larp_hle::modules::gameinput::{LastInput, auto_prompt_input};
+                    let input = auto_prompt_input();
+                    let pick: larp_game::prompts::hook::Pick = Box::new(move || match input() {
+                        LastInput::KeyboardMouse => Some(Style::KeyCaps),
+                        LastInput::PlayStationPad => Some(Style::PlayStation),
+                        LastInput::Pad => None,
                     });
                     // SAFETY: image is mapped and no title threads run yet.
                     match unsafe {
@@ -307,7 +317,7 @@ pub fn run(
     // DualSense adaptive triggers, R2 notch, PS5 rumble curve, light bar and
     // USB haptics (ported from larpcity/larp #1525/#1380/#1672): hooks into
     // the title before it runs, and their release when `run` returns.
-    larp_hle::modules::gameinput::install_dualsense_triggers();
+    larp_hle::modules::gameinput::install_dualsense_triggers(&hash);
     struct PadReleaseGuard;
     impl Drop for PadReleaseGuard {
         fn drop(&mut self) {
@@ -321,6 +331,7 @@ pub fn run(
     let settings = larp_hle::runtime::title().settings_file();
     let evidence = crate::evidence::begin(&settings, false)?;
     larp_hle::settings::load(settings);
+    larp_gpu::windowplace::remember_in(larp_hle::runtime::title().window_file());
     larp_loader::report_crashes();
     if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|value| value == "1") {
         if larp_loader::enable_parachute_guard(&hash, image.base()) {
@@ -329,10 +340,22 @@ pub fn run(
             tracing::warn!("parachute mission guard unavailable for this title image");
         }
     }
+    // On unless 0. The handler only counts; the stall observer's thread asks for what to log.
+    if std::env::var("LARP_SCRIPT_GUARD").is_ok_and(|value| value.trim() == "0") {
+        tracing::info!("script guard off");
+    } else if larp_loader::enable_script_guard(&hash, image.base()) {
+        larp_hle::modules::d3d12x::notices_from(larp_loader::script_guard_notice);
+        tracing::info!("script guard on");
+    } else {
+        tracing::info!("script guard off: not the title image it knows");
+    }
+    larp_loader::report_script_faults(&hash, image.base(), larp_gpu::list::dstorage_backlog);
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::modules::kernel::save_pipelines_on_console_close();
     larp_hle::runtime::use_console_timers();
+    // Whether the card was being waited for when a fault ends the run.
+    larp_loader::card_wait_from(larp_hle::modules::d3d12x::card_wait_standing);
     // Every thread's stack when the title stops for good (the stall observer).
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]
@@ -353,6 +376,7 @@ pub fn run(
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     larp_hle::mouselook::install_for(&hash, image.base());
+    larp_hle::mapmark::install_for(&hash, image.base());
     larp_hle::vehicle::install_for(&hash, image.base());
     larp_hle::native_actions::install_for(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
@@ -376,6 +400,12 @@ pub fn run(
     crate::hooks::reflection_tiles(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    if larp_game::identify(&hash).is_some() {
+        // SAFETY: the retail image for this hash, before any title thread starts.
+        unsafe { larp_hle::beer::arm_at_boot(image.base(), rr_at_start) }.map_err(anyhow::Error::msg)?;
+    } else {
+        larp_gpu::rrraw::decline();
+    }
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     // SAFETY: this image is mapped for the original hash, before any title thread starts.
@@ -770,6 +800,21 @@ mod tests {
         assert_eq!(load_title(&f.0, || None).id, 0x1234);
         f.write("mICROSOFTgAME.Config", "<Game><TitleId>abcd</TitleId></Game>");
         assert_eq!(load_title(&f.0, || panic!("valid ID needs no fallback")).id, 0xabcd);
+    }
+
+    #[test]
+    fn the_window_file_is_known_before_the_title_is_set() {
+        let f = Fixture::new();
+        let data = f.0.join("data");
+        assert_eq!(window_file(&data, &f.0), None);
+        f.write("MicrosoftGame.config", "<Game><StoreId>abc</StoreId></Game>");
+        assert_eq!(window_file(&data, &f.0), None);
+        f.write("MicrosoftGame.config", "<Game><TitleId>7952987a</TitleId></Game>");
+        // The same file `run` finds through the title's storage folder.
+        let storage = data.join(format!("{ID:08X}/storage"));
+        let title = Title { storage, ..load_title(&f.0, || None) };
+        assert_eq!(window_file(&data, &f.0), Some(title.window_file()));
+        assert!(!data.exists());
     }
 
     #[test]

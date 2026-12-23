@@ -7,10 +7,13 @@ import { clearTrimUndo, handleFitAction } from './vram-fit'
 import { setPlayWhenDone } from './preparation'
 import { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, positionUpdateMenu, showPreviousVersions, showUpdate, updateLocksClose } from './updates'
 import { icons, pathsReady } from './controls'
+import { refreshDisplays } from './displays'
 import { flashCopied, renderNotice, setNotice, updateSyncPill } from './feedback'
 import { setLanguage, t } from './i18n'
 import { updateCrashCard } from './pages/crash-card'
 import { refreshBindings } from './pages/keybinds'
+import { resetPlaytime } from './pages/settings-launcher-rows'
+import { resetRemap } from './pages/remap'
 import { logsPage, renderLogActions, runLogAction } from './pages/logs'
 import { benchmarkPage } from './pages/benchmark'
 import { modsPage, refreshMods, runModAction } from './pages/mods'
@@ -148,7 +151,7 @@ function getTopbarSubtitle(): string {
     case 'Settings':
       // Launcher writes load at startup; only the in-game F10 menu applies changes live.
       if (state.process?.active && state.process.kind === 'play') {
-        return t('Changes here apply the next time you start the game. Press F10 in game to change settings now.')
+        return t('Changes here apply the next time you start the game. Press F10 in game to change settings now.').replace('F10', (state.values?.menu_key ?? 'f10').toUpperCase())
       }
       return state.settingsTab === 'advanced' && !state.search && !state.changedOnly
         ? t('For troubleshooting and testing. The defaults are best for most players.') : ''
@@ -231,6 +234,8 @@ function updateChrome(): void {
   const metaEl = el('topbar-meta')
   if (titleEl) titleEl.innerHTML = getPageTitleHtml()
   if (metaEl) metaEl.textContent = getTopbarSubtitle()
+  const resetTime = el<HTMLButtonElement>('reset-playtime')
+  if (resetTime) resetTime.disabled = isBusyProcess() || state.updateInstalling
   const recheck = el<HTMLButtonElement>('setup-recheck')
   if (recheck) {
     recheck.hidden = state.tab !== 'System' || state.subTab === 'Runtimes'
@@ -643,6 +648,7 @@ function selectTab(destination: string, focus = false): void {
     const canvas = el('canvas')
     if (canvas) canvas.scrollTop = 0
     if (state.tab === 'Settings' || state.tab === 'Play') void refreshSettings()
+    if (state.tab === 'Settings' && state.settingsTab === 'display') void refreshDisplays()
     if (state.tab === 'System') {
       void refreshPcChecks().then(updateSystemBadge)
       if (!state.runtimeBusy && !state.runtimeAuto?.active) void refreshRuntimes()
@@ -726,9 +732,16 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
   if (name.startsWith('profile-')) return runProfileAction(name)
   switch (name) {
     case 'mods-refresh':
+    case 'mods-link':
+    case 'mods-check':
     case 'mods-open':
     case 'mods-clear':
     case 'mods-browse':
+    case 'mods-select':
+    case 'mods-new':
+    case 'mods-rename':
+    case 'mods-delete':
+    case 'mods-restore':
       await runModAction(name, triggerBtn)
       break
     case 'dismiss-shader-result':
@@ -846,6 +859,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'reset-experimental':
       resetExperimental()
       break
+    case 'reset-remap':
+      await resetRemap()
+      break
     case 'install-dlss-fg':
       await installRuntimeIds(dlssFgStackState().missingIds)
       break
@@ -914,9 +930,13 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'setup-review':
     case 'setup-restore':
     case 'setup-fix':
+    case 'setup-shader-folder':
     case 'setup-apply-all':
       await runSetupAction(name, triggerBtn)
       updateSystemBadge()
+      break
+    case 'reset-playtime':
+      await resetPlaytime()
       break
     case 'show-saves':
       if (state.pathStates.dataDir.state !== 'ok') {
@@ -933,6 +953,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'saves-open':
     case 'saves-browse':
     case 'saves-import':
+    case 'saves-use':
       await runSaveAction(name, triggerBtn)
       break
     case 'previous-versions':
@@ -1130,6 +1151,7 @@ async function changeLanguage(value: string): Promise<void> {
 
 connectViews({
   renderPane,
+  changePath,
   refreshProfileControls,
   updateChrome,
   updateTopbarLiveChip,

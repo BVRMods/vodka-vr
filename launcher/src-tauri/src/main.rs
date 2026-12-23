@@ -6,12 +6,15 @@ mod budget;
 mod config;
 mod cpu;
 mod diagnostics;
+mod displays;
 mod first_run;
 mod hardware;
 mod instance;
+mod memory;
 mod mods;
 mod pcsetup;
 mod platform;
+mod playtime;
 mod process;
 mod profiles;
 mod quick_play;
@@ -188,6 +191,23 @@ async fn hardware_info() -> Reply<hardware::Hardware> {
 #[tauri::command]
 fn check_path(key: String, path: PathBuf) -> Reply<()> {
     reply(platform::check_path(&key, &path))
+}
+
+#[tauri::command]
+fn is_bundled_shader_dir(larp_exe: PathBuf, path: PathBuf) -> bool {
+    pcsetup::shaders::is_bundled_shader_dir(&larp_exe, &path)
+}
+
+/// Asked right before the setting changes, so a click never leads to a pack
+/// that the next start refuses.
+#[tauri::command]
+async fn check_bundled_shaders(larp_exe: PathBuf) -> Reply<()> {
+    async_runtime::spawn_blocking(move || {
+        let root = larp_exe.parent().context("Check the VODKA core in Settings → Launcher → Folders.");
+        reply(root.and_then(pcsetup::shaders::ensure_bundled_shaders))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 // The mutex serializes saves. A transition to frozen waits for the last
@@ -401,7 +421,15 @@ fn load_vram_observed(data_dir: PathBuf) -> Option<settings::VramObserved> {
 #[tauri::command]
 fn save_settings(state: State<'_, Launcher>, data_dir: PathBuf, changes: Values) -> Reply<Values> {
     let _lock = settings_write(&state.settings_io)?;
-    reply(config::data_dir(&data_dir).and_then(|dir| settings::save(&dir, &changes)))
+    reply(config::data_dir(&data_dir).and_then(|dir| {
+        if changes.iter().any(|(k, v)| v != settings::DEFAULT && matches!(k.as_str(), "menu_key" | "panel_key" | "first_person_key"))
+            && let Some(config) = Config::read_saved(&state.base)?
+        {
+            let path = bindings::resolve_path(&config.paths.bindings, &config.paths.game_dir, &dir, &state.base);
+            bindings::check_assigned_keys(&path, &changes)?;
+        }
+        settings::save(&dir, &changes)
+    }))
 }
 
 #[tauri::command]
@@ -428,7 +456,10 @@ fn save_bindings(
     let _lock = settings_write(&state.settings_io)?;
     reply(bindings::write_resolved(
         &bindings_path, &game_dir, &data_dir, &state.base, Some(&expected),
-        |path| bindings::edit(path, &expected, Some(bindings.clone())),
+        |path| {
+            bindings::check_shortcuts(path, &data_dir, &bindings)?;
+            bindings::edit(path, &expected, Some(bindings.clone()))
+        },
     ))
 }
 
@@ -827,9 +858,22 @@ async fn pc_setup_apply(
     .map_err(|error| error.to_string())?
 }
 
+// Looks through several folders, so on a thread that may block.
 #[tauri::command]
-fn find_saves(data_dir: PathBuf, extra: Option<PathBuf>) -> Vec<pcsetup::SaveSource> {
-    pcsetup::find_saves(&data_dir, extra.as_deref())
+async fn find_saves(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    extra: Option<PathBuf>,
+    previous: Option<Vec<PathBuf>>,
+) -> Reply<Vec<pcsetup::SaveSource>> {
+    let configs: Vec<PathBuf> = std::iter::once(state.base.clone()).chain(app.path().app_config_dir()).collect();
+    let launcher = shortcut::launcher_path(&app).ok();
+    async_runtime::spawn_blocking(move || {
+        pcsetup::find_saves(&data_dir, extra.as_deref(), previous, &configs, launcher.as_deref().and_then(Path::parent))
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -845,8 +889,8 @@ fn open_link(name: String) -> Reply<()> {
 }
 
 #[tauri::command]
-fn list_mods(config: Config) -> mods::ModList {
-    mods::list(&config)
+fn list_mods(state: State<'_, Launcher>, config: Config) -> mods::ModList {
+    mods::updates::list_with_sources(&state.base, &config)
 }
 
 // Serialize changes with Play, shader preparation, save imports and updates.
@@ -857,6 +901,24 @@ fn change_mod<T>(state: &Launcher, change: impl FnOnce() -> Result<T>) -> Reply<
         return Err("Stop the current operation before changing mods.".into());
     }
     reply(change())
+}
+
+#[tauri::command]
+fn list_mod_profiles(state: State<'_, Launcher>) -> Reply<mods::profiles::Summary> {
+    reply(mods::profiles::summary(&state.base))
+}
+
+#[tauri::command]
+fn edit_mod_profile(
+    state: State<'_, Launcher>,
+    config: Config,
+    action: mods::profiles::Action,
+    active: String,
+) -> Reply<Config> {
+    change_mod(&state, || {
+        platform::ready(&state.base)?;
+        mods::profiles::edit_checked(&state.base, config, action, &active)
+    })
 }
 
 #[tauri::command]
@@ -1016,7 +1078,10 @@ fn main() {
             platform::install_compiler_ipc,
             platform::import_launcher_settings,
             hardware_info,
+            displays::game_displays,
             check_path,
+            is_bundled_shader_dir,
+            check_bundled_shaders,
             first_run::inspect_game_dir,
             save_config,
             shortcut::create_desktop_shortcut,
@@ -1025,6 +1090,8 @@ fn main() {
             export_profile,
             load_settings,
             load_vram_observed,
+            playtime::playtime_seconds,
+            playtime::reset_playtime,
             save_settings,
             load_bindings,
             save_bindings,
@@ -1051,11 +1118,15 @@ fn main() {
             open_logs,
             open_cache,
             list_mods,
+            list_mod_profiles,
+            edit_mod_profile,
             check_mods_dir,
             toggle_mod,
             open_mods_folder,
             toggle_vise,
             toggle_vise_item,
+            mods::updates::link_mod,
+            mods::updates::check_mod_update,
             open_link,
             pc_checks,
             pc_fix,
@@ -1068,6 +1139,7 @@ fn main() {
             save_import::commands::backup_saves,
             save_import::commands::restore_saves,
             save_import::commands::preview_save_import,
+            save_import::commands::check_save_folder,
             save_import::commands::import_save_slots,
             save_import::commands::open_saves_folder,
         ])

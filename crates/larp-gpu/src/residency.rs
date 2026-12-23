@@ -56,6 +56,73 @@ const T_GATE_US: usize = 1;
 const T_GATE_BUSY: usize = 2;
 const T_PEAK_PENDING: usize = 3;
 
+// Keep the original override for both ways of backing frame targets.
+fn priority_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_RESIDENCY_ALIAS_POOL"))
+}
+
+fn priority(
+    device: &ID3D12Device, allocation: &ID3D12Pageable, class: &'static str,
+    request: Option<D3D12_RESIDENCY_PRIORITY>, first: &std::sync::Once,
+) {
+    let result = if let Some(value) = request {
+        device.cast::<ID3D12Device1>().and_then(|d| {
+            // SAFETY: one whole heap or committed texture, never a placed
+            // resource. The object and matching priority outlive the call.
+            unsafe { d.SetResidencyPriority(1, [Some(allocation.clone())].as_ptr(), &value) }
+        })
+    } else {
+        Ok(())
+    };
+    first.call_once(|| {
+        let requested = match request {
+            None => "default",
+            Some(D3D12_RESIDENCY_PRIORITY_HIGH) => "high",
+            Some(_) => "normal",
+        };
+        tracing::info!(class, requested, applied = request.is_some() && result.is_ok(), "target residency priority");
+    });
+    if let Err(error) = result {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| tracing::warn!(class, %error, "target residency priority unavailable"));
+    }
+}
+
+fn heap_class(active: bool) -> Option<D3D12_RESIDENCY_PRIORITY> {
+    priority_enabled().then_some(if active {
+        D3D12_RESIDENCY_PRIORITY_HIGH
+    } else {
+        D3D12_RESIDENCY_PRIORITY_NORMAL
+    })
+}
+
+fn committed_class() -> Option<D3D12_RESIDENCY_PRIORITY> {
+    (priority_enabled() && crate::vendor::policy().committed_target_priority)
+        .then_some(D3D12_RESIDENCY_PRIORITY_HIGH)
+}
+
+pub(crate) fn heap_priority(device: &ID3D12Device, heap: &ID3D12Heap, active: bool) {
+    static ACTIVE: std::sync::Once = std::sync::Once::new();
+    static RETIRED: std::sync::Once = std::sync::Once::new();
+    let (name, first) = if active { ("AliasPool", &ACTIVE) } else { ("AliasPool/retired", &RETIRED) };
+    priority(device, heap, name, heap_class(active), first);
+}
+
+fn prioritize_committed(budget: Option<u64>, sharing: impl FnOnce() -> bool) -> bool {
+    budget.is_some_and(|b| b != 0) && !sharing()
+}
+
+/// Follow the same run-wide choice as the shared heap, including an
+/// explicit sharing override. A later budget dip cannot change the backing.
+/// Until the first valid sample, share_pool's false is only provisional.
+pub(crate) fn committed_target(device: &ID3D12Device, texture: &ID3D12Resource) {
+    if prioritize_committed(crate::cardmem::figures().map(|f| f.budget), crate::cardmem::share_pool) {
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        priority(device, texture, "Textures/writable", committed_class(), &FIRST);
+    }
+}
+
 fn paging() -> std::sync::MutexGuard<'static, Paging> {
     PAGING.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -241,6 +308,7 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
 }
 
 fn wait_for(fence: &ID3D12Fence, value: u64) {
+    let _noted = crate::stall::doing(crate::stall::Doing::PagingWait, value);
     let started = std::time::Instant::now();
     wait_for_untimed(fence, value);
     record_elapsed(&TIMING, T_CPU_WAIT_US, started.elapsed(), crate::host::note_hitch_us);
@@ -285,6 +353,57 @@ pub(crate) fn timing_counts() -> [u64; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nvidia_wine_keeps_high_priority_on_the_shared_heap_only() {
+        // Both the adapter and the override are process-wide, latched at first use.
+        const CHILD: &str = "TEST_RESIDENCY_CASE";
+        let cases = [
+            // Wine, override, shared heap enabled, committed target enabled.
+            (true, None, true, false),
+            (false, None, true, true),
+            (true, Some(" 1 "), true, true),
+            (true, Some(" Off "), false, false),
+            (false, Some("0"), false, false),
+        ];
+        let Ok(index) = std::env::var(CHILD) else {
+            for (i, (_, value, _, _)) in cases.iter().enumerate() {
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", "residency::tests::nvidia_wine_keeps_high_priority_on_the_shared_heap_only"])
+                    .env(CHILD, i.to_string())
+                    .env_remove("LARP_RESIDENCY_ALIAS_POOL");
+                if let Some(value) = value {
+                    cmd.env("LARP_RESIDENCY_ALIAS_POOL", value);
+                }
+                let result = cmd.output().unwrap();
+                let stdout = String::from_utf8_lossy(&result.stdout);
+                assert!(
+                    result.status.success() && stdout.contains("1 passed"),
+                    "case {i}: {stdout}\n{}", String::from_utf8_lossy(&result.stderr)
+                );
+            }
+            return;
+        };
+        let (wine, _, heap, committed) = cases[index.parse::<usize>().unwrap()];
+        crate::vendor::select_test_rtx(wine);
+        // An 8 GiB card normally shares the heap. Retired heaps lose HIGH.
+        assert_eq!(heap_class(true), heap.then_some(D3D12_RESIDENCY_PRIORITY_HIGH));
+        assert_eq!(heap_class(false), heap.then_some(D3D12_RESIDENCY_PRIORITY_NORMAL));
+        assert_eq!(committed_class(), committed.then_some(D3D12_RESIDENCY_PRIORITY_HIGH));
+    }
+
+    #[test]
+    fn committed_priority_tracks_the_sharing_decision_across_budget_changes() {
+        for budget in [None, Some(0)] {
+            assert!(!prioritize_committed(budget, || panic!("no usable figures")));
+        }
+        // Automatic sharing stays latched across a dip. Explicit sharing
+        // and disabling sharing use the same decision at either budget.
+        for budget in [12 << 30, 9953 << 20, 8 << 30, 12 << 30] {
+            assert!(prioritize_committed(Some(budget), || false));
+            assert!(!prioritize_committed(Some(budget), || true));
+        }
+    }
 
     #[test]
     fn failed_queue_wait_keeps_fallback_and_only_deduplicates_success() {

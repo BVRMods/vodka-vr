@@ -1,11 +1,14 @@
+import { settingCopy } from './settings/copy'
 import { renderSubviewLink } from './settings/links'
-import { bindingConflicts, bindingKeyId } from './settings/bindings'
+import { bindingConflicts, bindingKeyId, shortcutConflict } from './settings/bindings'
 import { backendText } from '../backend-text'
 import {
   autoCenterOptions,
   autoPadLayoutControl,
+  gasRampChoices,
   icons,
   keybindGroups,
+  nearestGasRamp,
   promptStyleOptions,
   sprintModeOptions,
 } from '../controls'
@@ -78,12 +81,18 @@ function formatKeyLabel(token: string): string {
 }
 
 function domKeyToToken(event: KeyboardEvent): string | null {
-  const { code, key } = event
+  const { code, key, keyCode } = event
   // Numpad and top-row digits have distinct Windows virtual keys. For
   // letters prefer the keyboard layout, with a fallback for non-Latin input.
   if (/^Numpad[0-9]$/.test(code)) return 'Num' + code.slice(6)
   if (/^Digit[0-9]$/.test(code)) return code.slice(5)
   if (/^[a-z0-9]$/i.test(key)) return key.toUpperCase()
+  // Punctuation (VK_OEM_*) moves with the layout: the key right of L is 0xBA
+  // on a US keyboard and 0xC0 on a German one. The game polls virtual keys,
+  // so record the one Windows reports; `code` only names the US position.
+  if ((keyCode >= 0xba && keyCode <= 0xc2) || (keyCode >= 0xdb && keyCode <= 0xdf) || keyCode === 0xe2) {
+    return '0x' + keyCode.toString(16).toUpperCase()
+  }
   if (/^Key[A-Z]$/.test(code)) return code.slice(3)
   const named: Record<string, string> = {
     Backspace: 'Backspace',
@@ -274,6 +283,11 @@ function commitCapturedKey(token: string): void {
     views.drawSettingsTabContent()
     return
   }
+  if (shortcutConflict(state.values, token)) {
+    setNotice(t('That key is already in use.'), true)
+    views.drawSettingsTabContent()
+    return
+  }
   const key = bindingKeyId(token)
   const matches = (existing: string) => bindingKeyId(existing) === key
   const existingIdx = current.findIndex(matches)
@@ -431,7 +445,14 @@ function renderKeybindsTab(bindingsOnly = true): string {
 
     ${groupsHtml}`
 
-  return `${disabledNotice}<div class="adv-section">
+  return `<div class="adv-section">
+      <h3 class="adv-section-title">${tx('General')}</h3>
+      <div class="flat-rows">
+        ${renderBindingSwitch('enabled', settingCopy.enabled.label, settingCopy.enabled.description)}
+      </div>
+      ${disabledNotice}
+    </div>
+    <div class="adv-section">
       <h3 class="adv-section-title">${tx('Mouse')}</h3>
       <div class="flat-rows">
         ${renderBindingSwitch('nativeAim', 'Raw mouse aim',
@@ -508,6 +529,16 @@ function renderKeybindsTab(bindingsOnly = true): string {
           </div>
         </div>
 
+        <div class="setting-row" data-row-key="gasRiseMs">
+          <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">${tx('Keyboard Gas Ramp')}</span></div>
+            <p class="setting-desc">${tx('How long W takes to reach full gas, like an analog trigger. A quick tap stays light. Cars and boats only.')}</p>
+          </div>
+          <div class="setting-control-cell">
+            ${renderChoices('kb-gasramp', 'gasRiseMs', 'Keyboard Gas Ramp', nearestGasRamp(b.gasRiseMs), gasRampChoices(t('Recommended')))}
+          </div>
+        </div>
+
         <div class="setting-row" data-row-key="sprintMode">
           <div class="setting-info">
             <div class="setting-label-row"><span class="setting-label">${tx('Sprint input')}</span></div>
@@ -555,6 +586,10 @@ function handleBindingClick(button: HTMLButtonElement): boolean {
     state.bindingsState.vehicleAutoCenter = button.dataset.kbAutocenter as AutoCenterMode
     views.drawSettingsTabContent()
     void persistBindings(t('Vehicle auto-center saved'))
+  } else if (button.dataset.kbGasramp && state.bindingsState) {
+    state.bindingsState.gasRiseMs = Number(button.dataset.kbGasramp)
+    views.drawSettingsTabContent()
+    void persistBindings(t('Gas ramp saved'))
   } else {
     return false
   }
@@ -564,6 +599,7 @@ function handleBindingClick(button: HTMLButtonElement): boolean {
 function handleBindingChange(target: HTMLInputElement | HTMLSelectElement): boolean {
   if (target.dataset.kbBool && state.bindingsState) {
     const key = target.dataset.kbBool as
+      | 'enabled'
       | 'nativeAim'
       | 'invertY'
       | 'menuMouse'

@@ -7,8 +7,9 @@ import ts from 'typescript'
 import { launcherScript, modules, statements } from './launcher-source.mjs'
 import {
   upscalingTabFields, titleSwitchOff, titleSwitchOnByDefault, vrSliderUnits, decorationResolution,
-  launchFields, dualsenseFields, advancedEngineFields, friendlyDescriptions, allowsNative, defaultUpscalerMode, renderDimensions, segmentedTitleControls,
+  launchFields, pathFields, dualsenseFields, advancedEngineFields, friendlyDescriptions, allowsNative, defaultUpscalerMode, renderDimensions, segmentedTitleControls,
   advancedGroups, runtimeHighlights, keybindGroups, sprintModeOptions, promptStyleOptions, autoCenterOptions, hdrSliderFields, autoPadLayoutControl, pathsReady,
+  gasRampChoices, nearestGasRamp,
 } from '../src/controls.ts'
 import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, systemLocale, t } from '../src/i18n.ts'
 import { PALETTE_PRESETS } from '../src/palette.ts'
@@ -44,6 +45,27 @@ test('the RTSS crash notice uses the translated Play card text', async () => {
   await setLanguage('en', null)
 })
 
+test('Card wait, timeout and NVIDIA driver notices use the translated Play card text', async () => {
+  const notices = [
+    ['At one point the game waited 20 seconds or longer for the graphics card.', 'Review the PC checks in System.', 'Try one session with the Series S profile.'],
+    ['The game may have timed out waiting for a frame or shader compilation.', 'Try Play again to reuse completed shaders.', 'Close memory-intensive apps.'],
+    [
+      'The game crashed inside the NVIDIA driver. This address matches a fault in the background shader compiler in driver 621.47.',
+      'Try another NVIDIA driver version.',
+      'Turning off frame generation may make this crash less likely.',
+    ],
+  ]
+  for (const lang of languages) {
+    await setLanguage(lang, null)
+    for (const lines of notices) {
+      const translated = backendText(lines.join('\n')).split('\n')
+      assert.deepEqual(translated, lines.map(line => t(line)), lang)
+      for (const [i, line] of lines.entries()) assert.notEqual(translated[i], line, lang)
+    }
+  }
+  await setLanguage('en', null)
+})
+
 test('Aspect controls and display hints are translated in every locale', async () => {
   const keys = [
     settingCopy.aspectRatio.label, settingCopy.ultrawide.label, settingCopy.ultrawide.description,
@@ -59,6 +81,28 @@ test('Aspect controls and display hints are translated in every locale', async (
   }
 })
 
+test('memory channel messages are translated in every locale', async () => {
+  const title = 'Memory channels'
+  const multi = 'Memory channels: {0} modules in {1} channels.'
+  const same = 'Firmware reports {0} modules on channel {1}. Check the motherboard manual for dual-channel slot placement.'
+  const single = 'One memory module detected. If your system supports dual-channel memory, consider adding a matching module.'
+  for (const lang of languages) {
+    await setLanguage(lang, null)
+    const catalog = (await import('../src/locales/' + lang + '.ts')).default
+    for (const key of [title, multi, same, single]) {
+      assert.ok(catalog[key], lang + ' missing ' + key)
+      assert.notEqual(catalog[key], key, lang + ' untranslated ' + key)
+      assert.doesNotMatch(catalog[key], /[\u003f\ufffd\u2014]/u, lang + ' ' + key)
+      assert.deepEqual(catalog[key].match(/\{\d\}/g)?.sort(), key.match(/\{\d\}/g)?.sort(), lang + ' ' + key)
+    }
+    assert.equal(t('Memory channels'), catalog[title], lang)
+    assert.equal(backendText('Memory channels: 4 modules in 2 channels.'), t(multi, '4', '2'), lang)
+    assert.equal(backendText('Firmware reports 2 modules on channel A. Check the motherboard manual for dual-channel slot placement.'), t(same, '2', 'A'), lang)
+    assert.equal(backendText('One memory module detected. If your system supports dual-channel memory, consider adding a matching module.'), t(single), lang)
+  }
+  await setLanguage('en', null)
+})
+
 test('Benchmark failures keep the exit status and log name in every language', async () => {
   const disturbed = 'Benchmark was disturbed by background load or window focus loss.'
   const guidance = '. Open the run folder to inspect runner-errors.log.'
@@ -69,6 +113,28 @@ test('Benchmark failures keep the exit status and log name in every language', a
     assert.ok(error.includes('exit code: 1') && error.includes('runner-errors.log'), lang)
     assert.doesNotMatch(error, /VIrage failed|Open the run folder/, lang)
     assert.doesNotMatch(backendText('VIrage produced no report' + guidance), /produced no report|Open the run folder/, lang)
+  }
+  await setLanguage('en', null)
+})
+
+test('the driver cache row is translated in every locale', async () => {
+  const lines = [
+    "NVIDIA shader cache for VODKA",
+    'About 17.3 GB, estimated from the files the driver opened for VODKA. A very large cache makes starting the game slower. To clear the cache of all games, set Shader Cache Size to Off in the NVIDIA app under Graphics, restart Windows and follow NVIDIA\'s guide "Deleting NVIDIA Shader Cache files".',
+    'No estimate yet.',
+    'No matching files observed.',
+  ]
+  const rust = read('../src-tauri/src/platform/windows/driver_cache.rs')
+  for (const line of lines) {
+    for (const part of line.split(/17\.3|"/)) assert.ok(rust.includes(part), part)
+  }
+  for (const lang of languages) {
+    await setLanguage(lang, null)
+    for (const line of lines) {
+      const text = backendText(line)
+      assert.notEqual(text, line, lang)
+      if (line.includes('17.3')) assert.ok(text.includes('17.3'), lang + ' ' + text)
+    }
   }
   await setLanguage('en', null)
 })
@@ -96,6 +162,59 @@ test('lighting tile warnings preserve the release IDs and the repair in every lo
   await setLanguage('en', null)
 })
 
+test('an old shader folder keeps its path, its reason and its next step in every locale', async () => {
+  const start = 'The selected shader folder F:/old (backup)/shader-replace holds files from an older VODKA release. This version cannot start with them, and reinstalling does not change the setting. '
+  for (const lang of languages) {
+    await setLanguage(lang, null)
+    for (const next of ['Switch to the bundled shaders to play. The old folder is kept.',
+      'Extract the complete VODKA release again to restore the bundled shaders, then switch to them.',
+      'The environment variable LARP_SHADER_REPLACE selects it. Remove the variable and restart VODKA to use the bundled shaders.',
+      'The setting selects it, and the environment variable LARP_SHADER_REPLACE selects another folder. Clear the setting, remove the variable and restart VODKA to use the bundled shaders.']) {
+      const message = backendText(start + next)
+      assert.ok(message.includes('F:/old (backup)/shader-replace') && message.endsWith(t(next)), lang)
+      assert.doesNotMatch(message, /reinstalling does not/, lang)
+      assert.equal(backendText('Warning: ' + start + next), message, lang)
+    }
+    for (const key of ['Use bundled shaders', 'Shader folder in use: {0}', 'VODKA now uses its bundled shaders. The old folder was kept.']) {
+      assert.notEqual(t(key), key, lang)
+    }
+  }
+  await setLanguage('en', null)
+})
+
+test('an update stopped by a full drive names it in every locale', async () => {
+  const source = 'Backing up saves before installing the update: The drive that holds F:/data is full. Free up space there and try the update again.'
+  for (const lang of languages) {
+    await setLanguage(lang, null)
+    assert.equal(backendText(source), t('The drive that holds {0} is full. Free up space there and try the update again.', 'F:/data'), lang)
+  }
+  await setLanguage('en', null)
+})
+
+test('a start stopped by old shader files names the folder in use and the way back', () => {
+  const refine = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'refineFailureNotice')
+  const state = {
+    t, backendText, config: { paths: { shaderReplace: 'F:/old/shader-replace' } }, setupChecks: [], isBulkSetupFix: () => false,
+    larpRootDir: () => 'F:\\new', shaderFolderIssue: () => state.issue, issue: { fix: 'Use bundled shaders' },
+  }
+  runInNewContext(launcherScript(refine.getText()), state)
+  const message = 'Incompatible lighting-tile shaders: pre-v0.9.0 shaders use an 8-bit tile layout.'
+  const show = () => state.refineFailureNotice({ kind: 'play', message, startupError: null })
+  assert.ok(show().text.endsWith('Shader folder in use: F:/old/shader-replace'))
+  assert.equal(show().actions[0].action, 'setup-shader-folder')
+  // Without a verified bundled pack the button would lead to the same error.
+  state.issue = undefined
+  assert.equal(show().actions[0].action, 'notice-open-setup')
+  state.config.paths.shaderReplace = ''
+  assert.ok(show().text.endsWith('Shader folder in use: F:\\new\\shader-replace'))
+  assert.deepEqual(show().actions.map(a => a.action).join(), 'open-logs')
+  // On Linux the folder can come from the environment. Never invent one.
+  state.config.linux = {}
+  assert.equal(show().text, message)
+  state.issue = { detail: 'The selected shader folder /mods/old holds files.' }
+  assert.ok(show().text.endsWith('/mods/old holds files.'))
+})
+
 test('native shader warnings keep the affected paths and point to the localized controls', async () => {
   const missing = 'Incomplete bundled shader pack (16 missing) in F:/old (backup)/shader-replace. This is the shader-replace folder next to the selected vodka.exe: restore it from the matching VODKA release, or select the vodka.exe of the new release in Settings → Launcher → Folders → VODKA core. Missing files: test.dxil'
   const foreign = 'Warning: found 2 foreign file(s) in shader-replace. Foreign shader packs can cause missing pipelines or a black 3D world. Open System → Health → Remove foreign shaders to clean it.'
@@ -117,6 +236,11 @@ test('Windows display language, regional aliases and manual overrides', async ()
   ]) assert.equal(systemLocale([tag]), expected)
   assert.equal(systemLocale(['?', 'ko-KR']), 'ko')
   assert.equal(systemLocale(['ja-JP']), 'ja')
+  assert.equal(await setLanguage('auto', 'vi-VN'), 'auto')
+  assert.deepEqual(document.documentElement, { lang: 'vi', dir: 'ltr' })
+  assert.equal(t('Play'), 'Chơi')
+  assert.equal(await setLanguage('vi', 'en-US'), 'vi')
+  assert.equal(t('Total playtime: {0}', '3 h'), 'Tổng thời gian chơi: 3 h')
   assert.equal(await setLanguage('auto', 'ar-EG'), 'auto')
   assert.deepEqual(document.documentElement, { lang: 'ar', dir: 'rtl' })
   assert.match(t('Play'), /\p{Script=Arabic}/u)
@@ -130,6 +254,17 @@ test('Windows display language, regional aliases and manual overrides', async ()
   await Promise.all([setLanguage('fr', null), setLanguage('de', null)])
   assert.equal(getLanguage(), 'de')
   assert.equal(t('toString'), 'toString')
+})
+
+test('Vietnamese covers the native descriptions used when the launcher has no shorter copy', async () => {
+  const vi = (await import('../src/locales/vi.ts')).default
+  const settings = read('../../crates/larp-game/src/settings.rs')
+  const descriptions = new Set()
+  for (const [, literal] of settings.matchAll(/(?:about: |untested\("[^"]+", "[^"]+", )("(?:[^"\\]|\\.)*")/g)) {
+    descriptions.add(JSON.parse(literal))
+  }
+  assert.ok(descriptions.size > 100)
+  assert.deepEqual([...descriptions].filter(key => !vi[key]?.trim()), [])
 })
 
 test('Game Default labels only the upscaler and preserves the saved off value', () => {
@@ -247,7 +382,7 @@ test('Auto follows the console for all host backends while explicit Performance 
 })
 
 test('localized Auto selection follows profile changes without overwriting the saved choice', async () => {
-  const names = ['renderUpscalerModeSelectHtml', 'displayChoice', 'choicesFor', 'nativeAvailable',
+  const names = ['renderUpscalerModeSelectHtml', 'displayChoice', 'isAutoDefault', 'choicesFor', 'nativeAvailable',
     'formatChoiceLabel', 'settingValue', 'setLaunchOptionValue', 'launchChoiceLabel']
   const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
   const cases = statements.find(node => ts.isVariableStatement(node) && node.declarationList.declarations[0].name.getText() === 'TITLE_CASE')
@@ -261,7 +396,7 @@ test('localized Auto selection follows profile changes without overwriting the s
     refreshSettingsViewPreservingFocus() { html = state.renderUpscalerModeSelectHtml('quick-upscaler-mode') },
   }
   runInNewContext(launcherScript([cases, ...functions].map(node => node.getText()).join('\n')), state)
-  assert.equal(languages.length, 13)
+  assert.equal(languages.length, 14)
   for (const code of ['en', ...languages]) {
     await setLanguage(code, null)
     const hint = t(friendlyDescriptions.upscaler_mode)
@@ -289,7 +424,7 @@ test('localized Auto selection follows profile changes without overwriting the s
 })
 
 test('texture controls explain defaults and retain numeric values in every language', async () => {
-  const names = ['renderLaunchFieldRow', 'renderTitleSettingRow', 'handleLaunchInput', 'formatChoiceLabel']
+  const names = ['renderLaunchFieldRow', 'renderTitleSettingRow', 'handleLaunchInput', 'formatChoiceLabel', 'isAutoDefault', 'defaultChoiceLabel']
   const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
   const launch = { mipBias: null, streamBudget: null }
   const bias = launchFields.find(field => field.key === 'mipBias')
@@ -431,17 +566,31 @@ test('PlayStation input uses one localized select and preserves effects while SD
   }
 })
 
-test('Display groups the overlay shortcut with its launch switch and localizes the controls', async () => {
-  const overlay = groups.display.find(([, keys]) => keys.includes('perfOverlay'))[1]
-  assert.deepEqual(overlay.slice(0, 4), ['perfOverlay', 'panel_scale', 'panel_key', 'perf_alerts'])
+test('Display groups the overlay shortcut with its saved mode and localizes the controls', async () => {
+  const overlay = groups.display.find(([, keys]) => keys.includes('perf_overlay'))[1]
+  assert.deepEqual(overlay.slice(0, 4), ['perf_overlay', 'panel_scale', 'panel_key', 'perf_alerts'])
   for (const code of languages) {
     const catalog = (await import('../src/locales/' + code + '.ts')).default
     assert.ok(catalog[settingCopy.panel_scale.label], code)
     for (const text of [
-      launchFields.find(field => field.key === 'perfOverlay').description, friendlyDescriptions.panel_scale,
+      friendlyDescriptions.perf_overlay, friendlyDescriptions.panel_scale,
       settingCopy.panel_key.label, friendlyDescriptions.panel_key, 'Off',
     ]) assert.ok(catalog[text] && catalog[text] !== text, code + ' ' + text)
   }
+})
+
+test('Raw reflections name their needs and what they hold in every locale', async () => {
+  const { label, description } = settingCopy.raw_reflections
+  assert.equal(friendlyDescriptions.raw_reflections, description)
+  assert.match(description, /both stay on while raw reflections run\. If a fault ends them early, most of the FPS cost stays .*Restart required/)
+  for (const code of languages) {
+    await setLanguage(code, null)
+    assert.notEqual(t(label), label, code)
+    assert.notEqual(t(description), description, code)
+    assert.match(t(description), /DLSS/, code)
+    assert.match(t(description), /FPS|الإطارات/, code)
+  }
+  await setLanguage('en', null)
 })
 
 test('frame pacing is translated and described the same way in F10 and the launcher', async () => {
@@ -480,7 +629,7 @@ test('Frame Warp and reach show localized requirements and preserve degree choic
   const warp = { key: 'frame_warp', label: 'Reflex 2 Frame Warp' }
   const reach = { key: 'frame_warp_reach', label: 'Frame Warp reach', defaultDetail: '1.9', choices: ['1.0', '1.5', '1.9', '2.5', '3.0', '4.0'] }
   assert.equal(upscalingTabFields[upscalingTabFields.indexOf(warp.key) + 1], reach.key)
-  const names = ['renderTitleSettingRow', 'getFieldDimState', 'formatChoiceLabel']
+  const names = ['renderTitleSettingRow', 'getFieldDimState', 'formatChoiceLabel', 'isAutoDefault', 'defaultChoiceLabel']
   const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
   const values = { upscaler: 'fsr', frame_generation: '2x' }
   const value = key => values[key] ?? 'default'
@@ -516,6 +665,21 @@ test('Frame Warp and reach show localized requirements and preserve degree choic
     assert.ok(row.includes(esc(help)) && /1[.,]9/.test(help), code)
     assert.ok(row.includes(esc(t('Auto ({0})', '1.9'))), code)
     for (const choice of reach.choices) assert.ok(row.includes('<option value="' + choice + '">'), code)
+
+    // A saved preference stays on and switchable and says when upscaling pauses it.
+    // The generator conflict is warned on the Frame Generation row, so this row keeps its description.
+    const paused = 'Frame Warp is paused with TAAU. Choose DLSS, FSR or XeSS.'
+    assert.notEqual(t(paused), paused, code)
+    for (const [generator, upscaler, reason] of [['xess', 'off', paused], ['dlss', 'off', paused], ['xess', 'fsr']]) {
+      Object.assign(values, { frame_generator: generator, upscaler })
+      const kept = state.renderTitleSettingRow(warp)
+      assert.match(kept, /data-title-switch="frame_warp"[^>]* checked>/, code)
+      assert.doesNotMatch(kept, /data-title-switch="frame_warp"[^>]* disabled/, code)
+      assert.ok(!kept.includes(esc(t(hint))), code)
+      assert.equal(kept.includes(esc(description)), !reason, code)
+      if (reason) assert.equal(kept.split('<p class="setting-desc">' + esc(t(reason)) + '</p>').length, 2, code)
+    }
+    Object.assign(values, { frame_generator: 'dlss', upscaler: 'fsr' })
     delete values.frame_warp
   }
 })
@@ -546,12 +710,25 @@ test('the shared shell keeps preparation results and cancellation available duri
   assert.match(read('../src/pages/settings.ts'), /renderProfileControls\(\)/)
 })
 
-test('shader progress toggle and drawer messages are translated in all 13 locales', async () => {
+test('shader replacements folder help and bundled-folder notice are translated in all 14 locales', async () => {
+  const field = pathFields.find(field => field.key === 'shaderReplace')
+  const keys = [field.help, 'This is VODKA’s bundled shader folder, already used when the setting is blank. The setting stays blank.']
+  assert.ok(read('../src/paths.ts').includes(keys[1]))
+  for (const code of languages) {
+    const catalog = (await import('../src/locales/' + code + '.ts')).default
+    for (const key of keys) {
+      assert.ok(catalog[key]?.trim(), code + ' missing ' + key)
+      assert.notEqual(catalog[key], key, code + ' untranslated ' + key)
+    }
+  }
+})
+
+test('shader progress toggle and drawer messages are translated in all 14 locales', async () => {
   const field = launchFields.find(field => field.key === 'hidePipelineBanner')
   assert.equal(field.control, 'toggle')
   assert.equal(field.label, 'Hide shader progress')
   assert.equal(field.description, 'Hides the on-screen shader loading bar.')
-  assert.deepEqual([...languages].sort(), ['ar', 'de', 'es', 'fr', 'it', 'ja', 'ko', 'pl', 'pt-BR', 'ru', 'tr', 'zh-CN', 'zh-TW'])
+  assert.deepEqual([...languages].sort(), ['ar', 'de', 'es', 'fr', 'it', 'ja', 'ko', 'pl', 'pt-BR', 'ru', 'tr', 'vi', 'zh-CN', 'zh-TW'])
   const keys = [field.label, field.description, 'Preparing shaders', 'Translating shaders in compatibility mode', 'Finishing…']
   for (const code of languages) {
     const catalog = (await import('../src/locales/' + code + '.ts')).default
@@ -641,7 +818,7 @@ test('DLSS choices preserve model letters, precision and sparsity in every langu
   const technical = label => (label.match(/(?<!\p{L})(?:[A-Z]|FP16|INT8|2:4)(?!\p{L})/gu) ?? []).sort()
   for (const code of languages) {
     await setLanguage(code, null)
-    for (const key of ['dlssInt8', 'dlssPreset']) {
+    for (const key of ['dlssInt8', 'dlssPreset', 'rrPreset']) {
       const { choices } = launchFields.find(field => field.key === key)
       for (const [, label] of choices) assert.deepEqual(technical(t(label)), technical(label), code + ' ' + label)
     }
@@ -724,10 +901,12 @@ function requiredMessages() {
     "Installing verified files",
     "Another launcher operation is in progress",
     "Stop the current operation before importing saves.",
+    "The data folder in use already has saves. Nothing was imported.",
     "Choose a save folder separate from the current VODKA saves.",
     "Backup already exists. Please retry the import.",
     "AMD shader compiler crashed (0xC0000005). Update your Radeon driver. If it happens again, share launcher.log.",
     "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.",
+    "Access violation in FidelityFX Frame Generation (0xC0000005). Check launcher.log for an earlier GPU device error. If frame generation is enabled, retry with it off. If already off, share the matching crash record and GPU crash details.",
   ]) {
     assert.ok(nativeSources.includes(JSON.stringify(message)), 'Native message changed: ' + message)
     required.add(message)
@@ -928,10 +1107,22 @@ test('GPU removal preserves the verified reason and reserves memory advice for V
   const prefix = 'GPU failure (0x887A0005). '
   const hung = 'DXGI_ERROR_DEVICE_HUNG (0x887A0006)'
   const reset = 'DXGI_ERROR_DEVICE_RESET (0x887A0007)'
+  const denied = 'DXGI_ERROR_ACCESS_DENIED (0x887A002B)'
+  const render = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'renderCrashCard')
+  const { renderCrashCard } = runInNewContext(launcherScript(render.getText().replace(/^export /, '') + '\n;({ renderCrashCard })'), {
+    t, tx: (...args) => esc(t(...args)), esc, icons: {},
+  })
+  const likelyCause = 'The graphics device stopped responding or became unavailable.'
   const details = launchFields.find(field => field.key === 'gpuCrashDiagnostics')
   for (const code of ['en', ...languages]) {
     await setLanguage(code, null)
-    for (const reason of [hung, reset]) {
+    for (const reason of [hung, reset, denied, 'DXGI_ERROR_INVALID_CALL (0x887A0001)',
+      'DXGI_ERROR_DRIVER_INTERNAL_ERROR (0x887A0020)', 'HRESULT (0x887A0042)']) {
+      const card = renderCrashCard({
+        id: 'gpu', exitCode: 0x887A0005, removalReason: reason, likelyCause, confidence: 'likely', nextSteps: [],
+      })
+      assert.ok(card.includes(esc(t(likelyCause))) && card.includes('0x887A0005 · ' + reason), code)
+      assert.doesNotMatch(card, /\uFFFD|\?{2,}/, code)
       const { text, actions } = notice(prefix + reason + '.')
       assert.ok(text.includes(t('GPU failure (0x{0})', '887A0005')) && text.includes(reason), code)
       assert.ok(text.includes(t(details.label)) && text.includes(t(details.description)), code)
@@ -943,6 +1134,7 @@ test('GPU removal preserves the verified reason and reserves memory advice for V
   await setLanguage('en', null)
   state.config.launch.gpuCrashDiagnostics = true
   for (const suffix of ['Check the driver and see launcher.log for details.', 'debug layer: ' + hung + '.',
+    denied.replace('002B', '0007') + '.', 'HRESULT (0x887A0005).', 'HRESULT (0x887A002B).',
     hung.replace('0006', '0007') + '.', reset + '. ' + hung + '.']) {
     assert.equal(notice(prefix + suffix).text, 'GPU failure (0x887A0005)')
   }
@@ -964,7 +1156,7 @@ test('GPU removal preserves the verified reason and reserves memory advice for V
 
 test('save import results and option changes render localized, escaped labels', async () => {
   const functions = statements.filter(node => ts.isFunctionDeclaration(node) &&
-    ['renderSaves', 'saveDate', 'slotCount', 'isBusyProcess', 'saveChangesBlocked', 'setLaunchOptionValue', 'launchChoiceLabel'].includes(node.name?.text))
+    ['renderSaves', 'otherProfiles', 'saveDate', 'slotCount', 'isBusyProcess', 'saveChangesBlocked', 'setLaunchOptionValue', 'launchChoiceLabel'].includes(node.name?.text))
   const source = functions.map(node => node.getText().replace(/^export /, '')).join('\n') + '\n;({ renderSaves, setLaunchOptionValue })'
   const path = 'F:/Old & new'
   const setupResults = {}
@@ -1016,8 +1208,8 @@ function keyboardFixture() {
     ts.isFunctionDeclaration(node) && ['renderBindingSwitch', 'renderKeybindsTab'].includes(node.name?.text))
   const state = {
     bindingsLoading: false, bindingsSource: undefined, bindingsState: { keys: {}, aimSensitivity: 0.0015, sensitivity: 0.135 },
-    bindingConflicts, autoPadLayoutControl, keybindGroups, boot: { singleKeyActions: [] }, capturingBind: null, lookKeysOpen: false,
-    promptStyleOptions, autoCenterOptions, sprintModeOptions, icons: {}, dualsenseFields: [], renderFieldByKey: () => '',
+    settingCopy, bindingConflicts, autoPadLayoutControl, keybindGroups, boot: { singleKeyActions: [] }, capturingBind: null, lookKeysOpen: false,
+    promptStyleOptions, autoCenterOptions, sprintModeOptions, gasRampChoices, nearestGasRamp, icons: {}, dualsenseFields: [], renderFieldByKey: () => '',
     t, tx: (...args) => esc(t(...args)), esc, renderSwitch, renderChoices,
   }
   runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
@@ -1050,6 +1242,36 @@ test('Map / View stays rebindable and explains the camera shortcuts in every lan
     }
     assert.match(t(view.description), /Space/, code)
     assert.match(t(down.description), /Space/, code)
+  }
+})
+
+test('Keyboard and mouse is the first Controls switch and reflects both states in every locale', async () => {
+  const state = keyboardFixture()
+  state.renderSubviewLink = () => ''
+  const { label, description } = settingCopy.enabled
+  assert.equal(languages.length, 14)
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    if (code !== 'en') {
+      const catalog = (await import('../src/locales/' + code + '.ts')).default
+      for (const key of [label, description]) {
+        assert.ok(catalog[key]?.trim(), code + ' missing ' + key)
+        assert.notEqual(catalog[key], key, code)
+        assert.doesNotMatch(catalog[key], /[?\ufffd\u2014]/u, code)
+      }
+    }
+    for (const enabled of [true, false, true]) {
+      state.bindingsState.enabled = enabled
+      const html = state.renderKeybindsTab(false)
+      assert.equal(html.match(/data-row-key="([^"]+)"/)[1], 'enabled', code)
+      const inputs = html.match(/<input [^>]*data-kb-bool="enabled"[^>]*>/g)
+      assert.equal(inputs?.length, 1, code)
+      assert.equal(inputs[0].includes(' checked'), enabled, code)
+      assert.doesNotMatch(inputs[0], / disabled/, code)
+      assert.ok(inputs[0].includes(esc(t(label))), code)
+      assert.ok(html.includes(esc(t(description))), code)
+      assert.equal(html.includes('Enabled = 0'), !enabled, code)
+    }
   }
 })
 
@@ -1114,7 +1336,7 @@ test('aircraft bindings match F10 defaults and have translated controls', async 
   }
 })
 
-test('all 13 catalogs and English fallback cover the stick messages', async () => {
+test('all 14 catalogs and English fallback cover the stick messages', async () => {
   globalThis.document = { documentElement: {} }
   const stickKeys = ['left_stick_sensitivity', 'right_stick_sensitivity', 'left_stick_curve', 'right_stick_curve']
   const title = read('../../crates/larp-game/src/settings.rs')
@@ -1126,7 +1348,7 @@ test('all 13 catalogs and English fallback cover the stick messages', async () =
   assert.equal(messages.size, 9)
   assert.match(friendlyDescriptions.first_person, /F7/)
   const locales = LAUNCHER_LANGUAGES.map(([code]) => code).filter(code => code !== 'auto' && code !== 'en')
-  assert.equal(new Set(locales).size, 13)
+  assert.equal(new Set(locales).size, 14)
   try {
     for (const code of locales) {
       const catalog = (await import('../src/locales/' + code + '.ts')).default
@@ -1302,6 +1524,21 @@ test('key capture distinguishes numpad digits and respects layout letters', () =
   ]) assert.equal(token({ code, key }), expected, code)
 })
 
+test('key capture records the virtual key of punctuation on any layout', () => {
+  const capture = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'domKeyToToken')
+  const token = runInNewContext(launcherScript(capture.getText() + '\ndomKeyToToken'))
+  for (const [layout, code, key, keyCode, expected] of [
+    ['US', 'Semicolon', ';', 0xba, '0xBA'], ['US', 'Slash', '/', 0xbf, '0xBF'],
+    ['German', 'Semicolon', 'ö', 0xc0, '0xC0'], ['German', 'Slash', '-', 0xbd, '0xBD'],
+    ['German', 'IntlBackslash', '<', 0xe2, '0xE2'], ['German', 'Backquote', 'Dead', 0xdc, '0xDC'],
+    ['French', 'KeyM', ',', 0xbc, '0xBC'], ['French', 'Semicolon', 'm', 0x4d, 'M'],
+    ['French', 'Slash', '!', 0xdf, '0xDF'], ['Brazilian', 'IntlRo', '/', 0xc1, '0xC1'],
+    ['Russian', 'KeyW', 'ц', 0x57, 'W'],
+    // No usable virtual key (an input method, or none reported): the US position.
+    ['input method', 'Semicolon', 'Process', 0xe5, '0xBA'], ['none', 'Comma', ',', 0, '0xBC'],
+  ]) assert.equal(token({ code, key, keyCode }), expected, layout + ' ' + code)
+})
+
 // The updater's progress lines reach the update banner as English text over IPC.
 // Read them from the native source so a pattern here cannot drift from what is sent.
 function updaterProgress() {
@@ -1344,7 +1581,7 @@ test('updater lines without a version are translated whole, never as a file name
   await setLanguage('en', null)
 })
 
-test('profile labels, dialogs and errors use all 13 catalogs and keep stable option values', async () => {
+test('profile labels, dialogs and errors use all 14 catalogs and keep stable option values', async () => {
   const names = ['renderProfileSelect', 'renderProfileControls', 'profileLabel', 'profileError']
   const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name.text))
   const state = {
@@ -1355,7 +1592,7 @@ test('profile labels, dialogs and errors use all 13 catalogs and keep stable opt
   const source = read('../src/profiles.ts')
   const keys = [...source.matchAll(/\btx?\('([^']+)'/g)].map(match => match[1])
   keys.push('Manage profiles', 'Choose the settings to use next time you play.')
-  assert.equal(languages.length, 13)
+  assert.equal(languages.length, 14)
   for (const code of ['en', ...languages]) {
     await setLanguage(code, null)
     if (code !== 'en') {
@@ -1394,6 +1631,30 @@ test('profile labels, dialogs and errors use all 13 catalogs and keep stable opt
     }
     assert.doesNotMatch(error, /\{\d+\}|256 KiB/)
     assert.equal(state.profileError('profile-field:bad'), state.profileError('invalid-profile'))
+  }
+  await setLanguage('en', null)
+})
+
+test('the rendered Allow tearing row is disabled and explained in every language while VSync is on', async () => {
+  const names = ['getFieldDimState', 'renderLaunchFieldRow']
+  const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  const launch = { vsync: true, allowTearing: true }
+  const field = launchFields.find(f => f.key === 'allowTearing')
+  const state = {
+    config: { launch }, launchFields, icons: {}, isLaunchModified: () => false,
+    renderSwitch, t, esc, tx: (...args) => esc(t(...args)), settingValue: () => undefined, isNvidiaGpu: () => false, hdrSliderFields,
+  }
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
+  const hint = 'No effect while VSync is on. Turn off VSync to use it.'
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    if (code !== 'en') assert.notEqual(t(hint), hint, code)
+    launch.vsync = true
+    const on = state.renderLaunchFieldRow(field)
+    assert.ok(on.includes('is-dimmed') && /<input[^>]*\sdisabled/.test(on) && on.includes(esc(t(hint))), code)
+    launch.vsync = false
+    const off = state.renderLaunchFieldRow(field)
+    assert.ok(!off.includes('is-dimmed') && !/<input[^>]*\sdisabled/.test(off) && !off.includes(esc(t(hint))), code)
   }
   await setLanguage('en', null)
 })

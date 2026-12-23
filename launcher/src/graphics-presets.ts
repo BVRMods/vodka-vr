@@ -21,7 +21,8 @@ const profiles = [
     hint: 'Full draw distance, crowds, and sharp upscaling.' },
 ]
 
-// Adapted from recompdev/tequila v0.3.0 (49973e7, GPL-3.0) and LMB v0.6.3.
+// Detail overrides adapted on 2026-12-17 from recompdev/tequila v0.3.0
+// (49973e7, GPL-3.0) and larp-more-better v0.6.3 (GPL-3.0-or-later).
 // Only the console selector owns these detail overrides.
 const proDetail: Values = {
   bvh_quality: 'ultra',
@@ -29,7 +30,8 @@ const proDetail: Values = {
   rt_lod_light_shadows: 'on',
   rt_dynamic_shadows: 'on',
   global_illumination_quality: 'high',
-  reflection_quality: 'high',
+  reflection_quality: 'ultra',
+  full_reflections: 'on',
   mirror_quality: 'high',
   directional_shadow_quality: 'high',
   local_shadow_quality: 'high',
@@ -40,7 +42,7 @@ const proDetail: Values = {
   subsurface_scatter_quality: 'high',
   tessellation: 'high',
   texture_quality: 'high',
-  volumetrics_quality: 'medium',
+  volumetrics_quality: 'high',
   water_quality: 'high',
   async_compute_enabled: 'on',
   damage_models_enabled: 'on',
@@ -50,9 +52,9 @@ const proDetail: Values = {
   fur_display_quality: 'high',
   hair_gpu_memory_budget: 'high',
   hair_simulation_quality: 'high',
-  texture_streaming_quality: 'medium',
-  ped_max_texture_quality: 'high',
-  ped_prop_max_texture_quality: 'high',
+  texture_streaming_quality: 'high',
+  ped_max_texture_quality: 'ultra',
+  ped_prop_max_texture_quality: 'ultra',
   pom_quality: 'high',
   shadow_alpha_shadow_quality: 'high',
   shadow_alpha_tinted_shadows: 'on',
@@ -67,30 +69,67 @@ const proDetail: Values = {
   water_lighting_quality: 'high',
   water_simulation_quality: 'high',
   water_surface_wave_sim_quality: 'high',
-  weapon_max_texture_quality: 'medium',
+  weapon_max_texture_quality: 'high',
   map_msaa: 'on',
-  vrs_enabled: 'on',
+  vrs_enabled: 'off',
   timecycle_quality: 'medium',
+}
+
+// Previous 0.9.0 Pro values so existing Pro profiles keep generation-specific
+// ownership without flagging unchanged settings or clearing manual upgrades.
+const legacyProDetail: Values = Object.fromEntries(
+  Object.entries({
+    ...proDetail,
+    reflection_quality: 'high',
+    volumetrics_quality: 'medium',
+    texture_streaming_quality: 'medium',
+    ped_max_texture_quality: 'high',
+    ped_prop_max_texture_quality: 'high',
+    weapon_max_texture_quality: 'medium',
+    vrs_enabled: 'on',
+  }).filter(([key]) => key !== 'full_reflections'),
+)
+
+function currentProTracked(): boolean {
+  return beforePro != null
+    && beforePro.profile === state.config.activeProfile
+    && beforePro.dataDir === state.config.paths?.dataDir
+}
+
+function proDetailScore(detail: Values): number {
+  return Object.entries(detail).filter(([key, value]) => settingValue(key) === value).length
+}
+
+function activeProDetail(): Values | undefined {
+  if (state.config.launch.console !== 'series-x') return undefined
+  // Pro is stored as Series X plus overrides, with no separate profile ID.
+  // A majority distinguishes a customized Pro from isolated Series X tweaks.
+  const current = proDetailScore(proDetail)
+  if (currentProTracked()) {
+    return current > Object.keys(proDetail).length / 2 ? proDetail : undefined
+  }
+  const legacy = proDetailScore(legacyProDetail)
+  if (legacy > current && legacy > Object.keys(legacyProDetail).length / 2) {
+    return legacyProDetail
+  }
+  return current > Object.keys(proDetail).length / 2 ? proDetail : undefined
 }
 
 export function activeConsoleProfile() {
   if (state.config.launch.console !== 'series-x') return 'series-s'
-  // Pro is stored as Series X plus overrides, with no separate profile ID.
-  // A majority distinguishes a customized Pro from isolated Series X tweaks.
-  const entries = Object.entries(proDetail)
-  const matches = entries.filter(([key, value]) => settingValue(key) === value)
-  return matches.length > entries.length / 2 ? 'ps5-pro' : 'series-x'
+  return activeProDetail() ? 'ps5-pro' : 'series-x'
 }
 
 export function consoleProfileEdit(id: string): GraphicsPreset {
   const pro = id === 'ps5-pro'
-  if (!pro && activeConsoleProfile() !== 'ps5-pro') {
+  const owned = pro ? proDetail : activeProDetail()
+  if (!owned) {
     return { launch: { console: id }, settings: {} }
   }
   const nvidia = isNvidiaGpu()
   const dlss = nvidia && ['default', 'dlss'].includes(settingValue('upscaler'))
   const settings: Values = {
-    ...proDetail,
+    ...owned,
     ray_reconstruction: nvidia ? 'on' : 'default',
     reflex: nvidia ? 'boost' : 'default',
   }
@@ -109,7 +148,7 @@ export function presetOverrides() {
 }
 
 export function smartFrameGeneration(enabled = true): GraphicsPreset {
-  // Keep the unlocker choice: RTX 20/30 load it at launch to switch DLSS on in F10.
+  // Keep the saved unlocker preference for the next DLSS launch.
   if (!enabled) return { launch: {}, settings: { frame_generation: 'default' } }
   const multiplier = state.config.linux?.pins.frame_generation ?? '2x'
   const { provider, streamlineReady, mfgReady } = dlssFgStackState(multiplier, 'dlss')
@@ -196,11 +235,53 @@ export function presetUndo(edit: GraphicsPreset): GraphicsPreset {
   }
 }
 
+// Keep the original custom mix across tier changes and launcher restarts.
+// The immediate Undo action still belongs to the most recent edit.
+const sessionMixes = new Map<string, string>()
+
+function mixKey(): string {
+  const { activeProfile, paths } = state.config
+  return 'vodka.custom-preset.v1:' + JSON.stringify([paths.dataDir, activeProfile])
+}
+
+function rememberCustom(undo: GraphicsPreset): void {
+  const key = mixKey()
+  const snapshot = JSON.stringify(undo)
+  try {
+    localStorage.setItem(key, snapshot)
+    sessionMixes.delete(key)
+  } catch {
+    // Storage may be disabled. Keep restoration available during this session.
+    sessionMixes.set(key, snapshot)
+  }
+}
+
+export function customPreset(): GraphicsPreset | undefined {
+  const key = mixKey()
+  try {
+    const saved = JSON.parse(sessionMixes.get(key) ?? localStorage.getItem(key) ?? 'null')
+    if (typeof saved?.launch?.useMfgUnlocker !== 'boolean' || !saved.settings) return
+    // Only restore keys still owned by a tier, excluding current Linux pins.
+    const settings: Values = {}
+    for (const name of Object.keys(graphicsPresets()[0].settings)) {
+      if (!Object.hasOwn(saved.settings, name) && ['upscaler', 'upscaler_mode', 'frame_generation'].includes(name)) continue
+      const value = saved.settings[name]
+      if (typeof value !== 'string' || !value || /[\r\n\0]/.test(value)) return
+      settings[name] = value
+    }
+    return { launch: { useMfgUnlocker: saved.launch.useMfgUnlocker }, settings }
+  } catch {
+    return undefined
+  }
+}
+
 export function applyWithUndo(edit: GraphicsPreset, label: string, tier?: string): void {
   if (state.hardwarePending || !state.settingsLoaded || state.editingProfile) return
   const undo = presetUndo(edit)
   const id = tier ?? presetHistory()?.id ?? graphicsPresets().find(matchesPreset)?.id
+  const leavingCustom = tier && !graphicsPresets().some(matchesPreset)
   if (state.config.activeProfile === 'Default') forkDefaultProfile()
+  if (leavingCustom) rememberCustom(undo)
   historyEntry = { profile: state.config.activeProfile, dataDir: state.config.paths.dataDir, id, undo }
   applyPreset(edit, label)
   views.refreshSettingsViewPreservingFocus()
@@ -232,6 +313,11 @@ export function applyConsoleProfile(id: string): void {
 }
 
 export function applyGraphicsPreset(id: string): void {
+  if (id === 'custom') {
+    const saved = customPreset()
+    if (saved && graphicsPresets().some(matchesPreset)) applyWithUndo(saved, t('Custom'))
+    return
+  }
   const preset = graphicsPresets().find(item => item.id === id)
   if (preset) applyWithUndo(preset, t(preset.label), id)
 }
@@ -247,9 +333,9 @@ export function undoGraphicsPreset(): void {
 
 export function experimentalOverrides(): string[] {
   // A Pro profile can have extra overrides. Keep its curated detail intact.
-  const pro = activeConsoleProfile() === 'ps5-pro'
+  const owned = activeProDetail()
   return [...state.definitions.values()]
-    .filter(({ advanced, key }) => advanced && settingValue(key) !== 'default' && !(pro && settingValue(key) === proDetail[key]))
+    .filter(({ advanced, key }) => advanced && settingValue(key) !== 'default' && settingValue(key) !== owned?.[key])
     .map(def => def.key)
 }
 

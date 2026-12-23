@@ -57,6 +57,21 @@ const REPEAT_EVERY: Duration = Duration::from_millis(90);
 /// Bound the wait for neutral input after closing (#1078, @oVolkra's #1118).
 const SWALLOW_MAX: Duration = Duration::from_secs(2);
 
+/// Listening for the controller button an action row is to be done with.
+#[derive(Debug)]
+struct PadRebind {
+    /// The row: one of [`catalog::PAD_ACTIONS`].
+    at: u8,
+    /// Wait for the Enter/Cross press that started listening to be released first.
+    wait_release: bool,
+    /// Buttons already down then are not the player's next press.
+    ignored: u16,
+    /// With nothing pressed by then, listening ends ([`PAD_WAIT`]).
+    deadline: Instant,
+}
+
+/// How long an action row listens for a button.
+const PAD_WAIT: Duration = Duration::from_secs(5);
 #[derive(Debug, Default)]
 struct Rebind {
     control_idx: usize,
@@ -95,6 +110,13 @@ pub(super) struct Menu {
     positions: [Position; Tab::ALL.len()],
     pending: Option<Pending>,
     rebind: Option<Rebind>,
+    pad_rebind: Option<PadRebind>,
+    /// The pad's buttons held at this poll, before any remap: a bit each in the
+    /// order remapping has.
+    pad_buttons: u16,
+    /// Whether controller buttons are drawn as a PlayStation pad's, as the
+    /// button prompts show them.
+    pad_look_ps: bool,
     armed: bool,
     held: u32,
     back_ids: [u64; BACK_PADS],
@@ -112,6 +134,8 @@ pub(super) struct Menu {
     stats: (Option<f32>, Option<Vram>),
     /// How each frame generator stands, sampled with `stats`.
     frame_gen: larp_gpu::dlssfg::Live,
+    /// Whether a PlayStation controller is connected (the DualSense tab).
+    playstation: bool,
 }
 
 impl Menu {
@@ -200,6 +224,25 @@ fn act(s: &mut State, action: Action, now: Instant) -> bool {
         }
     }
     true
+}
+
+/// The shortcut always works for this session. An environment override
+/// selects the starting size without changing the player's saved preference.
+pub(crate) fn cycle_overlay() {
+    use larp_gpu::overlay::perf::{self, Size};
+    let mut guard = super::state();
+    let flushed = guard.as_mut().is_some_and(change::flush);
+    let next = Size::of(perf::size() as u32 + 1);
+    perf::set_size(next);
+    let Some(s) = guard.as_mut() else { return };
+    if flushed && let Some(index) = s.opts.iter().position(|o| o.def.key == "perf_overlay" && o.env.is_none()) {
+        // Off is the default. Saved as no choice, it leaves a profile that
+        // versions without this setting can still select.
+        change::change(s, index, (next != Size::Off).then_some(next as usize));
+    }
+    if s.menu.open {
+        view::refresh(s, Instant::now(), true);
+    }
 }
 
 fn output() -> (u32, u32) {

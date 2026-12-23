@@ -10,6 +10,7 @@ import { esc } from '../../ui'
 import { bindingDefaults, defaultKeys } from './bindings'
 import { currentFit } from '../../vram-fit'
 import { settingCopy, type SettingCopy } from './copy'
+import { remapDefaultName } from '../remap'
 
 const radioSelector = '[role=radio], .theme-chip'
 const choices = (row: Element) => [...row.querySelectorAll<HTMLButtonElement>(radioSelector)]
@@ -44,11 +45,11 @@ export function prepareRow(row: HTMLElement, key: string): void {
   }
   const items = choices(row)
   relabel(row, key, items)
-  // Both show every choice at once. Anything else is a switch or a stepper.
+  // These show every choice at once. Anything else is a switch or a stepper.
   if (key === 'console') {
     for (const item of items) item.innerHTML = `<span>${esc(item.textContent ?? '')}</span>`
   }
-  if (key === 'console' || key === 'theme') return
+  if (key === 'console' || key === 'theme' || key === 'preset') return
   const group = row.querySelector<HTMLElement>('.segmented')
   const toggle = row.querySelector<HTMLInputElement>('.switch input')
   if (toggle && !wordedSwitches.includes(key)) return
@@ -200,6 +201,7 @@ function defaultText(row: HTMLElement, key: string): string {
       : undefined
   if (typeof value === 'boolean') return switchLabels(key)[Number(value)]
   if (key === 'rememberWindowState') return t('On')
+  if (key.startsWith('pad:')) return remapDefaultName(key)
   if (key === 'theme') return t('VODKA')
   if (key === 'preset') return t('Balanced')
   if (row.querySelector('[data-slider]')) return formatSliderReadout(key, 'default').text
@@ -219,6 +221,9 @@ function frameGeneratorNotes(key: string): { info: string[]; warn: string[] } {
   const warn: string[] = []
   if (key !== 'frame_generator' && key !== 'frame_generation') return { info, warn }
   const fg = settingValue('frame_generation')
+  if (selectedFrameGenProvider('2x', 'dlss') === 'unlocker') {
+    info.push(t('On RTX 20/30, switching to DLSS Frame Generation later requires a game restart to load the unlocker.'))
+  }
   if (fg === 'default' || fg === 'off') return { info, warn }
   const gen = settingValue('frame_generator')
   const nonDlss = gen === 'fsr' || gen === 'xess' || (!isNvidiaGpu() && gen === 'default')
@@ -330,8 +335,11 @@ export function showRow(row?: HTMLElement): void {
   }
   for (const extra of row.querySelectorAll('.quick-hint, .setting-desc ~ .setting-desc'))
     info.append(extra.cloneNode(true))
-  const reset = el('row-reset')
-  if (reset) info.append(reset)
+  const reset = el<HTMLButtonElement>('row-reset')
+  if (reset) {
+    reset.disabled = !!row.querySelector('.revert-btn:disabled')
+    info.append(reset)
+  }
 }
 
 export function rowShortcut(event: KeyboardEvent): boolean {

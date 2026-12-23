@@ -1119,6 +1119,8 @@ pub(crate) struct HostPipeline {
     built: BuiltPipeline,
     /// Record-time decisions for the final selection of stages and translations.
     pub(crate) indirect: crate::indirect::PipelineFlags,
+    /// The raw reflection form of one of Beer RR's five programs.
+    pub(crate) raw: Option<Box<super::rr_raw::RawSibling>>,
     /// Whether any thread has finished binding the PSO yet ([`FirstBind`]).
     pub(crate) first_bind: FirstBind,
     pub(crate) static_data_params: u64,
@@ -1355,6 +1357,68 @@ fn sun_tile_lean_compute_guard(shaders: &[Arc<Shader>]) -> bool {
     matches!(shaders, [cs] if cs.stage == "compute" && SUN_TILE_HASHES.contains(&cs.hash.as_str()))
 }
 
+/// Shader hashes from `LARP_LEAN_SHADERS` (skuza-oss/vodka#2171): a pipeline with any of
+/// them runs every stage unpromoted and unreplaced, like the sun-tile guard,
+/// on any GPU. The unpromoted translation is made on first use, so
+/// narrowing down a promoted-binding artifact needs no Prepare Shaders run,
+/// unlike `LARP_PROMOTE_BINDINGS=0`.
+fn lean_shader_list() -> &'static [String] {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        let list = parse_lean_shaders(std::env::var("LARP_LEAN_SHADERS").ok().as_deref());
+        if !list.is_empty() {
+            tracing::info!(?list, "LARP_LEAN_SHADERS: these shaders run with unpromoted bindings");
+        }
+        list
+    })
+}
+
+/// The 16-digit hex hashes in `value`, separated by commas, semicolons or
+/// whitespace. A `0x` prefix and case are ignored; anything else is skipped
+/// with a warning.
+fn parse_lean_shaders(value: Option<&str>) -> Vec<String> {
+    let mut list = Vec::new();
+    for item in value.unwrap_or("").split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        if item.is_empty() {
+            continue;
+        }
+        let hash = item.strip_prefix("0x").or_else(|| item.strip_prefix("0X")).unwrap_or(item).to_ascii_lowercase();
+        if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !list.contains(&hash) {
+                list.push(hash);
+            }
+        } else {
+            tracing::warn!(item, "LARP_LEAN_SHADERS: skipped, not a 16-digit shader hash");
+        }
+    }
+    list
+}
+
+/// Whether a pipeline with these shaders has a listed one (`lean_shader_list`).
+fn listed_lean(shaders: &[Arc<Shader>], list: &[String]) -> bool {
+    !list.is_empty() && shaders.iter().any(|s| list.iter().any(|h| *h == s.hash))
+}
+
+/// Why a new host pipeline runs its unpromoted translation, if it does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lean {
+    /// The sun-tile guard (`sun_tile_lean_compute_guard`).
+    SunTile,
+    /// A shader listed in `LARP_LEAN_SHADERS`.
+    Listed,
+}
+
+/// What [`HostPipeline::new`] builds with: the sun-tile guard first, then the list.
+fn lean_for(shaders: &[Arc<Shader>], list: &[String]) -> Option<Lean> {
+    if sun_tile_lean_compute_guard(shaders) {
+        Some(Lean::SunTile)
+    } else if listed_lean(shaders, list) {
+        Some(Lean::Listed)
+    } else {
+        None
+    }
+}
+
 /// #2810: enumerate complete stage translations in a fixed order. Each
 /// retry rebuilds the root layout and PSO from the original shader pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1444,13 +1508,26 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
-        let guarded = sun_tile_lean_compute_guard(shaders);
-        if guarded {
+        let reason = lean_for(shaders, lean_shader_list());
+        if reason == Some(Lean::SunTile) {
             static LOGGED: std::sync::Once = std::sync::Once::new();
             LOGGED.call_once(|| {
                 tracing::info!(?shaders, "sun-tile guard active: using unpromoted bindings");
             });
         }
+        if reason == Some(Lean::Listed) {
+            // Once per listed shader: a shared vertex shader can be in thousands of pipelines.
+            static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            for s in shaders.iter().filter(|s| lean_shader_list().contains(&s.hash)) {
+                if !seen.contains(&s.hash) {
+                    seen.push(s.hash.clone());
+                    tracing::info!(?shaders, "LARP_LEAN_SHADERS: first pipeline with {} uses unpromoted bindings", s.hash);
+                }
+            }
+        }
+        // Either reason keeps the whole pipeline on unpromoted, uninlined stages.
+        let guarded = reason.is_some();
         let lean = if guarded { LeanStages::All } else { LeanStages::None };
         let build = || BuiltPipeline::build(shaders, g, quad, false, lean);
         let inline_only = !guarded && matches!(shaders, [cs] if cs.stage == "compute"
@@ -1484,9 +1561,47 @@ impl HostPipeline {
             crate::draw::promoted_content_replay_enabled().then_some(static_data_params),
         );
         let indirect = crate::indirect::PipelineFlags::new(&built.stages);
+        let raw = match &built.stages[..] {
+            [stage] if built.compute => super::rr_raw::RawSibling::of(stage, &built.root),
+            _ => None,
+        };
         Some(HostPipeline {
-            built, indirect, first_bind: FirstBind::default(), static_data_params, rtas_params, view_uses, share_inputs,
+            built, indirect, raw, first_bind: FirstBind::default(), static_data_params, rtas_params, view_uses, share_inputs,
         })
+    }
+}
+
+impl HostPipeline {
+    /// The pipeline a dispatch under `token` runs: the raw form while the frame is raw.
+    #[inline]
+    pub(crate) fn bound_pso(&self, token: crate::rrraw::state::Token) -> &ID3D12PipelineState {
+        self.raw.as_ref().and_then(|raw| raw.bound(token)).unwrap_or(&self.pso)
+    }
+
+    pub(crate) fn raw_program(&self) -> Option<u64> {
+        self.raw_programs().next()
+    }
+
+    pub(crate) fn raw_programs(&self) -> impl Iterator<Item = u64> + Clone + '_ {
+        self.stages.iter().filter_map(super::rr_raw::program_of)
+    }
+
+    pub(crate) fn raw_executed(
+        &self,
+        list: &crate::host::HostList,
+        program: u64,
+        token: crate::rrraw::state::Token,
+        boot: Option<crate::rrraw::state::BootFrame>,
+        pso: usize,
+    ) {
+        use crate::rrraw::state::{BootNote, Taint, boot_note, note_bound, taint};
+        let sibling = self.raw.as_ref().and_then(|raw| raw.bound(token)).is_some_and(|raw| raw.as_raw() as usize == pso);
+        match boot {
+            Some(frame) => boot_note(list, frame, BootNote::Dispatch { program, sibling }),
+            None if sibling => note_bound(program, token),
+            None if token.raw => taint(Taint::Refused(crate::rrraw::SIBLING_ABSENT)),
+            None => {}
+        }
     }
 }
 
@@ -3246,6 +3361,45 @@ pub(super) mod tests {
         // Within budget, or nothing promoted: built as is.
         assert_eq!(root_budget_chain(&[true, true], false, |_| max), [none]);
         assert_eq!(root_budget_chain(&[false, false], false, |_| max + 9), [none]);
+    }
+
+    #[test]
+    fn lean_shader_list_parses_hashes_and_skips_the_rest() {
+        assert!(parse_lean_shaders(None).is_empty());
+        assert!(parse_lean_shaders(Some("  ")).is_empty());
+        assert_eq!(
+            // A valid hash, its duplicate, a second one in upper case, 17 digits, a doubled
+            // prefix, junk, too short.
+            parse_lean_shaders(Some(
+                "0x2620618869072A85, 2620618869072a85;eb9a057a81d18c42 \t0XEB9A057A81D18C42 26206188690772a85 0x0x2620618869072a85 nope 1234"
+            )),
+            vec!["2620618869072a85".to_owned(), "eb9a057a81d18c42".to_owned()]
+        );
+    }
+
+    #[test]
+    fn listed_lean_matches_any_stage_of_the_pipeline() {
+        let list = parse_lean_shaders(Some("eb9a057a81d18c42"));
+        let vs = guard_shader("vertex", "1111222233334444");
+        let ps = guard_shader("pixel", "eb9a057a81d18c42");
+        assert!(listed_lean(&[vs.clone(), ps.clone()], &list));
+        assert!(listed_lean(&[guard_shader("compute", "eb9a057a81d18c42")], &list));
+        assert!(!listed_lean(&[vs.clone()], &list));
+        assert!(!listed_lean(&[vs, ps], &[]));
+    }
+
+    #[test]
+    fn new_pipelines_choose_the_sun_tile_guard_then_the_list() {
+        let list = parse_lean_shaders(Some("eb9a057a81d18c42,2f03a2df10503cef"));
+        let sun = [guard_shader("compute", "2f03a2df10503cef")];
+        let listed = [guard_shader("vertex", "1111222233334444"), guard_shader("pixel", "eb9a057a81d18c42")];
+        let other = [guard_shader("compute", "1111222233334444")];
+        // The guard wins on every vendor, even when its shader is also listed.
+        assert_eq!(lean_for(&sun, &list), Some(Lean::SunTile));
+        assert_eq!(lean_for(&sun, &[]), Some(Lean::SunTile));
+        assert_eq!(lean_for(&listed, &list), Some(Lean::Listed));
+        assert_eq!(lean_for(&listed, &[]), None);
+        assert_eq!(lean_for(&other, &list), None);
     }
 
     #[test]

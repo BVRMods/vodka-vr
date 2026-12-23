@@ -30,11 +30,11 @@ include!(concat!(env!("OUT_DIR"), "/shipped_shaders.rs"));
 
 pub(crate) const SHADOW_OD: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
 
-// The v0.9.0 shader pack (wide lighting tiles PR #3916 + guarded ray-query replacements).
+// The v0.9.1 shader pack (road headlight ring pixel shader + local-shadow tile compute fixes).
 // Pin one digest over the sorted release manifest (name, NUL, binary SHA-256), including
 // the guarded variant. Regenerate with bundled_shader_fingerprint when shipping changed
 // replacements. Launcher-only builds never read Cargo's DXC outputs.
-const SHADER_PACK_SHA256: &str = "03e8773e743584e3a0e762ad6f9ba4a841188eb80fc4dfc84c0a62004b7a8744";
+const SHADER_PACK_SHA256: &str = "2368ea39ed70fb2c6f4e12965f16099215d3f209ba8ff9193e3a84f54ccba535";
 
 fn shader_fingerprint(dir: &Path, names: &[&str]) -> Result<String> {
     shader_fingerprint_with(dir, names, |_| None)
@@ -87,6 +87,12 @@ fn bundled_names() -> Vec<&'static str> {
 
 fn bundled_fingerprint(dir: &Path) -> Result<String> {
     shader_fingerprint(dir, &bundled_names())
+}
+
+/// Every file of this release's pack with its exact contents, variant included.
+fn bundled_pack_complete(dir: &Path, expected: &str) -> bool {
+    // The game loads extra files too, and the digest does not cover them.
+    bundled_fingerprint(dir).is_ok_and(|hash| hash == expected) && only_bundled_members(dir)
 }
 
 // The v0.7.1 updater copied the new DXIL but skipped these declarations.
@@ -379,9 +385,21 @@ fn bundled_shader_issue(config: &Config, dir: &Path, launcher_build: &str) -> Op
     })
 }
 
+/// Older shader files are right for an older vodka.exe. A known other release
+/// is the subject of [`core_mismatch`], so only judge this launcher's own core
+/// and builds without a stamp.
+fn old_custom_shaders(config: &Config, root: &Path, launcher_build: &str) -> Option<Check> {
+    let check = shaders::check_old_custom_folder(config, root)?;
+    let runtime = crate::updater::installed_build_id(&config.paths.larp_exe);
+    (!matches!(SelectedRuntime::of(runtime, launcher_build), SelectedRuntime::Unpaired(Some(_)))).then_some(check)
+}
+
 /// Read-only preflight for Play and Prepare Shaders. Health also checks
 /// integrity on dev launchers, but never pairs them by release stamp.
 pub(crate) fn shader_pack_warning(config: &Config, root: &Path, launcher_build: &str) -> Option<String> {
+    if let Some(check) = old_custom_shaders(config, root, launcher_build) {
+        return Some(check.detail);
+    }
     let dir = root.join("shader-replace");
     if launcher_build == "dev"
         || (!config.paths.shader_replace.as_os_str().is_empty() && config.paths.shader_replace != dir)
@@ -398,6 +416,9 @@ pub(crate) fn shader_pack_warning(config: &Config, root: &Path, launcher_build: 
 pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
     let dir = root.join("shader-replace");
     let launcher_build = env!("VODKA_BUILD_ID");
+    if let Some(check) = old_custom_shaders(config, root, launcher_build) {
+        return check;
+    }
     if !config.paths.shader_replace.as_os_str().is_empty()
         && (launcher_build == "dev" || config.paths.shader_replace != dir)
     {
@@ -580,6 +601,40 @@ pub(crate) fn check_preset(facts: &Facts, console: &str, texture: &str) -> Optio
         )
         .fix("Apply recommended", false, false)
     })
+}
+
+/// Advisory memory-channel check from SMBIOS locators. Returns `None` when the
+/// locators do not identify a channel, so an unknown layout never warns.
+#[cfg(any(windows, test))]
+pub(crate) fn check_memory_channels(modules: &[crate::memory::MemoryModule]) -> Option<Check> {
+    use crate::memory::ChannelLayout;
+
+    let title = "Memory channels";
+    match crate::memory::layout(modules) {
+        ChannelLayout::Unknown => None,
+        ChannelLayout::Single => Some(Check::new(
+            "memory_channels",
+            title,
+            Status::Info,
+            "One memory module detected. If your system supports dual-channel memory, consider adding a matching module.",
+        )),
+        ChannelLayout::SameChannel(channel) => Some(Check::new(
+            "memory_channels",
+            title,
+            Status::Warn,
+            format!(
+                "Firmware reports {} modules on channel {}. Check the motherboard manual for dual-channel slot placement.",
+                modules.len(),
+                channel,
+            ),
+        )),
+        ChannelLayout::Multi { modules: count, channels } => Some(Check::new(
+            "memory_channels",
+            title,
+            Status::Ok,
+            format!("Memory channels: {count} modules in {channels} channels."),
+        )),
+    }
 }
 
 /// Files of the game dump whose absence the title asserts on.
@@ -877,6 +932,22 @@ mod shared_tests {
             fs::write(dir.join(name), embedded(name).unwrap_or(fixture.as_bytes())).unwrap();
         }
         bundled_fingerprint(dir).unwrap()
+    }
+
+    #[test]
+    fn a_complete_pack_holds_this_release_and_nothing_else() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("shader-replace");
+        assert!(!bundled_pack_complete(&dir, ""), "a folder that cannot be listed");
+        let expected = fixture_pack(&dir);
+        assert!(bundled_pack_complete(&dir, &expected));
+        assert!(!bundled_pack_complete(&dir, SHADER_PACK_SHA256));
+        for extra in ["0123456789abcdef.hlsl", "0123456789abcdef.compute.dxil", ".shader-pack-version"] {
+            fs::write(dir.join(extra), b"extra").unwrap();
+            assert!(!bundled_pack_complete(&dir, &expected), "{extra}");
+            fs::remove_file(dir.join(extra)).unwrap();
+        }
+        assert!(bundled_pack_complete(&dir, &expected));
     }
 
     fn remove_sidecars(dir: &Path) -> Vec<&'static str> {
@@ -1253,6 +1324,71 @@ mod shared_tests {
         assert_eq!(recommended_preset(10.0), Some(("series-s", "default")));
         assert_eq!(recommended_preset(12.0), None);
         assert_eq!(recommended_preset(0.0), None);
+    }
+
+    #[test]
+    fn memory_channel_check_is_advisory_and_only_warns_on_same_channel() {
+        let module = |locator: &str, bank: &str| crate::memory::MemoryModule {
+            locator: locator.into(),
+            bank: bank.into(),
+            capacity_bytes: 8 << 30,
+            speed_mts: 3200,
+            memory_type: 0x1a,
+            form_factor: 0x09,
+            ..Default::default()
+        };
+        assert!(check_memory_channels(&[]).is_none());
+        assert!(check_memory_channels(&[module("DIMM 0", "BANK 0")]).is_none());
+        let mut soldered = module("DIMM 0", "P0 CHANNEL A");
+        soldered.form_factor = 0x0b;
+        assert!(check_memory_channels(&[soldered]).is_none());
+        let intel = module("Controller0-ChannelA-DIMM1", "");
+        let other = module("Controller1-ChannelA-DIMM1", "");
+        assert_eq!(check_memory_channels(&[intel.clone(), other]).unwrap().status, Status::Ok);
+        assert!(check_memory_channels(&[intel, module("ChannelA-DIMM0", "")]).is_none());
+        assert!(check_memory_channels(&[
+            module("DIMM 0", "BANK 0"),
+            module("DIMM 1", "BANK 0"),
+        ])
+        .is_none());
+
+        let single = check_memory_channels(&[module("DIMM 0", "P0 CHANNEL A")]).unwrap();
+        assert_eq!(single.id, "memory_channels");
+        assert_eq!(single.title, "Memory channels");
+        assert_eq!(single.status, Status::Info);
+        assert_eq!(
+            single.detail,
+            "One memory module detected. If your system supports dual-channel memory, consider adding a matching module.",
+        );
+
+        let same = check_memory_channels(&[
+            module("DIMM_A1", "BANK 0"),
+            module("DIMM_A2", "BANK 0"),
+        ])
+        .unwrap();
+        assert_eq!(same.status, Status::Warn);
+        assert_eq!(
+            same.detail,
+            "Firmware reports 2 modules on channel A. Check the motherboard manual for dual-channel slot placement.",
+        );
+
+        let dual = check_memory_channels(&[
+            module("DIMM_A1", "BANK 0"),
+            module("DIMM_B1", "BANK 0"),
+        ])
+        .unwrap();
+        assert_eq!(dual.status, Status::Ok);
+        assert_eq!(dual.detail, "Memory channels: 2 modules in 2 channels.");
+
+        let four = check_memory_channels(&[
+            module("DIMM_A1", "BANK 0"),
+            module("DIMM_A2", "BANK 0"),
+            module("DIMM_B1", "BANK 0"),
+            module("DIMM_B2", "BANK 0"),
+        ])
+        .unwrap();
+        assert_eq!(four.status, Status::Ok);
+        assert_eq!(four.detail, "Memory channels: 4 modules in 2 channels.");
     }
 
     #[test]

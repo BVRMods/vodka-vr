@@ -3,7 +3,7 @@ import { backendText } from '../backend-text'
 import { defaultUpscalerMode, icons, launchFields } from '../controls'
 import { flashCopied, setNotice } from '../feedback'
 import { t } from '../i18n'
-import { el, isBulkSetupFix, settingValue, tx } from '../render'
+import { el, isBulkSetupFix, larpRootDir, settingValue, shaderFolderIssue, tx } from '../render'
 import { state, type NoticeAction } from '../state'
 import { type ProcessStatus } from '../types'
 import { esc, renderChoices, renderSwitch } from '../ui'
@@ -51,6 +51,21 @@ function refineFailureNotice({ kind, message: raw, startupError, total }: Proces
       actions: total === 0 ? [{ label: 'Choose Folder', action: 'notice-pick-game', primary: true }, logs] : [logs],
     }
   }
+  if (raw.startsWith('Incompatible lighting-tile shaders: ')) {
+    const custom = state.config.paths.shaderReplace
+    const root = larpRootDir()
+    // On Linux an environment variable can select another folder.
+    const issue = shaderFolderIssue()
+    const folder = custom || (root && !state.config.linux && root + (root.includes('\\') ? '\\' : '/') + 'shader-replace')
+    return {
+      text: backendText(raw) + (folder ? ' ' + t('Shader folder in use: {0}', folder) : issue ? ' ' + backendText(issue.detail) : ''),
+      actions: issue?.fix
+        ? [{ label: 'Use bundled shaders', action: 'setup-shader-folder', primary: true }, logs]
+        : custom
+          ? [{ label: 'Open System', action: 'notice-open-setup', primary: true }, logs]
+          : [{ ...logs, primary: true }],
+    }
+  }
   // Refine the backend's diagnosis, never a code embedded in a panic or quoted game output.
   // In particular, 0xC0000409 alone says nothing about VRAM (#216).
   const isPagefileOom = /^Windows ran out of virtual memory \/ pagefile/i.test(raw)
@@ -62,9 +77,17 @@ function refineFailureNotice({ kind, message: raw, startupError, total }: Proces
   if (gpuCode) {
     // Only the canonical Play diagnosis carries a separate removal reason.
     // Neither a hang nor a reset establishes memory pressure.
-    const reason = kind === 'play'
-      ? /^GPU failure \(0x887A0005\)\. (DXGI_ERROR_DEVICE_HUNG \(0x887A0006\)|DXGI_ERROR_DEVICE_RESET \(0x887A0007\))\.$/.exec(raw)?.[1]
-      : undefined
+    const match = kind === 'play'
+      ? /^GPU failure \(0x887A0005\)\. (([A-Z_]+) \(0x887A([0-9A-F]{4})\))\.$/.exec(raw)
+      : null
+    const names: Record<string, string> = {
+      '0001': 'DXGI_ERROR_INVALID_CALL',
+      '0006': 'DXGI_ERROR_DEVICE_HUNG',
+      '0007': 'DXGI_ERROR_DEVICE_RESET',
+      '0020': 'DXGI_ERROR_DRIVER_INTERNAL_ERROR',
+      '002B': 'DXGI_ERROR_ACCESS_DENIED',
+    }
+    const reason = match && match[3] !== '0005' && match[2] === (names[match[3]] ?? 'HRESULT') ? match[1] : undefined
     const details = kind === 'play' && !state.config.launch.gpuCrashDiagnostics
       ? launchFields.find(field => field.key === 'gpuCrashDiagnostics') : undefined
     let text = t('GPU failure (0x{0})', gpuCode.toUpperCase())
