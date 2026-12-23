@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
+mod cadence;
+pub(crate) use cadence::{Gate, GateStats, enabled as present_gate_enabled, take_gate};
 mod framepace;
 pub mod mip_limits;
 
@@ -213,6 +215,7 @@ struct Timer {
     interval: Duration,
     clocks: [Clock; EVENT_KINDS],
     flip_interval: Duration,
+    cadence: cadence::Cadence,
     // A restart drops the old history. A flip still waiting on that cap
     // can finish without publishing its release into the new controller.
     pacer: Option<Arc<Mutex<framepace::Pacer>>>,
@@ -220,7 +223,10 @@ struct Timer {
 
 impl Timer {
     fn new(start: Instant, interval: Duration, first: u64) -> Self {
-        Self { generation: 0, interval, clocks: [Clock { start, first }; EVENT_KINDS], flip_interval: interval, pacer: None }
+        Self {
+            generation: 0, interval, clocks: [Clock { start, first }; EVENT_KINDS],
+            flip_interval: interval, cadence: Default::default(), pacer: None,
+        }
     }
 
     fn event_interval(&mut self, kind: u32, last: u64, hold_ns: u64) -> Duration {
@@ -314,7 +320,7 @@ fn generation_owns_flip(layer_effective: bool, xess_presents: bool, observed: bo
     layer_effective || xess_presents || observed
 }
 
-/// Effective base interval at the last wait, or zero before the first wait.
+/// Effective base interval from the current timer, or zero before it starts.
 pub(crate) fn interval_us() -> u32 {
     INTERVAL_US.load(Ordering::Relaxed)
 }
@@ -355,6 +361,10 @@ impl FrameClock {
         self.configured_fps = configured;
         let Some(fps) = configured.or(title).filter(|&f| f > 0) else {
             self.live = None;
+            // Retire an outstanding gate even before the next title commit.
+            if let Some(timer) = &self.timer {
+                self.restart(timer.interval);
+            }
             return;
         };
         let interval = interval_of(fps);
@@ -408,21 +418,23 @@ impl FrameClock {
             let asked = Duration::from_micros(u64::from(asked_us));
             let own = live.interval < SIXTIETH
                 && asked > live.interval
-                && asked_us != 16_667
+                && !matches!(asked_us, 16_666 | 16_667)
                 && live.stale.is_some_and(|old| old != asked);
             if !own {
                 return live.interval;
             }
         }
-        // Adapted from @Anon0ne's #1073. Series S can request 60 Hz for a
-        // configured 40 FPS at boot and on later display commits (#1023).
-        // The same 60 Hz requests can arrive under a configured cap above 60
-        // (120). Keep that cap instead of falling back to 60 after a commit.
-        match (asked_us, self.configured_fps) {
-            (16_667, Some(40)) => Duration::from_micros(25_000),
-            (16_667, Some(fps)) if fps > 60 => interval_of(fps),
-            (0, _) => SIXTIETH,
-            (us, _) => Duration::from_micros(u64::from(us)),
+        // Extend @Anon0ne's #1073 correction to every configured cap. The
+        // title commits 60 Hz (rounded or truncated) on display changes.
+        // Keep genuine slower requests, including 30 Hz cutscenes.
+        let asked = match asked_us {
+            0 => SIXTIETH,
+            us => Duration::from_micros(u64::from(us)),
+        };
+        match self.configured_fps.filter(|&fps| fps != 0) {
+            Some(fps) if matches!(asked_us, 16_666 | 16_667) => interval_of(fps),
+            Some(fps) => asked.max(interval_of(fps)),
+            None => asked,
         }
     }
 }
@@ -444,6 +456,9 @@ fn change_cap<T>(change: impl FnOnce(&mut FrameClock) -> T) -> T {
     let generation = clock.timer.as_ref().map(|timer| timer.generation);
     let result = change(&mut clock);
     if generation != clock.timer.as_ref().map(|timer| timer.generation) {
+        if let Some(timer) = &clock.timer {
+            INTERVAL_US.store(timer.interval.as_micros() as u32, Ordering::Relaxed);
+        }
         framepace::ADAPTIVE_HOLDING.store(false, Ordering::Relaxed);
         hold_to_vblanks(None);
     }
@@ -528,7 +543,7 @@ struct Pacing {
     adaptive: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct Plan {
     tick: u64,
     poll: bool,
@@ -620,6 +635,14 @@ impl Plan {
     }
 
     fn report_cap_wait(&self, kind: u32, blocked: Duration, late: Duration) {
+        let wait_us = blocked.as_micros() as u64;
+        crate::framewaits::slept(wait_us);
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::copystat::{C, add};
+            add(C::PaceWaits, 1);
+            add(C::PaceUs, wait_us);
+        }
         let (native_us, adaptive_us) = self.wait_parts_us(blocked, late);
         crate::host::note_hitch_us(crate::host::HITCH_ADAPTIVE_WAIT, adaptive_us);
         if native_us == 0 {
@@ -745,7 +768,8 @@ pub(crate) extern "system" fn wait(
         adaptive: kind == FLIP && !replay && framepace::enabled(),
     };
     let index = (kind as usize).min(EVENT_KINDS - 1);
-    let (start, interval, generation, mut plan, now, pacer) = {
+    let gate_enabled = kind == FLIP && !replay && cadence::enabled();
+    let (start, interval_us, generation, mut plan, now, pacer, reserve) = {
         let mut clock = clock();
         let now = Instant::now();
         let previous = clock.last[index];
@@ -761,18 +785,35 @@ pub(crate) extern "system" fn wait(
         } else {
             0
         };
+        let interval_us = interval.as_micros() as u32;
+        INTERVAL_US.store(interval_us, Ordering::Relaxed);
         let period = timer.event_interval(kind, previous, hold_ns);
+        // Only direct base presents come back through Host::present. FSR
+        // owns both picture deadlines on its own path.
+        let reserve = if kind == FLIP {
+            let fsr = generating && (crate::dlssfg::fsr_wanted()
+                || crate::dlssfg::running() == Some(crate::dlssfg::Generator::Fsr));
+            let direct = gate_enabled && hold_ns == 0 && !fsr;
+            timer.cadence.begin(now, interval, direct, crate::dlssfg::generated_each())
+                // While occluded keep the whole wait at the flip. Still
+                // timestamp the first accepted entry to restart from it.
+                .map(|reserve| if crate::host::last_present_accepted() { reserve } else { Duration::ZERO })
+        } else {
+            None
+        };
         let c = &mut timer.clocks[index];
         let start = c.start;
-        let plan = c.plan_with_rebase(now, period, previous, limit, pacing);
+        let plan = if reserve.is_some() && limit >= interval {
+            c.plan_gated(now, period, previous, limit, pacing)
+        } else {
+            c.plan_with_rebase(now, period, previous, limit, pacing)
+        };
         let pacer = timer.flip_pacer(kind, &plan, pacing, generating);
         if kind == FLIP && timer.pacer.is_none() {
             framepace::ADAPTIVE_HOLDING.store(false, Ordering::Relaxed);
         }
-        (start, interval, timer.generation, plan, now, pacer)
+        (start, interval_us, timer.generation, plan, now, pacer, reserve)
     };
-    let interval_us = interval.as_micros().min(u128::from(u32::MAX)) as u32;
-    INTERVAL_US.store(interval_us, Ordering::Relaxed);
     let sample = plan.sample(pacer.as_deref(), now, interval_us, limit);
     // Check ownership only on transitions. A restart or FG may have retired
     // this controller between planning and sampling, while CLOCK was released.
@@ -781,6 +822,7 @@ pub(crate) extern "system" fn wait(
     {
         clock().publish_holding(owner, sample.holding());
     }
+    let split = cadence::Split::new(start, &plan, reserve);
     let Plan { poll, mut hr, target, planned, .. } = plan;
     let _timed = crate::framewaits::call(if poll {
         crate::framewaits::Call::EventPoll
@@ -793,26 +835,23 @@ pub(crate) extern "system" fn wait(
         if kind != ORIGIN && !poll {
             crate::reflex::submit_end_before_pace();
         }
-        wait_for_deadline(deadline)
+        wait_for_deadline(split.as_ref().map_or(deadline, |s| s.release_at))
     } else {
         hr = TIMEOUT;
         (Duration::ZERO, Duration::ZERO)
     };
     if hr == S_OK {
-        if let Some(mut pacer) = sample {
+        if split.is_none() && let Some(mut pacer) = sample {
             pacer.released(Instant::now());
         }
-        clock().complete(index, generation, &plan, now);
+        let mut clock = clock();
+        clock.complete(index, generation, &plan, now);
+        if let Some(split) = split {
+            // Credit only the adaptive portion left in the first wait.
+            clock.arm_gate(split.released(generation, &mut plan, Instant::now()));
+        }
     }
-    let wait_us = blocked.as_micros() as u64;
-    crate::framewaits::slept(wait_us);
     plan.report_cap_wait(kind, blocked, late);
-    #[cfg(feature = "diagnostics")]
-    {
-        use crate::copystat::{C, add};
-        add(C::PaceWaits, 1);
-        add(C::PaceUs, wait_us);
-    }
     // A frame begun on a time-out takes no tick: its flip still does.
     if issues_token(kind, hr, flags) {
         // Tokens count frames (consecutive), not ticks.
@@ -841,7 +880,7 @@ pub(crate) extern "system" fn wait(
         hr,
         tick = plan.tick,
         planned_us = planned.as_micros() as u64,
-        blocked_us = wait_us,
+        blocked_us = blocked.as_micros() as u64,
         late_us = late.as_micros() as u64,
         frame = current(),
         "frame wait: returned"
@@ -1637,20 +1676,29 @@ mod tests {
         assert!(start > stale);
         assert_eq!(clock.apply_title_interval(16_667, 104), Duration::from_micros(33_333));
         assert_eq!(clock.timer.as_ref().unwrap().clocks[0].start, start);
-        assert_eq!(clock.apply_title_interval(25_000, 105), Duration::from_millis(25));
+        assert_eq!(clock.apply_title_interval(25_000, 105), interval_of(30));
     }
 
     #[test]
-    fn configured_40_corrects_only_the_reported_interval_at_boot_and_later() {
-        let clock = FrameClock { configured_fps: Some(40), ..Default::default() };
-        assert!(clock.timer.is_none());
-        assert_eq!(clock.effective_interval_us(16_667, 0), Duration::from_millis(25));
-        assert_eq!(clock.effective_interval_us(0, 1), SIXTIETH);
-        for us in [8_333, 16_666, 20_000, 25_000, 33_333, 50_000] {
-            assert_eq!(clock.effective_interval_us(us, 100), Duration::from_micros(u64::from(us)));
+    fn display_commits_cannot_raise_a_configured_ceiling_or_drop_120_to_60() {
+        for fps in [20, 30, 40, 45, 60, 120] {
+            let mut clock = FrameClock { configured_fps: Some(fps), ..Default::default() };
+            for us in [16_666, 16_667] {
+                assert_eq!(clock.apply_title_interval(us, 0), interval_of(fps));
+                clock.apply(Some(fps), None, 100);
+                let generation = clock.timer.as_ref().unwrap().generation;
+                for frame in [104, 105, 200] {
+                    assert_eq!(clock.apply_title_interval(us, frame), interval_of(fps));
+                    assert_eq!(clock.timer.as_ref().unwrap().generation, generation);
+                }
+            }
+            for us in [8_333, 20_000, 25_000, 33_333, 50_000] {
+                let asked = Duration::from_micros(u64::from(us));
+                assert_eq!(clock.effective_interval_us(us, 300), asked.max(interval_of(fps)));
+            }
+            assert_eq!(clock.effective_interval_us(0, 300), SIXTIETH.max(interval_of(fps)));
         }
-        assert_eq!(clock.effective_interval_us(16_667, 200), Duration::from_millis(25));
-        for configured_fps in [None, Some(0), Some(20), Some(30), Some(45), Some(60)] {
+        for configured_fps in [None, Some(0)] {
             let clock = FrameClock { configured_fps, ..Default::default() };
             assert_eq!(clock.effective_interval_us(16_667, 0), SIXTIETH);
         }
