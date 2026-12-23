@@ -1783,6 +1783,26 @@ fn copy_buffer_barrier(phase: Wait, resource: *mut core::ffi::c_void, access: u3
     b
 }
 
+/// Records `copies`, which read each buffer of `sources` on `list` (any list
+/// of a submission's end), behind everything that may have written them, and
+/// lets later work follow the reads. A legacy UAV barrier orders no copy
+/// behind a shader's write: the copy could read what the buffer held before.
+pub(crate) fn around_buffer_reads<'a>(
+    list: &ID3D12GraphicsCommandList,
+    sources: impl Iterator<Item = &'a ID3D12Resource> + Clone,
+    copies: impl FnOnce(),
+) {
+    let list7: ID3D12GraphicsCommandList7 = list
+        .cast()
+        .unwrap_or_else(|e| crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")));
+    let barriers = |phase| -> Vec<Buffer> {
+        sources.clone().map(|source| copy_buffer_barrier(phase, source.as_raw(), ACCESS_COPY_SOURCE)).collect()
+    };
+    record_buffers_on(&list7, &barriers(Wait::CopyBefore));
+    copies();
+    record_buffers_on(&list7, &barriers(Wait::CopyAfter));
+}
+
 /// A title texture read uses the title's own texture transitions. Only the
 /// layer's owned buffer needs a separate dependency, as for copy_owned.
 pub(crate) fn wait_for_copy_dest(list: &HostList, phase: Wait, dst: &ID3D12Resource) {
