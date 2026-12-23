@@ -95,9 +95,9 @@ const RTSS_STEPS: &[&str] = &[
     "Close RTSS or set Application detection level to None for vodka.exe, then restart the game. MSI Afterburner can stay open without its overlay.",
     "If the game still crashes, try disabling Frame Generation.",
 ];
-/// Where players of driver 621.47 crashed again and again (#911, #1176 and
-/// #4317, #4513, with frame generation). Another driver has other code there.
-const NVIDIA_SITES: [u64; 3] = [0x460b97, 0xfd8ab9, 0xb1722c];
+/// Background shader compilation faults seen on driver 621.47, with and
+/// without frame generation. Other driver versions can have different offsets.
+const NVIDIA_SITES: [u64; 5] = [0x460b97, 0xfd8ab9, 0xb1722c, 0xb17200, 0x528d58];
 
 // Specific evidence precedes code-only fallbacks. One row per rule, first match wins.
 #[rustfmt::skip]
@@ -118,7 +118,7 @@ const RULES: &[Rule] = &[
     Rule("gpu-waited", |e| e.watchdog && e.card_waited, Likely, CARD_WAIT, &[SYSTEM, PROFILE]),
     Rule("watchdog", |e| e.watchdog, Likely, "The game may have timed out waiting for a frame or shader compilation.", &["Try Play again to reuse completed shaders.", "Close memory-intensive apps."]),
     Rule("rtss-dlss-fg", |e| e.rtss_dlss_fg, Likely, RTSS_CAUSE, RTSS_STEPS),
-    Rule("nvidia-driver", |e| e.module == Some("nvwgf2umx.dll") && e.offset.is_some_and(|at| NVIDIA_SITES.contains(&at)), Likely, "The game crashed inside the NVIDIA driver. Other players reported the same address with driver 621.47. The cause is not known yet.", &["Turn off frame generation.", "Close overlays such as RTSS, MSI Afterburner and Discord.", "Try another NVIDIA driver version."]),
+    Rule("nvidia-driver", |e| e.module == Some("nvwgf2umx.dll") && e.offset.is_some_and(|at| NVIDIA_SITES.contains(&at)), Likely, "The game crashed inside the NVIDIA driver. This address matches a fault in the background shader compiler in driver 621.47.", &["Try another NVIDIA driver version.", "Turning off frame generation may make this crash less likely."]),
     Rule("amd-compiler", |e| e.code == ACCESS && e.module == Some("amdxc64.dll"), Likely, "The crash occurred in the AMD shader compiler.", &[UPDATE, PROFILE]),
     Rule("frame-gen", |e| e.code == ACCESS && matches!(e.module, Some("nvwgf2umx.dll" | "sl.interposer.dll" | "mfgunlocker.dll")), Likely, "The crash occurred in a graphics driver or frame generation component.", &[FRAME_GEN, SYSTEM]),
     Rule("mission-call", |e| e.script_fault == Some(0x3de5cea), Likely, "The game crashed while running a mission script.", &[BACK_UP_SAVES, "If this happened during the catering delivery, an earlier save may help. Load a save from before the previous mission, replay that mission, save, then restart the game."]),
@@ -522,13 +522,15 @@ mod tests {
 
     #[test]
     fn known_nvidia_addresses_get_their_own_advice() {
-        for site in ["0x460b97", "0xb1722c", "0xfd8ab9"] {
+        for site in ["0x460b97", "0xb1722c", "0xfd8ab9", "0xb17200", "0x528d58"] {
             let line = format!("larp: unhandled exception 0xc0000005 at nvwgf2umx.dll+{site} (read 0x8: unmapped)");
             let crash = card(ACCESS, &[&line], Some(0x10de));
             assert_eq!(crash.id, "nvidia-driver", "{site}");
-            assert!(crash.likely_cause.contains("not known yet"));
+            assert!(crash.likely_cause.contains("background shader compiler"));
+            assert_eq!(crash.next_steps[0], "Try another NVIDIA driver version.");
+            assert!(crash.next_steps[1].contains("may make this crash less likely"));
             let message = crash.message();
-            assert!(message.lines().eq([crash.likely_cause].into_iter().chain(crash.next_steps[..3].iter().copied())), "{message}");
+            assert!(message.lines().eq([crash.likely_cause].into_iter().chain(crash.next_steps[..2].iter().copied())), "{message}");
         }
         for site in ["nvwgf2umx.dll+0x460be7", "nvwgf2umx.dll+0xb1724e"] {
             assert_eq!(card(ACCESS, &[&format!("larp: unhandled exception 0xc0000005 at {site}")], None).id, "frame-gen");
