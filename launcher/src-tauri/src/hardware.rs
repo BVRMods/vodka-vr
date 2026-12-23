@@ -30,6 +30,9 @@ pub struct Hardware {
     pub driver_version: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) additional_adapters: Vec<AdditionalAdapter>,
+    /// Installed memory modules from SMBIOS; empty when unavailable.
+    #[serde(skip)]
+    pub(crate) memory_modules: Vec<crate::memory::MemoryModule>,
 }
 
 /// The display size that Ultrawide fills when Resolution is Auto. Without a
@@ -264,6 +267,7 @@ mod tests {
                 driver: None,
                 driver_version: None,
                 additional_adapters: vec![],
+                memory_modules: vec![],
             };
             let json = serde_json::to_value(hardware).unwrap();
             assert_eq!(json["gpu"].as_str(), name);

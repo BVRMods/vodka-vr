@@ -80,6 +80,28 @@ test('Aspect controls and display hints are translated in every locale', async (
   }
 })
 
+test('memory channel messages are translated in every locale', async () => {
+  const title = 'Memory channels'
+  const multi = 'Memory channels: {0} modules in {1} channels.'
+  const same = 'Firmware reports {0} modules on channel {1}. Check the motherboard manual for dual-channel slot placement.'
+  const single = 'One memory module detected. If your system supports dual-channel memory, consider adding a matching module.'
+  for (const lang of languages) {
+    await setLanguage(lang, null)
+    const catalog = (await import('../src/locales/' + lang + '.ts')).default
+    for (const key of [title, multi, same, single]) {
+      assert.ok(catalog[key], lang + ' missing ' + key)
+      assert.notEqual(catalog[key], key, lang + ' untranslated ' + key)
+      assert.doesNotMatch(catalog[key], /[\u003f\ufffd\u2014]/u, lang + ' ' + key)
+      assert.deepEqual(catalog[key].match(/\{\d\}/g)?.sort(), key.match(/\{\d\}/g)?.sort(), lang + ' ' + key)
+    }
+    assert.equal(t('Memory channels'), catalog[title], lang)
+    assert.equal(backendText('Memory channels: 4 modules in 2 channels.'), t(multi, '4', '2'), lang)
+    assert.equal(backendText('Firmware reports 2 modules on channel A. Check the motherboard manual for dual-channel slot placement.'), t(same, '2', 'A'), lang)
+    assert.equal(backendText('One memory module detected. If your system supports dual-channel memory, consider adding a matching module.'), t(single), lang)
+  }
+  await setLanguage('en', null)
+})
+
 test('Benchmark failures keep the exit status and log name in every language', async () => {
   const disturbed = 'Benchmark was disturbed by background load or window focus loss.'
   const guidance = '. Open the run folder to inspect runner-errors.log.'

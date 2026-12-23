@@ -10,6 +10,7 @@ mod displays;
 mod first_run;
 mod hardware;
 mod instance;
+mod memory;
 mod mods;
 mod pcsetup;
 mod platform;
