@@ -884,8 +884,8 @@ fn open_link(name: String) -> Reply<()> {
 }
 
 #[tauri::command]
-fn list_mods(config: Config) -> mods::ModList {
-    mods::list(&config)
+fn list_mods(state: State<'_, Launcher>, config: Config) -> mods::ModList {
+    mods::updates::list_with_sources(&state.base, &config)
 }
 
 // Serialize changes with Play, shader preparation, save imports and updates.
@@ -1120,6 +1120,8 @@ fn main() {
             open_mods_folder,
             toggle_vise,
             toggle_vise_item,
+            mods::updates::link_mod,
+            mods::updates::check_mod_update,
             open_link,
             pc_checks,
             pc_fix,

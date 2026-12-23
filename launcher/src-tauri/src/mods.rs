@@ -16,6 +16,8 @@ use sha2::{Digest, Sha256};
 
 use crate::config::Config;
 
+pub mod updates;
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModList {
@@ -24,6 +26,7 @@ pub struct ModList {
     pub vise: Option<Vise>,
     pub no_mods: bool,
     pub warnings: Vec<String>,
+    pub updates: HashMap<PathBuf, Option<updates::Source>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -68,7 +71,6 @@ pub struct ViseItem {
     pub enabled: bool,
     pub size: u64,
     pub conflict: bool,
-    #[serde(skip)]
     path: PathBuf,
 }
 
@@ -680,6 +682,7 @@ pub fn list(config: &Config) -> ModList {
         mods,
         vise,
         warnings,
+        updates: HashMap::new(),
         no_mods: env::var("LARP_NO_MODS").is_ok_and(|s| s.trim() == "1"),
     }
 }

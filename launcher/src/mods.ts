@@ -2,8 +2,11 @@ import { icons } from './controls'
 import { t } from './i18n'
 import { esc, renderSwitch } from './ui'
 
-type ModFile = { name: string; enabled: boolean; conflict: boolean }
-type NativeMod = ModFile & { path: string; folder: string; shadowed: boolean; viaViceHook: boolean }
+type ModFile = { name: string; path: string; enabled: boolean; conflict: boolean }
+export type ModSource = { repo: string; version: string }
+export type ModUpdate = { source: ModSource; tag: string; available: boolean | null }
+export type ModChecks = Map<string, { source: ModSource; result: ModUpdate | string }>
+type NativeMod = ModFile & { folder: string; shadowed: boolean; viaViceHook: boolean }
 type Vise = {
   enabled: boolean; canToggle: boolean; pluginsDir: string; scriptsDir: string
   watch: boolean; plugins: ModFile[]; scripts: ModFile[]
@@ -15,6 +18,7 @@ export interface ModList {
   noMods: boolean
   warnings: string[]
   vise: Vise | null
+  updates: Record<string, ModSource | null>
 }
 
 // Each row is bound to the exact file shown. A rescan or reordering never
@@ -24,7 +28,8 @@ export type ModChange =
   | { kind: 'file'; path: string }
   | { kind: 'plugin' | 'script'; name: string }
 
-export function renderMods(list: ModList | undefined, extra: string, nativeOff: boolean, busy: boolean) {
+export function renderMods(list: ModList | undefined, extra: string, nativeOff: boolean, busy: boolean,
+  { checks, progress }: { checks?: ModChecks; progress?: string } = {}) {
   const refresh = `<button type="button" class="btn" id="mods-refresh" data-action="mods-refresh">${icons.refresh}${esc(t('Refresh'))}</button>`
   if (!list) return refresh
   const openButton = (kind: string, label: string, style = '') =>
@@ -42,6 +47,28 @@ export function renderMods(list: ModList | undefined, extra: string, nativeOff: 
       ${renderSwitch('mod', key, label, checked, busy || locked)}</label>`
   }
   const disabled = nativeOff || list.noMods
+  const sources = list.updates ?? {}
+  const linked = Object.values(sources).some(Boolean)
+  function entry(file: ModFile, toggle: string) {
+    const path = file.path
+    if (!Object.hasOwn(sources, path)) return toggle
+    const source = sources[path]
+    const check = checks?.get(path)
+    const result = source && check && check.source.repo === source.repo && check.source.version === source.version
+      ? check.result : undefined
+    const action = (kind: string, text: string, style: string) =>
+      `<button type="button" class="btn sm ${style}" data-action="mods-${kind}" id="mods-${kind}-${encodeURIComponent(path)}"
+        data-path="${esc(path)}" aria-label="${esc(text + ' · ' + file.name)}" ${busy ? 'disabled' : ''}>${esc(text)}</button>`
+    const label = source ? [source.repo, source.version].filter(Boolean).join(' · ') : t('Link a repository')
+    const status = !source || !result ? '' : typeof result === 'string'
+      ? `<small class="mod-failure">${esc(t('Check failed'))} · ${esc(t(result))}</small>`
+      : result.available === true
+        ? `<small>${esc(t('Update available: {0}', result.tag))}</small>`
+        : result.available === null
+          ? `<small>${esc(t('Latest release: {0}', result.tag))}</small>`
+          : `<small class="mod-current">${esc(t('Up to date'))}</small>`
+    return `<div class="mod-entry">${toggle}<div class="mod-source">${action('link', label, 'ghost')}${status}</div></div>`
+  }
   const paused = t('Inactive')
   const conflict = t('File conflict')
   const native = list.folders.map(dir => {
@@ -51,7 +78,7 @@ export function renderMods(list: ModList | undefined, extra: string, nativeOff: 
     // The side panel opens the default folder, so its files need no heading.
     return (dir.default ? '' : folder(kind, dir.path, title)) + files.map(file => {
       const note = file.conflict ? conflict : file.shadowed ? t('Duplicate name') : disabled ? paused : file.viaViceHook ? 'ViceHook' : ''
-      return row(file.name, { kind: 'file', path: file.path }, file.enabled, note, file.conflict)
+      return entry(file, row(file.name, { kind: 'file', path: file.path }, file.enabled, note, file.conflict))
     }).join('')
   }).join('')
   const vise = list.vise
@@ -60,7 +87,7 @@ export function renderMods(list: ModList | undefined, extra: string, nativeOff: 
     const inactive = !vise?.enabled || (kind === 'script' &&
       !vise.plugins.some(file => file.enabled && file.name.toLowerCase() === 'vise-luau.asi'))
     return folder(kind + 's', path, title) + files.map(file =>
-      row(file.name, { kind, name: file.name }, file.enabled, file.conflict ? conflict : inactive ? paused : '', file.conflict),
+      entry(file, row(file.name, { kind, name: file.name }, file.enabled, file.conflict ? conflict : inactive ? paused : '', file.conflict)),
     ).join('')
   }
   const visePanel = vise ? `
@@ -78,9 +105,9 @@ export function renderMods(list: ModList | undefined, extra: string, nativeOff: 
       ${row(t('Native mods'), { kind: 'native' }, !disabled, list.noMods ? 'LARP_NO_MODS=1' : '', list.noMods)}
     </div>
     <div class="page-cols"><div class="page-main mod-list">
-    ${busy ? `<p class="callout" role="status">${esc(t('Stop the current operation before changing mods.'))}</p>` : ''}
+    ${busy ? `<p class="callout" role="status">${esc(progress || t('Stop the current operation before changing mods.'))}</p>` : ''}
     ${list.warnings.length ? `<details class="mod-warning"><summary>${esc(t('Check your mod folders.'))}</summary>
-      ${list.warnings.map(warning => `<bdi class="mod-path">${esc(warning)}</bdi>`).join('')}</details>` : ''}
+      ${list.warnings.map(warning => `<bdi class="mod-path">${esc(t(warning))}</bdi>`).join('')}</details>` : ''}
     <section class="mod-group${disabled ? ' is-off' : ''}">
       ${list.folders.length ? native : `<p class="mod-note">${esc(t('Check the game folder and VODKA core in Settings → Launcher → Folders.'))}</p>`}
     </section>
@@ -99,10 +126,16 @@ export function renderMods(list: ModList | undefined, extra: string, nativeOff: 
       <button type="button" class="btn" data-tab="Logs">${esc(t('Logs'))}</button></div>
     </div>
     <aside class="side-card">
-      <h2>${esc(t('Add a mod'))}</h2>
-      <p>${esc(t('Only add mods you trust. Copy .dll or .asi files directly into the mods folder.'))}</p>
-      ${list.folders.some(dir => dir.default) ? openButton('default', t('Open mods folder')) : ''}
-      ${refresh}
+      <h2>${esc(t('Mod updates'))}</h2>
+      <button type="button" class="btn" data-action="mods-check" id="mods-check" ${busy || !linked ? 'disabled' : ''}>${icons.refresh}${esc(t('Check for updates'))}</button>
+      ${linked ? '' : `<p>${esc(t('Link a public repository to check for stable releases.'))}</p>`}
+      <div class="mod-buttons">
+        ${list.folders.some(dir => dir.default) ? openButton('default', t('Open mods folder')) : ''}
+        ${refresh}
+      </div>
+      <details class="mod-manual"><summary>${esc(t('Add a mod'))}</summary>
+        <p>${esc(t('Only add mods you trust. Copy .dll or .asi files directly into the mods folder.'))}</p>
+      </details>
     </aside></div>
   </div>`
 }
