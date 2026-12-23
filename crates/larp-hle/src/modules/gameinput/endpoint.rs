@@ -1,6 +1,24 @@
 //! Which of Windows' sound outputs is a PlayStation controller: by the USB
 //! device behind it, as names differ by language and an Xbox pad's headset
-//! is a "Wireless Controller" as well.
+//! is a "Wireless Controller" as well. And which controller's: by the
+//! [`Container`] that all of one controller's devices are in.
+
+/// Windows' id of one physical device (`DEVPKEY_Device_ContainerId`): a pad on
+/// a cable is a HID device and a sound output of the same one. Two pads of one
+/// model differ in it, so an output Windows still lists for a pad that is gone
+/// is not taken for that of the pad there now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Container(u128);
+
+impl Container {
+    /// `None` for the ids that tell no device from another: null, and the one
+    /// of everything that is part of the PC itself
+    /// (`{00000000-0000-0000-FFFF-FFFFFFFFFFFF}`).
+    pub(crate) fn new(id: u128) -> Option<Container> {
+        const THE_PC: u128 = 0xffff_ffff_ffff_ffff;
+        (id != 0 && id != THE_PC).then_some(Container(id))
+    }
+}
 
 /// DualSense, DualSense Edge, DualShock 4 (two) and Sony's wireless adapter.
 /// Not the vendor alone: Sony's headsets share it.
@@ -26,19 +44,15 @@ fn is_pad(path: Option<&str>, name: &str) -> bool {
 }
 
 /// The two with actuators and a speaker on their sound output.
-const DUALSENSES: [u16; 2] = [0x0ce6, 0x0df2];
+const DUALSENSES: [&str; 2] = ["pid_0ce6", "pid_0df2"];
 
-/// Whether the output is a DualSense's or a DualSense Edge's, and which of the
-/// two; `Some(None)` where only its name says so. Narrower than [`is_pad`],
-/// which is what the game's own sound keeps off.
+/// Whether the output is a DualSense's or a DualSense Edge's. Narrower than
+/// [`is_pad`], which is what the game's own sound keeps off.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn dualsense_of(path: Option<&str>, name: &str) -> Option<Option<u16>> {
+fn is_dualsense(path: Option<&str>, name: &str) -> bool {
     match path.map(str::to_ascii_lowercase) {
-        Some(path) if path.contains("vid_") => {
-            let product = |id: &u16| path.contains("vid_054c") && path.contains(&format!("pid_{id:04x}"));
-            DUALSENSES.into_iter().find(product).map(Some)
-        }
-        _ => is_pad_name(name).then_some(None),
+        Some(path) if path.contains("vid_") => path.contains("vid_054c") && DUALSENSES.iter().any(|pid| path.contains(pid)),
+        _ => is_pad_name(name),
     }
 }
 
@@ -52,14 +66,40 @@ pub(crate) unsafe fn is_controller(device: &windows::Win32::Media::Audio::IMMDev
     is_pad(unsafe { behind(device) }.as_deref(), name)
 }
 
-/// [`dualsense_of`] of the output `device`, called `name`.
+/// [`is_dualsense`] of the output `device`, called `name`.
 ///
 /// # Safety
 /// As [`is_controller`].
 #[cfg(windows)]
-pub(crate) unsafe fn dualsense(device: &windows::Win32::Media::Audio::IMMDevice, name: &str) -> Option<Option<u16>> {
+pub(crate) unsafe fn dualsense(device: &windows::Win32::Media::Audio::IMMDevice, name: &str) -> bool {
     // SAFETY: the caller's.
-    dualsense_of(unsafe { behind(device) }.as_deref(), name)
+    is_dualsense(unsafe { behind(device) }.as_deref(), name)
+}
+
+/// The physical device that the output `device` is a part of, where Windows
+/// says.
+///
+/// # Safety
+/// As [`is_controller`].
+#[cfg(windows)]
+pub(crate) unsafe fn container(device: &windows::Win32::Media::Audio::IMMDevice) -> Option<Container> {
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::System::Com::STGM_READ;
+    use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
+    use windows::Win32::System::Variant::VT_CLSID;
+    /// `PKEY_Device_ContainerId`.
+    const CONTAINER_ID: PROPERTYKEY =
+        PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x8c7ed206_3f8a_4827_b3ab_ae9e1faefc6c), pid: 2 };
+    // SAFETY: COM calls on the endpoint; the property is read as the type it
+    // says it is, then freed.
+    let id = unsafe {
+        let mut value = device.OpenPropertyStore(STGM_READ).ok()?.GetValue(&CONTAINER_ID).ok()?;
+        let inner = &value.Anonymous.Anonymous;
+        let id = (inner.vt == VT_CLSID && !inner.Anonymous.puuid.is_null()).then(|| (*inner.Anonymous.puuid).to_u128());
+        let _ = PropVariantClear(&mut value);
+        id
+    };
+    Container::new(id?)
 }
 
 /// The path of the device behind an output, where Windows says.
@@ -111,14 +151,23 @@ mod tests {
     /// The actuators and the speaker are a DualSense's and an Edge's alone.
     #[test]
     fn only_a_dualsense_or_an_edge_is_played_on() {
-        let of = |ids: &str| dualsense_of(Some(&format!(r"{{2}}.\\?\usb#{ids}&mi_00#7&1&0&0000")), "Speakers (Wireless Controller)");
-        assert_eq!(of("VID_054C&PID_0CE6"), Some(Some(0x0ce6)));
-        assert_eq!(of("vid_054c&pid_0df2"), Some(Some(0x0df2)));
+        let of = |ids: &str| is_dualsense(Some(&format!(r"{{2}}.\\?\usb#{ids}&mi_00#7&1&0&0000")), "Speakers (Wireless Controller)");
+        assert!(of("VID_054C&PID_0CE6"));
+        assert!(of("vid_054c&pid_0df2"));
         for other in ["vid_054c&pid_05c4", "vid_054c&pid_09cc", "vid_054c&pid_0ba0", "vid_054c&pid_0d58", "vid_1532&pid_0ce6"] {
-            assert_eq!(of(other), None, "{other}");
+            assert!(!of(other), "{other}");
         }
-        assert_eq!(dualsense_of(None, "Speakers (DualSense Wireless Controller)"), Some(None));
-        assert_eq!(dualsense_of(None, "Speakers (Realtek(R) Audio)"), None);
+        assert!(is_dualsense(None, "Speakers (DualSense Wireless Controller)"));
+        assert!(!is_dualsense(None, "Speakers (Realtek(R) Audio)"));
+    }
+
+    #[test]
+    fn an_id_that_tells_no_device_from_another_is_none() {
+        assert_eq!(Container::new(0), None);
+        assert_eq!(Container::new(0x00000000_0000_0000_ffff_ffffffffffff), None);
+        let pad = 0xec923e11_a71a_11f1_8593_00155d520868;
+        assert_eq!(Container::new(pad), Some(Container(pad)));
+        assert_ne!(Container::new(pad), Container::new(pad + 1));
     }
 
     #[test]

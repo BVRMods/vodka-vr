@@ -54,14 +54,14 @@ use remap::PadRemaps;
 pub(crate) use mnk::aim_settings;
 
 /// Whether headphones are in the jack of the DualSense whose USB sound output
-/// is of the product `product` (`None`: Windows does not say). Its first report
-/// comes a little after the pad, so while one is listed and has not said, this
-/// waits for it, at most `most`: not for a thread that must not.
+/// is that of the device `container`. Its first report comes a little after the
+/// pad, so while one is listed and has not said, this waits for it, at most
+/// `most`: not for a thread that must not.
 #[cfg(windows)]
-pub(crate) fn headphones_within(product: Option<u16>, most: Duration) -> Option<bool> {
+pub(crate) fn headphones_within(container: endpoint::Container, most: Duration) -> Option<bool> {
     let began = Instant::now();
     loop {
-        let said = speaker::usb_headphones(product);
+        let said = speaker::usb_headphones(container);
         if said.is_some() || !playstation::connected_now() || began.elapsed() >= most {
             return said;
         }

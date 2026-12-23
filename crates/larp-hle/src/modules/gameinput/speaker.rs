@@ -45,6 +45,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize,
 
 use larp_game::settings::ControllerOption;
 
+use super::endpoint::Container;
 use super::{lock, options};
 use super::haptics::{FRAME, GROUP_BUFFERS, GROUP_CHANNELS, GROUP_COUNT, GROUP_SIZE, GROUPS, MANAGER};
 
@@ -160,11 +161,12 @@ fn both() -> bool {
 /// The connection whose speaker plays, and what its own reader has said of it.
 /// The hooks never take its lock: they read what [`Owner::publish`] stores.
 struct Owner {
-    /// The connection's id; `None` without a DualSense, or with two on cables,
-    /// whose sound outputs cannot be told apart.
+    /// The connection's id; `None` without a DualSense, with two on cables, or
+    /// with one on a cable whose sound output cannot be told.
     id: Option<u64>,
-    /// Its USB product, over the cable.
-    wired: Option<u16>,
+    /// Over the cable: the physical device it is, which its sound output is
+    /// a part of too.
+    wired: Option<Container>,
     /// Whether headphones are in its jack, once it has said.
     jack: Option<bool>,
     /// Whether its reports are to turn its speaker on.
@@ -200,10 +202,10 @@ impl Owner {
 }
 
 /// The pads open now: `id` is the connection whose speaker is used, over the
-/// cable when `wired` (its USB product). Another one than before starts with
+/// cable when `wired` (the device it is). Another one than before starts with
 /// nothing known, and nothing moves to it until it has said its own; with
 /// `None` the hooks are the title's own code again when this returns.
-pub(super) fn own(id: Option<u64>, wired: Option<u16>) {
+pub(super) fn own(id: Option<u64>, wired: Option<Container>) {
     let mut owner = lock(&OWNER);
     if (owner.id, owner.wired) == (id, wired) {
         return;
@@ -218,18 +220,17 @@ pub(super) fn owned_by(id: u64) -> bool {
     lock(&OWNER).id == Some(id)
 }
 
-/// The connection whose USB sound output is the one of USB product `product`
-/// (`None`: Windows does not say).
-pub(super) fn usb_owner(product: Option<u16>) -> Option<u64> {
+/// The connection whose USB sound output is the one of the device `container`:
+/// none for an output that Windows still lists for another pad.
+pub(super) fn usb_owner(container: Container) -> Option<u64> {
     let owner = lock(&OWNER);
-    owner.id.filter(|_| owner.wired.is_some_and(|wired| product.is_none_or(|product| product == wired)))
+    owner.id.filter(|_| owner.wired == Some(container))
 }
 
 /// Whether headphones are in the jack of that one, once it has said.
-pub(super) fn usb_headphones(product: Option<u16>) -> Option<bool> {
-    let id = usb_owner(product)?;
+pub(super) fn usb_headphones(container: Container) -> Option<bool> {
     let owner = lock(&OWNER);
-    owner.jack.filter(|_| owner.id == Some(id))
+    owner.jack.filter(|_| owner.wired == Some(container))
 }
 
 /// The reader of connection `id`: whether the pad's speaker is on, as far as
@@ -1416,6 +1417,10 @@ mod activity {
 mod tests {
     use super::*;
 
+    fn device(id: u128) -> Container {
+        Container::new(id).unwrap()
+    }
+
     /// One wired DualSense with nothing in its jack that took its report, or
     /// what of it is asked for: until dropped, with nothing else routing.
     struct Pad(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
@@ -1423,10 +1428,15 @@ mod tests {
     impl Pad {
         const ID: u64 = 70;
 
+        /// The device it is.
+        fn device() -> Container {
+            device(1)
+        }
+
         fn new(jack: Option<bool>, path: bool) -> Pad {
             let pad = Pad(lock(&ROUTING));
             test(true);
-            own(Some(Self::ID), Some(0x0ce6));
+            own(Some(Self::ID), Some(Self::device()));
             if let Some(jack) = jack {
                 headphones(Self::ID, jack);
             }
@@ -1850,9 +1860,10 @@ mod tests {
         // The player's next turns, its output not ended yet.
         route(Some(Pad::ID));
         assert_eq!(hooks(), [0; 3]);
-        assert_eq!(usb_owner(Some(0x0ce6)), None);
+        assert_eq!((usb_owner(Pad::device()), usb_headphones(Pad::device())), (None, None));
         // Again, as another connection: nothing of the first is kept.
-        own(Some(Pad::ID + 1), Some(0x0ce6));
+        own(Some(Pad::ID + 1), Some(Pad::device()));
+        assert_eq!((usb_owner(Pad::device()), usb_headphones(Pad::device())), (Some(Pad::ID + 1), None));
         route(Some(Pad::ID + 1));
         assert_eq!(hooks(), [1, 0, 0]);
         headphones(Pad::ID + 1, false);
@@ -1872,7 +1883,7 @@ mod tests {
         path_set(other, false);
         route(Some(Pad::ID));
         assert_eq!(hooks(), [1; 3]);
-        assert_eq!(usb_headphones(Some(0x0ce6)), Some(false));
+        assert_eq!(usb_headphones(Pad::device()), Some(false));
         assert_eq!(audio(other, Audio::Speaker, false), Audio::Restored);
         // Bluetooth takes over: the cable's reader has no say in it, and the
         // USB output is nobody's.
@@ -1881,11 +1892,28 @@ mod tests {
         headphones(Pad::ID, false);
         route(Some(other));
         assert_eq!(hooks(), [1, 0, 0]);
-        assert_eq!((usb_owner(None), usb_headphones(None)), (None, None));
+        assert_eq!((usb_owner(Pad::device()), usb_headphones(Pad::device())), (None, None));
         assert_eq!(audio(Pad::ID, Audio::Speaker, false), Audio::Restored);
-        // Of the two products only the one there is.
-        own(Some(Pad::ID), Some(0x0df2));
-        assert_eq!([Some(0x0ce6), Some(0x0df2), None].map(usb_owner), [None, Some(Pad::ID), Some(Pad::ID)]);
+    }
+
+    /// Windows still lists the first pad's output when another of the same
+    /// model is there: neither the second's speaker nor what is in its jack is
+    /// the first output's.
+    #[test]
+    fn an_output_left_by_one_pad_is_not_another_pads() {
+        let _pad = Pad::new(Some(false), true);
+        let (stale, there) = (Pad::device(), device(2));
+        let second = Pad::ID + 1;
+        own(Some(second), Some(there));
+        headphones(second, true);
+        assert_eq!([stale, there].map(usb_owner), [None, Some(second)]);
+        assert_eq!([stale, there].map(usb_headphones), [None, Some(true)]);
+        headphones(second, false);
+        path_set(second, true);
+        route(usb_owner(stale));
+        assert_eq!(hooks(), [0; 3]);
+        route(usb_owner(there));
+        assert_eq!(hooks(), [1; 3]);
     }
 
     /// The hooks were not all placed, or the title has no group.

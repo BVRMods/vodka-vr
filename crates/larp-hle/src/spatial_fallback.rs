@@ -561,7 +561,7 @@ mod win_probe {
         headphones_flag_for_form_factor, may_reenter, open, rank_fallback_candidates,
         retry_with_force_stereo,
     };
-    use crate::modules::gameinput::endpoint::{dualsense, is_controller};
+    use crate::modules::gameinput::endpoint::{container, dualsense, is_controller};
 
     /// `PKEY_Device_FriendlyName`.
     const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
@@ -739,13 +739,14 @@ mod win_probe {
     }
 
     /// The player listens on the controller `device`, called `name`:
-    /// `LARP_DS_GAME_AUDIO=1`, or headphones in that very one. Asked only while
+    /// `LARP_DS_GAME_AUDIO=1`, or headphones in that very one, which is not
+    /// known where Windows does not say what device the output is of. Asked only while
     /// the chosen output is a controller.
     fn game_audio_allowed(device: &IMMDevice, name: &str) -> bool {
         std::env::var("LARP_DS_GAME_AUDIO").is_ok_and(|v| v.trim() == "1")
             // SAFETY: a valid endpoint.
-            || unsafe { dualsense(device, name) }.is_some_and(|product| {
-                crate::modules::gameinput::headphones_within(product, std::time::Duration::from_millis(300)) == Some(true)
+            || unsafe { dualsense(device, name).then(|| container(device)) }.flatten().is_some_and(|container| {
+                crate::modules::gameinput::headphones_within(container, std::time::Duration::from_millis(300)) == Some(true)
             })
     }
 

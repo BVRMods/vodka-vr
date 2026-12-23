@@ -103,8 +103,10 @@ static HOOKED: AtomicBool = AtomicBool::new(false);
 static PLAYER_STARTED: AtomicBool = AtomicBool::new(false);
 /// Whether the haptics are on: the player runs, and nobody switched them off.
 static WANTED: AtomicBool = AtomicBool::new(false);
-/// Whether the last DualSense went away while an output was open.
-static LOST: AtomicBool = AtomicBool::new(false);
+/// Whether no DualSense is open: none came yet, or the last one went away. Only
+/// a HID connection to one ends it ([`dualsense_open`]), never a sound output:
+/// Windows can keep that, and open it again, after the pad is gone.
+static LOST: AtomicBool = AtomicBool::new(true);
 /// Whether the mixer hook takes the haptics, read by [`mixer_gate`]: they are
 /// wanted, a DualSense's output is open, and it is not [`LOST`]. Only
 /// [`follow_pad`] sets it.
@@ -538,15 +540,10 @@ fn follow_pad(change: impl FnOnce()) {
     }
 }
 
-/// The player: whether it has a DualSense's output open. Windows (or the
-/// Bluetooth link) just gave it, so its pad is there.
+/// The player: whether it has a DualSense's output open. That says nothing of
+/// the pad ([`LOST`]).
 fn set_playing(on: bool) {
-    follow_pad(|| {
-        PLAYING.store(on, Ordering::Release);
-        if on {
-            LOST.store(false, Ordering::Release);
-        }
-    });
+    follow_pad(|| PLAYING.store(on, Ordering::Release));
 }
 
 /// The HID pads: whether any DualSense is open. Without one the mixer is the
@@ -983,7 +980,7 @@ pub(super) fn reset_for_test() {
     follow_pad(|| {
         WANTED.store(false, Ordering::Release);
         PLAYING.store(false, Ordering::Release);
-        LOST.store(false, Ordering::Release);
+        LOST.store(true, Ordering::Release);
     });
     LIVE_DISABLED.store(false, Ordering::Release);
 }
@@ -995,8 +992,7 @@ enum HookDisabledBy {
     DualSense,
 }
 
-// Only Auto consults the HID setting. Explicit haptics can use USB audio
-// independently of HID.
+// Only Auto consults the HID setting: asked for, the hook is there in any case.
 #[cfg(windows)]
 fn hook_disabled_by(
     setting: HapticsSetting,
@@ -1053,6 +1049,10 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize, exact: bool) {
             ));
             tracing::debug!("haptics: skipped because LARP_DUALSENSE=0");
             return;
+        }
+        // No pad is ever open then ([`LOST`]).
+        None if super::playstation::mode() == super::playstation::Mode::Off => {
+            tracing::warn!("haptics: LARP_DUALSENSE=0 opens no DualSense, so none are played; restore Auto for DualSense and restart");
         }
         None => {}
     }
@@ -1171,7 +1171,7 @@ unsafe fn install_parts(base: usize, size: usize) {
 /// Plays the ring on the controller's audio endpoint.
 #[cfg(windows)]
 mod player {
-    use super::super::endpoint::dualsense;
+    use super::super::endpoint::{Container, container, dualsense};
     use super::super::{playstation, speaker};
     use super::{
         Band, GAIN, LOG, LOW, RATE, STOPPING, Stream, TARGET, TOP_UP, excess, interleave, lock, set_playing, usb,
@@ -1269,11 +1269,11 @@ mod player {
             }
             // SAFETY: COM calls with parameters built here.
             match unsafe { find() } {
-                Ok(Some(((device, product), name, only))) => {
+                Ok(Some(((device, container), name))) => {
                     announced = false;
                     let began = Instant::now();
                     // SAFETY: as above.
-                    let played = unsafe { play(&device, &name, product, Bound::new(only)) };
+                    let played = unsafe { play(&device, &name, container) };
                     // One that played is there again soon, as a rule.
                     if began.elapsed() >= Duration::from_secs(5) {
                         soon = 10;
@@ -1314,47 +1314,36 @@ mod player {
     }
 
     /// The pad an open USB output plays the speaker's sounds for: the one
-    /// connection there was while it was open, and none while its output is one
-    /// of several.
-    pub(super) struct Bound {
-        id: Option<u64>,
-        only: bool,
-    }
+    /// connection there was while it was open.
+    #[derive(Default)]
+    pub(super) struct Bound(Option<u64>);
 
     impl Bound {
-        pub(super) fn new(only: bool) -> Bound {
-            Bound { id: None, only }
-        }
-
         /// The connection to play for, `owner` being the one with the speaker
         /// now. `Err`: that is another than before, so this output may be the
         /// old one's and is to be looked for again.
         pub(super) fn turn(&mut self, owner: Option<u64>) -> Result<Option<u64>, ()> {
             if let Some(now) = owner
-                && *self.id.get_or_insert(now) != now
+                && *self.0.get_or_insert(now) != now
             {
                 return Err(());
             }
-            Ok(owner.filter(|_| self.only))
+            Ok(owner)
         }
     }
 
     /// Picks the first of the controllers' endpoints whose probed channel count
     /// is 4, skipping any whose probe fails (e.g. a stale or asleep Bluetooth
-    /// "Wireless Controller" endpoint); and whether it is the only such one.
-    pub(super) fn select_endpoint<D, E, I, F>(candidates: I, mut probe_channels: F) -> Option<(D, String, bool)>
+    /// "Wireless Controller" endpoint).
+    pub(super) fn select_endpoint<D, E, I, F>(candidates: I, mut probe_channels: F) -> Option<(D, String)>
     where
         I: IntoIterator<Item = (D, String)>,
         F: FnMut(&D, &str) -> Result<u16, E>,
         E: std::fmt::Display,
     {
-        let mut picked: Option<(D, String, bool)> = None;
         for (device, name) in candidates {
             match probe_channels(&device, &name) {
-                Ok(4) => match &mut picked {
-                    None => picked = Some((device, name, true)),
-                    Some((.., only)) => *only = false,
-                },
+                Ok(4) => return Some((device, name)),
                 Ok(channels) => {
                     tracing::debug!(name, channels, "haptics: skipping non-4-channel controller endpoint");
                 }
@@ -1363,15 +1352,15 @@ mod player {
                 }
             }
         }
-        picked
+        None
     }
 
-    /// An output and the USB product behind it, where Windows says.
-    type Output = (IMMDevice, Option<u16>);
+    /// An output and the physical device it is a part of, where Windows says.
+    type Output = (IMMDevice, Option<Container>);
 
-    /// The DualSense's endpoint ([`dualsense`]), with 4 channels, and whether
-    /// there is no other.
-    unsafe fn find() -> windows::core::Result<Option<(Output, String, bool)>> {
+    /// The endpoint, with 4 channels, of a DualSense ([`dualsense`]) that is
+    /// open on a cable now.
+    unsafe fn find() -> windows::core::Result<Option<(Output, String)>> {
         // SAFETY: COM calls with parameters built here; the property and the
         // mix format are read, then freed.
         unsafe {
@@ -1397,8 +1386,14 @@ mod player {
                     String::new()
                 };
                 let _ = PropVariantClear(&mut value);
-                if let Some(product) = dualsense(&device, &name) {
-                    candidates.push(((device, product), name));
+                if !dualsense(&device, &name) {
+                    continue;
+                }
+                let container = container(&device);
+                if playstation::on_cable(container) {
+                    candidates.push(((device, container), name));
+                } else {
+                    tracing::debug!(name, ?container, "haptics: skipping the output of a controller that is not open on a cable");
                 }
             }
             Ok(select_endpoint(candidates, |(device, _), _| {
@@ -1447,7 +1442,7 @@ mod player {
         }
     }
 
-    unsafe fn play(device: &IMMDevice, name: &str, product: Option<u16>, mut bound: Bound) -> windows::core::Result<()> {
+    unsafe fn play(device: &IMMDevice, name: &str, container: Option<Container>) -> windows::core::Result<()> {
         // SAFETY: COM calls with parameters built here; the render buffer is
         // written only between `GetBuffer` and `ReleaseBuffer`.
         unsafe {
@@ -1497,6 +1492,7 @@ mod player {
             let mut band = Band::new();
             let (mut rise, mut settle, mut strength) = (usb::Rise::default(), usb::Rise::default(), usb::Strength::new(usb::strength()));
             let mut flow = usb::Flow::new(Instant::now());
+            let mut bound = Bound::default();
             tracing::info!(
                 name,
                 channels,
@@ -1549,9 +1545,14 @@ mod player {
                     }
                     break;
                 }
+                // The pad went before its output did, whoever else is there.
+                if !playstation::on_cable(container) {
+                    break;
+                }
                 // Each turn: the pad's reader, or the title's group, may come
-                // after its output, and the pad may go before it.
-                let Ok(pad) = bound.turn(speaker::usb_owner(product)) else {
+                // after its output. The speaker's sounds go only to an output
+                // that is known to be the pad's.
+                let Ok(pad) = bound.turn(container.and_then(speaker::usb_owner)) else {
                     break;
                 };
                 speaker::route(pad);
@@ -1710,6 +1711,10 @@ mod tests {
         assert!(!hooked());
         want(true);
         assert!(!hooked() && !playing());
+        // An output without one: left from before the start.
+        set_playing(true);
+        assert!(!hooked() && !playing());
+        set_playing(false);
         // A pad, and its output open.
         dualsense_open(true);
         assert!(!hooked());
@@ -1723,14 +1728,21 @@ mod tests {
         // It is there again, on the same output or another.
         dualsense_open(true);
         assert!(hooked());
+        // It goes for good, and its output ends and can be opened again all
+        // the same, any number of times: only a pad arms the hook.
         dualsense_open(false);
-        set_playing(false);
-        assert!(!hooked());
-        set_playing(true);
-        assert!(hooked(), "an output just opened has its pad");
+        for _ in 0..3 {
+            set_playing(false);
+            assert!(!hooked() && !playing());
+            set_playing(true);
+            assert!(!hooked() && !playing(), "an output without its pad");
+        }
+        dualsense_open(true);
+        assert!(hooked());
         want(false);
         assert!(!hooked());
         set_playing(false);
+        dualsense_open(false);
         // The speaker alone, with the haptics off.
         speaker::test(true);
         speaker::own(Some(60), None);
@@ -1750,16 +1762,10 @@ mod tests {
     #[test]
     fn an_output_is_played_on_for_the_pad_it_was_opened_with() {
         use player::Bound;
-        let mut bound = Bound::new(true);
+        let mut bound = Bound::default();
         // Its reader comes late, goes, and comes back as another.
         assert_eq!([None, Some(1), Some(1), None, Some(1)].map(|owner| bound.turn(owner)), [Ok(None), Ok(Some(1)), Ok(Some(1)), Ok(None), Ok(Some(1))]);
         assert_eq!(bound.turn(Some(2)), Err(()));
-        // One of two outputs: whose it is is not known.
-        let mut either = Bound::new(false);
-        assert_eq!([None, Some(1)].map(|owner| either.turn(owner)), [Ok(None); 2]);
-        let two = [(1u32, "a".to_owned()), (2, "b".to_owned()), (3, "c".to_owned())];
-        let picked = player::select_endpoint(two, |&id, _| Ok::<_, String>(if id == 1 { 2 } else { 4 }));
-        assert_eq!(picked, Some((2, "b".to_owned(), false)));
     }
 
     #[test]
@@ -1881,7 +1887,7 @@ mod tests {
         });
         assert_eq!(
             picked,
-            Some((3u32, "Speakers (DualSense Wireless Controller)".to_owned(), true))
+            Some((3u32, "Speakers (DualSense Wireless Controller)".to_owned()))
         );
 
         // When every matching candidate fails or is non-4-channel, returns None cleanly.

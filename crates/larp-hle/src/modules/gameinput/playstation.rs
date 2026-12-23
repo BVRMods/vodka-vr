@@ -1610,7 +1610,7 @@ pub(super) fn link() -> Link {
 }
 
 #[cfg(windows)]
-pub(super) use host::{bluetooth_radio, hid_paths, media_out, media_pad, pads_into, rumble, stop_rumble};
+pub(super) use host::{bluetooth_radio, hid_paths, media_out, media_pad, on_cable, pads_into, rumble, stop_rumble};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -1748,9 +1748,12 @@ mod host {
 
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
         DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
-        SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiDestroyDeviceInfoList,
-        SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+        SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SetupDiCreateDeviceInfoList,
+        SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiEnumDeviceInterfaces,
+        SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW, SetupDiGetDevicePropertyW,
+        SetupDiOpenDeviceInterfaceW,
     };
+    use windows_sys::Win32::Devices::Properties::{DEVPKEY_Device_ContainerId, DEVPROP_TYPE_GUID};
     use windows_sys::Win32::Devices::HumanInterfaceDevice::{
         HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS, HidD_FreePreparsedData,
         HidD_GetAttributes, HidD_GetFeature, HidD_GetHidGuid, HidD_GetPreparsedData,
@@ -1769,6 +1772,7 @@ mod host {
     };
     use windows_sys::Win32::System::Threading::CreateEventW;
 
+    use super::super::endpoint::Container;
     use super::super::{Motors, haptics, speaker};
     use super::{
         CONNECTED_NOW, DONGLE, PadState, RELEASING, Sony, Triggers, apply_split_click,
@@ -1804,6 +1808,8 @@ mod host {
         /// one pad seen through both is opened once.
         mac: Option<[u8; 6]>,
         bluetooth: bool,
+        /// On a cable: the physical device it is, where Windows says.
+        container: Option<Container>,
         /// `None` until the first report, and while the pad is silent.
         state: Option<PadState>,
         /// The buttons a touchpad swipe presses or holds (`touchpad::press`), merged
@@ -1942,12 +1948,12 @@ mod host {
 
     #[cfg(test)]
     pub(super) fn insert_test_pad(id: u64, releasing: bool) {
-        insert_test_pad_at(id, releasing, "");
+        insert_test_pad_at(id, releasing, "", None);
     }
 
-    /// One at the device path `path`.
+    /// One at the device path `path`, of the device `container`.
     #[cfg(test)]
-    pub(super) fn insert_test_pad_at(id: u64, releasing: bool, path: &str) {
+    pub(super) fn insert_test_pad_at(id: u64, releasing: bool, path: &str, container: Option<Container>) {
         let mut pads = lock();
         pads.push(Pad {
             id,
@@ -1955,6 +1961,7 @@ mod host {
             path: path.encode_utf16().collect(),
             mac: None,
             bluetooth: over_bluetooth(path),
+            container,
             state: None,
             touch_pulse: None,
             rumble: super::super::Feedback::current().motors(0x8000, 0x4000),
@@ -1979,6 +1986,7 @@ mod host {
             path: Vec::new(),
             mac: None,
             bluetooth: false,
+            container: None,
             state,
             touch_pulse,
             rumble: Motors::default(),
@@ -2174,26 +2182,46 @@ mod host {
         super::in_path(&String::from_utf16_lossy(&pad.path)) == Some(Sony::DualSense)
     }
 
-    /// The pad in `pads` whose speaker is used, and its USB product when that
+    /// The pad in `pads` whose speaker is used, and the device it is when that
     /// is over the cable: the one whose haptics go over Bluetooth, else the
-    /// one on a cable. With two on cables nothing says which of them a sound
-    /// output is, so it is neither.
-    fn speaker_pad_of(pads: &[Pad], link: super::Link) -> Option<(u64, Option<u16>)> {
+    /// one on a cable. With two on cables nothing says which of them the player
+    /// holds, so it is neither; nor is it one whose device is not known, as its
+    /// sound output is not either.
+    fn speaker_pad_of(pads: &[Pad], link: super::Link) -> Option<(u64, Option<Container>)> {
         if let Some(id) = media_pad_of(pads, link) {
             return Some((id, None));
         }
         let mut wired = pads.iter().filter(|pad| is_dualsense(pad) && !pad.bluetooth);
         let pad = wired.next().filter(|_| wired.next().is_none())?;
-        let (_, product) = super::ids_in(&String::from_utf16_lossy(&pad.path))?;
-        Some((pad.id, Some(product)))
+        Some((pad.id, Some(pad.container?)))
     }
+
+    /// The devices that the DualSenses on cables are, as far as known.
+    fn cabled_of(pads: &[Pad]) -> Vec<Option<Container>> {
+        pads.iter().filter(|pad| is_dualsense(pad) && !pad.bluetooth).map(|pad| pad.container).collect()
+    }
+
+    /// Whether the DualSense sound output of the device `output` may be that of
+    /// one of `cabled`. Where Windows (Wine, say) does not tell the one or the
+    /// other it may: that is enough for the haptics, not for the speaker.
+    fn output_of_one(cabled: &[Option<Container>], output: Option<Container>) -> bool {
+        cabled.iter().any(|&pad| pad.is_none() || output.is_none() || pad == output)
+    }
+
+    /// [`output_of_one`] of the DualSenses open now.
+    pub(in super::super) fn on_cable(output: Option<Container>) -> bool {
+        output_of_one(&CABLED.lock().unwrap_or_else(PoisonError::into_inner), output)
+    }
+
+    static CABLED: Mutex<Vec<Option<Container>>> = Mutex::new(Vec::new());
 
     /// Notes who of the pads open now has the haptics and the speaker, and
     /// tells both when it changed: at once, before the pads' lock is let go.
     fn note_media_pad(pads: &[Pad]) {
-        static TOLD: Mutex<(Option<(u64, Option<u16>)>, bool)> = Mutex::new((None, false));
+        static TOLD: Mutex<(Option<(u64, Option<Container>)>, bool)> = Mutex::new((None, false));
         let link = super::link();
         MEDIA_PAD.store(media_pad_of(pads, link).map_or(0, |id| id + 1), Ordering::Release);
+        *CABLED.lock().unwrap_or_else(PoisonError::into_inner) = cabled_of(pads);
         let now = (speaker_pad_of(pads, link), pads.iter().any(is_dualsense));
         let mut told = TOLD.lock().unwrap_or_else(PoisonError::into_inner);
         if told.0 != now.0 {
@@ -2320,6 +2348,7 @@ mod host {
             path: Vec::new(),
             mac,
             bluetooth,
+            container: (!bluetooth).then(|| Container::new(1)).flatten(),
             state: None,
             touch_pulse: None,
             rumble: Motors::default(),
@@ -2358,17 +2387,28 @@ mod host {
         assert_eq!(media_pad_of(&[on(4, false), on(3, true)], Link::Bluetooth), Some(3));
         assert_eq!(media_pad_of(&[on(4, false)], Link::Bluetooth), None);
         // Whose speaker it is: over the cable only the one that is on one.
-        let wired = Some(0x0ce6);
+        let wired = Container::new(1);
         assert_eq!(speaker_pad_of(&[on(3, true)], Link::Auto), Some((3, None)));
         assert_eq!(speaker_pad_of(&[on(3, true), on(4, false)], Link::Auto), Some((4, wired)));
         assert_eq!(speaker_pad_of(&[on(3, true), on(4, false)], Link::Bluetooth), Some((3, None)));
         assert_eq!(speaker_pad_of(&[on(4, false)], Link::Bluetooth), Some((4, wired)));
         assert_eq!(speaker_pad_of(&[on(3, true)], Link::Usb), None);
         assert_eq!(speaker_pad_of(&[on(4, false), on(5, false)], Link::Auto), None);
+        // Windows does not say what device it is: no output is known as its.
+        let unknown = |id| Pad { container: None, ..on(id, false) };
+        assert_eq!(speaker_pad_of(&[unknown(4)], Link::Auto), None);
         let path = |id, path: &str| Pad { path: path.encode_utf16().collect(), ..on(id, false) };
         let (edge, dualshock) = (path(6, r"\\?\hid#vid_054c&pid_0df2&mi_03#b"), path(7, r"\\?\hid#vid_054c&pid_09cc&mi_03#d"));
-        assert_eq!(speaker_pad_of(&[dualshock, edge], Link::Auto), Some((6, Some(0x0df2))));
-        assert_eq!(speaker_pad_of(&[path(7, r"\\?\hid#vid_054c&pid_09cc&mi_03#d")], Link::Auto), None);
+        assert_eq!(speaker_pad_of(&[dualshock, edge], Link::Auto), Some((6, wired)));
+        let dualshock = path(7, r"\\?\hid#vid_054c&pid_09cc&mi_03#d");
+        assert_eq!(speaker_pad_of(std::slice::from_ref(&dualshock), Link::Auto), None);
+        // Which outputs the haptics may be played on: a DualSense's that is on
+        // a cable now, not one left by another; any where Windows does not say.
+        let may = |pads: &[Pad]| [wired, Container::new(2), None].map(|output| output_of_one(&cabled_of(pads), output));
+        assert_eq!(may(&[]), [false; 3]);
+        assert_eq!(may(&[on(3, true), dualshock]), [false; 3]);
+        assert_eq!(may(&[on(3, true), on(4, false)]), [true, false, true]);
+        assert_eq!(may(&[unknown(4)]), [true; 3]);
     }
 
     /// Opens the pads not open yet, each with a reader thread.
@@ -2435,6 +2475,7 @@ mod host {
                 continue;
             }
             let mac = address(handle, pad, bluetooth, &mut reports.feature);
+            let container = if bluetooth { None } else { container_of(&path) };
             static NEXT_ID: AtomicU64 = AtomicU64::new(0);
             let raw = handle as usize;
             // The cable replaced a connection that was playing over Bluetooth.
@@ -2468,6 +2509,7 @@ mod host {
                             path: path.clone(),
                             mac,
                             bluetooth,
+                            container,
                             state: before.as_ref().and_then(|pad| pad.state),
                             touch_pulse: None,
                             rumble: before.map_or_else(Motors::default, |pad| pad.rumble),
@@ -2493,6 +2535,9 @@ mod host {
                 continue;
             };
             tracing::info!(path = %lower, pad = name, bluetooth, "PlayStation pad connected");
+            if pad == Sony::DualSense && !bluetooth && container.is_none() {
+                tracing::warn!("PlayStation pad: Windows does not say which sound output is this controller's; its speaker stays off, and headphones in it are not noticed");
+            }
             // Before its reader: what that sends the pad first (the speaker's
             // path) is for the connection that stays.
             if let Some(mac) = mac.filter(|_| left_streaming) {
@@ -2983,6 +3028,41 @@ mod host {
             info.truncate(if ok != 0 { got as usize } else { 0 });
             Some((name, info))
         })
+    }
+
+    /// The physical device that the one at the interface `path` is a part of,
+    /// where Windows says.
+    fn container_of(path: &[u16]) -> Option<Container> {
+        let path: Vec<u16> = path.iter().copied().chain([0]).collect();
+        let mut id = windows::core::GUID::zeroed();
+        let mut kind = 0;
+        // SAFETY: a terminated path, and queries into structures of ours of the
+        // sizes given; the list is destroyed before returning.
+        let told = unsafe {
+            let set = SetupDiCreateDeviceInfoList(std::ptr::null(), std::ptr::null_mut());
+            if set == INVALID_HANDLE_VALUE as isize {
+                return None;
+            }
+            let mut interface =
+                SP_DEVICE_INTERFACE_DATA { cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32, ..std::mem::zeroed() };
+            let mut device = SP_DEVINFO_DATA { cbSize: size_of::<SP_DEVINFO_DATA>() as u32, ..std::mem::zeroed() };
+            // The list is empty until the interface's device is put in it.
+            let told = SetupDiOpenDeviceInterfaceW(set, path.as_ptr(), 0, &mut interface) != 0
+                && SetupDiEnumDeviceInfo(set, 0, &mut device) != 0
+                && SetupDiGetDevicePropertyW(
+                    set,
+                    &device,
+                    &DEVPKEY_Device_ContainerId,
+                    &mut kind,
+                    (&raw mut id).cast(),
+                    size_of_val(&id) as u32,
+                    std::ptr::null_mut(),
+                    0,
+                ) != 0;
+            SetupDiDestroyDeviceInfoList(set);
+            told
+        };
+        if told && kind == DEVPROP_TYPE_GUID { Container::new(id.to_u128()) } else { None }
     }
 
     /// The device paths of the devices present with the interface `guid`.
@@ -3665,7 +3745,8 @@ mod tests {
         const ID: u64 = 80;
         let _routing = speaker::ROUTING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         speaker::test(true);
-        speaker::own(Some(ID), Some(0x0ce6));
+        let device = super::super::endpoint::Container::new(1);
+        speaker::own(Some(ID), device);
         speaker::headphones(ID, false);
         let start = std::time::Instant::now();
         let mut told = Told::new(idle());
@@ -3711,7 +3792,7 @@ mod tests {
         speaker::own(None, None);
         assert!(!speaker::routed() && !speaker::armed());
         // Back before this reader's next turn: the pad still has it on.
-        speaker::own(Some(ID), Some(0x0ce6));
+        speaker::own(Some(ID), device);
         speaker::headphones(ID, false);
         assert_eq!(turn(&mut told, true, 10_005), (None, true));
         speaker::own(None, None);
@@ -3732,35 +3813,46 @@ mod tests {
         let _guard = STATE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let _routing = speaker::ROUTING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         speaker::test(true);
-        let product = Some(0x0ce6);
-        // The player's turn on an output that Windows still lists.
-        let turn = || {
-            let owner = speaker::usb_owner(product);
+        let [first, second, third] = [1, 2, 3].map(|id| super::super::endpoint::Container::new(id).unwrap());
+        // The player's turn on an output that Windows lists: whether the
+        // haptics may be played on it, whose speaker it is, and the hooks.
+        let turn = |output| {
+            let owner = speaker::usb_owner(output);
             speaker::route(owner);
-            (owner, speaker::armed())
+            (on_cable(Some(output)), owner, speaker::armed())
         };
+        const NOBODYS: (bool, Option<u64>, bool) = (false, None, false);
         // No pad; a DualShock 4 alone.
-        assert_eq!(turn(), (None, false));
-        host::insert_test_pad_at(9201, true, DUALSHOCK);
-        assert_eq!(turn(), (None, false));
-        host::insert_test_pad_at(9202, true, USB);
-        assert_eq!(turn(), (Some(9202), true));
-        // A second on a cable: no telling whose the output is.
-        host::insert_test_pad_at(9203, true, &USB.replace("#a", "#c"));
+        assert_eq!(turn(first), NOBODYS);
+        host::insert_test_pad_at(9201, true, DUALSHOCK, Some(third));
+        assert_eq!((turn(first), turn(third)), (NOBODYS, NOBODYS));
+        host::insert_test_pad_at(9202, true, USB, Some(first));
+        assert_eq!(turn(first), (true, Some(9202), true));
+        // A second on a cable: no telling which the player holds.
+        host::insert_test_pad_at(9203, true, &USB.replace("#a", "#c"), Some(second));
         assert!(!speaker::armed(), "at once");
-        assert_eq!(turn(), (None, false));
-        // The first goes: its output is not the second's (`Bound`).
+        assert_eq!([first, second].map(turn), [(true, None, false); 2]);
+        // The first goes, and Windows keeps its output: the second, of the
+        // same model, plays on its own alone, and only its own hears of its jack.
         host::on_pad_disconnected(9202);
-        assert_eq!(turn(), (Some(9203), true));
+        speaker::headphones(9203, true);
+        assert_eq!([first, second].map(speaker::usb_headphones), [None, Some(true)]);
+        assert_eq!(turn(second), (true, Some(9203), true));
+        assert_eq!(turn(first), NOBODYS);
+        assert_eq!(turn(second), (true, Some(9203), true));
         host::on_pad_disconnected(9203);
         assert!(!speaker::armed(), "at once");
-        assert_eq!(turn(), (None, false));
-        // Connected again.
-        host::insert_test_pad_at(9204, true, USB);
-        assert_eq!(turn(), (Some(9204), true));
+        assert_eq!([first, second].map(turn), [NOBODYS; 2]);
+        // Connected again; then one Windows says nothing of, which has the
+        // haptics on what may be its output and no speaker.
+        host::insert_test_pad_at(9204, true, USB, Some(first));
+        assert_eq!(turn(first), (true, Some(9204), true));
         host::on_pad_disconnected(9204);
+        host::insert_test_pad_at(9205, true, USB, None);
+        assert_eq!(turn(first), (true, None, false));
+        host::on_pad_disconnected(9205);
         host::on_pad_disconnected(9201);
-        assert_eq!(turn(), (None, false));
+        assert_eq!(turn(first), NOBODYS);
         speaker::test(false);
     }
 
