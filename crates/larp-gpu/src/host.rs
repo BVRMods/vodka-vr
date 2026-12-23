@@ -5777,11 +5777,8 @@ mod closing {
         }
         STATS[3].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if hr < 0 {
-            let e = windows::core::HRESULT(hr);
-            fail_hr(e, format_args!(
-                "a host command list did not close ({e:?}): a command recorded into it was invalid{}",
-                last_notes(&[owner]),
-            ));
+            let hr = windows::core::HRESULT(hr);
+            fail_hr(hr, format_args!("{}", close_failure(hr, &owner.notes)));
         }
     }
 
@@ -18873,9 +18870,7 @@ impl HostList {
     fn close_inline(&self) {
         // SAFETY: this recording was never handed to the closer.
         if let Err(e) = unsafe { self.list.Close() } {
-            fail_hr(e.code(), format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
-            ));
+            fail_hr(e.code(), format_args!("{}", close_failure(e.code(), &self.notes)));
         }
         self.closed_side(LEASE_LIST);
     }
@@ -24563,6 +24558,25 @@ mod removal_tests {
     }
 
     #[test]
+    fn a_list_that_does_not_close_names_its_last_commands() {
+        let invalid = windows::core::HRESULT(0x8007_0057_u32 as i32);
+        // Nothing noted (no device-removed data): the reason alone.
+        let notes = Mutex::default();
+        let bare = close_failure(invalid, &notes);
+        assert!(bare.starts_with("a host command list did not close ("), "{bare}");
+        assert!(bare.contains("0x80070057"), "{bare}");
+        assert!(bare.ends_with("a command recorded into it was invalid"), "{bare}");
+
+        notes.lock().unwrap().extend([("draw a".to_owned(), None), ("copy b".to_owned(), None)]);
+        let noted = format!("{bare}; list 0 of 1, of its 2: draw a; list 0 of 1, of its 2: copy b");
+        assert_eq!(close_failure(invalid, &notes), noted);
+        assert_eq!(list_notes(1, 3, &notes), "; list 1 of 3, of its 2: draw a; list 1 of 3, of its 2: copy b");
+        // The notes are never waited for while the report is written.
+        let _busy = notes.lock().unwrap();
+        assert_eq!(close_failure(invalid, &notes), format!("{bare}; list 0 notes unavailable"));
+    }
+
+    #[test]
     fn busy_and_poisoned_reports_skip_locked_data_and_keep_six_notes() {
         let notes = Mutex::new((0..9).map(|i| (i.to_string(), None)).collect());
         let (total, tail) = tail_notes(&notes).unwrap();
@@ -24746,17 +24760,26 @@ fn tail_notes(notes: &Mutex<Vec<Note>>) -> Option<(usize, Vec<String>)> {
 /// commands each list of the failed submission noted (with
 /// `LARP_D3D12_DRED`).
 fn last_notes(runs: &[&HostList]) -> String {
-    let mut text = String::new();
-    for (i, r) in runs.iter().enumerate() {
-        let Some((total, notes)) = tail_notes(&r.notes) else {
-            text.push_str(&format!("; list {i} notes unavailable"));
-            continue;
-        };
-        for n in notes {
-            text.push_str(&format!("; list {i} of {}, of its {total}: {n}", runs.len()));
-        }
-    }
-    text
+    runs.iter().enumerate().map(|(i, r)| list_notes(i, runs.len(), &r.notes)).collect()
+}
+
+/// The last commands list `i` of `lists` noted.
+fn list_notes(i: usize, lists: usize, notes: &Mutex<Vec<Note>>) -> String {
+    let Some((total, notes)) = tail_notes(notes) else {
+        return format!("; list {i} notes unavailable");
+    };
+    notes.iter().map(|n| format!("; list {i} of {lists}, of its {total}: {n}")).collect()
+}
+
+/// Why a list could not be sent: `Close` refused its recording. Says the
+/// last commands it noted. Without device-removed data none are kept, and
+/// the text ends after the reason.
+fn close_failure(code: windows::core::HRESULT, notes: &Mutex<Vec<Note>>) -> String {
+    let e = windows::core::Error::from_hresult(code);
+    format!(
+        "a host command list did not close ({e}): a command recorded into it was invalid{}",
+        list_notes(0, 1, notes),
+    )
 }
 
 /// The address a device-removed page fault was at, when the runtime gives

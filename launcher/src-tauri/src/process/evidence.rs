@@ -264,6 +264,8 @@ pub(super) struct Diagnostics {
     pub(super) stack: FaultStack,
     pub(super) terminal: Option<StartupError>,
     pub(super) image_error: Option<crash::ImageError>,
+    /// The runtime printed that it does not know the selected executable.
+    pub(super) unknown_build: bool,
     pub(super) shader_pack_error: Option<String>,
     pub(super) terminal_backtrace: bool,
     pub(super) sdk: Option<SdkFailure>,
@@ -320,6 +322,10 @@ impl Diagnostics {
             self.preparation.observe(line);
             self.preparation.console_rejected |= rejected_console(lower);
         }
+        // A note for a load failure, never a fault by itself.
+        self.unknown_build |= kind == Kind::Play
+            && line.source == "stdout"
+            && line.text.starts_with("build          unknown (");
         // Faults and terminal errors only come from stderr. A delayed stdout
         // line must never replace them or hide a matching crash-file record.
         if line.source != "stderr" {

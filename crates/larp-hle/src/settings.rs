@@ -347,6 +347,21 @@ fn parse_upscaler_scale_env(s: &Setting, text: &str) -> Option<f64> {
         .or_else(|| t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
 }
 
+/// The upscaler's or frame generator's value `text` names: one of the
+/// option's own values, by its text, or its number; off also leaves the
+/// title's upscaler unhooked (`larp_gpu::dlss::wanted`). Both number XeSS 3
+/// (the generator's `ask_generator`: 1 DLSS, 2 FSR, 3 XeSS); only the
+/// upscaler has 0.
+fn parse_vendor_choice_env(s: &Setting, text: &str) -> Option<f64> {
+    match text.trim() {
+        "0" if s.target == Target::Upscaler => Some(0.0),
+        "1" => Some(1.0),
+        "2" => Some(2.0),
+        "3" => Some(3.0),
+        t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+    }
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
@@ -354,16 +369,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     let value = match s.target {
         Target::UpscalerScale => parse_upscaler_scale_env(s, &text),
         Target::Field { .. } => parse_frame_rate_env(&text),
-        // One of the option's own values, by its text, or its number; off
-        // also leaves the title's upscaler unhooked
-        // (`larp_gpu::dlss::wanted`).
-        Target::Upscaler | Target::FrameGenerator => match text.trim() {
-            "0" if s.target == Target::Upscaler => Some(0.0),
-            "1" => Some(1.0),
-            "2" => Some(2.0),
-            "3" if s.target == Target::Upscaler => Some(3.0),
-            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
-        },
+        Target::Upscaler | Target::FrameGenerator => parse_vendor_choice_env(s, &text),
         // A strength from 0 to 1, or off.
         Target::Sharpening => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
@@ -2528,6 +2534,22 @@ mod tests {
         let opt = opts.iter_mut().find(|o| o.def.target == Target::FrameWarpReach).unwrap();
         opt.env = None;
         assert_eq!(opt.written(), Some(3.0));
+    }
+
+    #[test]
+    fn generator_and_upscaler_env_take_every_choice_by_text_and_number() {
+        for target in [Target::Upscaler, Target::FrameGenerator] {
+            let def = SETTINGS.iter().find(|d| d.target == target).unwrap();
+            for c in def.choices {
+                assert_eq!(parse_vendor_choice_env(def, c.text), Some(c.value), "{} {}", def.key, c.text);
+                let number = format!("{}", c.value as u32);
+                assert_eq!(parse_vendor_choice_env(def, &number), Some(c.value), "{} {number}", def.key);
+            }
+            assert_eq!(parse_vendor_choice_env(def, "4"), None, "{}", def.key);
+        }
+        let generator = SETTINGS.iter().find(|d| d.target == Target::FrameGenerator).unwrap();
+        assert_eq!(parse_vendor_choice_env(generator, "0"), None);
+        assert_eq!(parse_vendor_choice_env(generator, " 3 "), Some(3.0));
     }
 
     #[test]
