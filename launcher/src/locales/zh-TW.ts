@@ -678,6 +678,7 @@ export default {
   "Unusable save containers: {0}. Choose another backup.": "無法讀取以下存檔資料：{0}。請選擇其他備份。",
   "AMD shader compiler crashed (0xC0000005). Update your Radeon driver. If it happens again, share launcher.log.": "AMD 著色器編譯器當機（0xC0000005）。請更新 Radeon 驅動程式。若再次當機，請分享 launcher.log。",
   "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.": "AMD 著色器編譯器當機（0xC0000005）。請更新 AMD Radeon 驅動程式，並試用 Series S 設定檔。若再次當機，請分享 launcher.log。",
+  "Access violation in FidelityFX Frame Generation (0xC0000005). Check launcher.log for an earlier GPU device error. If frame generation is enabled, retry with it off. If already off, share the matching crash record and GPU crash details.": "FidelityFX Frame Generation 發生存取違規 (0xC0000005)。請檢查 launcher.log 是否有較早的 GPU 裝置錯誤。如果已啟用畫格生成，請關閉後再試一次。如果已關閉，請分享相符的當機記錄與 GPU 當機詳細資料。",
   "Choose a data folder with a regular saves directory: {0}": "請選擇含有名為 saves 的一般資料夾的資料目錄：{0}",
   "No story saves in {0}": "{0} 中沒有劇情存檔",
   "Not checked: this folder is on a network or removable drive.": "未檢查：此資料夾位於網路或卸除式磁碟機上。",

@@ -527,7 +527,7 @@ impl Diagnostics {
     pub(super) fn archive_hint(&self, kind: Kind, code: Option<i32>) -> Option<&'static str> {
         // The title can spend several seconds writing its crash report.
         if kind != Kind::Play
-            || code.map(|c| c as u32) != Some(0x8000_0003)
+            || !exited_with(code, 0x8000_0003, crate::platform::WRAPPED)
             || self.archive_fault?.0.elapsed() > Duration::from_secs(15)
         {
             return None;

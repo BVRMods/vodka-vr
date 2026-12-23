@@ -381,6 +381,8 @@ pub(super) fn diagnose_run(
                 "30-Second Hang Watchdog (0xC0000005): A game frame or shader/pipeline compile stalled for over 30s. Click Play again — compiled shaders are already saved. If it happens mid-game, close heavy background apps and check crashes.log.".into()
             } else if module == "amdxc64.dll" {
                 "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.".into()
+            } else if module == "amd_fidelityfx_framegeneration_dx12.dll" {
+                "Access violation in FidelityFX Frame Generation (0xC0000005). Check launcher.log for an earlier GPU device error. If frame generation is enabled, retry with it off. If already off, share the matching crash record and GPU crash details.".into()
             } else if matches!(module, "nvwgf2umx.dll" | "sl.interposer.dll") || module.contains("mfgunlocker") {
                 "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Settings → Graphics → Frame generation → Unlock frame generation or Frame Generation, and update your NVIDIA driver.".into()
             } else if game_offset.is_some() {
@@ -506,12 +508,23 @@ pub(super) fn cpp_specific_hint(lower: &str) -> Option<&'static str> {
 }
 
 fn guest_code(tail: &str) -> Option<i32> {
-    if !crate::platform::WRAPPED {
-        return None;
+    crate::platform::WRAPPED.then(|| reported_code(tail)).flatten()
+}
+
+/// Whether the child ended with `full`. A Linux runner passes on only the
+/// low byte of the guest's status.
+pub(super) fn exited_with(code: Option<i32>, full: u32, wrapped: bool) -> bool {
+    code.is_some_and(|code| code as u32 == full || wrapped && code as u32 == full & 0xff)
+}
+
+/// The status the guest ended with, by its own report.
+fn reported_code(tail: &str) -> Option<i32> {
+    let header = tail.lines().next()?;
+    // d3d12x::host_gpu_failed always exits with DEVICE_REMOVED.
+    if header.starts_with("larp: host GPU failure: ") {
+        return Some(0x887A_0005_u32 as i32);
     }
-    let token = tail
-        .lines()
-        .next()?
+    let token = header
         .strip_prefix("unhandled exception 0x")?
         .split_whitespace()
         .next()?;
@@ -521,8 +534,45 @@ fn guest_code(tail: &str) -> Option<i32> {
 }
 
 #[cfg(test)]
+mod fidelityfx_tests {
+    use super::*;
+
+    #[test]
+    fn identify_frame_generation_by_fault_site_only() {
+        let code = Some(0xC000_0005u32 as i32);
+        let fault = "larp: unhandled exception 0xc0000005 at amd_fidelityfx_framegeneration_dx12.dll+0x29ae (read 0x0)";
+        let message = diagnose_run(Kind::Play, code, None, fault);
+        assert!(message.contains("FidelityFX Frame Generation"));
+        assert!(!message.contains("MFG-Unlocker"));
+        let stack = "larp: unhandled exception 0xc0000005 at other.dll+0x10\n#1 amd_fidelityfx_framegeneration_dx12.dll+0x29ae";
+        assert!(!diagnose_run(Kind::Play, code, None, stack).contains("FidelityFX"));
+    }
+}
+
+#[cfg(test)]
 mod primary_tests {
     use super::*;
+
+    #[test]
+    fn a_gpu_failure_behind_a_linux_runner_keeps_its_code() {
+        let tail = "larp: host GPU failure: device removed while checking relay fences; device removed: 0x887A0005; no debug layer messages";
+        let code = reported_code(tail);
+        assert_eq!(code, Some(0x887A_0005_u32 as i32));
+        // It used to read "Play ended with exit code 5 (0x00000005)".
+        assert!(diagnose_run(Kind::Play, code, None, tail).starts_with("GPU failure (0x887A0005)"));
+        assert_eq!(
+            reported_code("unhandled exception 0xc0000005 at a.dll+0x1"),
+            Some(0xC000_0005_u32 as i32)
+        );
+        assert_eq!(reported_code("title said: larp: host GPU failure: x"), None);
+        assert_eq!(reported_code(""), None);
+
+        const BREAK: u32 = 0x8000_0003;
+        assert!(exited_with(Some(BREAK as i32), BREAK, false));
+        assert!(exited_with(Some(3), BREAK, true));
+        assert!(!exited_with(Some(3), BREAK, false));
+        assert!(!exited_with(Some(5), BREAK, true) && !exited_with(None, BREAK, true));
+    }
 
     #[test]
     fn primary_exception_reads_only_the_last_unhandled_header() {

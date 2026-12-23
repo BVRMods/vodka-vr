@@ -671,6 +671,7 @@ export default {
   "Unusable save containers: {0}. Choose another backup.": "使用できないセーブコンテナー: {0}。別のバックアップを選んでください。",
   "AMD shader compiler crashed (0xC0000005). Update your Radeon driver. If it happens again, share launcher.log.": "AMD シェーダーコンパイラーがクラッシュしました (0xC0000005)。Radeon ドライバーを更新してください。再発した場合は launcher.log を共有してください。",
   "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.": "クラッシュ (AMD シェーダーコンパイラー内で 0xC0000005): AMD Radeon ドライバーを更新し、Series S を試してください。クラッシュが繰り返す場合は launcher.log を共有してください。",
+  "Access violation in FidelityFX Frame Generation (0xC0000005). Check launcher.log for an earlier GPU device error. If frame generation is enabled, retry with it off. If already off, share the matching crash record and GPU crash details.": "FidelityFX フレーム生成でアクセス違反が発生しました (0xC0000005)。launcher.log でそれ以前の GPU デバイスエラーを確認してください。フレーム生成が有効な場合は、オフにして再試行してください。すでにオフの場合は、該当するクラッシュ記録と GPU クラッシュの詳細を共有してください。",
   "Choose a data folder with a regular saves directory: {0}": "通常の saves フォルダーがあるデータフォルダーを選んでください: {0}",
   "No story saves in {0}": "{0} にストーリーのセーブデータはありません",
   "Not checked: this folder is on a network or removable drive.": "未確認: このフォルダーはネットワークまたはリムーバブルドライブにあります。",

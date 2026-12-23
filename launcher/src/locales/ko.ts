@@ -677,6 +677,7 @@ export default {
   "Unusable save containers: {0}. Choose another backup.": "다음 저장 데이터를 읽을 수 없습니다: {0}. 다른 백업을 선택하세요.",
   "AMD shader compiler crashed (0xC0000005). Update your Radeon driver. If it happens again, share launcher.log.": "AMD 셰이더 컴파일러가 비정상 종료되었습니다(0xC0000005). Radeon 드라이버를 업데이트하세요. 문제가 반복되면 launcher.log 파일을 공유하세요.",
   "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.": "AMD 셰이더 컴파일러 충돌(0xC0000005). AMD Radeon 드라이버를 업데이트하고 Series S 프로필을 사용해 보세요. 문제가 반복되면 launcher.log 파일을 공유하세요.",
+  "Access violation in FidelityFX Frame Generation (0xC0000005). Check launcher.log for an earlier GPU device error. If frame generation is enabled, retry with it off. If already off, share the matching crash record and GPU crash details.": "FidelityFX Frame Generation에서 액세스 위반이 발생했습니다(0xC0000005). launcher.log에서 이전 GPU 장치 오류가 있는지 확인하세요. 프레임 생성이 켜져 있으면 끈 상태로 다시 시도하세요. 이미 꺼져 있다면 해당 충돌 기록과 GPU 충돌 세부 정보를 공유하세요.",
   "Choose a data folder with a regular saves directory: {0}": "saves라는 일반 폴더가 있는 데이터 폴더를 선택하세요: {0}",
   "No story saves in {0}": "{0}에 스토리 세이브가 없습니다",
   "Not checked: this folder is on a network or removable drive.": "확인 안 됨: 이 폴더는 네트워크 또는 이동식 드라이브에 있습니다.",

@@ -671,6 +671,7 @@ export default {
   "Unusable save containers: {0}. Choose another backup.": "Не удалось прочитать данные сохранения: {0}. Выберите другую резервную копию.",
   "AMD shader compiler crashed (0xC0000005). Update your Radeon driver. If it happens again, share launcher.log.": "Сбой компилятора шейдеров AMD (0xC0000005). Обновите драйвер Radeon. Если сбой повторится, поделитесь файлом launcher.log.",
   "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.": "Сбой компилятора шейдеров AMD (0xC0000005). Обновите драйвер AMD Radeon и попробуйте профиль Series S. Если сбой повторится, поделитесь файлом launcher.log.",
+  "Access violation in FidelityFX Frame Generation (0xC0000005). Check launcher.log for an earlier GPU device error. If frame generation is enabled, retry with it off. If already off, share the matching crash record and GPU crash details.": "Нарушение доступа в FidelityFX Frame Generation (0xC0000005). Проверьте launcher.log на наличие более ранней ошибки устройства GPU. Если генерация кадров включена, повторите попытку без неё. Если она уже выключена, поделитесь соответствующей записью о сбое и сведениями о сбое GPU.",
   "Choose a data folder with a regular saves directory: {0}": "Выберите каталог данных с обычной папкой saves: {0}",
   "No story saves in {0}": "В папке {0} нет сохранений сюжетного режима",
   "Not checked: this folder is on a network or removable drive.": "Не проверено: эта папка на сетевом или съёмном диске.",

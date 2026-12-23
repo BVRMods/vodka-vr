@@ -683,6 +683,7 @@ export default {
   "Unusable save containers: {0}. Choose another backup.": "Şu kayıt verileri okunamıyor: {0}. Başka bir yedek seçin.",
   "AMD shader compiler crashed (0xC0000005). Update your Radeon driver. If it happens again, share launcher.log.": "AMD shader derleyicisi çöktü (0xC0000005). Radeon sürücünüzü güncelleyin. Sorun tekrarlanırsa launcher.log dosyasını paylaşın.",
   "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.": "AMD shader derleyicisi çöktü (0xC0000005). AMD Radeon sürücünüzü güncelleyin ve Series S profilini deneyin. Sorun tekrarlanırsa launcher.log dosyasını paylaşın.",
+  "Access violation in FidelityFX Frame Generation (0xC0000005). Check launcher.log for an earlier GPU device error. If frame generation is enabled, retry with it off. If already off, share the matching crash record and GPU crash details.": "FidelityFX Frame Generation içinde erişim ihlali (0xC0000005). Daha önceki bir GPU aygıtı hatası için launcher.log dosyasını kontrol edin. Kare oluşturma açıksa kapatıp yeniden deneyin. Zaten kapalıysa ilgili çökme kaydını ve GPU çökme ayrıntılarını paylaşın.",
   "Choose a data folder with a regular saves directory: {0}": "“saves” adlı normal bir klasör içeren bir veri klasörü seçin: {0}",
   "No story saves in {0}": "{0} konumunda hikâye modu kaydı yok",
   "Not checked: this folder is on a network or removable drive.": "Denetlenmedi: bu klasör bir ağ sürücüsünde veya çıkarılabilir sürücüde.",

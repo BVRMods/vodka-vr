@@ -683,6 +683,7 @@ export default {
   "Unusable save containers: {0}. Choose another backup.": "تعذّرت قراءة بيانات الحفظ التالية: {0}. اختر نسخة احتياطية أخرى.",
   "AMD shader compiler crashed (0xC0000005). Update your Radeon driver. If it happens again, share launcher.log.": "تعطّل مترجم المظللات من AMD (0xC0000005). حدّث برنامج تشغيل Radeon. إذا تكرر العطل، فشارك ملف launcher.log.",
   "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.": "تعطّل مترجم المظللات من AMD (0xC0000005). حدّث برنامج تشغيل AMD Radeon وجرّب ملف تعريف Series S. إذا تكرر العطل، فشارك ملف launcher.log.",
+  "Access violation in FidelityFX Frame Generation (0xC0000005). Check launcher.log for an earlier GPU device error. If frame generation is enabled, retry with it off. If already off, share the matching crash record and GPU crash details.": "انتهاك وصول في FidelityFX Frame Generation ‏(0xC0000005). تحقق من launcher.log بحثًا عن خطأ سابق في جهاز GPU. إذا كان توليد الإطارات مفعّلًا، فأعد المحاولة بعد إيقافه. وإذا كان متوقفًا بالفعل، فشارك سجل الانهيار المطابق وتفاصيل انهيار GPU.",
   "Choose a data folder with a regular saves directory: {0}": "اختر مجلد بيانات يحتوي على مجلد عادي باسم saves: {0}",
   "No story saves in {0}": "لا توجد ملفات حفظ لطور القصة في {0}",
   "Not checked: this folder is on a network or removable drive.": "لم يُفحص: هذا المجلد على شبكة أو محرك أقراص قابل للإزالة.",
