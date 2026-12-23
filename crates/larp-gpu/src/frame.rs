@@ -861,7 +861,7 @@ pub(crate) extern "system" fn wait(
         clock.complete(index, generation, &plan, now);
         if let Some(split) = split {
             // Credit only the adaptive portion left in the first wait.
-            if clock.arm_gate(split.released(generation, &mut plan, Instant::now())) {
+            if clock.arm_gate(split.released(generation, &mut plan)) {
                 cadence::GATE_ARMED.store(true, Ordering::Relaxed);
             }
         }

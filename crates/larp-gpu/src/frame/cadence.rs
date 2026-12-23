@@ -72,8 +72,8 @@ impl Cadence {
             self.peak = INITIAL;
             self.generated = generated;
         }
-        // Leave at least three quarters of each frame outside the presenter.
-        Some((self.peak + MARGIN).clamp(MIN, MAX.min(interval / 4)))
+        // Allow a 4 ms copy at 120 FPS while keeping the reserve below one frame.
+        Some((self.peak + MARGIN).clamp(MIN, MAX.min(interval * 55 / 100)))
     }
 
     fn observe(&mut self, work: Duration, at: Instant) {
@@ -105,7 +105,7 @@ impl Split {
         })
     }
 
-    pub(super) fn released(self, generation: u64, flip: &mut Plan, released: Instant) -> Gate {
+    pub(super) fn released(self, generation: u64, flip: &mut Plan) -> Gate {
         let planned = self.deadline - self.release_at;
         let extra = flip.extra.min(planned);
         let plan = Plan {
@@ -118,7 +118,9 @@ impl Split {
             generation,
             plan,
             deadline: self.deadline,
-            released,
+            // Count coarse timer oversleep as part of the reserve needed
+            // to reach the gate, along with the copy and submission work.
+            released: self.release_at,
             reserve: self.reserve,
         }
     }
@@ -318,6 +320,15 @@ mod tests {
     // Exercise the production tick selection, both deadline stages and
     // publication, with simulated wake and DXGI entry timestamps.
     fn flip(clock: &mut FrameClock, now: Instant, enabled: bool) -> (Instant, Option<Gate>) {
+        flip_with_delay(clock, now, enabled, Duration::ZERO)
+    }
+
+    fn flip_with_delay(
+        clock: &mut FrameClock,
+        now: Instant,
+        enabled: bool,
+        delay: Duration,
+    ) -> (Instant, Option<Gate>) {
         let last = clock.last[INDEX];
         let timer = clock.timer.as_mut().unwrap();
         let reserve = timer.cadence.begin(now, timer.interval, enabled, 0);
@@ -330,18 +341,20 @@ mod tests {
             c.plan_with_rebase(now, timer.interval, last, MS(1000), PACED)
         };
         let split = Split::new(start, &p, reserve);
-        let release = split.as_ref().map_or(start + p.target, |s| s.release_at);
+        let release = split.as_ref().map_or(start + p.target, |s| s.release_at) + delay;
         clock.complete(INDEX, generation, &p, now);
         if let Some(split) = split {
-            clock.arm_gate(split.released(generation, &mut p, release));
+            clock.arm_gate(split.released(generation, &mut p));
         }
         (release, clock.timer.as_mut().unwrap().cadence.pending.take())
     }
 
     fn present(clock: &mut FrameClock, now: Instant, work: Duration, oversleep: Duration) -> Instant {
         let (release, gate) = flip(clock, now, true);
-        let gate = gate.unwrap();
-        let ready = release + work;
+        present_at_gate(clock, gate.unwrap(), release + work, oversleep)
+    }
+
+    fn present_at_gate(clock: &mut FrameClock, gate: Gate, ready: Instant, oversleep: Duration) -> Instant {
         let mut entry = ready;
         let arrival = gate.wait_at(&mut None, ready, |deadline| {
             entry = deadline + oversleep;
@@ -352,26 +365,49 @@ mod tests {
     }
 
     #[test]
-    fn only_copy_work_beyond_the_reserve_delays_present_over_ten_minutes() {
+    fn variable_copy_work_disappears_at_present_for_ten_minutes() {
         for fps in [20, 30, 40, 60, 120] {
             let start = Instant::now();
             let mut clock = at(start, fps);
             let period = precise_period(interval_of(fps));
-            let reserve_cap = MAX.min(interval_of(fps) / 4);
-            let mut missed = Duration::ZERO;
             let mut prev = start;
             for i in 0..fps * 600 {
                 let work = Duration::from_micros([500, 4000, 1030, 2075, 3300, 700][i as usize % 6]);
-                // The 4 ms and 3.3 ms copies exceed the new 120 FPS budget.
-                // Charge just the excess, with no catch-up on the next frame.
-                let excess = work.saturating_sub(reserve_cap);
-                missed += excess;
                 let entry = present(&mut clock, prev + MS(2), work, Duration::ZERO);
-                assert_eq!(entry - prev, period + excess, "fps={fps}, frame={i}");
+                assert_eq!(entry - prev, period, "fps={fps}, frame={i}");
                 prev = entry;
             }
-            assert!((prev - start - missed).abs_diff(Duration::from_secs(600)) < Duration::from_micros(30));
+            assert!((prev - start).abs_diff(Duration::from_secs(600)) < Duration::from_micros(30));
         }
+    }
+
+    #[test]
+    fn three_ms_of_copy_work_holds_120_fps() {
+        let start = Instant::now();
+        let mut clock = at(start, 120);
+        let period = precise_period(interval_of(120));
+        let mut prev = start;
+        for n in 1..=120 * 600 {
+            prev = present(&mut clock, prev + MS(2), MS(3), Duration::ZERO);
+            assert_eq!(prev, start + period * n);
+        }
+    }
+
+    #[test]
+    fn reserve_includes_coarse_flip_oversleep_at_thirty_fps() {
+        let start = Instant::now();
+        let mut clock = at(start, 30);
+        let period = precise_period(interval_of(30));
+        let mut prev = start;
+        // Run well past decay of the initial 4 ms estimate. The reserve
+        // must cover both the 1 ms late wake and the 1 ms copy.
+        for n in 1..=30 * 600 {
+            let (wake, gate) = flip_with_delay(&mut clock, prev + MS(2), true, MS(1));
+            prev = present_at_gate(&mut clock, gate.unwrap(), wake + MS(1), Duration::ZERO);
+            assert_eq!(prev, start + period * n, "frame {n}");
+        }
+        let (_, gate) = flip(&mut clock, prev + MS(2), true);
+        assert_eq!(gate.unwrap().reserve, MS(2) + MARGIN);
     }
 
     #[test]
@@ -411,13 +447,18 @@ mod tests {
     }
 
     #[test]
-    fn reserve_never_exceeds_a_quarter_frame_or_six_ms() {
+    fn reserve_is_capped_at_55_percent_of_a_frame_or_six_ms() {
         let now = Instant::now();
-        for fps in [30, 40, 60, 120] {
+        for (fps, cap) in [
+            (30, MS(6)),
+            (40, MS(6)),
+            (60, MS(6)),
+            (120, Duration::from_nanos(4_583_150)),
+        ] {
             let mut c = Cadence::default();
             let interval = interval_of(fps);
             c.observe(MS(20), now);
-            assert_eq!(c.begin(now, interval, true, 0), Some(MAX.min(interval / 4)));
+            assert_eq!(c.begin(now, interval, true, 0), Some(cap));
         }
     }
 
@@ -596,7 +637,7 @@ mod tests {
         plan.hold(MS(30), MS(26));
         let split = Split::new(start, &plan, Some(MS(4))).unwrap();
         assert_eq!(split.release_at, start + MS(22));
-        let gate = split.released(0, &mut plan, start + MS(22));
+        let gate = split.released(0, &mut plan);
         assert_eq!(gate.deadline, start + MS(26));
         assert_eq!(plan.wait_parts_us(MS(22), Duration::ZERO), (22_000, 0));
         // 2 ms of host work between the waits, then 1 ms native and 1 ms adaptive.
@@ -613,7 +654,7 @@ mod tests {
         let split = Split::new(start, &plan, Some(Duration::ZERO)).unwrap();
         assert_eq!(split.release_at, start + t);
         let entry = start + t + MS(5);
-        let gate = split.released(0, &mut plan, start + t);
+        let gate = split.released(0, &mut plan);
         let arrival = gate.wait_at(&mut None, entry, |_| panic!("unexpected second wait"));
         clock.finish_gate(&arrival.gate, entry, entry);
         assert_eq!(present(&mut clock, entry + MS(1), MS(2), Duration::ZERO), entry + t);
